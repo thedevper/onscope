@@ -77,12 +77,12 @@ import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText,
 import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SESSION_ID } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
-import { answerOf, gitCommonDirArgs, inOrca, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
+import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
-import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
+import { missingTool, STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
 import { grantsOf, openAsks } from '../../../scripts/lib/push-grant.mjs';
 import { installedRoot, writeShims } from './shim.mjs';
@@ -273,13 +273,14 @@ function orcaCall(args, wait) {
   if (r.error?.code === 'ETIMEDOUT') return answerOf(args, undefined);
   return answerOf(args, { exitCode: r.status, stdout: r.stdout ?? '', stderr: r.stderr || r.error?.message || '' });
 }
-async function openTerminal(name, cwd, line) {
+// orcaOnly (the master open from Orca, #829): an Orca that refuses opens nothing else; { where: '', orcaRefused } says why.
+async function openTerminal(name, cwd, line, { orcaOnly = false } = {}) {
   // ONSCOPE_CMUX_TIMEOUT_MS is a test-only seam (the cut-off test); nothing else sets it.
   const wait = Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) >= 1000 ? Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) : 15000;
   const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: wait });
   let orca = '';
-  // #829: a session in Orca's own agent pane may have no TERM_PROGRAM=Orca; Orca still marks it with ORCA_AGENT_PANE.
-  if (inOrca(process.env.TERM_PROGRAM) || Boolean(process.env.ORCA_AGENT_PANE)) {
+  // #829: an Orca chat or agent pane may have no TERM_PROGRAM=Orca; lib/orca.mjs inOrcaSession reads Orca's other marks.
+  if (inOrcaSession(process.env)) {
     const commonDir = (d) => {
       const r = spawnSync('git', gitCommonDirArgs(d), { encoding: 'utf8', timeout: 5000 });
       return r.status === 0 ? r.stdout : '';
@@ -287,6 +288,7 @@ async function openTerminal(name, cwd, line) {
     const t = await openInOrca({ call: (args) => orcaCall(args, args[0] === 'terminal' && wait === 15000 ? 20000 : wait), commonDir, dir: cwd, line, cfg: process.env.CLAUDE_CONFIG_DIR, title: name });
     if (t.handle !== undefined) return { where: `a new Orca tab, "${name}" (${cwd})`, note: '' };
     if (t.cut) return { where: '', cut: true, note: `${t.why} and may still open "${name}"; nothing else was opened, so it is not opened twice` };
+    if (orcaOnly) return { where: '', orcaRefused: t.why, note: '' };
     orca = `Orca refused to open a tab (${t.why}).`;
   }
   let cmux = '';
@@ -657,7 +659,15 @@ try {
     if (under(HOME, CWD)) throw new Error('the master must run in a project folder, not your home folder or a folder that holds it');
     // The master needs both: said now, not after a master opens that cannot start workers.
     which('git');
-    which('claude');
+    // #829: a session in an app's own claude (Orca's bundled runtime, the desktop app) has none on PATH; that one is
+    // not used, since the master and its workers start claude from PATH in new tabs.
+    try {
+      which('claude');
+    } catch (err) {
+      // Outside a Claude Code session (no CLAUDE_CODE_ENTRYPOINT) there is no session's claude to name: the plain line.
+      if (err.message !== missingTool('claude') || !process.env.CLAUDE_CODE_ENTRYPOINT) throw err;
+      throw new Error(`${err.message}: the master and its workers start claude from PATH, and the claude this session runs in${process.env.CLAUDE_CODE_ENTRYPOINT === 'orca' ? " (Orca's bundled one)" : ''} is not on PATH, so it cannot be used. Install Claude Code, or if it is installed in a folder this PATH lacks (the native installer uses ~/.local/bin), put that folder on PATH; then ask for the master again`);
+    }
     checkNode();
     noGlob([CWD, D, ROOT]);
     noBackslash([SHIMS]);
@@ -1563,14 +1573,14 @@ try {
     }
     const tm = o.open ? openTmux(o.tmux) : undefined;
     const since = Date.now() - 2000; // a session file's startedAt is Claude Code's clock, read in whole ms
-    const ot = !tm && o.open ? await openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode())) : undefined;
+    const ot = !tm && o.open ? await openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode()), { orcaOnly: true }) : undefined;
     const opened = (tm ?? ot)?.where ?? '';
     // #645: osascript can fail after Terminal already ran the line (a window opened, the master started, exit 1). A start
     // line printed then started a second master. So before saying none started, look for one that did: a session named
     // onscope-master started since this open, not this session. ONSCOPE_MASTER_WAIT_MS is a test-only seam.
     let late;
     const wait = Number(process.env.ONSCOPE_MASTER_WAIT_MS) >= 1000 ? Number(process.env.ONSCOPE_MASTER_WAIT_MS) : 15000;
-    if (ot && !opened && !ot.cut) {
+    if (ot && !opened && !ot.cut && !ot.orcaRefused) {
       const until = Date.now() + wait;
       for (;;) {
         late = liveSessions(CFG).find((x) => x.kind === 'interactive' && x.name === MASTER_NAME && x.sessionId !== sid && Number(x.startedAt) >= since);
@@ -1583,6 +1593,7 @@ try {
       : late ? `opened the master: Terminal reported a failure, but session ${late.sessionId} (pid ${late.pid}) named ${MASTER_NAME} started since; it is the master, so start no other`
       : tm?.held ? `started no master: one may already run in cmux's local-tmux session ${MASTER_NAME}; look there before starting one`
       : ot?.cut ? 'started no master: the terminal opening it did not answer in time (see the note); look there before starting one'
+      : ot?.orcaRefused ? `started no master: Orca refused to open a tab (${ot.orcaRefused}).\nstart the master in ${CWD} with: ${startLine()}`
       : `${ot ? `started no master: Terminal reported a failure and no master session showed up in ${wait / 1000} s; look in Terminal before starting one.\n` : ''}start the master in ${CWD} with: ${startLine()}`;
     process.stdout.write(`wrote ${settingsFile}\n${first}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
     process.exit(0);

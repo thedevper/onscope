@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { cleanLine } from '../plugins/orca-bridge/scripts/orca.mjs';
-import { answerOf, CLEAN, loginQuote, openInOrca, projectOf, tabLine } from '../skills/master/scripts/lib/orca.mjs';
+import { answerOf, CLEAN, inOrcaSession, loginQuote, openInOrca, projectOf, tabLine } from '../skills/master/scripts/lib/orca.mjs';
 import { quote } from '../scripts/lib/quote.mjs';
 
 test('a tab cleans its environment exactly as orca-bridge\'s master tab does, and close mode adds exit', () => {
@@ -127,3 +127,11 @@ for (const [shell, opts] of Object.entries(flags)) {
     }
   });
 }
+
+// #829: Orca 1.4.284 sets TERM_PROGRAM=Orca only in its terminal tabs; its chat runs Claude Code with
+// CLAUDE_CODE_ENTRYPOINT=orca and ORCA_STRUCTURED_SESSION=1. Either mark alone counts with no TERM_PROGRAM; a terminal
+// that sets its own (a tmux started from an Orca chat inherits the marks) does not.
+test('inOrcaSession: an Orca tab, an Orca chat by either mark, an agent pane; not a plain terminal or another entrypoint', () => {
+  for (const env of [{ TERM_PROGRAM: 'Orca' }, { CLAUDE_CODE_ENTRYPOINT: 'orca' }, { ORCA_STRUCTURED_SESSION: '1' }, { ORCA_AGENT_PANE: 'pane-1' }]) assert.equal(inOrcaSession(env), true, JSON.stringify(env));
+  for (const env of [{}, { TERM_PROGRAM: 'Apple_Terminal', CLAUDE_CODE_ENTRYPOINT: 'cli' }, { TERM_PROGRAM: 'orca' }, { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }, { ORCA_STRUCTURED_SESSION: '0' }, { ORCA_AGENT_PANE: '' }, { TERM_PROGRAM: 'tmux', CLAUDE_CODE_ENTRYPOINT: 'orca', ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_PANE: 'pane-1' }]) assert.equal(inOrcaSession(env), false, JSON.stringify(env));
+});

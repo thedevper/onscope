@@ -417,3 +417,68 @@ test('in the master, current settings with an out-of-date shim are rewritten', (
   assert.equal(readFileSync(join(s.data, 'bin', 'map.mjs'), 'utf8'), SHIM);
   assert.doesNotMatch(start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed }), /rewritten/);
 });
+
+// #829: an Orca chat (Orca 1.4.284 runs Claude Code there with CLAUDE_CODE_ENTRYPOINT=orca and ORCA_STRUCTURED_SESSION=1,
+// and sets TERM_PROGRAM=Orca only in its terminal tabs) is in Orca too: --open asks Orca for a tab, never Terminal.app.
+// The fake Orca CLI is a /bin/sh script (worker.mjs runs Orca's under env -i); the fake osascript logs a Terminal window.
+test('--open from an Orca chat (no TERM_PROGRAM=Orca) opens the master in a new Orca tab, not a Terminal window', () => {
+  const s = setup();
+  const bin = join(s.env.HOME, 'bin');
+  writeFileSync(join(bin, 'orca'), `#!/bin/sh\nprintf '%s ' "$@" >> "$(dirname "$0")/orca-calls.log"\nprintf '{"ok":true,"result":{"terminal":{"handle":"term_1"}}}\\n'\n`);
+  writeFileSync(join(bin, 'osascript'), `#!/bin/sh\necho window >> "$(dirname "$0")/osa-calls.log"\nexit 1\n`);
+  for (const f of ['orca', 'osascript']) chmodSync(join(bin, f), 0o755);
+  const chat = { ...s.env, TERM_PROGRAM: '', __CFBundleIdentifier: 'com.stablyai.orca', CMUX_SOCKET_PATH: '', TMUX: '', ONSCOPE_MASTER: '', ONSCOPE_ORCA_CLI: join(bin, 'orca'), ONSCOPE_OSASCRIPT: join(bin, 'osascript'), ONSCOPE_MASTER_WAIT_MS: '1000' };
+  const r = spawnSync(process.execPath, [WORKER, '--master-settings', '--open'], { env: { ...chat, CLAUDE_CODE_ENTRYPOINT: 'orca', ORCA_STRUCTURED_SESSION: '1' }, cwd: s.desk, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /opened the master in a new Orca tab, "onscope master"/);
+  assert.match(readFileSync(join(bin, 'orca-calls.log'), 'utf8'), /^terminal create /);
+  assert.throws(() => readFileSync(join(bin, 'osa-calls.log')), /ENOENT/, 'no Terminal window');
+  // A plain session outside Orca still never asks Orca.
+  rmSync(join(bin, 'orca-calls.log'), { force: true });
+  const plain = spawnSync(process.execPath, [WORKER, '--master-settings', '--open'], { env: { ...chat, CLAUDE_CODE_ENTRYPOINT: 'cli', __CFBundleIdentifier: 'com.apple.Terminal' }, cwd: s.desk, encoding: 'utf8' });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(readFileSync(join(bin, 'osa-calls.log'), 'utf8'), 'window\n', 'a Terminal window was asked for instead');
+  assert.throws(() => readFileSync(join(bin, 'orca-calls.log')), /ENOENT/, 'no Orca call outside Orca');
+});
+
+// #829's two smaller points: with no claude on PATH (a session in Orca's bundled claude) the refusal says that claude
+// is not usable and what to install; run from the marketplace clone with no onscope installed, it says to install it.
+test('--master-settings with no claude on PATH says the session\'s own claude is not usable and what to install', () => {
+  const s = setup();
+  const bare = join(s.env.HOME, 'bare');
+  mkdirSync(bare);
+  for (const t of ['git', 'node']) symlinkSync(spawnSync('sh', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim(), join(bare, t));
+  const r = spawnSync(process.execPath, [WORKER, '--master-settings', '--open'], { env: { ...s.env, PATH: bare, ONSCOPE_MASTER: '', CLAUDE_CODE_ENTRYPOINT: 'orca' }, cwd: s.desk, encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /ต้องติดตั้ง claude \(https:\/\/code\.claude\.com\/docs\/en\/setup\): the master and its workers start claude from PATH, and the claude this session runs in \(Orca's bundled one\) is not on PATH, so it cannot be used\. Install Claude Code, or if it is installed in a folder this PATH lacks \(the native installer uses ~\/\.local\/bin\), put that folder on PATH/);
+  // Outside any Claude session there is no session's claude to name.
+  const shell = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { ...s.env, PATH: bare, ONSCOPE_MASTER: '' }, cwd: s.desk, encoding: 'utf8' });
+  assert.equal(shell.status, 1, shell.stdout);
+  assert.equal(shell.stderr, 'onscope worker: ต้องติดตั้ง claude (https://code.claude.com/docs/en/setup)\n');
+});
+
+test('worker.mjs run from the marketplace clone with no onscope installed says to install onscope@onscope first', () => {
+  const s = setup();
+  const clone = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'marketplaces', 'onscope');
+  mkdirSync(clone, { recursive: true });
+  for (const d of ['scripts', 'skills', 'rules', 'package.json']) assert.equal(spawnSync('cp', ['-R', join(ROOT, d), clone]).status, 0);
+  const r = spawnSync(process.execPath, [join(clone, 'skills', 'master', 'scripts', 'worker.mjs'), '--master-settings'], { env: s.env, cwd: s.desk, encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /not the installed version \(none found\)\. Install onscope first \(claude plugin install onscope@onscope\)/);
+});
+
+// #829 review: from an Orca chat, an Orca that refuses (not running, its CLI missing) opens nothing else: the master
+// open says why and prints the start line; never a Terminal window. (--trust keeps its Terminal fallback.)
+test('--open from an Orca chat with Orca refusing opens no Terminal window and says Orca refused', () => {
+  const s = setup();
+  const bin = join(s.env.HOME, 'bin');
+  writeFileSync(join(bin, 'orca'), `#!/bin/sh\nprintf '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca is not running"}}\\n'\nexit 1\n`);
+  writeFileSync(join(bin, 'osascript'), `#!/bin/sh\necho window >> "$(dirname "$0")/osa-calls.log"\nexit 0\n`);
+  for (const f of ['orca', 'osascript']) chmodSync(join(bin, f), 0o755);
+  const env = { ...s.env, TERM_PROGRAM: '', CMUX_SOCKET_PATH: '', TMUX: '', ONSCOPE_MASTER: '', CLAUDE_CODE_ENTRYPOINT: 'orca', ORCA_STRUCTURED_SESSION: '1', ONSCOPE_ORCA_CLI: join(bin, 'orca'), ONSCOPE_OSASCRIPT: join(bin, 'osascript'), ONSCOPE_MASTER_WAIT_MS: '1000' };
+  const r = spawnSync(process.execPath, [WORKER, '--master-settings', '--open'], { env, cwd: s.desk, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /started no master: Orca refused to open a tab \(orca terminal create failed: Orca is not running\)\.\nstart the master in .* with: claude /);
+  assert.doesNotMatch(r.stdout, /Terminal window|Terminal reported/);
+  assert.throws(() => readFileSync(join(bin, 'osa-calls.log')), /ENOENT/, 'no Terminal window');
+});
