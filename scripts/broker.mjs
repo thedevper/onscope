@@ -245,7 +245,7 @@ export async function pushRunsBySwitch(input, worker, why = {}, refused = {}) {
     if (eff.some((e) => e.value === 'ask')) return false;
     // A push auto the owner did not confirm (the default) lets only ownPush's lines run, which serve tried first; a
     // bare --force, a + refspec, main, a tag or another branch still asks. #738: the reason says so, as `safety show`
-    // prints the switch only as auto.
+    // does on the default push line.
     if (!eff.some((e) => e.scope === 'default')) return 'push-auto';
     [why.text, why.other] = !refused.text ? [DEFAULT_AUTO, true] : refused.other ? [`${refused.text}, and ${DEFAULT_AUTO}`, true] : [refused.text, false];
     return false;

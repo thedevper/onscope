@@ -178,7 +178,7 @@ test('repo scopes are keyed by the real git common dir: worktrees share it, a sa
   gitq('init', '-q', clone);
   assert.equal(owner('push', 'auto', '--scope', `repo:${repo}`).code, 0);
   assert.match(safetyCli('show', '--cwd', wt).stdout, new RegExp(`push +auto +\\(${esc(key)}\\)`));
-  assert.match(safetyCli('show', '--cwd', clone).stdout, /push +auto +\(default\)/);
+  assert.match(safetyCli('show', '--cwd', clone).stdout, /push +auto +\(default: own branch only; set push auto to cover other branches\)/);
 });
 
 test('a dotfiles repo at HOME gives no repo scope to the folders under it', () => {
@@ -187,7 +187,7 @@ test('a dotfiles repo at HOME gives no repo scope to the folders under it', () =
   const proj = join(home, 'notes');
   mkdirSync(proj);
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { [`repo:${realpathSync(home)}/.git`]: { push: 'auto' } }, log: [] }));
-  assert.match(safetyCli('show', '--cwd', proj).stdout, /push +auto +\(default\)/);
+  assert.match(safetyCli('show', '--cwd', proj).stdout, /push +auto +\(default: own branch only; set push auto to cover other branches\)/);
   const res = safetyCli('set', 'push', 'off', '--scope', 'repo', '--cwd', proj, '--yes');
   assert.equal(res.code, 1);
   assert.match(res.stderr, /home folder/);
@@ -379,7 +379,7 @@ test('an unconfirmed global switch falls back to the default: a hand-written glo
   assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
   assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW));
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'off' } }, log: [] }));
-  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +auto +\(default\)/);
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +auto +\(default: own branch only; set push auto to cover other branches\)/);
   assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
   assert.match(safetyCli('show', '--cwd', repo).stdout, /push +ask +\(repo:/);
   assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
@@ -447,10 +447,10 @@ test('a loosening entry counts only with the owner-yes mark for its request; a l
   const line = { at: '2026-11-01T10:00:00+07:00', scope: key, line: 'push', from: 'ask', to: 'auto', by: 'owner yes', request: '0123456789abcdef' };
   const mark = JSON.parse(marksFor([line])).marks[0];
   const cases = [
-    [{ global: { push: 'auto' } }, [], [], /push +auto +\(default\)/],
-    [{ [key]: { push: 'auto' } }, [line], [], /push +auto +\(default\)/],
-    [{ [key]: { push: 'auto' } }, [line], [{ ...mark, request: 'fedcba9876543210' }], /push +auto +\(default\)/],
-    [{ [key]: { push: 'off' } }, [{ ...line, to: 'off' }], [mark], /push +auto +\(default\)/],
+    [{ global: { push: 'auto' } }, [], [], /push +auto +\(default: own branch only; set push auto to cover other branches\)/],
+    [{ [key]: { push: 'auto' } }, [line], [], /push +auto +\(default: own branch only; set push auto to cover other branches\)/],
+    [{ [key]: { push: 'auto' } }, [line], [{ ...mark, request: 'fedcba9876543210' }], /push +auto +\(default: own branch only; set push auto to cover other branches\)/],
+    [{ [key]: { push: 'off' } }, [{ ...line, to: 'off' }], [mark], /push +auto +\(default: own branch only; set push auto to cover other branches\)/],
     [{ [key]: { push: 'auto' } }, [line], [mark], /push +auto +\(repo:/],
     [{ global: { commit: 'ask' } }, [], [], /commit +ask +\(global\)/],
   ];
@@ -486,6 +486,47 @@ test('set refuses to loosen a line until the owner answers yes in the session th
   assert.match(safetyCli('show').stdout, /push +auto +\(global\)/);
   assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'global', '--yes').code, 0, 'tightening needs no yes');
   assert.equal(setAs(env, 'session-a', args).code, 2, 'a yes is used once');
+});
+
+// #738: the owner typed the confirm line back (with or without its request id) and meant yes; set refused without
+// saying why that did not count. It still does not count (no new text is a yes); the refusal now says what does.
+test('#738: a typed-back confirm line is no yes, and the refusal says why and what counts', () => {
+  const { env, safetyFile } = sandbox();
+  const args = ['push', 'auto', '--scope', 'global'];
+  const typedBack = /A typed-back confirm line, with or without its request id, is not a yes/;
+  const whatCounts = /Only a plain yes counts \(yes, ok, ใช่ …\)\..* Ask the owner to answer yes as their next message, or press a yes in an AskUserQuestion whose question holds the confirm line/s;
+  for (const typed of [(line) => line, (line) => line.replace(/ \(request [0-9a-f]+\)$/, ''), (line) => ` \`C${line.slice(1)}\``]) {
+    const pre = arm(env, args, 'session-a');
+    say(env, 'session-a', typed(confirmLine(pre.stdout)), transcript(pre.stdout));
+    const refused = setAs(env, 'session-a', args);
+    assert.equal(refused.code, 2, refused.stderr);
+    assert.match(refused.stderr, /the owner's message "`?[cC]onfirm push auto global/);
+    assert.match(refused.stderr, typedBack);
+    assert.match(refused.stderr, whatCounts);
+    assert.equal(existsSync(safetyFile), false);
+  }
+  // Another message is no yes either, and its refusal does not claim the owner typed the confirm line back.
+  const pre = arm(env, args, 'session-a');
+  say(env, 'session-a', 'how is the other PR doing?', transcript(pre.stdout));
+  const other = setAs(env, 'session-a', args);
+  assert.equal(other.code, 2, other.stderr);
+  assert.match(other.stderr, whatCounts);
+  assert.doesNotMatch(other.stderr, typedBack);
+  const none = setAs(env, 'session-b', args);
+  assert.equal(none.code, 2, none.stderr);
+  assert.match(none.stderr, /the owner has not confirmed push auto for global\./);
+  assert.match(none.stderr, typedBack);
+  assert.match(none.stderr, whatCounts);
+  assert.equal(existsSync(safetyFile), false);
+  // A worker's yes never counts: its refusal sends the owner elsewhere instead of asking for a yes there.
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+  const wenv = { ...env, CLAUDE_CODE_SESSION_ID: 'worker-1' };
+  const worker = setAs(wenv, 'worker-1', args);
+  assert.equal(worker.code, 2, worker.stderr);
+  assert.match(worker.stderr, /Refused because this session is an onscope worker, where a yes never confirms a switch; the owner says "push auto for global" in the master or a session of their own/);
+  assert.doesNotMatch(worker.stderr, /Ask the owner to answer yes/);
+  assert.doesNotMatch(worker.stderr, /run set only after|ask again/);
+  assert.equal(existsSync(safetyFile), false);
 });
 
 test('a yes counts only when the reply just before it showed that exact request', () => {

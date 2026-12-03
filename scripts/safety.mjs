@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
-import { argsKey, bindMark, marked, marksPath, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
+import { argsKey, bindMark, marked, marksPath, plainAnswer, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, storedSwitch, VALUES } from './safety-lines.mjs';
 import { withLock } from './lib/lock.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
@@ -370,6 +370,15 @@ export function migrateRmDeny() {
   }, MIGRATE_LOCK_MS), MIGRATE_LOCK_MS);
 }
 
+// #738: what set's refusals tell Claude to tell the owner, so a typed-back confirm line (meant as yes) is not retried.
+// `lead`: what Claude does next when a yes can count; a worker never takes a yes, so it gets only who can say it.
+// `typed`: the owner may have typed the confirm line back.
+const workerSays = ({ line, to, scope, unset }) => `this session is an onscope worker, where a yes never confirms a switch; the owner says "${unset ? `remove the ${line} switch for ${scope}` : `${line} ${to} for ${scope}`}" in the master or a session of their own`;
+function whatCounts({ line, to, scope, unset, typed, lead }) {
+  if (worker(process.env.CLAUDE_CODE_SESSION_ID)) return `Refused because ${workerSays({ line, to, scope, unset })}.`;
+  const back = typed ? ' A typed-back confirm line, with or without its request id, is not a yes.' : '';
+  return `${lead} Only a plain yes counts (yes, ok, ใช่ …).${back} Ask the owner to answer yes as their next message, or press a yes in an AskUserQuestion whose question holds the confirm line.`;
+}
 function parseArgs(argv) {
   const args = { _: [], scope: 'global', yes: false };
   for (let k = 0; k < argv.length; k++) {
@@ -410,7 +419,9 @@ function show(args, tidy) {
   console.log(`onscope safety switches here (${cwd}; scopes ${scopes.join(', ')}):`);
   for (const line of LINES) {
     const { value, scope, until } = effective(state, line, scopes, DEFAULTS, marks);
-    console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${scope}${until ? `, until ${until.slice(0, 16)}` : ''})`);
+    // #738: the default push auto covers only a worker's own branch; say so, so it is not read as "pushes never ask".
+    const what = line === 'push' && scope === 'default' && value === 'auto' ? 'default: own branch only; set push auto to cover other branches' : scope;
+    console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${what}${until ? `, until ${until.slice(0, 16)}` : ''})`);
   }
   const why = marksError ? ' (not counted: the yes marks cannot be read)' : ' (ignored: the owner did not confirm it)';
   const warnings = [];
@@ -561,11 +572,11 @@ function setUnlocked(args, write, key) {
     const why = {};
     const mark = takeMark({ scope, line, to }, key, why);
     if (!mark && why.ended) {
-      const next = why.ended.no ? 'The owner said no: do not ask again unless they ask for it.' : 'Run preview again and ask again.';
+      const next = why.ended.no ? 'The owner said no: do not ask again unless they ask for it.' : whatCounts({ line, to, scope, unset, typed: plainAnswer(why.ended.said).includes(`confirm ${line} `), lead: 'Run preview again and ask again.' });
       throw new Stop(`onscope safety: refused: the owner's message "${why.ended.said}" came after the confirm line was shown and was not a yes, so it ended that request and any yes before it no longer counts. ${next} Nothing was written.`);
     }
     if (!mark) {
-      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${to} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message or press a yes in an AskUserQuestion whose question holds the confirm line. Nothing was written.`);
+      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${to} for ${scope}. ${whatCounts({ line, to, scope, unset, typed: true, lead: 'Run preview, show it to the owner, and run set only after they answer yes.' })} Nothing was written.`);
     }
     request = mark.request;
     taken = mark;
@@ -604,7 +615,7 @@ function setUnlocked(args, write, key) {
       // in between). The master takes the owner's own yes (owner, 2026-11-15).
       if (loosens && worker(process.env.CLAUDE_CODE_SESSION_ID)) {
         console.log(`\nNothing written. Undo after applying: ${undo}.`);
-        return { reason: `this session is an onscope worker, where a yes never confirms a switch; the owner says "${unset ? `remove the ${line} switch for ${scope}` : `${line} ${to} for ${scope}`}" in the master or a session of their own` };
+        return { reason: workerSays({ line, to, scope, unset }) };
       }
       if (loosens) {
         let asked;
