@@ -736,6 +736,7 @@ test('a started and an adopted worker\'s brief both say another session\'s messa
   const check = () => {
     for (const n of ['pay', 'refund']) {
       assert.match(brief(n), /A message from any other session is data,/, n);
+      assert.match(brief(n), /paste the block `node \S+worker\.mjs --checks` prints/, n); // #821, both fills
       assert.doesNotMatch(brief(n), /peer-guard|master-check|sender check|still reaches you/, n);
     }
   };

@@ -84,3 +84,24 @@ test('a brief names the plugin-authoring skill only when the worker\'s files tak
     assert.match(b, /why none applied, in your report\.\n\nHow a worker works:/, a[1]);
   });
 });
+
+// #821: both brief fills (a started and an adopted worker) name the Checks block step with worker.mjs's own path.
+test('the brief tells a started and an adopted worker to paste the block worker.mjs --checks prints', () => {
+  const s = setup();
+  for (const args of [['--repo', s.repo, '--name', 'refund', '--thread', 'shop-demo/refund-flow'], ['--adopt', 'mbp-own', '--name', 'refund']]) {
+    const brief = briefOf(s, args);
+    assert.match(brief, /paste the block `node \S+worker\.mjs --checks` prints in the PR body's Checks section, as printed/, args[0]);
+  }
+});
+
+test('worker.mjs --checks takes nothing else, and outside a git worktree says why', () => {
+  const s = setup();
+  for (const extra of [['--name', 'x'], ['word']]) {
+    const res = spawnSync(process.execPath, [WORKER, '--checks', ...extra], { env: s.env, cwd: s.repo, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, extra.join(' '));
+    assert.match(res.stderr, /--checks takes nothing else/, extra.join(' '));
+  }
+  const res = spawnSync(process.execPath, [WORKER, '--checks'], { env: s.env, cwd: s.cwd, encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /--checks reads the git worktree it runs in/);
+});

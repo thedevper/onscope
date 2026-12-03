@@ -22,6 +22,9 @@
 //   node worker.mjs --end <name> --keep-worktree     leave its worktree as it is
 //   node worker.mjs --sweep [--dry-run]  every Claude Code worktree of the registered repos: removes the clean, merged,
 //                                       idle ones (branches kept), names the rest with size and why
+//   node worker.mjs --checks            in a worker's worktree: print the PR body's Checks block for its HEAD (head, tree,
+//                                       each recorded check's exit and test totals, mutants killed and survived) from
+//                                       the done-check's saved runs; the worker pastes it as printed (#821)
 //   node worker.mjs --deps              in a new worktree: clone node_modules from the main clone (APFS copy-on-write)
 //                                       when the lockfiles match, else say why; run the install after either way
 //   node worker.mjs --end <name> --stopped   one whose start never bound a session, its jobs stopped by hand: a ps
@@ -71,6 +74,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
+import { checksBlock } from '../../../scripts/lib/tested-trees.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { isModel, MODEL_HINT } from '../../../scripts/lib/model.mjs';
 import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
@@ -154,6 +158,7 @@ const MAP_CMD = join(SHIMS, 'map.mjs');
 // The check a worker runs on an approval the master relays (brief.md): named in its brief, never taken from a message.
 const approvedLine = (name) => `node ${WORKER_CMD} --approved ${name}`;
 const PENDING_LINE = `node ${WORKER_CMD} --pending`;
+const CHECKS_LINE = `node ${WORKER_CMD} --checks`; // brief.md's {{checks}} (#821)
 // What Claude Code's worktree guard refuses a worktree-isolated worker, probed in one (#544, #547; Claude Code 2.1.330):
 // git aimed at the main clone (git -C <main>, cd <main> && git), a heredoc line with a quote inside {…}, and a
 // command line holding the word bind once it has a redirect, a pipe, &&, ; or $(…) (read as the shell builtin). Each brief
@@ -401,7 +406,7 @@ try {
     allowPositionals: true,
     options: Object.fromEntries(
       ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -414,6 +419,18 @@ if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
 if (o.tmux && !(o['master-settings'] && o.open)) fail('--tmux goes with --master-settings --open');
 if (o['remove-worktree'] && !o.end) fail('--remove-worktree goes with --end <name>');
 if (o['keep-worktree'] && (!o.end || o['remove-worktree'])) fail(o.end ? '--keep-worktree and --remove-worktree say opposite things: give one' : '--keep-worktree goes with --end <name>');
+// #821: --checks prints the PR body's Checks block for this worktree's HEAD from the saved run output (the tested-trees
+// ledger and the mutation probe file, scripts/lib/tested-trees.mjs); the worker pastes it as printed.
+if (o.checks) {
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'checks');
+  if (extra.length || positionals.length) fail(`--checks takes nothing else: ${extra.length ? `--${extra[0]}` : `"${positionals[0].slice(0, 40)}"`} goes on a run of its own`);
+  try {
+    process.stdout.write(`${checksBlock(CWD)}\n`);
+  } catch (err) {
+    fail(`--checks reads the git worktree it runs in: ${String(err.stderr || err.message).trim().split('\n')[0]}`);
+  }
+  process.exit(0);
+}
 if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
 if (o.sweep || o.deps) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'sweep' && k !== 'deps' && !(o.sweep && k === 'dry-run'));
@@ -1837,7 +1854,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -2359,7 +2376,7 @@ function rebriefHow(w, file) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };

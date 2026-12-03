@@ -8,12 +8,13 @@
 //   A Markdown doc: a .md file outside the folders whose Markdown is behaviour (skills, rules, agents, commands,
 //     output-styles, hooks, mods, tests, an eval case) and not a file Claude reads as instructions (CLAUDE.md,
 //     AGENTS.md, a plugin's onscope-role.md, a formats.md outside docs/).
-//   A version bump: a changed .json file equal on both sides once its own version is dropped (the top-level `version`,
-//     a lock's root package, a marketplace's plugins[].version; never a dependency's), or a changed .md file whose only
-//     change is its first line differing in a version (the rules.md header).
+//   A version bump: by the one rule in scripts/lib/tested-trees.mjs (#759), shared with the tested-trees ledger: a
+//     changed .json file equal on both sides once its release version fields are dropped (the top-level `version`, a
+//     lock's root package, a marketplace's plugins[].version; never a dependency's), or a changed .md file whose only
+//     change is its first line, package.json's old version swapped for its new one (the rules.md header).
 import { spawnSync } from 'node:child_process';
-import { isDeepStrictEqual } from 'node:util';
 import { readFileSync } from 'node:fs';
+import { packageVersion, versionAt, versionBump } from '../../../scripts/lib/tested-trees.mjs';
 
 const [base, head] = process.argv.slice(2);
 if (!base || base.startsWith('-') || head?.startsWith('-') || process.argv.length > 4) {
@@ -73,37 +74,24 @@ const show = (rev, p) => {
   if (r.status !== 0) die(`show ${rev}:${p}`, r);
   return r.stdout;
 };
-const after = (p) => (head ? show(tip, p) : readFileSync(p, 'utf8'));
-const SEMVER = /\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/g;
-const VERSION = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-const isVersion = (v) => typeof v === 'string' && VERSION.test(v);
-// Drop the version fields a release bumps (the file's own, a lock's root package, a marketplace's plugins); anything
-// else left different, a dependency's version included, is a real change.
-const stripVersions = (json) => {
-  for (const o of [json, json?.packages?.[''], ...(Array.isArray(json?.plugins) ? json.plugins : [])]) {
-    if (o && typeof o === 'object' && isVersion(o.version)) delete o.version;
-  }
-  return json;
+// The one version-bump rule (#759), shared with the tested-trees ledger's release read. Only a .json or .md file can
+// be one, so nothing else is read; package.json's versions (at the merge-base and after) are read once, when needed.
+let versions;
+const versionOnly = (p) => {
+  if (!/\.(json|md)$/i.test(p)) return false;
+  versions ??= { from: versionAt(top.stdout.trim(), mb), to: head ? versionAt(top.stdout.trim(), tip) : packageVersion(readSafe('package.json') ?? '') };
+  const b = readSafe(p);
+  return b !== null && versionBump(p, show(mb, p), b, versions);
 };
-const versionOnlyJson = (p) => {
+// A file after the change; null when it cannot be read (a dangling link): no version bump, never a crash.
+function readSafe(p) {
+  if (head) return show(tip, p);
   try {
-    const [a, b] = [show(mb, p), after(p)].map((t) => stripVersions(JSON.parse(t)));
-    return isDeepStrictEqual(a, b);
+    return readFileSync(p, 'utf8');
   } catch {
-    return false; // a file that does not parse is no version bump
+    return null;
   }
-};
-// The only change is the first line (the rules.md header), differing only in its version strings; any other line
-// naming a version is something Claude acts on.
-const versionOnlyLines = (p) => {
-  const d = git('diff', '--no-color', '--no-ext-diff', '--ignore-submodules=none', '-U0', mb, ...(head ? [tip] : []), '--', p);
-  if (d.status !== 0) die(`diff ${p}`, d);
-  const hunks = d.stdout.split('\n@@').slice(1);
-  if (hunks.length !== 1 || !/^ -1(?:,1)? \+1(?:,1)? @@/.test(hunks[0])) return false;
-  const lines = hunks[0].split('\n').slice(1); // the header allows one removed and one added line
-  const [del, add] = ['-', '+'].map((c) => lines.find((l) => l.startsWith(c))?.slice(1));
-  return del !== undefined && add !== undefined && del.replace(SEMVER, 'V') === add.replace(SEMVER, 'V');
-};
+}
 
 const kinds = { doc: 0, version: 0 };
 for (const [status, p, to] of changes) {
@@ -111,7 +99,7 @@ for (const [status, p, to] of changes) {
     kinds.doc++;
     continue;
   }
-  if (status === 'M' && (/\.json$/i.test(p) ? versionOnlyJson(p) : isMd(p) && versionOnlyLines(p))) {
+  if (status === 'M' && versionOnly(p)) {
     kinds.version++;
     continue;
   }

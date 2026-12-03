@@ -8,27 +8,35 @@
 //   node scripts/done-check.mjs [-C <dir>] --tested <rev> [--base <rev>] [-- <command…>]
 //     The master's read. Exit 0 and one line when <rev>'s tree passed the command, or when <base>'s tree passed it and
 //     <rev> differs from <base> only in version fields and release notes (a release PR on a checked main). Exit 1 and
-//     one line why when it must run: no record, a newer failed record, or another difference. Exit 2 on a usage error.
-import { spawnSync } from 'node:child_process';
+//     one line why when it must run: no record, a newer failed record, an unreadable ledger, or another difference.
+//     Exit 2 on a usage error.
+//   node scripts/done-check.mjs [-C <dir>] --mutant <label> [-- <command…>]
+//     A mutation probe (#821): on a worktree whose only change is one mutant (an edit to tracked files, uncommitted),
+//     runs the command and appends {tree, head, label, diff, exit} to <git common dir>/onscope-mutation-probe, the tree
+//     being HEAD's, so `worker.mjs --checks` can total the mutants run on the head. Exit 0 is a mutant that survived.
+// The check's output is passed through as it runs and read for node --test's totals, kept in the record (#821).
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
-import { cleanEnv, git, isClean, latest, record, releaseOnly, treeOf } from './lib/tested-trees.mjs';
+import { cleanEnv, git, hidesEdits, isClean, latest, ledgerPath, record, recordMutant, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
 
 const argv = process.argv.slice(2);
 const dash = argv.indexOf('--');
 const opts = dash < 0 ? argv : argv.slice(0, dash);
 const cmd = dash < 0 ? ['npm', 'test'] : argv.slice(dash + 1);
 const usage = (why) => {
-  console.error(`done-check: ${why}. Usage: done-check.mjs [-C <dir>] [--tested <rev> [--base <rev>]] [-- <command…>]`);
+  console.error(`done-check: ${why}. Usage: done-check.mjs [-C <dir>] [--tested <rev> [--base <rev>] | --mutant <label>] [-- <command…>]`);
   process.exit(2);
 };
 const o = {};
 for (let i = 0; i < opts.length; i += 2) {
-  const k = { '-C': 'dir', '--tested': 'tested', '--base': 'base' }[opts[i]];
+  const k = { '-C': 'dir', '--tested': 'tested', '--base': 'base', '--mutant': 'mutant' }[opts[i]];
   if (!k || opts[i + 1] === undefined || o[k] !== undefined) usage(`unknown, repeated or empty option ${opts[i]}`);
   o[k] = opts[i + 1];
 }
 if (!cmd.length) usage('no command after --');
 if (o.base && !o.tested) usage('--base needs --tested');
+if (o.mutant !== undefined && (o.tested || !o.mutant.trim())) usage('--mutant needs a label and no --tested');
 const dir = resolve(o.dir ?? '.');
 // The key names the folder too: a check in a subfolder is not the check at the top.
 let prefix = '';
@@ -46,9 +54,19 @@ const tree = (rev) => {
     usage(`${rev} is no commit in ${dir}`);
   }
 };
+// The newest record of tree t and command, or null; an unreadable ledger (a folder, no read permission) is named and
+// read as no record, so the check runs.
+const newest = (t) => {
+  try {
+    return latest(dir, t, command);
+  } catch (e) {
+    console.log(`done-check: cannot read the ledger (${e.code ?? e.message}); read as no record.`);
+    return null;
+  }
+};
 // The newest record of tree t when it passed; a passing record is the one reason to run nothing.
 const passed = (t) => {
-  const r = latest(dir, t, command);
+  const r = newest(t);
   if (r?.exit === 0) console.log(`done-check: ${command} passed on tree ${short(t)} at ${r.time} (head ${short(r.head ?? '')}); not run again.`);
   return r;
 };
@@ -64,7 +82,7 @@ if (o.tested) {
   }
   if (o.base) {
     const bt = tree(o.base);
-    const br = latest(dir, bt, command);
+    const br = newest(bt);
     if (br?.exit === 0 && releaseOnly(dir, o.base, o.tested)) {
       console.log(`done-check: tree ${short(t)} differs from ${o.base} (${command} passed on tree ${short(bt)} at ${br.time}) only in version fields and release notes; not run again.`);
       process.exit(0);
@@ -74,6 +92,77 @@ if (o.tested) {
   process.exit(1);
 }
 
+// The command with its output passed through and read for its totals; resolves to {exit, signal, error, counts}.
+async function runCheck() {
+  for (const out of [process.stdout, process.stderr]) out.on('error', () => {}); // a reader that left (| head) does not stop the run or its record
+  const child = spawn(cmd[0], cmd.slice(1), { cwd: dir, env: cleanEnv(), stdio: ['inherit', 'pipe', 'pipe'] });
+  const sums = totals();
+  for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+    from.setEncoding('utf8'); // whole characters: a chunk may end inside the ℹ of a totals line
+    from.on('data', (b) => {
+      to.write(b);
+      if (from === child.stdout) sums.add(b);
+    });
+  }
+  // The check ends at its own exit: 'close' would also wait for a process it left running that still holds the
+  // pipes (a daemon, a `sleep &`). After the exit, what is already in the pipes is read for up to a second, then they
+  // are let go, as spawnSync with inherited stdio did.
+  return new Promise((done) => {
+    child.on('error', (error) => done({ exit: 1, error, counts: null }));
+    child.on('exit', (status, signal) => {
+      const finish = () => {
+        clearTimeout(timer);
+        child.stdout.destroy();
+        child.stderr.destroy();
+        done({ exit: status ?? 1, signal, counts: sums.result() }); // a signal is a failure
+      };
+      const timer = setTimeout(finish, 1000);
+      child.on('close', finish);
+    });
+  });
+}
+// Exit once our own output is out: on macOS a write to a pipe is async, and process.exit would cut the check's tail.
+async function end(code) {
+  for (const out of [process.stdout, process.stderr]) await new Promise((r) => out.write('', r));
+  process.exit(code);
+}
+// The mutant: the worktree's diff from HEAD, staged or not, and its hash; null when the files equal HEAD's.
+const untracked = () => git(dir, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none').split('\n').some((l) => l.startsWith('??'));
+const diffHash = () => {
+  const d = git(dir, 'diff', 'HEAD', '--no-ext-diff', '--binary', '--ignore-submodules=none');
+  return d ? createHash('sha1').update(d).digest('hex') : null;
+};
+
+if (o.mutant !== undefined) {
+  let t, d;
+  try {
+    t = treeOf(dir, 'HEAD');
+    // an untracked file (an uncommitted test) would decide the run but is no part of HEAD's tree the record names
+    if (hidesEdits(dir)) usage('--mutant runs with no assume-unchanged or skip-worktree file: its edits would not show in the mutant');
+    if (untracked()) usage('--mutant runs with no untracked file: commit or move them, the mutant is an edit to tracked files only');
+    d = diffHash();
+  } catch (e) {
+    usage(`${dir} is no git worktree with a commit (${String(e.stderr || e.message).trim().split('\n')[0]})`);
+  }
+  if (!d) usage('--mutant needs the mutant as an uncommitted change to tracked files; the worktree has none');
+  // a kill counts only against a check that passes without the mutant: a typo'd test path or a red head kills every one
+  if (newest(t)?.exit !== 0) usage(`--mutant needs a passing ${command} recorded on HEAD's tree ${short(t)} first: run it on the clean worktree (done-check -- <the same command>), then the mutant`);
+  const res = await runCheck();
+  if (res.error) console.log(`done-check: could not run ${command} (${res.error.message}); mutant not recorded.`);
+  else if (res.signal) console.log(`done-check: ${command} stopped by ${res.signal}; mutant not recorded.`);
+  else if (treeOf(dir, 'HEAD') !== t || diffHash() !== d || untracked()) console.log(`done-check: the worktree changed during the run; mutant not recorded.`);
+  else {
+    const how = `${res.exit ? 'killed' : 'survived'} (${command} exit ${res.exit})`;
+    try {
+      recordMutant(dir, { tree: t, head: git(dir, 'rev-parse', 'HEAD'), label: o.mutant, diff: d, command, exit: res.exit });
+      console.log(`done-check: mutant "${o.mutant}" ${how}, recorded for tree ${short(t)}.`);
+    } catch (e) {
+      console.log(`done-check: mutant "${o.mutant}" ${how}; cannot write the probe file (${e.code ?? e.message}), not recorded.`);
+    }
+  }
+  await end(res.exit);
+}
+
 let t0 = null; // the tree of a clean worktree; null when dirty
 try {
   t0 = isClean(dir) ? treeOf(dir, 'HEAD') : null;
@@ -81,14 +170,18 @@ try {
   usage(`${dir} is no git worktree with a commit (${String(e.stderr || e.message).trim().split('\n')[0]})`);
 }
 if (t0 && passed(t0)?.exit === 0) process.exit(0);
-const res = spawnSync(cmd[0], cmd.slice(1), { cwd: dir, env: cleanEnv(), stdio: 'inherit' });
-const exit = res.status ?? 1; // a signal or a spawn error is a failure
+const res = await runCheck();
+const { exit } = res;
 if (res.error) console.log(`done-check: could not run ${command} (${res.error.message}); not recorded.`);
 else if (res.signal) console.log(`done-check: ${command} stopped by ${res.signal}; not recorded.`);
 else if (!t0) console.log(`done-check: the worktree has uncommitted or untracked files; ${command} exit ${exit} not recorded.`);
 else if (!isClean(dir) || treeOf(dir, 'HEAD') !== t0) console.log(`done-check: the worktree changed during the run; ${command} exit ${exit} not recorded.`);
 else {
-  record(dir, { command, exit, tree: t0, head: git(dir, 'rev-parse', 'HEAD') });
-  console.log(`done-check: ${command} exit ${exit} recorded for tree ${short(t0)}.`);
+  try {
+    record(dir, { command, exit, tree: t0, head: git(dir, 'rev-parse', 'HEAD'), counts: res.counts });
+    console.log(`done-check: ${command} exit ${exit} recorded for tree ${short(t0)}.`);
+  } catch (e) {
+    console.log(`done-check: cannot write the ledger ${ledgerPath(dir)} (${e.code ?? e.message}); ${command} exit ${exit} not recorded.`);
+  }
 }
-process.exit(exit);
+await end(exit);

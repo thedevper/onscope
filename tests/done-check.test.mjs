@@ -254,6 +254,32 @@ test('a file git status is told to skip (assume-unchanged, skip-worktree) makes 
   }
 });
 
+test('a check that leaves a process running ends at its own exit, not when that process lets go of the pipes', () => {
+  const s = setup();
+  const t = Date.now();
+  // the left process holds stdout for 20 s; done-check used to wait for it (resolving on 'close')
+  const r = run(SCRIPT, { args: ['--', 'sh', '-c', 'sleep 20 & echo started'], env: { HOME: s.home }, cwd: s.repo });
+  assert.ok(Date.now() - t < 10000, `returned after ${Date.now() - t} ms`);
+  assert.equal(r.code, 0);
+  assert.match(r.stdout, /started\ndone-check: .* exit 0 recorded for tree/);
+});
+
+test('a multi-line check command prints as one bullet line in the Checks block', () => {
+  const s = setup();
+  assert.equal(run(SCRIPT, { args: ['--', 'sh', '-c', 'true\n  true'], env: { HOME: s.home }, cwd: s.repo }).code, 0);
+  const out = run('skills/master/scripts/worker.mjs', { args: ['--checks'], env: { HOME: s.home }, cwd: s.repo }).stdout;
+  assert.match(out, /^- `sh -c true true` exit 0/m);
+});
+
+test('a skip-worktree file outside the subfolder a check runs in still makes the worktree dirty', () => {
+  const s = setup();
+  write(s.repo, 'sub/.keep', ''); commit(s.repo, 'sub');
+  git(s.repo, 'update-index', '--skip-worktree', 'src.mjs');
+  write(s.repo, 'src.mjs', 'export const x = 9;\n'); // an edit git status does not show, above sub/
+  assert.match(s.dc(['-C', 'sub']).stdout, /uncommitted or untracked files; .* not recorded/);
+  assert.equal(existsSync(s.ledger()), false);
+});
+
 test('a check in a subfolder is not the same check at the top', () => {
   const s = setup();
   write(s.repo, 'sub/.keep', ''); commit(s.repo, 'sub');
@@ -282,4 +308,216 @@ test('a release with a big JSON file, or a version swapped in code, answers clea
   r = code.dc(['--tested', head, '--base', base]);
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stdout, /nor a release-only diff/);
+});
+
+// #759: each guard the ledger and done-check hold, by a case only it decides.
+test('#759: a mode change, trailing lines or a body line in a versioned file, notes changed, an added changelog are no release', () => {
+  const cases = {
+    'a mode change on a version-bumped Markdown file': (d) => chmodSync(join(d, 'rules.md'), 0o755),
+    'a mode change on a version-bumped JSON file': (d) => chmodSync(join(d, 'package.json'), 0o755),
+    'blank lines added after a bumped header': (d) => write(d, 'rules.md', '# Rules (app, 1.1.0)\n\nbody 1.0.0\n\n\n'),
+    'the version swapped in a body line': (d) => write(d, 'rules.md', '# Rules (app, 1.1.0)\n\nbody 1.1.0\n'),
+    'a header bumped to another version than package.json': (d) => write(d, 'rules.md', '# Rules (app, 1.2.0)\n\nbody 1.0.0\n'),
+    'a versioned header in a doc with package.json left as it was': (d) => { for (const p of ['package.json', 'package-lock.json']) git(d, 'checkout', 'HEAD', '--', p); },
+    'existing release notes changed': (d) => write(d, 'docs/release-notes-1.0.0.md', '# 1.0.0, rewritten\n'),
+    'a changelog added': (d) => write(d, 'CHANGELOG.md', '# 1.1.0\n'),
+    'a plugin version removed': (d) => write(d, 'plugins/p/plugin.json', JSON.stringify({ name: 'p' }, null, 2) + '\n'),
+    'a plugin version made into a word': (d) => write(d, 'plugins/p/plugin.json', JSON.stringify({ name: 'p', version: 'V' }, null, 2) + '\n'),
+  };
+  for (const [name, edit] of Object.entries(cases)) {
+    const s = setup();
+    write(s.repo, 'rules.md', '# Rules (app, 1.0.0)\n\nbody 1.0.0\n');
+    write(s.repo, 'docs/release-notes-1.0.0.md', '# 1.0.0\n');
+    commit(s.repo, 'notes and a versioned body line');
+    const { base, head } = release(s, edit);
+    const r = s.dc(['--tested', head, '--base', base]);
+    assert.equal(r.code, 1, `${name}: ${r.stdout}`);
+    assert.match(r.stdout, /nor a release-only diff/, `${name}: ${r.stderr}`);
+  }
+});
+
+test('#759: a changed changelog and a marketplace plugin version are part of a release', () => {
+  const s = setup();
+  write(s.repo, 'CHANGELOG.md', '# 1.0.0\n');
+  write(s.repo, 'Manifest.JSON', JSON.stringify({ version: '1.0.0' }) + '\n');
+  write(s.repo, 'marketplace.json', JSON.stringify({ name: 'm', plugins: [{ name: 'app', version: '1.0.0', source: './' }] }, null, 2) + '\n');
+  commit(s.repo, 'changelog and marketplace');
+  const { base, head } = release(s, (d) => {
+    write(d, 'CHANGELOG.md', '# 1.1.0\n\n# 1.0.0\n');
+    write(d, 'Manifest.JSON', JSON.stringify({ version: '1.1.0' }) + '\n');
+    write(d, 'marketplace.json', JSON.stringify({ name: 'm', plugins: [{ name: 'app', version: '1.1.0', source: './' }] }, null, 2) + '\n');
+  });
+  const r = s.dc(['--tested', head, '--base', base]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /only in version fields and release notes/);
+});
+
+test('#759: a record with no integer exit neither passes nor vetoes; one with a short tree proves nothing', () => {
+  const s = setup();
+  const head = git(s.repo, 'rev-parse', 'HEAD'), tree = git(s.repo, 'rev-parse', 'HEAD^{tree}');
+  const line = (r) => JSON.stringify({ command: s.command, head, time: 't', ...r }) + '\n';
+  writeFileSync(s.ledger(), line({ exit: '0', tree }) + line({ exit: 0, tree: tree.slice(0, 7) }));
+  let r = s.dc(['--tested', head]);
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /no passing/);
+  writeFileSync(s.ledger(), line({ exit: 0, tree }) + line({ exit: '1', tree }));
+  r = s.dc(['--tested', head]);
+  assert.equal(r.code, 0, r.stdout);
+});
+
+test('#759: a revision starting with -, and a repeated option, are usage errors that say so', () => {
+  const s = setup();
+  for (const args of [['--tested', '--all'], ['--tested', 'HEAD', '--base', '-x']]) {
+    const r = s.dc(args);
+    assert.equal(r.code, 2, args.join(' '));
+    assert.match(r.stderr, /cannot start with -/, args.join(' '));
+  }
+  const r = s.dc(['-C', '.', '-C', '.']);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /repeated/);
+  assert.equal(s.runs(), 0);
+});
+
+test('#759: a check that commits during its run is not recorded for either tree', () => {
+  const s = setup();
+  const r = run(SCRIPT, { args: ['--', 'sh', '-c', 'echo y > src.mjs && git add src.mjs && git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q -m during'], env: { HOME: s.home, GIT_CONFIG_NOSYSTEM: '1' }, cwd: s.repo });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /changed during the run/);
+  assert.equal(existsSync(s.ledger()), false);
+});
+
+test('#759: a check that cannot start is a failure, not recorded', () => {
+  const s = setup();
+  const r = run(SCRIPT, { args: ['--', 'onscope-no-such-program'], env: { HOME: s.home }, cwd: s.repo });
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /could not run onscope-no-such-program .*; not recorded/);
+  assert.equal(existsSync(s.ledger()), false);
+});
+
+test('#759: an unreadable ledger is named, read as no record, and the run exits as its check', () => {
+  const s = setup();
+  mkdirSync(s.ledger()); // a folder where the ledger file should be
+  let r = s.dc(['--tested', 'HEAD']);
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /cannot read the ledger \(EISDIR\)/);
+  writeFileSync(join(s.home, 'exit'), '4');
+  r = s.dc();
+  assert.equal(r.code, 4, r.stderr);
+  assert.match(r.stdout, /cannot write the ledger .* exit 4 not recorded/);
+  assert.equal(s.runs(), 1);
+});
+
+// #821: the check's own totals go into its record, and worker.mjs --checks prints them with the mutants.
+const totals = (pass, fail) => `ℹ tests ${pass + fail}\nℹ suites 0\nℹ pass ${pass}\nℹ fail ${fail}\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0\n`;
+test('#821: node --test totals are summed into the record; output with none records none', () => {
+  const s = setup();
+  // two summaries, as npm test's two node --test steps print, the ℹ split across two writes
+  // indented: a test's own output, not a summary; the last summary ends with no newline
+  const out = totals(3, 0) + 'between\n  ℹ pass 100\n  # tests 1\n' + totals(5, 1).replace(/ℹ todo 0\n$/, '').trimEnd();
+  const cut = Buffer.from(out).indexOf(Buffer.from('ℹ pass 5')) + 1;
+  const js = `const b=Buffer.from(${JSON.stringify(out)});process.stdout.write(b.subarray(0,${cut}));setTimeout(()=>process.stdout.write(b.subarray(${cut})),50)`;
+  const r = run(SCRIPT, { args: ['--', process.execPath, '-e', js], env: { HOME: s.home }, cwd: s.repo });
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(r.stdout.startsWith(out), 'the output is passed through whole, before the done-check line');
+  const rec = JSON.parse(readFileSync(s.ledger(), 'utf8').trim());
+  assert.deepEqual([rec.pass, rec.fail, rec.cancelled, rec.skipped, rec.todo, rec.summaries], [8, 1, 0, 2, 0, 2]);
+  write(s.repo, 'src.mjs', 'export const x = 7;\n'); commit(s.repo, 'next');
+  s.dc();
+  const last = JSON.parse(readFileSync(s.ledger(), 'utf8').trim().split('\n').at(-1));
+  assert.equal('pass' in last, false);
+});
+
+test('#821: --mutant records each mutant on the head tree; worker.mjs --checks prints the block from the saved runs', () => {
+  const s = setup();
+  const checks = () => run('skills/master/scripts/worker.mjs', { args: ['--checks'], env: { HOME: s.home }, cwd: s.repo });
+  assert.match(checks().stdout, /No check recorded on this tree/);
+  const js = `process.stdout.write(${JSON.stringify(totals(12, 0))});process.exit(require('fs').readFileSync('src.mjs','utf8').includes('2')?1:0)`;
+  const cmd = ['--', process.execPath, '-e', js];
+  const dc = (args) => run(SCRIPT, { args: [...args, ...cmd], env: { HOME: s.home }, cwd: s.repo });
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  let r = dc(['--mutant', 'no baseline']);
+  assert.equal(r.code, 2, 'no passing run of the command on the head yet');
+  assert.match(r.stderr, /needs a passing .* recorded on HEAD's tree/);
+  git(s.repo, 'checkout', '--', 'src.mjs');
+  assert.equal(dc([]).code, 0);
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  writeFileSync(join(s.repo, 'new.test.mjs'), 'an uncommitted test');
+  r = dc(['--mutant', 'with an untracked test']);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /no untracked file/);
+  rmSync(join(s.repo, 'new.test.mjs'));
+  git(s.repo, 'checkout', '--', 'src.mjs');
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  git(s.repo, 'add', 'src.mjs');
+  write(s.repo, 'src.mjs', 'export const x = 1;\n'); // staged, then undone in the files: no mutant runs
+  r = dc(['--mutant', 'staged only']);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /needs the mutant as an uncommitted change/);
+  git(s.repo, 'reset', '-q');
+  git(s.repo, 'update-index', '--skip-worktree', 'rules.md');
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  r = dc(['--mutant', 'beside a skipped file']);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /no assume-unchanged or skip-worktree file/);
+  assert.match(checks().stdout, /uncommitted or untracked files: what follows covers the committed head only/);
+  git(s.repo, 'update-index', '--no-skip-worktree', 'rules.md');
+  git(s.repo, 'checkout', '--', 'src.mjs');
+  r = dc(['--mutant', 'clean']);
+  assert.equal(r.code, 2, 'a clean worktree has no mutant');
+  assert.match(r.stderr, /needs the mutant as an uncommitted change/);
+  assert.equal(dc(['--mutant', 'x', '--tested', 'HEAD']).code, 2);
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  r = dc(['--mutant', 'x becomes 2']);
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /mutant "x becomes 2" killed/);
+  write(s.repo, 'src.mjs', 'export const x = 3;\n');
+  assert.match(dc(['--mutant', 'x becomes 3']).stdout, /survived/);
+  // a check that leaves an untracked file behind changed what the next run reads: not recorded
+  git(s.repo, 'checkout', '--', 'src.mjs');
+  const leaving = ['--', process.execPath, '-e', `if(require('fs').readFileSync('src.mjs','utf8').includes('5'))require('fs').writeFileSync('left.txt','x');${js}`];
+  assert.equal(run(SCRIPT, { args: leaving, env: { HOME: s.home }, cwd: s.repo }).code, 0); // its baseline
+  write(s.repo, 'src.mjs', 'export const x = 5;\n');
+  const leaves = run(SCRIPT, { args: ['--mutant', 'leaves a file', ...leaving], env: { HOME: s.home }, cwd: s.repo });
+  assert.match(leaves.stdout, /changed during the run; mutant not recorded/);
+  rmSync(join(s.repo, 'left.txt'));
+  git(s.repo, 'checkout', '--', 'src.mjs');
+  // a check that edits a tracked file changed the mutant itself: not recorded
+  const editing = ['--', process.execPath, '-e', `if(require('fs').readFileSync('src.mjs','utf8').includes('6'))require('fs').writeFileSync('src.mjs','export const x = 66;\\n');${js}`];
+  assert.equal(run(SCRIPT, { args: editing, env: { HOME: s.home }, cwd: s.repo }).code, 0); // its baseline
+  write(s.repo, 'src.mjs', 'export const x = 6;\n');
+  assert.match(run(SCRIPT, { args: ['--mutant', 'edits itself', ...editing], env: { HOME: s.home }, cwd: s.repo }).stdout, /changed during the run; mutant not recorded/);
+  git(s.repo, 'checkout', '--', 'src.mjs');
+  const head = git(s.repo, 'rev-parse', 'HEAD'), tree = git(s.repo, 'rev-parse', 'HEAD^{tree}');
+  r = checks();
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`^### Checks\\nHead \`${head.slice(0, 7)}\` \\(tree \`${tree.slice(0, 7)}\`\\)`));
+  assert.match(r.stdout, /exit 0: 12 pass, 0 fail, 1 skipped/);
+  assert.match(r.stdout, /Mutation probe: 2 mutants, 1 killed, 1 survived: x becomes 3\./);
+  assert.doesNotMatch(r.stdout, /uncommitted/);
+  // a new head has none of the old head's runs
+  write(s.repo, 'src.mjs', 'export const x = 4;\n'); commit(s.repo, 'next');
+  r = checks();
+  assert.match(r.stdout, /No check recorded on this tree/);
+  assert.doesNotMatch(r.stdout, /Mutation probe/);
+});
+
+test('#821: a reader that leaves early (| head) does not stop the run or its record; a probe file it cannot write is named', () => {
+  const s = setup();
+  const js = "for(let i=0;i<20000;i++)process.stdout.write('line '+i+'\\n')";
+  const r = execFileSync('sh', ['-c', `"$0" "$1" -- "$0" -e "$2" | head -1`, process.execPath, join(process.cwd(), SCRIPT), js], { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, encoding: 'utf8' });
+  assert.equal(r, 'line 0\n');
+  assert.equal(JSON.parse(readFileSync(s.ledger(), 'utf8').trim()).exit, 0, 'recorded after the reader left');
+  // a slow reader still gets every line before done-check exits: a pipe write on macOS is async, and an exit
+  // without the drain cut this to about a third (reproduced)
+  write(s.repo, 'src.mjs', 'export const x = 8;\n'); commit(s.repo, 'a tree with no record');
+  // the reader reads nothing until done-check has exited (the file "ended" in the temp HOME), or 6 s pass: a done-check that drains
+  // waits for it, one that does not exits first and loses what it had not written
+  const slow = execFileSync('sh', ['-c', `{ "$0" "$1" -- "$0" -e "$2"; : > "$3"; } | { i=0; while [ ! -e "$3" ] && [ $i -lt 60 ]; do sleep 0.1; i=$((i+1)); done; wc -l; }`, process.execPath, join(process.cwd(), SCRIPT), js, join(s.home, 'ended')], { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, encoding: 'utf8' });
+  assert.equal(Number(slow.trim()), 20001, 'every line and the done-check line');
+  mkdirSync(join(s.repo, '.git', 'onscope-mutation-probe'));
+  assert.equal(s.dc().code, 0); // the baseline: the same check passed on the head
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  const m = s.dc(['--mutant', 'x is 2']);
+  assert.equal(m.code, 0);
+  assert.match(m.stdout, /mutant "x is 2" survived .*; cannot write the probe file \(EISDIR\), not recorded/);
 });

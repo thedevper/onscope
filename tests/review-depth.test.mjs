@@ -3,7 +3,7 @@
 // such diffs at depth 1.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
@@ -155,4 +155,19 @@ test('an empty diff or a bad ref is an error, never depth 0', () => {
   }
   assert.match(depth(dir, 'main').stderr, /empty diff/);
   assert.equal(readFileSync(join(dir, 'README.md'), 'utf8'), 'Hello.\n'); // read-only
+});
+
+// #759: the shared version-bump rule reads the working tree too; a file it cannot read is no bump and no crash.
+test('a changed file the working tree cannot read is no version bump, and depth still answers', () => {
+  const dir = repo();
+  git(dir, 'rm', '-q', 'agents/lens.md');
+  mkdirSync(join(dir, 'agents'), { recursive: true }); // git rm took the folder with its one file
+  symlinkSync('missing-target', join(dir, 'agents', 'lens.md'));
+  git(dir, 'add', 'agents/lens.md');
+  git(dir, 'commit', '-qm', 'a link');
+  rmSync(join(dir, 'agents', 'lens.md'));
+  symlinkSync('other-missing-target', join(dir, 'agents', 'lens.md')); // a changed link the tree cannot read through
+  const r = depth(dir, 'HEAD');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^table: agents\/lens\.md /);
 });

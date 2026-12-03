@@ -4,6 +4,10 @@
 // same files under another commit (a squash, a reworded message) count as tested. The newest record of a tree and
 // command wins, so a newer red vetoes an older pass. Lines that are no JSON record (the owner's old pre-push hook wrote
 // one bare tree hash per line until dotclaude #102 removed it, 2026-11-27) are ignored: they prove no command.
+// Limits (#759; docs/formats.md, Tested-trees ledger): the key is tree + command only, so an ignored file, an env var or
+// the machine can change a result without changing the key, and a record never expires; the file is worker-writable
+// and trusted as written (a hand-appended passing line makes --tested exit 0): it stops stale numbers, not a steered
+// worker.
 import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -11,6 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { GIT_SAFE } from '../safety-lines.mjs';
 
 const LEDGER = 'onscope-tested-trees';
+const PROBE = 'onscope-mutation-probe';
 
 // git with none of a caller's repo-locating variables (a hook exports GIT_DIR and friends), so -C decides the repo;
 // other GIT_ variables (GIT_SSH_COMMAND, GIT_CONFIG_*) stay. GIT_SAFE keeps a read from taking a worker's index lock
@@ -20,79 +25,176 @@ export const cleanEnv = () => Object.fromEntries(Object.entries(process.env).fil
 const raw = (dir, ...args) => execFileSync('git', [...GIT_SAFE, '-C', dir, ...args], { encoding: 'utf8', env: cleanEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 });
 export const git = (dir, ...args) => raw(dir, ...args).trimEnd();
 
-const ledgerPath = (dir) => join(git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'), LEDGER);
+const common = (dir, name) => join(git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'), name);
+export const ledgerPath = (dir) => common(dir, LEDGER);
 export const treeOf = (dir, rev) => git(dir, 'rev-parse', '--verify', '--quiet', `${rev}^{tree}`);
 // Clean: no change to a tracked file, a submodule (whatever diff.ignoreSubmodules says) or an untracked file (ignored
 // ones, such as node_modules, do not count), and no file git status is told to skip (assume-unchanged, lowercase in
 // ls-files -v; skip-worktree, S, as sparse checkout sets it), since its edits would not show.
-export const isClean = (dir) =>
-  git(dir, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none') === '' &&
-  !git(dir, 'ls-files', '-v', '-z').split('\0').some((l) => /^([a-z]|S) /.test(l));
+// the whole repo's index, also from a subfolder (-C <sub>): ls-files alone lists only below it
+export const hidesEdits = (dir) => git(dir, 'ls-files', '-v', '-z', '--', ':/').split('\0').some((l) => /^([a-z]|S) /.test(l));
+export const isClean = (dir) => git(dir, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none') === '' && !hidesEdits(dir);
 
-const HASH = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
-function records(dir) {
+function lines(file) {
   let text;
   try {
-    text = readFileSync(ledgerPath(dir), 'utf8');
+    text = readFileSync(file, 'utf8');
   } catch (e) {
     if (e.code === 'ENOENT') return [];
     throw e;
   }
   const out = [];
   for (const line of text.split('\n')) {
-    let r;
     try {
-      r = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (r && typeof r.command === 'string' && Number.isInteger(r.exit) && HASH.test(r.tree)) out.push(r);
+      out.push(JSON.parse(line));
+    } catch {}
   }
   return out;
 }
+// A record needs a string command and an integer exit; its tree needs no check of its own, since a record counts only
+// when its tree equals one git printed.
+const records = (dir) => lines(ledgerPath(dir)).filter((r) => r && typeof r.command === 'string' && Number.isInteger(r.exit));
 
 // The newest record of this tree and command, or null.
 export const latest = (dir, tree, command) => records(dir).filter((r) => r.tree === tree && r.command === command).at(-1) ?? null;
 
-export function record(dir, { command, exit, tree, head }) {
-  const file = ledgerPath(dir), line = JSON.stringify({ command, exit, tree, head, time: new Date().toISOString() });
-  let torn = false; // a last line cut by a crash is ended first, so this record is not glued onto it and lost
+// One short append of a whole line (whole lines, even with two writers); a last line cut by a crash is ended first, so
+// this record is not glued onto it and lost.
+function append(file, rec) {
+  const line = JSON.stringify({ ...rec, time: new Date().toISOString() });
+  let torn = false;
   try {
     const text = readFileSync(file, 'utf8');
     torn = text !== '' && !text.endsWith('\n');
   } catch (e) {
     if (e.code !== 'ENOENT') throw e;
   }
-  appendFileSync(file, `${torn ? '\n' : ''}${line}\n`); // one short append: whole lines, even with two writers
+  appendFileSync(file, `${torn ? '\n' : ''}${line}\n`);
+}
+// counts: totals().result(), summed from the check's own output (#821), when it printed any
+export const record = (dir, { command, exit, tree, head, counts }) => append(ledgerPath(dir), { command, exit, tree, head, ...counts });
+
+// #821: the totals node --test prints at the end of a run ("ℹ pass 12" from the spec reporter, "# pass 12" from TAP),
+// summed over every summary in the output (a suite of several node --test steps prints one each). Read line by line as
+// the output arrives, so no length of output drops one; only an unindented line counts, so a test's own output or an
+// assertion diff quoting a summary (indented by the reporter) does not. result() is null when none was printed.
+const COUNT = /^(?:ℹ|#) (tests|pass|fail|cancelled|skipped|todo) (\d+)\r?$/;
+export function totals() {
+  const c = { pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 };
+  let summaries = 0, rest = '';
+  const line = (l) => {
+    const m = COUNT.exec(l.replace(/\x1b\[[0-9;]*m/g, ''));
+    if (m?.[1] === 'tests') summaries++;
+    else if (m) c[m[1]] += Number(m[2]);
+  };
+  return {
+    add(text) {
+      const ls = (rest + text).split('\n');
+      rest = ls.pop();
+      ls.forEach(line);
+    },
+    result() {
+      if (rest) line(rest);
+      rest = '';
+      return summaries ? { ...c, summaries } : null;
+    },
+  };
 }
 
-// A release diff: head differs from base only in version fields and release notes, so base's pass covers head. Each
-// changed path is one of: an added docs/release-notes-*.md, a changed CHANGELOG.md, a JSON file equal once its version fields
-// are dropped (a top-level release "version", and a lockfile's packages[""].version), or a Markdown file equal once
-// base's package.json version is swapped for head's (code is never swapped: '0.4.1' to '0.4.2' in a comparison is a
-// change). Anything else (a delete, a rename, a new file, a mode change, any other change) is not, nor is a path git
-// cannot show (a submodule).
-const NOTES = /^docs\/release-notes-[^/]+\.md$/;
-const show = (dir, rev, path) => raw(dir, 'show', `${rev}:${path}`); // untrimmed: a trailing-whitespace change is a change
-const versionOf = (dir, rev) => {
+// #821: the mutation probe file, <git common dir>/onscope-mutation-probe: one JSON line per mutant run by
+// `done-check.mjs --mutant <label>`: {tree, head, label, diff, command, exit, time}. tree is HEAD's tree the mutant
+// changes, diff the sha1 of `git diff HEAD` (the mutant itself). A mutant is killed when the check failed on it.
+const probePath = (dir) => common(dir, PROBE);
+export const recordMutant = (dir, rec) => append(probePath(dir), rec);
+// The newest run of each label on this tree.
+export function mutantsOf(dir, tree) {
+  const by = new Map();
+  for (const r of lines(probePath(dir))) if (r && r.tree === tree && typeof r.label === 'string' && Number.isInteger(r.exit)) by.set(r.label, r);
+  return [...by.values()];
+}
+
+// #821: the PR body's Checks block, from what the runs saved: HEAD and its tree, the newest ledger record of each
+// command on that tree, and the mutants run on it. A worker pastes it as printed; the review compares its head with
+// the PR head. It names no run it did not find.
+// The block's words for a head with no run, which the review's checks-head.mjs reads back.
+export const NO_RUN = 'No check recorded on this tree';
+export function checksBlock(dir) {
+  const head = git(dir, 'rev-parse', 'HEAD'), tree = treeOf(dir, 'HEAD'), short = (h) => String(h ?? '').slice(0, 7);
+  const out = ['### Checks', `Head \`${short(head)}\` (tree \`${short(tree)}\`), printed by \`worker.mjs --checks\` from the saved run output; numbers outside this block were typed by hand.`, ''];
+  if (!isClean(dir)) out.push('- The worktree has uncommitted or untracked files: what follows covers the committed head only.');
+  const runs = new Map();
+  for (const r of records(dir)) if (r.tree === tree) runs.set(r.command, r);
+  if (!runs.size) out.push(`- ${NO_RUN}: run \`node scripts/done-check.mjs\` on the committed, clean worktree.`);
+  for (const r of runs.values()) {
+    const n = ['pass', 'fail', 'skipped'].every((k) => Number.isInteger(r[k])) ? `: ${r.pass} pass, ${r.fail} fail${r.cancelled ? `, ${r.cancelled} cancelled` : ''}, ${r.skipped} skipped${r.todo ? `, ${r.todo} todo` : ''}` : ': no test totals in its output';
+    out.push(`- \`${r.command.replace(/\s*\n\s*/g, ' ')}\` exit ${r.exit}${n} (at ${r.time}, on head \`${short(r.head)}\`).`);
+  }
+  const ms = mutantsOf(dir, tree);
+  if (ms.length) {
+    const survived = ms.filter((m) => m.exit === 0);
+    out.push(`- Mutation probe: ${ms.length} mutants, ${ms.length - survived.length} killed, ${survived.length} survived${survived.length ? `: ${survived.map((m) => m.label).join('; ')}` : ''}.`);
+  }
+  return out.join('\n');
+}
+
+// #759: the one version-bump rule, read by the ledger's release diff below and by the review's depth 0
+// (skills/review/scripts/depth.mjs), so the two never disagree on what a release may change. A release version is a
+// string such as "1.2.3", "v1.2.3", "1.2.3-rc.1" or "1.2.3+b1"; a schema's "version": 1 is data and stays.
+const VERSION = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]*)?$/;
+// package.json's release version from its text, or null.
+export function packageVersion(text) {
   try {
-    const v = JSON.parse(show(dir, rev, 'package.json')).version;
-    return typeof v === 'string' && v ? v : null;
+    const v = JSON.parse(text).version;
+    return typeof v === 'string' && VERSION.test(v) ? v : null;
   } catch {
     return null;
   }
-};
-// Only a release version (a "1.2.3" string) is dropped: a schema's "version": 1 is data and stays.
-const SEMVER = /^\d+\.\d+\.\d+([-+][\w.+-]*)?$/;
+}
+// A JSON file is equal once the version fields a release bumps are dropped: its own top-level "version", a lockfile's
+// packages[""].version and a marketplace's plugins[].version; a dependency's version is never dropped.
+const BUMPED = Symbol('a release version'); // no JSON value equals it
 const unversioned = (text) => {
   const j = JSON.parse(text);
-  for (const o of [j, j?.packages?.['']]) if (o && typeof o === 'object' && SEMVER.test(o.version)) delete o.version;
+  for (const o of [j, j?.packages?.[''], ...(Array.isArray(j?.plugins) ? j.plugins : [])]) if (o && typeof o === 'object' && typeof o.version === 'string' && VERSION.test(o.version)) o.version = BUMPED; // kept as a mark: a removed or added version is a change
   return j;
 };
+// Is the change of one file from text a to text b only a version bump? A .json file (any case): equal once unversioned,
+// both parsing. A .md file: only its first line changed (the rules.md header), and it equals the old line with
+// package.json's old version swapped for its new one (from, to: base's and head's, both needed and different); any
+// other line naming a version, or another version, is something Claude acts on. Any other file: no.
+export function versionBump(path, a, b, { from, to } = {}) {
+  if (/\.json$/i.test(path)) {
+    try {
+      return isDeepStrictEqual(unversioned(a), unversioned(b));
+    } catch {
+      return false; // a file that does not parse is no version bump
+    }
+  }
+  if (!/\.md$/i.test(path) || !from || !to) return false;
+  const [x, y] = [a.split('\n'), b.split('\n')];
+  return x.length === y.length && x[0] !== y[0] && x[0].split(from).join(to) === y[0] && x.slice(1).every((l, i) => l === y[i + 1]);
+}
+
+// package.json's release version at a revision, or null (none, or no package.json there).
+export function versionAt(dir, rev) {
+  try {
+    return packageVersion(raw(dir, 'show', `${rev}:package.json`));
+  } catch {
+    return null;
+  }
+}
+
+// A release diff: head differs from base only in version fields and release notes, so base's pass covers head. Each
+// changed path is one of: an added docs/release-notes-*.md, a changed CHANGELOG.md, or a version bump by the rule above
+// (a JSON or Markdown file). Anything else (a delete, a rename, a new file, a mode change, any other change, code with a
+// version in it) is not, nor is a path git cannot show (a submodule).
+const NOTES = /^docs\/release-notes-[^/]+\.md$/;
+const show = (dir, rev, path) => raw(dir, 'show', `${rev}:${path}`); // untrimmed: a trailing-whitespace change is a change
 export function releaseOnly(dir, base, head) {
-  // --raw -z: ":<old mode> <new mode> <old blob> <new blob> <status>\0<path>\0" per path
+  // --raw -z: ":<old mode> <new mode> <old blob> <new blob> <status>\0<path>\0" per path; --no-renames keeps every
+  // entry at two fields (a rename would add a third), whatever diff.renames says
   const changed = git(dir, 'diff', '--raw', '--no-renames', '--no-abbrev', '-z', base, head).split('\0').filter(Boolean);
-  const oldV = versionOf(dir, base), newV = versionOf(dir, head);
+  const versions = { from: versionAt(dir, base), to: versionAt(dir, head) };
   for (let i = 0; i < changed.length; i += 2) {
     const [oldMode, newMode, , , status] = changed[i].slice(1).split(' '), path = changed[i + 1];
     if ((status === 'A' && NOTES.test(path)) || (status === 'M' && path === 'CHANGELOG.md')) continue;
@@ -103,13 +205,7 @@ export function releaseOnly(dir, base, head) {
     } catch {
       return false;
     }
-    if (path.endsWith('.json')) {
-      try {
-        if (isDeepStrictEqual(unversioned(a), unversioned(b))) continue;
-      } catch {}
-      return false;
-    }
-    if (!path.endsWith('.md') || !oldV || !newV || oldV === newV || a.split(oldV).join(newV) !== b) return false;
+    if (!versionBump(path, a, b, versions)) return false;
   }
   return true;
 }
