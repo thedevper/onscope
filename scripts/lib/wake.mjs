@@ -85,7 +85,18 @@ export const wakeText = (text) => (/^\s*-/.test(text) ? ` ${text.trim()}` : text
 // stop. One that still runs keeps its pid and reads status idle, and is stopped first as any idle one. The same with
 // state done (its turn ended with no question; the master's SendMessage to such a worker reached nothing, 2026-11-11):
 // with no pid and no status nothing runs it either.
-export const ended = (a) => a.kind === 'background' && (a.state === 'blocked' || a.state === 'done') && a.pid == null && a.status == null
+const noProcess = (a) => a.kind === 'background' && a.pid == null && a.status == null
+export const ended = (a) => noProcess(a) && (a.state === 'blocked' || a.state === 'done')
+// The same with state working: a session whose process died mid-turn, or whose restart (after a usage limit reset)
+// never came up, stays listed so for good (#924; measured 2026-12-04, tests/fixtures/real/claude-agents-stalled.ts).
+// A session starting or resuming lists the same shape for its first ~2 s, before its pid, so `ended` and `holds` keep
+// reading it as running (a worktree check, the pane's stop and open, --send); only stopAndWake, which waits
+// STALL_SETTLE_MS and lists it again first, and the inbox watch's --nudge line, whose --nudge comes here, read it dead.
+export const stalled = (a) => noProcess(a) && a.state === 'working'
+// How long a working entry with no pid must stay so before it reads dead: the start window measured 1.7 s (a new
+// --bg) and 2.2 s (a --resume --bg) before the pid showed, on Claude Code 2.1.336. A start slower than this still
+// reads dead, and a wake then forks a copy, which the fork handling stops (its known limit).
+export const STALL_SETTLE_MS = 10_000
 export const holds = (a) => {
   const state = stateOf(a)
   return a.kind !== 'background' || (!ended(a) && state !== 'idle' && !(state === 'waiting' && a.waitingFor === 'input needed'))
@@ -300,7 +311,9 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
   const failed = { outcome: 'unreached', detail: 'claude agents --json failed' }
   const of = (l) => l.find(x => x.sessionId === session)
   // Listed with a process: an ended entry stays listed, yet nothing runs it (for the waits and the wake's check alike).
-  const up = (l) => { const x = of(l); return Boolean(x && !ended(x)) }
+  // Dead here: ended, or working with no process (#924; the settle below tells it from a start).
+  const dead = (x) => ended(x) || stalled(x)
+  const up = (l) => { const x = of(l); return Boolean(x && !dead(x)) }
   // Gone: not listed, and the pid it was listed with (when known) runs no more; `ps -p` exits 1 for a pid that does
   // not run, and a ps that does not answer counts as still running. Once off the listing, only ps is read.
   let pid
@@ -364,14 +377,17 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
     const running = left.length ? `left running: ${left.map(x => `${x.id ?? x.sessionId}${x.name ? ` (${x.name})` : ''}`).join(', ')}` : ''
     if (copies.length) return { outcome: 'forked', detail: [copies.map((c, i) => `${c.id ?? c.sessionId}${stops[i]?.exitCode === 0 ? '' : ' (claude stop failed)'}`).join(' '), running].filter(Boolean).join('; ') }
     // Listed again: it woke, or something else (the owner) resumed it. Sent only when its transcript shows the text.
-    const listed = Boolean(after && up(after))
+    // One still working with no pid counts as listed (#924): a resumed session reads so for its first ~2 s, and a wake
+    // read as unreached would be retried and sent twice; its transcript decides, as for any listed one.
+    const listed = Boolean(after && (up(after) || (of(after) && stalled(of(after)))))
     if (listed && (await o.landed?.(since).catch(() => false))) return { outcome: 'sent', detail: `listed after the wake, the answer in its transcript${running && `; ${running}`}` }
     if (running) return { outcome: 'forked', detail: `suspected copy not stopped (the answer not in its transcript); ${running}` }
     if (listed) return { outcome: 'unconfirmed', detail: 'listed after the wake, the answer not in its transcript' }
     return { outcome: 'unreached', detail: out.trim().split('\n').find(Boolean)?.slice(0, 200) ?? 'claude --resume failed' }
   }
   // Held, unless the owner pressed to stop a session that only runs background shells (and it still reads so now).
-  const held = async (x) => holds(x) && !(o.status && mayBeShell(x) && shellOnly(x, await o.status(x.pid).catch(() => undefined)))
+  // Working with no process is not held here: the settle decides it (#924).
+  const held = async (x) => holds(x) && !stalled(x) && !(o.status && mayBeShell(x) && shellOnly(x, await o.status(x.pid).catch(() => undefined)))
   const a = of(last)
   // Pressed for its background shells: those are what holds it, and `claude stop` leaves each one running, moved to pid 1
   // (measured 2026-11-08), so they are listed here, before the second listing's fresh read, and ended after the stop.
@@ -389,12 +405,22 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
     if (!last) return failed
     const b = of(last)
     if (b && (await held(b))) return heldAs(b)
-    if (b && b.pid !== a.pid && !ended(b)) return { outcome: 'busy', detail: 'another process since the first listing' }
+    if (b && b.pid !== a.pid && !dead(b)) return { outcome: 'busy', detail: 'another process since the first listing' }
+    // Working with no pid at both reads: dead, or starting (#924). Read once more past the start window; one that got a
+    // process meanwhile is running and held, never woken beside it. With no pause it cannot wait, so it is held too.
+    if (b && stalled(b)) {
+      if (!pause) return { outcome: 'busy', detail: 'working with no process: cannot wait to tell a start from a death' }
+      await pause(STALL_SETTLE_MS)
+      last = await list()
+      if (!last) return failed
+      const c = of(last)
+      if (c && !dead(c)) return { outcome: 'busy', detail: `started since: ${stateOf(c)}` }
+    }
     pid = a.pid
     // Gone between the two listings (its turn ended, or something stopped it), or ended between them (its process ended
     // on a question): its process may still be ending. One ended at both has no pid to wait for.
-    if ((!b || (ended(b) && !ended(a))) && !(await gone())) return { outcome: 'unreached', detail: 'running after it left the listing' }
-    if (b && !ended(b)) {
+    if ((!b || (dead(b) && !dead(a))) && !(await gone())) return { outcome: 'unreached', detail: 'running after it left the listing' }
+    if (b && !dead(b)) {
       const stop = await run([claude, 'stop', b.id || session.slice(0, 8)], 15_000)
       if (stop?.exitCode !== 0) return { outcome: 'unreached', detail: `claude stop failed${stop?.stderr ? `: ${stop.stderr.trim().split('\n')[0]}` : ''}` }
       if (!(await gone())) {

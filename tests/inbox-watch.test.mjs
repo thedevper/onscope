@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
 import { inboxFile, MASTER_BOX, send, take } from '../scripts/lib/inbox.mjs';
 import { githubRepo, inboxWatch } from '../skills/master/scripts/lib/inbox-watch.mjs';
+import { dead } from './fixtures/real/claude-agents-stalled.ts';
 
 const HOUR = 3_600_000;
 const later = () => Date.now() + HOUR; // every message is past the grace
@@ -172,6 +173,15 @@ test('a session still listed but ended counts as gone: its unread inbox is named
   const out = await inboxWatch({ D, claude: '/bin/claude', run: runner([done]), now: later })();
   assert.deepEqual(keys(out), [`ended:refund:${m.id}`]);
   assert.match(out[0][1], /^refund's session ended with 1 unread message/);
+});
+
+test('#924 AC5.9: a worker whose session died mid-turn (working, no pid, no status) is named for --nudge', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund', { session: dead.sessionId })]);
+  const m = send(D, 'refund', { from: 'onscope-master', text: 'go' });
+  const out = await inboxWatch({ D, claude: '/bin/claude', run: runner([dead]), now: later })();
+  assert.deepEqual(keys(out), [`ended:refund:${m.id}`]);
+  assert.match(out[0][1], /^refund's session ended with 1 unread message .*worker\.mjs --nudge refund$/);
 });
 
 test('githubRepo reads owner/repo from https, ssh and scp URLs, and nothing else', () => {

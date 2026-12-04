@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { readJson } from '../../../../scripts/lib/io.mjs';
 import { inboxFile, MASTER_BOX, messages, unread } from '../../../../scripts/lib/inbox.mjs';
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
-import { ended, listAgents } from '../../../../scripts/lib/wake.mjs';
+import { ended, listAgents, stalled } from '../../../../scripts/lib/wake.mjs';
 import { git } from './worktrees.mjs';
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 
@@ -94,7 +94,8 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, now = Date.now, g
     const found = liveAgents(workers, list);
     for (const { w, mine, p } of cands) {
       const a = found.get(w.name);
-      if (a && !ended(a)) continue;
+      // Working with no process counts too (#924): its --nudge holds it busy if it was only starting.
+      if (a && !ended(a) && !stalled(a)) continue;
       const gone = a ? 'ended' : 'is listed no more';
       if (mine.length) {
         out.push([`ended:${w.name}:${mine.at(-1).id}`, `${w.name}'s session ${gone} with ${mine.length} unread message${mine.length > 1 ? 's' : ''} in its inbox (the oldest sent ${hhmm(mine[0].at)}): wake it now with worker.mjs --nudge ${w.name}`]);
