@@ -297,11 +297,29 @@ export function reachedStacks(stacks, owns, repo = '') {
 }
 // The brief's role part for a start without --role: each installed role that fits the repo, `{...readRole(), why}`
 // (worker.mjs fitRoles), named as skills to invoke first. Empty when none fits or none is installed.
+// #933: a fitted role's done-check is in its brief the same way a --role one's is: without it, 2 of 4 fitted dev-web
+// workers never ran it.
 export function fittedRoleBrief(roles) {
   const skills = roles.flatMap((r) => r.brief?.skills ?? []);
   if (!skills.length) return '';
-  const what = roles.filter((r) => r.brief?.skills.length).map((r) => `${r.why} (${r.role}, from the ${r.plugin} plugin)`).join(', ');
-  return `**Role that fits this repo:** it holds ${what}. ${invokeLine(skills)}`;
+  const fit = roles.filter((r) => r.brief?.skills?.length);
+  const what = fit.map((r) => `${r.why} (${r.role}, from the ${r.plugin} plugin)`).join(', ');
+  return [`**Role that fits this repo:** it holds ${what}. ${invokeLine(skills)}`, ...fit.map(doneCheckLine).filter(Boolean)].join('\n');
+}
+// The role's done-check line, '' when it has none.
+function doneCheckLine(r) {
+  const d = r.doneCheck;
+  if (!d) return '';
+  const pass = d.pass ? ` It passes when ${d.pass}.` : '';
+  const fail = d.onFail ? ` On a failure: ${d.onFail}.` : '';
+  const weight = d.blocks
+    ? 'It is part of done: a failure means not done.'
+    : 'It is report-only: a failure never holds the PR, the merge or your report; report its result beside the done-check, as it is.';
+  const check = `\`${d.run}\`, on the PR head.${pass}${fail} ${weight}`;
+  // Read in the repo when the worker starts: a change that adds one of the markers makes it apply after all.
+  return d.notApplicable
+    ? `**Role done-check (${r.role}):** not applicable in this repo: it has none of ${d.notApplicable}, so it is not the kind of repo the ${r.role} check tests. Skip it and say "role done-check: not applicable" in your report. Only if your change adds one of them, it applies: ${check}`
+    : `**Role done-check (${r.role}):** ${check}`;
 }
 // The brief's role part ({{role}} in brief.md): empty when the worker has no role.
 export function roleBrief(r) {
@@ -311,19 +329,7 @@ export function roleBrief(r) {
   // A role only named was not followed (2026-11-19): the Skill tool call comes before the first edit.
   if (r.brief?.skills.length) out.push(invokeLine(r.brief.skills));
   if (r.brief?.rules) out.push(r.brief.rules);
-  const d = r.doneCheck;
-  if (d) {
-    const pass = d.pass ? ` It passes when ${d.pass}.` : '';
-    const fail = d.onFail ? ` On a failure: ${d.onFail}.` : '';
-    const weight = d.blocks
-      ? 'It is part of done: a failure means not done.'
-      : 'It is report-only: a failure never holds the PR, the merge or your report; report its result beside the done-check, as it is.';
-    const check = `\`${d.run}\`, on the PR head.${pass}${fail} ${weight}`;
-    // Read in the repo when the worker starts: a change that adds one of the markers makes it apply after all.
-    out.push(d.notApplicable
-      ? `**Role done-check (${r.role}):** not applicable in this repo: it has none of ${d.notApplicable}, so it is not the kind of repo the ${r.role} check tests. Skip it and say "role done-check: not applicable" in your report. Only if your change adds one of them, it applies: ${check}`
-      : `**Role done-check (${r.role}):** ${check}`);
-  }
+  if (r.doneCheck) out.push(doneCheckLine(r));
   if (r.review) out.push(`**Role review questions (${r.role}):** when you run the review skill, pass these to the review lens (its \`role\` lens) and ask them yourself too: ${r.review.questions.map((q, i) => `${i + 1}. ${q}`).join(' ')}`);
   return out.join('\n');
 }

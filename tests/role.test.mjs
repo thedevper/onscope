@@ -4,7 +4,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFile
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
-import { fittedRoleBrief, invokeLine, namedRoleSkills, POINTS, reachedStacks, readRole, ROLE_FILE } from '../skills/master/scripts/lib/role.mjs';
+import { fittedRoleBrief, invokeLine, namedRoleSkills, POINTS, reachedStacks, readRole, ROLE_FILE, roleBrief } from '../skills/master/scripts/lib/role.mjs';
 
 const QA_WEB = join(ROOT, 'plugins', 'qa-web');
 const file = JSON.parse(readFileSync(join(QA_WEB, ROLE_FILE), 'utf8'));
@@ -153,6 +153,25 @@ test('a brief naming two or more role skills says each is invoked before the fir
   // The skills a brief named, as --go reads them back.
   const brief = `x\n${fittedRoleBrief([{ role: 'dev-web', plugin: 'dev-web', why: 'a web frontend', brief: { skills: ['dev-web:dev-web'] } }, { role: 'dev-backend', plugin: 'dev-backend', why: 'a server', brief: { skills: ['dev-backend:dev-backend'] } }])}\n**Helper role:** x. ${one}\n\`not:named\`\n`;
   assert.deepEqual(namedRoleSkills(brief), ['dev-web:dev-web', 'dev-backend:dev-backend']);
+});
+
+// #933: 2 of 4 fitted dev-web workers never ran the role's done-check: a fitted role's brief had only the skill line.
+// It now has the same done-check line a --role brief has, the not-applicable one too; a role with none adds nothing.
+test('a fitted role brief has the same Role done-check line as a --role brief, the not-applicable variant too', () => {
+  const check = (r) => roleBrief(r).split('\n').find((l) => l.startsWith('**Role done-check'));
+  const web = { role: 'dev-web', plugin: 'dev-web', why: 'a web frontend', brief: { skills: ['dev-web:dev-web'] }, doneCheck: { run: 'node x/build.mjs check', pass: 'it exits 0', onFail: 'fix it', blocks: true } };
+  const qa = { role: 'qa-web', plugin: 'qa-web', why: 'a web frontend', brief: { skills: ['qa-web:qa-web'] }, doneCheck: { run: 'node y/qa.mjs', blocks: false, notApplicable: 'package.json' } };
+  const api = { role: 'dev-backend', plugin: 'dev-backend', why: 'a server', brief: { skills: ['dev-backend:dev-backend'] } };
+  const lines = fittedRoleBrief([web, qa, api]).split('\n');
+  assert.equal(lines.length, 3, lines.join('\n'));
+  assert.match(lines[0], /^\*\*Role that fits this repo:\*\*/);
+  assert.equal(lines[1], check(web));
+  assert.match(lines[1], /^\*\*Role done-check \(dev-web\):\*\* `node x\/build\.mjs check`, on the PR head\. It passes when it exits 0\. On a failure: fix it\. It is part of done/);
+  assert.equal(lines[2], check(qa));
+  assert.match(lines[2], /not applicable in this repo: it has none of package\.json/);
+  // The skills --go reads back stay the role skills only.
+  assert.deepEqual(namedRoleSkills(lines.join('\n')), ['dev-web:dev-web', 'qa-web:qa-web', 'dev-backend:dev-backend']);
+  assert.equal(fittedRoleBrief([api]).split('\n').length, 1, 'no done-check, no line');
 });
 
 // #919: the fit reads the stacks the --owns globs reach.

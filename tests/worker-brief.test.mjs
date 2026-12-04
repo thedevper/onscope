@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { ROOT, tempDir } from './helpers.mjs';
+import * as fx from './lib/worker-fixture.mjs';
+import { namedRoleSkills } from '../skills/master/scripts/lib/role.mjs';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
@@ -104,4 +106,30 @@ test('worker.mjs --checks takes nothing else, and outside a git worktree says wh
   const res = spawnSync(process.execPath, [WORKER, '--checks'], { env: s.env, cwd: s.cwd, encoding: 'utf8' });
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /--checks reads the git worktree it runs in/);
+});
+
+// #933: a worker whose role the repo fits (no --role) gets the role's done-check line, as a --role worker does; the
+// start line tells the master so. #934: onscope:git is named in the Skills line of a --type release worker only, at its
+// start and at a rebrief.
+test('a fitted role brings its done-check into the brief; only a release worker is told to invoke onscope:git', () => {
+  const s = fx.setup();
+  fx.roles(s, 'dev-web');
+  writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', 'react-dom': '19.2.0' } }));
+  const fitted = fx.briefOf(s, 'web-fit');
+  assert.match(fitted, /^\*\*Role that fits this repo:\*\* .*`dev-web:dev-web`.*\n\*\*Role done-check \(dev-web\):\*\* `node .*scripts\/build\.mjs check`, on the PR head\..* It is part of done/m);
+  const skillsLine = (b) => b.split('\n').find((l) => l.startsWith('**Skills to load first:**'));
+  assert.doesNotMatch(fitted, /onscope:git/);
+  assert.doesNotMatch(JSON.parse(fx.start(s, 'plain', ['--type', 'fix', '--dry-run']).stdout).brief, /onscope:git/);
+  assert.equal(fx.start(s, 'cut', ['--type', 'release']).code, 0);
+  const brief = (n) => readFileSync(join(s.data, 'briefs', `${n}.md`), 'utf8');
+  assert.match(skillsLine(brief('cut')), /This is a release worker: besides any role skill above, \*\*Before your first edit,\*\* invoke the skill `onscope:git` with the Skill tool/);
+  // --go reads it back with the role skills, so a release worker that skips it is reported (#919).
+  assert.deepEqual(namedRoleSkills(brief('cut')), ['dev-web:dev-web', 'onscope:git']);
+  assert.deepEqual(namedRoleSkills(fitted), ['dev-web:dev-web']);
+  // A rebrief reads the branch from the old brief: the release worker keeps the line, a feat one does not get it.
+  assert.equal(fx.start(s, 'feat-one', ['--thread', 'shop-demo/feat-one']).code, 0);
+  for (const n of ['cut', 'feat-one']) assert.equal(fx.run(s, ['--rebrief', n]).code, 0, n);
+  assert.match(skillsLine(brief('cut')), /invoke the skill `onscope:git`/);
+  assert.doesNotMatch(brief('feat-one'), /onscope:git/);
+  assert.match(brief('feat-one'), /^\*\*Role done-check \(dev-web\):\*\*/m, 'a rebrief keeps the fitted done-check');
 });

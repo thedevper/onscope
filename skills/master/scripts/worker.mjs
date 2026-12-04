@@ -599,17 +599,20 @@ const roleLine = (r) => {
   return ` Role ${r.role} from ${r.plugin}${r.version ? ` ${r.version}` : ''}: ${points.length ? points.join(', ') : 'no point this onscope reads'}${r.notes.length ? `; note: ${r.notes.join('; ')}` : ''}.`;
 };
 // What a start without --role says of the roles that fit its repo (fitRoles): the master sees the pick, which the brief
-// alone hid (#381), and can give the role's rules, done-check and review questions with --role.
-// One role: --role gives its rules, done-check and review questions too. Several (a monorepo): --role would keep only
-// one of them, so the line says so.
+// alone hid (#381), and can give the role's rules and review questions with --role; its done-check is in the brief
+// either way (#933). Several (a monorepo): --role would keep only one of them, so the line says so.
 const fittedLine = (roles) => {
   if (!roles.length) return '';
   const what = roles.map((r) => `${r.role} (${r.why})`).join(', ');
-  const say = ` ${roles.length > 1 ? 'Roles that fit' : 'Role that fits'} this repo: ${what}; its brief says to invoke ${roles.flatMap((r) => r.brief.skills).join(', ')} before the first edit.`;
+  const checks = roles.filter((r) => r.doneCheck && !r.doneCheck.notApplicable).map((r) => r.role);
+  const say = ` ${roles.length > 1 ? 'Roles that fit' : 'Role that fits'} this repo: ${what}; its brief says to invoke ${roles.flatMap((r) => r.brief.skills).join(', ')} before the first edit${checks.length ? ` and gives the role done-check of ${checks.join(', ')}` : ''}.`;
   return roles.length > 1
-    ? `${say} A start with --role keeps one role's skills and drops the others: for each role's rules, done-check and review questions, start one worker per role, each owning that role's part.`
-    : `${say} Its rules, done-check and review questions come only with --role ${roles[0].role} at the start.`;
+    ? `${say} A start with --role keeps one role's skills and drops the others: for each role's rules and review questions, start one worker per role, each owning that role's part.`
+    : `${say} Its rules and review questions come only with --role ${roles[0].role} at the start.`;
 };
+// #934: onscope:git is named only where its standard is more than the brief's short form: a release. Said on the
+// invokeLine form, so --go reads it back as a skill the brief named (namedRoleSkills) and warns when it was skipped.
+const gitLine = (branch) => (/^release\//.test(branch ?? '') ? ` This is a release worker: besides any role skill above, ${invokeLine(['onscope:git'])} It holds the release steps (version, tag, notes).` : '');
 // A role worker's line names only its own role's skills: `roleId` (the role plugin's id, '' when its role could not be
 // read) limits the catalogs read to onscope's and that plugin's, so a web worker is not handed a server plugin's skills
 // (2026-11-17). Without a role, every role plugin loading here is read.
@@ -1919,6 +1922,7 @@ try {
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
         branch: field(/Work on branch (\S+?)[,. ]/) ?? 'your current branch',
       };
+      fill.git = gitLine(fill.branch);
       // Refused alone: the other workers' briefs are still rewritten, and the run exits 1 at the end.
       const secret = briefSecret(fill, w.name, rebriefHow(w, file));
       if (secret) {
@@ -2435,7 +2439,7 @@ function rebriefHow(w, file) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };

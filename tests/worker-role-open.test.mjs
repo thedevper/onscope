@@ -292,7 +292,7 @@ test('no --role: the start line and the dry run name the role that fits, and how
   assert.deepEqual(JSON.parse(dry.stdout).fitted, ['dev-web']);
   const res = start(s, 'web-fit', []);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, / Role that fits this repo: dev-web \(a web frontend\); its brief says to invoke dev-web:dev-web before the first edit\. Its rules, done-check and review questions come only with --role dev-web at the start\./);
+  assert.match(res.stdout, / Role that fits this repo: dev-web \(a web frontend\); its brief says to invoke dev-web:dev-web before the first edit and gives the role done-check of dev-web\. Its rules and review questions come only with --role dev-web at the start\./);
   // A monorepo that fits two roles: both named, and --role would keep only one.
   const m = setup();
   roles(m, 'dev-web', 'dev-backend');
@@ -302,7 +302,7 @@ test('no --role: the start line and the dry run name the role that fits, and how
   }
   const two = start(m, 'mono-fit', ['--owns', 'apps/** services/**']);
   assert.equal(two.code, 0, two.stderr);
-  assert.match(two.stdout, / Roles that fit this repo: dev-web \(a web frontend\), dev-backend \(a server\); its brief says to invoke dev-web:dev-web, dev-backend:dev-backend before the first edit\. A start with --role keeps one role's skills and drops the others/);
+  assert.match(two.stdout, / Roles that fit this repo: dev-web \(a web frontend\), dev-backend \(a server\); its brief says to invoke dev-web:dev-web, dev-backend:dev-backend before the first edit and gives the role done-check of dev-web, dev-backend\. A start with --role keeps one role's skills and drops the others: for each role's rules and review questions, start one worker per role/);
   // An explicit --role takes its place: the start names that role, never a fitted one.
   const r = setup();
   roles(r, 'dev-web');
