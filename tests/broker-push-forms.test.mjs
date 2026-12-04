@@ -407,3 +407,101 @@ test('#846: a push of a branch the worker switched to, other than its recorded b
   git(old.wt, 'switch', '-q', 'feat/a');
   assert.deepEqual(await outcome(old, 'git push origin feat/a'), { allow: true });
 });
+
+// #914: workers write the lease out (`--force-with-lease=<branch>:<sha>`), as git's docs show it, and cut the output with
+// `| head -N`; both went to the owner. The explicit lease of the own branch to its own name now runs; a lease naming
+// another ref, a value that is no object id, or an empty one (must not exist) still asks.
+test('#914: the explicit lease of the worker\'s own branch runs unasked', async () => {
+  const s = setup();
+  const sha = execFileSync('git', ['-C', s.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const lines = [
+    `git push --force-with-lease=fix/demo:${sha} origin fix/demo`,
+    `git push --force-with-lease=fix/demo:${sha.slice(0, 7)} origin fix/demo 2>&1 | tail -5`,
+    `git push --force-with-lease=refs/heads/fix/demo:${sha} origin fix/demo`,
+    `git push -q --force-with-lease=fix/demo:${sha.toUpperCase()} origin HEAD`,
+    `git -C ${s.wt} push --force-with-lease=fix/demo:${sha} -u origin fix/demo; git log --oneline -1`,
+    `git push --force-with-lease=fix/demo:${'a'.repeat(64)} origin fix/demo`, // a SHA-256 id (git refuses a lease that does not hold)
+  ];
+  for (const c of lines) assert.deepEqual(await outcome(s, c), { allow: true }, c);
+  assert.deepEqual(records(s).map((r) => [r.by, r.proof]), lines.map(() => ['switch', 'own-lease']));
+});
+test('#914: an explicit lease of anything but the own branch, or with no object id, goes to the owner', async () => {
+  const s = setup();
+  const sha = execFileSync('git', ['-C', s.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  for (const c of [
+    `git push --force-with-lease=main:${sha} origin fix/demo`, // the lease names another ref
+    `git push --force-with-lease=feat/a:${sha} origin fix/demo`,
+    `git push --force-with-lease=refs/heads/main:${sha} origin fix/demo`,
+    `git push --force-with-lease=fix/demo:${sha} origin main`, // the push sends main
+    `git push --force-with-lease=main:${sha} origin main`,
+    `git push --force-with-lease=feat/a:${sha} origin feat/a`, // another branch, its own lease
+    `git push --force-with-lease=fix/demo:${sha} origin fix/demo:main`,
+    `git push --force-with-lease=fix/demo:${sha} origin +fix/demo`,
+    `git push --force-with-lease=fix/demo:${sha} origin HEAD:feat/a`,
+    'git push --force-with-lease=fix/demo: origin fix/demo', // an empty value: must not exist
+    `git push --force-with-lease=fix/demo:${sha.slice(0, 6)} origin fix/demo`, // six digits
+    `git push --force-with-lease=fix/demo:${sha}${sha.slice(0, 25)} origin fix/demo`, // 65 digits
+    'git push --force-with-lease=fix/demo:origin/main origin fix/demo', // a ref as the value
+    'git push --force-with-lease=fix/demo:HEAD~1 origin fix/demo',
+    `git push --force-with-lease=fix/demo:${sha} --force-with-lease=main:${sha} origin fix/demo`, // a second lease
+    `git push --force-with-lease=:${sha} origin fix/demo`,
+    `git push --force-with-lease=fix/demo:${sha} origin fix/demo; rm -rf x`,
+  ]) assert.ok((await outcome(s, c)).queued, c);
+  assert.deepEqual(records(s), []);
+});
+// #914 comment: `| head -N` after a push stays with the owner, measured 2026-12-04: against a remote whose pre-receive hook
+// prints, `git push origin <b> 2>&1 | head -3` ended git with SIGPIPE (141) mid-push while the pipeline read 0, the remote
+// ref moved and the local origin/<b> did not, and no result line was shown. Its reason says to cut with | tail -N.
+test('#914: the own push cut by | head -N asks, and its reason says to use | tail -N', async () => {
+  for (const switches of [undefined, { global: { push: 'ask' } }]) {
+    const s = setup({ switches });
+    for (const c of ['git push origin fix/demo 2>&1 | head -20', 'git push --force-with-lease origin fix/demo | head -n 3', 'git push -u origin HEAD 2>&1 | head -1']) {
+      const r = await outcome(s, c);
+      assert.match(r.queued?.pushAsks ?? '', /^the output is cut by \| head -N, which ends git push with SIGPIPE.*cut the output with \| tail -N instead/, `${JSON.stringify(switches)}: ${c}`);
+    }
+    // The merge push and a granted push cut by head say the same (the go or grant judges them once cut by tail).
+    for (const c of ['git push origin fix/demo:main 2>&1 | head -3', 'git push origin HEAD:feat/b | head -2']) assert.match((await outcome(s, c)).queued?.pushAsks ?? '', /^the output is cut by \| head -N/, c);
+    // Another branch cut by head keeps the other branch's reason.
+    assert.match((await outcome(s, 'git push origin feat/a 2>&1 | head -3')).queued?.pushAsks ?? '', /feat\/a is not the branch checked out/);
+    assert.deepEqual(records(s), []);
+  }
+});
+
+// #942: goPush asked ownLease without its reason, so a merge push of a branch that is not the worker's own reached the
+// pane with an empty one (or the push switch's default line). The reason is the worker's own to fix, as on its own push,
+// so it carries no asksBy go (master review of #950): the answer says to fix it and run the call again, not to wait on
+// the master.
+test('#942: a merge push refused for its branch names why, as the worker\'s own to fix', async () => {
+  const go = { at: new Date().toISOString(), worker: 'worker-1', id: 'g-1', kind: 'go', by: 'master' };
+  const s = setup({ approvals: [go] });
+  const other = await outcome(s, 'git push origin feat/a:main');
+  assert.match(other.queued?.pushAsks ?? '', /^feat\/a is not the branch checked out in your worktree$/);
+  assert.equal(other.queued.asksBy, undefined);
+  assert.match(pushAsksLine(other.queued), /^push auto asks: feat\/a is not the branch checked out/);
+  const reg = JSON.parse(readFileSync(join(s.data, 'workers.json'), 'utf8'));
+  reg.workers[0].branch = 'fix/demo';
+  writeFileSync(join(s.data, 'workers.json'), JSON.stringify(reg));
+  git(s.wt, 'switch', '-q', 'feat/a');
+  const started = await outcome(s, 'git push origin feat/a:main');
+  assert.match(started.queued?.pushAsks ?? '', /^feat\/a is not the branch you were started on \(fix\/demo\)$/);
+  assert.equal(started.queued.asksBy, undefined);
+  git(s.wt, 'switch', '-q', 'fix/demo');
+  git(s.wt, 'config', 'branch.fix/demo.remote', 'origin');
+  git(s.wt, 'config', 'branch.fix/demo.merge', 'refs/heads/main');
+  const up = await outcome(s, 'git push origin fix/demo:main');
+  assert.match(up.queued?.pushAsks ?? '', /^branch fix\/demo tracks origin\/main \(upstream of another name\): run git config --unset-all branch\.fix\/demo\.merge/);
+  assert.equal(up.queued.asksBy, undefined);
+  git(s.wt, 'config', '--unset-all', 'branch.fix/demo.merge');
+  git(s.wt, 'config', '--unset-all', 'branch.fix/demo.remote');
+  git(s.wt, 'config', 'push.followTags', 'true');
+  const tags = await outcome(s, 'git push origin fix/demo:main');
+  assert.match(tags.queued?.pushAsks ?? '', /^push\.followTags is true/);
+  assert.equal(tags.queued.asksBy, undefined);
+  assert.deepEqual(records(s).filter((r) => r.proof === 'go-merge'), []);
+  // When the wait ends, the answer says to fix the push and run it again, not to wait on the master.
+  const w = setup({ approvals: [go], config: { timeoutSeconds: 1 } });
+  git(w.wt, 'config', 'push.followTags', 'true');
+  const d = await outcome(w, 'git push origin fix/demo:main', { wait: true });
+  assert.match(d.deny, /^push auto asks: push\.followTags is true.*If you fix the push as the reason says, run the same call again\.$/);
+  assert.doesNotMatch(d.deny, /merge push waits for a go|Once the master has done/);
+});
