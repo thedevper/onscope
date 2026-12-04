@@ -7,7 +7,7 @@
 // Nothing in a role plugin reads this file: without onscope the role file is inert and the plugin works alone.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { ownsMatcher } from './globs.mjs';
+import { globsOf, ownsMatcher } from './globs.mjs';
 import { readJson } from '../../../../scripts/lib/io.mjs';
 import { real, under } from '../../../../scripts/lib/paths.mjs';
 import { quiet } from '../../../../scripts/lib/sessions.mjs';
@@ -262,7 +262,39 @@ function reviewPoint(p, where) {
 }
 
 const tick = (s) => s.map((x) => `\`${x}\``).join(', ');
-export const invokeLine = (skills) => `**Before your first edit,** invoke ${skills.length > 1 ? 'each of these skills' : 'the skill'} ${tick(skills)} with the Skill tool, and work by it.`;
+// #919: of briefs naming two role skills, most workers invoked one or none: each is said, and a skipped one is reported.
+const INVOKE = '**Before your first edit,** invoke ';
+export const invokeLine = (skills) => skills.length > 1
+  ? `${INVOKE}each of these skills ${tick(skills)} with the Skill tool, every one of them, not only the first, and work by them; your done report names each one you did not invoke and why.`
+  : `${INVOKE}the skill ${tick(skills)} with the Skill tool, and work by it.`;
+// The role skills a brief named on its invokeLine lines, as worker.mjs --go reads them back.
+export const namedRoleSkills = (brief) => [...new Set(String(brief).split('\n').flatMap((l) => {
+  const i = l.indexOf(INVOKE);
+  return i < 0 ? [] : [...l.slice(i).matchAll(/`([a-z0-9][a-z0-9-]*:[a-z0-9][a-z0-9-]*)`/g)].map((m) => m[1]);
+}))];
+// #919: the repo stacks (folders from the repo root, '' for the root) a task's --owns globs reach, for the role fit: a
+// glob reaches the deepest stack holding its fixed part (the folders before its first wildcard) and every stack under
+// that part. A glob for docs (a docs/ folder, a .md or other text file) reaches none. null when the owns names no files
+// (none, prose): the fit reads the whole repo, as before. An absolute glob (`/abs/repo/**`) is read from `repo`.
+// A docs folder is one at the repo root; `apps/docs/` can be a docs site's own stack.
+const DOCS = /^docs?(\/|$)|\.(md|mdx|markdown|rst|adoc)$/i;
+export function reachedStacks(stacks, owns, repo = '') {
+  const globs = globsOf(owns).split(' ').filter(Boolean);
+  if (!globs.length) return null;
+  const within = (p, s) => s === '' || p === s || p.startsWith(`${s}/`);
+  const fromRepo = (g) => (repo && (g === repo || g === `${repo}/`) ? '**' : repo && g.startsWith(`${repo}/`) ? g.slice(repo.length + 1) : g.replace(/^\.\//, ''));
+  const out = new Set();
+  for (const g of globs.map(fromRepo).filter((x) => !DOCS.test(x))) {
+    const parts = g.split('/');
+    const at = parts.findIndex((p) => /[*?]/.test(p));
+    const fixed = (at < 0 ? parts : parts.slice(0, at)).join('/');
+    const holds = stacks.filter((s) => within(fixed, s)).sort((a, b) => b.length - a.length)[0];
+    if (holds !== undefined) out.add(holds);
+    // Stacks under the fixed part, when the glob can go down into folders (`*.config.ts` names root files only).
+    if (g.includes('**') || at < parts.length - 1) for (const s of stacks) if (within(s, fixed)) out.add(s);
+  }
+  return out;
+}
 // The brief's role part for a start without --role: each installed role that fits the repo, `{...readRole(), why}`
 // (worker.mjs fitRoles), named as skills to invoke first. Empty when none fits or none is installed.
 export function fittedRoleBrief(roles) {

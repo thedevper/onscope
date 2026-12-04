@@ -4,7 +4,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFile
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
-import { POINTS, readRole, ROLE_FILE } from '../skills/master/scripts/lib/role.mjs';
+import { fittedRoleBrief, invokeLine, namedRoleSkills, POINTS, reachedStacks, readRole, ROLE_FILE } from '../skills/master/scripts/lib/role.mjs';
 
 const QA_WEB = join(ROOT, 'plugins', 'qa-web');
 const file = JSON.parse(readFileSync(join(QA_WEB, ROLE_FILE), 'utf8'));
@@ -139,4 +139,52 @@ test('appliesWhen globs and dep:<package> markers: a glob matches from the repo 
   for (const bad of ['dep:', 'dep:a b', 'dep:../x', '../**/x.yaml', '/abs/*.yaml']) {
     assert.throws(() => read([bad]), /appliesWhen\[0\] must be a path inside the repo or npm:<script> \(or a glob, or dep:<package>\)/, bad);
   }
+});
+
+// #919: a brief naming two role skills was followed for one or none. Each is said to be invoked, and the done report
+// names any skipped, with why; one skill keeps the plain line.
+test('a brief naming two or more role skills says each is invoked before the first edit and a skipped one is named in the report', () => {
+  const two = invokeLine(['dev-web:dev-web', 'dev-backend:dev-backend']);
+  assert.match(two, /invoke each of these skills `dev-web:dev-web`, `dev-backend:dev-backend` with the Skill tool/);
+  assert.match(two, /every one of them, not only the first/);
+  assert.match(two, /your done report names each one you did not invoke and why/);
+  const one = invokeLine(['dev-web:dev-web']);
+  assert.equal(one, '**Before your first edit,** invoke the skill `dev-web:dev-web` with the Skill tool, and work by it.');
+  // The skills a brief named, as --go reads them back.
+  const brief = `x\n${fittedRoleBrief([{ role: 'dev-web', plugin: 'dev-web', why: 'a web frontend', brief: { skills: ['dev-web:dev-web'] } }, { role: 'dev-backend', plugin: 'dev-backend', why: 'a server', brief: { skills: ['dev-backend:dev-backend'] } }])}\n**Helper role:** x. ${one}\n\`not:named\`\n`;
+  assert.deepEqual(namedRoleSkills(brief), ['dev-web:dev-web', 'dev-backend:dev-backend']);
+});
+
+// #919: the fit reads the stacks the --owns globs reach.
+test('reachedStacks: a glob reaches the deepest stack holding its fixed part and each stack under it; doc globs reach none', () => {
+  const stacks = ['', 'apps/web', 'services/api'];
+  const reach = (owns) => [...(reachedStacks(stacks, owns) ?? ['(all)'])].sort();
+  assert.deepEqual(reach('services/api/resources/*.py'), ['services/api']);
+  assert.deepEqual(reach('apps/web/src/a.ts services/api/x.py'), ['apps/web', 'services/api']);
+  assert.deepEqual(reach('services/**'), ['', 'services/api']);
+  assert.deepEqual(reach('**'), ['', 'apps/web', 'services/api']);
+  assert.deepEqual(reach('scripts/clean.sh'), ['']);
+  assert.deepEqual(reach('docs/** README.md apps/web/*.md'), []);
+  assert.deepEqual(reach('apps/webby/x.ts'), [''], 'a folder name that only starts like a stack is not in it');
+  assert.deepEqual(reach('whole clone'), ['(all)'], 'no file globs: the whole repo');
+  // An absolute glob is read from the repo folder; the repo folder itself is all of it.
+  assert.deepEqual([...reachedStacks(stacks, '/w/app/services/api/**', '/w/app')], ['services/api']);
+  assert.deepEqual([...reachedStacks(stacks, '/w/app', '/w/app')].sort(), ['', 'apps/web', 'services/api']);
+  // A docs site's own stack is code; a .txt manifest is no prose; a root-only glob reaches the root only.
+  assert.deepEqual([...reachedStacks(['', 'apps/docs'], 'apps/docs/**')].sort(), ['apps/docs']);
+  assert.deepEqual(reach('services/api/requirements.txt'), ['services/api']);
+  assert.deepEqual(reach('*.config.ts'), ['']);
+  assert.deepEqual(reach('apps/*/src/a.ts'), ['', 'apps/web']);
+});
+
+// #923: workers edited docs with sed -i and heredoc scripts; each asked for permission in the master pane and some
+// expired unanswered.
+test('the worker brief says file edits go through Edit and Write, a shell edit only through a script file in the worktree', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const line = brief.split('\n').find((l) => l.startsWith('- **Edit files with the Edit and Write tools'));
+  assert.ok(line, 'no edit-tools line');
+  assert.match(line, /`sed -i`/);
+  assert.match(line, /heredoc/);
+  assert.match(line, /only for a mechanical change across many files/);
+  assert.match(line, /a script file in your worktree/);
 });

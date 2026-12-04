@@ -99,7 +99,7 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
-import { catalogItems, findRole, fittedRoleBrief, invokeLine, pluginOn as loadsIn, POINTS, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
+import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 import { effective, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
@@ -616,10 +616,14 @@ const fittedLine = (roles) => {
 // What a repo holds, read once for its skills and its role: its stacks (a monorepo keeps them one level down, as
 // apps/web/package.json, services/api/go.mod: the root, each folder in apps/, packages/ and services/, and any
 // first-level folder holding a manifest are read, merged), their file names and package.json dependencies.
-function repoFacts(repoDir) {
+// `owns` (#919): only the stacks the task's --owns globs reach (reachedStacks), when it names files.
+function repoFacts(repoDir, owns) {
   const list = (d) => quiet(() => readdirSync(d, { withFileTypes: true }), []);
   const sub = (d) => list(d).filter((e) => e.isDirectory() && !e.name.startsWith('.') && e.name !== 'node_modules').map((e) => join(d, e.name));
-  const stacks = [repoDir, ...sub(repoDir).flatMap((d) => (MONO.includes(basename(d)) ? sub(d) : MANIFESTS.some((m) => existsSync(join(d, m))) ? [d] : []))];
+  const all = [repoDir, ...sub(repoDir).flatMap((d) => (MONO.includes(basename(d)) ? sub(d) : MANIFESTS.some((m) => existsSync(join(d, m))) ? [d] : []))];
+  const rel = (d) => (d === repoDir ? '' : d.slice(repoDir.length + 1));
+  const reached = reachedStacks(all.map(rel), owns, repoDir);
+  const stacks = reached ? all.filter((d) => reached.has(rel(d))) : all;
   const files = new Set(stacks.flatMap((d) => list(d).map((e) => e.name.toLowerCase())));
   const pkgNames = stacks.flatMap((d) => {
     const pkg = quiet(() => readJson(join(d, 'package.json')), {});
@@ -638,11 +642,13 @@ const ROLE_FIT = [
 ];
 // A CI workflow alone is no fit: libraries, CLIs and plugins have one too, and their work is not deploys.
 const OPS_FIT = ['dev-ops', 'infra files', ({ files }) => ['dockerfile', 'docker-compose.yml', 'compose.yaml'].some((f) => files.has(f)) || [...files].some((f) => f.endsWith('.tf'))];
-function fitRoles(repoDir) {
+// #919: the app, web and server roles fit by the stacks the task's --owns reaches, so a server-only task is no web
+// worker and a docs-only one fits none of them; dev-ops stays the fallback by what the whole repo holds.
+function fitRoles(repoDir, owns) {
   if (typeof repoDir !== 'string') return [];
-  const facts = { ...repoFacts(repoDir), repoDir };
+  const facts = { ...repoFacts(repoDir, typeof owns === 'string' ? owns : undefined), repoDir };
   const fit = ROLE_FIT.filter(([, , has]) => has(facts));
-  const want = fit.length ? fit : [OPS_FIT].filter(([, , has]) => has(facts));
+  const want = fit.length ? fit : [OPS_FIT].filter(([, , has]) => has({ ...repoFacts(repoDir), repoDir }));
   // Only a role whose plugin is installed and on here, with a skill to invoke; one that cannot be read is left out.
   return want.flatMap(([name, why]) => quiet(() => [{ ...roleFor(name, repoDir), why }], [])).filter((r) => r.brief?.skills.length);
 }
@@ -1129,8 +1135,27 @@ function go(name, [rev, ...more]) {
   const branch = b.status === 0 ? b.stdout.trim() : '';
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).${geminiSaid}\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).${geminiSaid}${skippedRoles(w)}\n`);
   process.exit(0);
+}
+// #919: a warning, never a refusal: the role skills the worker's brief named (namedRoleSkills) with no row in
+// skill-usage.jsonl from its session, or from any session whose transcript sits in its worktree's project folder (a
+// respawned worker's earlier session). A log or brief that cannot be read says so.
+function skippedRoles(w) {
+  const named = namedRoleSkills(quiet(() => readFileSync(w.brief || join(D, 'briefs', `${w.name}.md`), 'utf8'), ''));
+  if (!named.length) return '';
+  // The worktree's project folder name, as registered and as its real path (Claude Code names it from the cwd it sees);
+  // a subagent's row sits in <project>/<session>/subagents/, so any folder of the row's path may be it.
+  const tree = absDir(w.worktree);
+  const folders = new Set([tree, quiet(() => realpathSync.native(tree), null)].map((d) => d && transcriptFile(CFG, 'x', d)).filter(Boolean).map((f) => basename(dirname(f))));
+  const own = (r) => (typeof w.session === 'string' && r?.session === w.session) || (typeof r?.transcript === 'string' && r.transcript.split('/').some((p) => folders.has(p)));
+  const file = join(D, 'skill-usage.jsonl');
+  if (!existsSync(file)) return ` Warning (report-only): ${file} is not there, so whether ${w.name} invoked the role skills its brief named (${named.join(', ')}) is unchecked.`;
+  // A skill called by its bare name (`dev-web`) is the plugin's skill of that name.
+  const used = new Set(transcriptEntries(file).filter(own).flatMap((r) => (typeof r.skill !== 'string' ? [] : r.skill.includes(':') ? [r.skill] : [r.skill, `${r.skill}:${r.skill}`])));
+  const missed = named.filter((s) => !used.has(s));
+  if (!missed.length) return '';
+  return ` Warning (report-only): ${w.name}'s brief named role skill${missed.length > 1 ? 's' : ''} ${missed.join(', ')} that it never invoked (${file}, its session and worktree): ask it why, or check its report names why, before you send the go line.`;
 }
 // #674: a merge that deploys is production, so a go says whether it does: `no` (the master read the deploy triggers),
 // the id of the owner's allow of the worker's [อนุมัติ] merge question (a press in the pane or the owner's yes recorded
@@ -1884,7 +1909,7 @@ try {
         } catch (err) {
           roleNote = ` Its role ${w.role} could not be read (${err.message.split('\n')[0].slice(0, 200)}), so the brief has no role part now.`;
         }
-      } else roleText = fittedRoleBrief(fitRoles(w.repoPath));
+      } else roleText = fittedRoleBrief(fitRoles(w.repoPath, w.owns));
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
@@ -1907,7 +1932,7 @@ try {
       // names load at its next wake; a role that could not be read leaves the file as it was.
       const own = join(D, 'worker-settings', `${w.name}.json`);
       if (roleId !== '' && existsSync(own)) {
-        const roles = roleObj ? [roleObj, ...helperObjs] : fitRoles(w.repoPath);
+        const roles = roleObj ? [roleObj, ...helperObjs] : fitRoles(w.repoPath, w.owns);
         const off = quiet(() => pluginsOff(w.repoPath, roles, typeof w.role === 'string'), null);
         if (off) {
           try {
@@ -2409,7 +2434,7 @@ function rebriefHow(w, file) {
 // window; the cleanup is kept so such a race leaves no reservation behind.
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
-  const fitted = role ? [] : fitRoles(repo);
+  const fitted = role ? [] : fitRoles(repo, o.owns);
   const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
