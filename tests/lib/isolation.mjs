@@ -6,7 +6,7 @@
 // It also fails the run when a process the suite started is still alive at the end (#468: a test's detached fake claude
 // was left looping forever, 94 of them over a day of runs, several GB): see leftovers() below.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,7 +16,13 @@ import { join } from 'node:path';
 // #816: a live run's root was removed mid-run. Its top-level mtime stays at its start, so age alone does not tell a live
 // root from a leftover: a root holds the pid of the run that made it (PID_FILE), and is kept while that pid is alive.
 // A dead run's pid reused by another process keeps its root until that process ends too: a leak, never a live root lost.
+// Limit (#845): the pid only protects a root from a sweeper that reads it. A runner on a branch from before #816 sweeps
+// by age alone, so it can still remove a live root of this code, and its own roots carry no pid file (swept by age).
+// What made a live root look 6 hours old is still unknown (#816), so each removal appends one line to SWEEP_LOG in the
+// swept folder: the sweeper's clock and pid, the root, its mtime and birthtime (about when its run started) and its
+// pid file's text. A run whose own root is gone at the end names that log (finish() below).
 export const PID_FILE = 'run.pid';
+export const SWEEP_LOG = 'onscope-sweep.log';
 const running = (pid) => {
   try {
     process.kill(pid, 0);
@@ -25,15 +31,18 @@ const running = (pid) => {
     return e.code === 'EPERM'; // alive, someone else's
   }
 };
-function live(dir) {
-  let pid;
+// The text of a root's pid file, null when it has none (a test's temp dir, or a root from before #816).
+function pidText(dir) {
   try {
-    pid = Number(readFileSync(join(dir, PID_FILE), 'utf8'));
+    return readFileSync(join(dir, PID_FILE), 'utf8');
   } catch {
-    return false; // no pid file: a test's temp dir, or a root from before #816
+    return null;
   }
-  return Number.isInteger(pid) && pid > 0 && running(pid);
 }
+const live = (text) => {
+  const pid = Number(text);
+  return Number.isInteger(pid) && pid > 0 && running(pid); // no file: Number(null) is 0
+};
 export function sweepStale(dir) {
   let names;
   try {
@@ -44,7 +53,21 @@ export function sweepStale(dir) {
   for (const name of names) {
     try {
       const st = statSync(join(dir, name));
-      if (st.isDirectory() && Date.now() - st.mtimeMs > 6 * 3600e3 && !live(join(dir, name))) rmSync(join(dir, name), { recursive: true, force: true });
+      if (!st.isDirectory() || Date.now() - st.mtimeMs <= 6 * 3600e3) continue;
+      const pid = pidText(join(dir, name));
+      if (live(pid)) continue;
+      const line = { at: new Date().toISOString(), sweeper: process.pid, root: join(dir, name), mtime: st.mtime.toISOString(), birthtime: st.birthtime.toISOString(), pid };
+      try {
+        rmSync(join(dir, name), { recursive: true }); // no force: a root another sweeper already removed throws ENOENT
+      } catch (e) {
+        if (e.code === 'ENOENT' && !existsSync(join(dir, name))) continue; // its remover logs it
+        line.failed = e.code ?? String(e); // part of it may be gone: the line still says so
+      }
+      try {
+        appendFileSync(join(dir, SWEEP_LOG), `${JSON.stringify(line)}\n`);
+      } catch {
+        // a log that cannot be written loses that line only
+      }
     } catch {
       // gone meanwhile, or not ours to remove
     }
@@ -55,8 +78,10 @@ export function sweepStale(dir) {
 export const MARK = 'ONSCOPE_TEST_ISOLATED';
 
 export function isolate() {
-  sweepStale(tmpdir());
-  const home = mkdtempSync(join(tmpdir(), 'onscope-suite-'));
+  const realTmp = tmpdir();
+  sweepStale(realTmp);
+  const home = mkdtempSync(join(realTmp, 'onscope-suite-'));
+  const names = [...new Set([home, realpathSync.native(home)])]; // both spellings, read while it exists (#845)
   writeFileSync(join(home, PID_FILE), String(process.pid));
   const config = join(home, 'config');
   const desk = join(home, 'desk');
@@ -84,9 +109,13 @@ export function isolate() {
     // #613: a run that had already failed says so on each isolation line, so the last line of a cut log is not read as
     // the only failure of a run that passed.
     const failed = code ? `the run had already failed: exit ${code}` : '';
-    const left = leftoverCheck(home, failed);
-    code = code || left; // the first failure's own exit code is kept
-    for (const { data, text } of sentinels) {
+    // #845: a root swept while its run lived (#816) is named, with the log that says who removed it and when.
+    // Its data folders went with it, so the sentinels are not blamed on a test; the leftover check still runs.
+    const gone = pidText(home) !== String(process.pid); // removed, or removed and partly made again by a test
+    if (gone) process.stderr.write(`\nonscope test isolation: this run's HOME (${home}) was removed while the run lived; each sweep removal is logged in ${join(realTmp, SWEEP_LOG)}${failed && ` (${failed})`}.\n`);
+    const left = leftoverCheck(names, failed);
+    code = code || left || (gone ? 1 : 0); // the first failure's own exit code is kept
+    for (const { data, text } of gone ? [] : sentinels) {
       const file = join(data, 'master-settings.json');
       const problems = existsSync(data) ? readdirSync(data, { recursive: true }).filter((f) => f !== 'master-settings.json').map((f) => `new ${f}`) : ['the folder was removed'];
       if (!existsSync(file) || readFileSync(file, 'utf8') !== text) problems.unshift('master-settings.json changed');
@@ -101,12 +130,11 @@ export function isolate() {
   return { env, finish };
 }
 
-// The processes still alive that name `root` (the run's throwaway HOME, either spelling of its path) in their command
+// The processes still alive that name one of `names` (the run's throwaway HOME, both spellings of its path) in their command
 // line or environment: { pid, command }. This process and the lister itself are left out. Linux reads /proc; any other
 // system asks ps, whose -E (macOS, BSD) appends each process's environment to its command. Throws when the list
 // cannot be read: a failed read is no "none left" (never an empty list for it).
-function leftovers(root) {
-  const names = [...new Set([root, realpathSync.native(root)])];
+function leftovers(names) {
   const hit = (text) => names.some((n) => text.includes(n));
   const found = [];
   if (process.platform === 'linux') {
@@ -138,13 +166,13 @@ function leftovers(root) {
 
 // 1 (after naming and ending each) when a process the run started is still alive, else 0. Only a process seen twice,
 // 1 s apart, counts: one that was already exiting at the end is no leftover.
-function leftoverCheck(root, failed) {
+function leftoverCheck(names, failed) {
   let left;
   try {
-    const first = leftovers(root);
+    const first = leftovers(names);
     if (first.length) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
-      const again = new Map(leftovers(root).map((p) => [p.pid, p.command]));
+      const again = new Map(leftovers(names).map((p) => [p.pid, p.command]));
       left = first.filter((p) => again.get(p.pid) === p.command);
     } else left = [];
   } catch (e) {

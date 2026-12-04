@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
 import { endChild, ROOT, run, tempDir } from './helpers.mjs';
+import { PID_FILE, SWEEP_LOG, sweepStale } from './lib/isolation.mjs';
 
 // One test file run the way npm run test:node runs one: node --import preload --test <file>, from a caller that looks
 // like a master (its own HOME, config dir and ONSCOPE_*). The file reports the env it saw and may write a data folder.
@@ -289,4 +290,72 @@ test('npm test waits for a heavy-check slot when they are all held, saying so; a
   const one = spawnSync(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env, encoding: 'utf8', timeout: 30000 });
   assert.equal(one.status, 0, one.stdout + one.stderr);
   assert.doesNotMatch(one.stderr, /waits/);
+});
+
+// #845: the sweep keeps an old root only while the pid in its run.pid is alive. pid 1 answers kill(pid, 0) with EPERM
+// (alive, not ours) and must be kept; an empty, zero or negative pid names no run (0 and -1 would signal a whole group),
+// so its root is a leftover. Each removal leaves one line in the sweep log (#816's data, if it happens again).
+test('the sweep removes an old root unless its run.pid names a live process, logging each removal', () => {
+  const dir = tempDir();
+  const old = (Date.now() - 7 * 3600e3) / 1000;
+  const roots = { 'onscope-pid1': '1', 'onscope-self': String(process.pid), 'onscope-empty': '', 'onscope-zero': '0', 'onscope-minus': '-1', 'onscope-nopid': null, 'onscope-young': null };
+  for (const [name, pid] of Object.entries(roots)) {
+    mkdirSync(join(dir, name));
+    if (pid !== null) writeFileSync(join(dir, name, PID_FILE), pid);
+    if (name !== 'onscope-young') utimesSync(join(dir, name), old, old);
+  }
+  // A removal that stops part way (a folder it may not empty) still leaves its line, with the error.
+  const stuck = join(dir, 'onscope-stuck', 'ro');
+  mkdirSync(stuck, { recursive: true });
+  writeFileSync(join(stuck, 'f'), '');
+  chmodSync(stuck, 0o500);
+  utimesSync(join(dir, 'onscope-stuck'), old, old);
+  try {
+    sweepStale(dir);
+  } finally {
+    chmodSync(stuck, 0o700);
+  }
+  const kept = Object.keys(roots).filter((n) => existsSync(join(dir, n)));
+  assert.deepEqual(kept, ['onscope-pid1', 'onscope-self', 'onscope-young']);
+  const lines = readFileSync(join(dir, SWEEP_LOG), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => [l.root, l.pid, l.failed && 'its error code']).sort(), [['onscope-empty', ''], ['onscope-minus', '-1'], ['onscope-nopid', null], ['onscope-stuck', null, 'its error code'], ['onscope-zero', '0']].map(([n, p, f]) => [join(dir, n), p, f])); // EACCES or ENOTEMPTY, by system
+  for (const l of lines) {
+    assert.equal(l.sweeper, process.pid);
+    assert.ok(Math.abs(Date.parse(l.mtime) - old * 1000) < 2000, `the root's own mtime: ${l.mtime}`);
+    assert.ok(Math.abs(Date.parse(l.at) - Date.now()) < 60_000 && !Number.isNaN(Date.parse(l.birthtime)), JSON.stringify(l)); // a file system without birth times gives the epoch
+  }
+});
+
+// #845: a run whose HOME was swept fails on that alone, with nothing left running and no test failed.
+test('a run whose own HOME was removed fails on that alone', () => {
+  const r = runOne(`process.getBuiltinModule('node:fs').rmSync(process.env.HOME, { recursive: true, force: true });`);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /this run's HOME \(\S+\) was removed while the run lived/);
+  assert.doesNotMatch(r.out, /still running|could not list the processes|wrote the onscope data folder|the run had already failed/, r.out);
+});
+
+// The leftover check still runs: a child naming only the resolved spelling of the removed HOME is found and ended, so
+// both spellings are taken while the HOME exists. The run's temp dir is a link to a folder of another name, so the
+// resolved spelling does not contain the linked one (/private/var/… contains /var/… and would hide the case).
+test('a run whose own HOME was removed while it ran says so and names the sweep log', () => {
+  const dir = tempDir();
+  const pidFile = join(dir, 'child.pid');
+  mkdirSync(join(dir, 'real-tmp'));
+  symlinkSync(join(dir, 'real-tmp'), join(dir, 'link-tmp'));
+  const r = runOne(`const { rmSync, realpathSync } = process.getBuiltinModule('node:fs');
+  const c = process.getBuiltinModule('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', realpathSync.native(process.env.HOME) + '/swept-845'], { env: { PATH: process.env.PATH }, detached: true, stdio: 'ignore' });
+  c.unref();
+  writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));
+  rmSync(process.env.HOME, { recursive: true, force: true });
+  mkdirSync(process.env.HOME + '/.cache', { recursive: true }); // a later test made part of it again`, { TMPDIR: join(dir, 'link-tmp') });
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  const end = Date.now() + 2000;
+  while (alive(pid) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  const left = alive(pid);
+  if (left) process.kill(pid, 'SIGKILL');
+  assert.equal(left, false, 'the leftover was ended');
+  assert.match(r.out, new RegExp(`pid ${pid}: .*swept-845`));
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /this run's HOME \(\S+link-tmp\/onscope-suite-\S+\) was removed while the run lived; each sweep removal is logged in \S+onscope-sweep\.log/);
+  assert.doesNotMatch(r.out, /could not list the processes|wrote the onscope data folder/, 'the removal is the one cause named');
 });

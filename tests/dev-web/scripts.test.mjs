@@ -152,16 +152,18 @@ test('check: a build that passes or times out with the nudge text in its output 
   const passed = repo({ build: 'node fake.js', test: node('') }, { 'fake.js': `require('fs').appendFileSync('runs.log','x');console.error(${JSON.stringify(NUDGE)})` });
   const r = build(passed, 'check');
   assert.deepEqual([r.code, r.json.steps[2].retried, runs(passed)], [0, undefined, 1], 'a passing build');
-  // The time limit counts from npm's spawn, so it leaves room for a slow start: npm took up to 1.1 s to reach the fake's
-  // first line at load 93 on 8 cores, and 1.8 s let a loaded run kill the fake before it wrote runs.log (#843). The npm
-  // here starts the build 2 s late on purpose, so the case keeps that room; the fake outlasts the limit, so the limit is what stops it.
+  // #855: the claim is "a timed-out build is never retried", so the build must have printed the nudge before the limit
+  // ends. A node fake under npm needs both to start inside the limit, which a loaded machine broke twice (#843: load 93
+  // took 1.8 s). Here the npm on PATH is the build itself: for `run build` the shell logs the run and prints the nudge
+  // with builtins (no program to start), then becomes sleep, which outlasts the limit, so the limit is what stops it.
   const bin = tempDir('onscope-dev-web-bin-');
-  writeFileSync(join(bin, 'npm'), '#!/bin/sh\n[ "$2" = build ] && sleep 2\nPATH="${PATH#*:}" exec npm "$@"\n');
+  writeFileSync(join(bin, 'npm'), '#!/bin/sh\nif [ "$2" = build ]; then printf x >> runs.log; while IFS= read -r l; do printf \'%s\\n\' "$l" >&2; done < nudge.txt; exec sleep 30; fi\nPATH="${PATH#*:}" exec npm "$@"\n');
   chmodSync(join(bin, 'npm'), 0o755);
-  const hung = repo({ build: 'node fake.js', test: node('') }, { 'fake.js': `require('fs').appendFileSync('runs.log','x');console.error(${JSON.stringify(NUDGE)});setTimeout(() => {}, 30000)` });
+  const hung = repo({ build: 'never run: the npm above is the build', test: node('') }, { 'nudge.txt': `${NUDGE}\n` });
   const t = build(hung, { PATH: `${bin}:${process.env.PATH}` }, 'check', '--timeout', '0.15');
-  assert.ok(existsSync(join(hung, 'runs.log')), `the fake never started within the limit: ${JSON.stringify(t.json?.steps?.[2]) ?? t.stderr}`);
+  assert.ok(existsSync(join(hung, 'runs.log')), `the npm stub never ran within the limit: ${JSON.stringify(t.json?.steps?.[2]) ?? t.stderr}`);
   assert.deepEqual([t.code, t.json.steps[2].status, t.json.steps[2].why, t.json.steps[2].retried, runs(hung)], [1, 'failed', 'timed out after 0.15 min', undefined, 1], 'a timed-out build');
+  assert.match(t.json.steps[2].tail ?? '', /Retry the same command to continue/, 'the nudge was printed before the limit, so the retry was the one held back');
 });
 
 test('usage: an unknown command or a bad --timeout is refused', () => {
