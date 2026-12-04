@@ -2180,7 +2180,7 @@ const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', 
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}), ...(o.model ? { model: o.model } : {}) };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}), ...(o.model ? { model: o.model } : {}) };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -2607,7 +2607,7 @@ async function adopt(s) {
   if (existsSync(tree)) fail(`${tree} already exists: nothing adopted. Adopt it under another --name, or ask the owner about that folder`);
   const adoptIn = `your own git worktree ${tree} of ${repo}, made when the master adopted the owner's own open session ${who} as this worker. That session opened in the owner's checkout ${top}: never edit, commit, stash or switch branches there. Enter your worktree first (the EnterWorktree tool with path ${tree}) and work only in it. ${WORKTREE_GUARD(repo)}`;
   let { fill, peers, brief, briefFile, fitted } = briefFor(adoptIn, 'adopted');
-  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}) };
+  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}) };
   const to = sendTo(s);
   // Before the name is reserved: a fetch cut off (a timeout, a killed Bash) leaves no entry behind.
   let base;

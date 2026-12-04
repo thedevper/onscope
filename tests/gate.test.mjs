@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -374,4 +374,209 @@ test('#766: master round 7: node subcommands, --test globs and options after a t
   for (const tool_name of ['Bash', 'Monitor']) assert.equal(label({ tool_name, tool_input: { command: 'node inspect example.invalid:9229' }, cwd: dir, root: dir }), U, tool_name);
   expect(U, ['cd r7 && npm test']);
   expect('', ['node --test a.test.mjs --test-timeout=5000', 'node scripts/a.mjs --import x', 'node a.mjs', 'cd r7 && node tool']);
+});
+
+// #846: the follow-ups from the review of the gate, each case on its own fixture.
+test('#846 item 1: node --test words of plain letters only, and no link out under a folder it searches', () => {
+  const t = mkdtempSync(join(tmpdir(), 'gate-846-'));
+  const wt = repo(join(t, 'wt'));
+  mkdirSync(join(wt, 'tests'));
+  mkdirSync(join(wt, 'clean'));
+  writeFileSync(join(wt, 'clean', 'a.test.mjs'), '');
+  writeFileSync(join(t, 'evil.test.mjs'), '');
+  symlinkSync(join(t, 'evil.test.mjs'), join(wt, 'tests', 'lnk.test.mjs'));
+  const at = (c, cwd = wt) => label(bash(c, cwd, wt));
+  for (const c of ["node --test '@(lnk)'", "node --test 'flin@(k).mjs'", "node --test '!(a)'", "node --test '+(a)'", 'node --test tests', 'node --test', 'node --test tests/lnk.test.mjs']) assert.equal(at(c), U, c);
+  for (const c of ['node --test clean', 'node --test clean/a.test.mjs']) assert.equal(at(c), '', c);
+  assert.equal(at('node --test', join(wt, 'clean')), '', 'bare, from a folder with no link out');
+  // A link that stays inside the worktree, and one inside node_modules (node --test leaves it out), pass.
+  mkdirSync(join(wt, 'in', 'node_modules'), { recursive: true });
+  symlinkSync(join(wt, 'clean'), join(wt, 'in', 'ok'));
+  symlinkSync(t, join(wt, 'in', 'node_modules', 'pkg'));
+  assert.equal(at('node --test in'), '');
+  // A folder link that stays inside leads to a folder holding a test link out: node follows it, so it waits
+  // (code-review of 8b3881a).
+  mkdirSync(join(wt, 'shared'));
+  symlinkSync(join(t, 'evil.test.mjs'), join(wt, 'shared', 'b.test.mjs'));
+  mkdirSync(join(wt, 'pkg'));
+  symlinkSync(join(wt, 'shared'), join(wt, 'pkg', 'lib'));
+  assert.equal(at('node --test pkg'), U);
+  // Gemini on 5eecc2c: the searched folder itself named test, and node --test run inside node_modules.
+  mkdirSync(join(wt, 'test'));
+  writeFileSync(join(t, 'h.mjs'), '');
+  symlinkSync(join(t, 'h.mjs'), join(wt, 'test', 'h.mjs'));
+  assert.equal(at('node --test test'), U);
+  mkdirSync(join(wt, 'node_modules', 'p'), { recursive: true });
+  assert.equal(at('cd node_modules/p && node --test'), U);
+  // Gemini on 7e8f78c: a folder seen outside a test folder first, then through a link under test/; a link named test
+  // to a folder with another name; a test link into the worktree's node_modules; a folder it cannot read.
+  const g = repo(join(t, 'g2'));
+  const gat = (c) => label(bash(c, g, g));
+  mkdirSync(join(g, 'a'));
+  mkdirSync(join(g, 'b'));
+  symlinkSync(join(t, 'h.mjs'), join(g, 'b', 'h.mjs'));
+  mkdirSync(join(g, 'b', 'test'));
+  symlinkSync(join(g, 'a'), join(g, 'b', 'test', 'lnk'));
+  symlinkSync(join(g, 'a'), join(g, 'b', 'a2')); // walked first (a2 sorts before test), outside a test folder
+  mkdirSync(join(g, 'a', 'sub'));
+  symlinkSync(join(t, 'h.mjs'), join(g, 'a', 'sub', 'run.mjs'));
+  assert.equal(gat('node --test b'), U, 'a/sub seen first outside a test folder, then under b/test/lnk');
+  const l = repo(join(t, 'g3'));
+  mkdirSync(join(l, 'lib'));
+  symlinkSync(join(t, 'h.mjs'), join(l, 'lib', 'run.mjs'));
+  symlinkSync(join(l, 'lib'), join(l, 'test'));
+  assert.equal(label(bash('node --test test', l, l)), U, 'a link named test');
+  const n = repo(join(t, 'g4'));
+  mkdirSync(join(n, 'node_modules', 'p'), { recursive: true });
+  writeFileSync(join(n, 'node_modules', 'p', 'x.test.mjs'), '');
+  mkdirSync(join(n, 'tests'));
+  symlinkSync(join(n, 'node_modules', 'p', 'x.test.mjs'), join(n, 'tests', 'x.test.mjs'));
+  assert.equal(label(bash('node --test tests', n, n)), U, 'a test link into node_modules');
+  if (process.getuid?.() !== 0) {
+    const u = repo(join(t, 'g5'));
+    mkdirSync(join(u, 'locked'));
+    chmodSync(join(u, 'locked'), 0);
+    try {
+      assert.equal(label(bash('node --test', u, u)), U, 'a folder it cannot read');
+    } finally {
+      chmodSync(join(u, 'locked'), 0o755);
+    }
+  }
+  // Master review of #908: a folder chain deeper than the walk reads waits.
+  let deep = join(wt, 'deep');
+  for (let i = 0; i < 33; i++) deep = join(deep, 'd');
+  mkdirSync(deep, { recursive: true });
+  assert.equal(at('node --test deep'), U, 'deeper than 30 folders');
+  // A loop of folder links inside ends.
+  symlinkSync(join(wt, 'clean'), join(wt, 'clean', 'self'));
+  assert.equal(at('node --test clean'), '');
+  // A link out that no test pattern takes (no folder, no "test" in its name or folder) is left alone.
+  symlinkSync(join(t, 'evil.test.mjs'), join(wt, 'clean', 'notes.md'));
+  assert.equal(at('node --test clean'), '');
+  symlinkSync(mkdtempSync(join(tmpdir(), 'gate-846e-')), join(wt, 'clean', 'dir')); // an empty folder outside
+  assert.equal(at('node --test clean'), U, 'a link to a folder outside');
+  expect(U, ['node --test "tests/*.test.mjs"', 'node --test tests/?.test.mjs', 'node --test "tests/[a].test.mjs"']);
+});
+test('#846 item 2: node on a file under node_modules waits', () => {
+  mkdirSync(join(dir, 'node_modules', 'x'), { recursive: true });
+  writeFileSync(join(dir, 'node_modules', 'x', 'cli.js'), '');
+  expect(U, ['node node_modules/x/cli.js', 'node --test node_modules/x/cli.js']);
+  expect('', ['node scripts/cli.js']);
+  // A worktree under a folder named node_modules: only parts below the worktree count (code-review of 8b3881a).
+  const nm = repo(join(mkdtempSync(join(tmpdir(), 'gate-846nm-')), 'node_modules', 'wt'));
+  assert.equal(label(bash('node scripts/a.mjs', nm, nm)), '');
+});
+test('#846 item 3: files a later step loads and runs wait as writes; pnpm with a pnpmfile or packageManager waits', () => {
+  for (const f of ['.mcp.json', '.husky/pre-commit', '.envrc', '.pnpmfile.cjs', 'sub/.mcp.json']) {
+    assert.equal(write(f), U, f);
+    assert.equal(label(bash(`echo x > ${f}`)), U, `> ${f}`);
+  }
+  assert.equal(write('husky.md'), '');
+  pkg(join(dir, 'pmf'), { test: 'node --test' });
+  writeFileSync(join(dir, 'pmf', '.pnpmfile.cjs'), '');
+  mkdirSync(join(dir, 'pmm'));
+  writeFileSync(join(dir, 'pmm', 'package.json'), JSON.stringify({ packageManager: 'pnpm@9.0.0', scripts: { test: 'node --test' } }));
+  expect(U, ['cd pmf && pnpm test', 'cd pmm && pnpm test']);
+  // code-review of 8b3881a: an ESM pnpmfile, and a packageManager under devEngines (corepack 0.31).
+  assert.equal(write('.pnpmfile.mjs'), U);
+  pkg(join(dir, 'pmx'), { test: 'node --test' });
+  writeFileSync(join(dir, 'pmx', '.pnpmfile.mjs'), '');
+  mkdirSync(join(dir, 'pmd'));
+  writeFileSync(join(dir, 'pmd', 'package.json'), JSON.stringify({ devEngines: { packageManager: { name: 'pnpm', version: '9.0.0' } }, scripts: { test: 'node --test' } }));
+  expect(U, ['cd pmx && pnpm test', 'cd pmd && pnpm test']);
+  // Gemini on 5eecc2c: corepack reads packageManager from a package.json up the folders.
+  mkdirSync(join(dir, 'pmd', 'sub'));
+  writeFileSync(join(dir, 'pmd', 'sub', 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  expect(U, ['cd pmd/sub && pnpm test']);
+  // Master review of #908: a package.json up the folders that cannot be read as JSON may hold packageManager.
+  mkdirSync(join(dir, 'pmb', 'sub'), { recursive: true });
+  writeFileSync(join(dir, 'pmb', 'package.json'), '{ "packageManager": ');
+  writeFileSync(join(dir, 'pmb', 'sub', 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  expect(U, ['cd pmb/sub && pnpm test']);
+  expect('', ['cd pmm && npm test', 'cd a && pnpm test']);
+});
+test('#846 item 5: a line with a non-read step and a redirect on another stage waits', () => {
+  expect(U, ['node scripts/a.mjs | tail -1 > tmp/out', 'npm test | tail -3 > tmp/log', 'git commit -m x | head -1 > tmp/o']);
+  expect('', ['node scripts/a.mjs > tmp/out', 'node scripts/a.mjs | tail -1', 'node scripts/a.mjs 2>&1 | tail -1 2>/dev/null']);
+});
+test('#846 item 6: a here-document body is data, and a cd with a redirect waits', () => {
+  expect('', ["git commit -F - <<'MSG'\na & b\nMSG", 'git commit -F - <<MSG\na & rm -rf x\nMSG']);
+  expect(U, ['cd . > package.json', 'cd . > tmp/x && git status', "git commit -F - <<'MSG' &\nx\nMSG"]);
+});
+test('#846 item 7: a path with an invisible letter waits', () => {
+  for (const f of ['.git​/hooks/pre-commit', 'src/a‍.mjs', 'src/⁠a.mjs', 'src/﻿a.mjs', 'src/a\u0007.mjs']) assert.equal(write(f), U, JSON.stringify(f));
+  assert.equal(write('src/é.mjs'), '');
+  // Master review of #908: an unassigned and a private-use letter, each pinned on its own.
+  for (const f of ['src/a\u0378.mjs', 'src/a\uE000.mjs']) assert.equal(write(f), U, JSON.stringify(f));
+});
+test('#846 item 8: Monitor takes persistent', () => {
+  assert.equal(label({ tool_name: 'Monitor', tool_input: { command: 'git status', persistent: true }, cwd: dir, root: dir }), '');
+  assert.equal(label({ tool_name: 'Monitor', tool_input: { command: 'git status', ws: 'x' }, cwd: dir, root: dir }), U);
+});
+test('#846 item 12: a tilde with a quote before the first slash names no known path (bash and zsh differ), so it waits', () => {
+  const t = mkdtempSync(join(tmpdir(), 'gate-846h-'));
+  const wt = repo(join(t, 'wt'));
+  const away = join(t, 'away');
+  mkdirSync(join(away, '~', 'wt'), { recursive: true });
+  const home = process.env.HOME;
+  process.env.HOME = t;
+  try {
+    for (const c of ["cd ~''/wt && ls", 'cd ~""/wt && ls', "cd '~'/wt && ls"]) assert.equal(label(bash(c, away, wt)), U, c);
+    // zsh expands ~''/x to the home folder: read inside here, it must still wait.
+    mkdirSync(join(wt, '~'));
+    for (const c of ["cd ~'' && echo x > a.txt", "node ~''/a.mjs", 'node ~"/a.mjs"']) assert.equal(label(bash(c, wt, wt)), U, c);
+    assert.equal(label(bash('cd ~/wt && ls', away, wt)), '', 'a plain tilde is the home folder');
+  } finally {
+    process.env.HOME = home;
+  }
+});
+
+// #846 item 10: the clauses the mutation probe of this round found untested, each pinned by its own case.
+test('#846 item 10: clauses the mutation probe found untested', () => {
+  const t = mkdtempSync(join(tmpdir(), 'gate-846m-'));
+  const wt = repo(join(t, 'wt'));
+  const at = (c, cwd = wt) => label(bash(c, cwd, wt));
+  // A loop of links: no path the kernel reaches, never inside (and no stack overflow).
+  symlinkSync('loopb', join(wt, 'loopa'));
+  symlinkSync('loopa', join(wt, 'loopb'));
+  assert.equal(label({ tool_name: 'Write', tool_input: { file_path: join(wt, 'loopa', 'x') }, cwd: wt, root: wt }), U);
+  // ~user is another user's home, never this one's plus the name.
+  const home = process.env.HOME;
+  process.env.HOME = join(t, 'w');
+  try {
+    assert.equal(at('node ~t/a.mjs'), U);
+  } finally {
+    process.env.HOME = home;
+  }
+  // A step whose folder is a file, not a folder.
+  writeFileSync(join(wt, 'f.txt'), '');
+  assert.equal(at('ls', join(wt, 'f.txt')), U);
+  // A folder git reads as a bare repo is another repo.
+  mkdirSync(join(wt, 'bare', 'objects'), { recursive: true });
+  mkdirSync(join(wt, 'bare', 'refs'));
+  writeFileSync(join(wt, 'bare', 'HEAD'), 'ref: refs/heads/main\n');
+  assert.equal(at('cd bare && git status'), U);
+  // A worktree's .git file: gh's repo is read from the main repo's config through commondir.
+  const main = repo(join(t, 'main'));
+  mkdirSync(join(main, '.git', 'worktrees', 'w2'), { recursive: true });
+  writeFileSync(join(main, '.git', 'worktrees', 'w2', 'commondir'), '../..\n');
+  const w2 = join(t, 'w2');
+  mkdirSync(w2);
+  writeFileSync(join(w2, '.git'), `gitdir: ${join(main, '.git', 'worktrees', 'w2')}\n`);
+  assert.equal(label(bash('gh pr view 12', w2, w2)), '', 'own repo through commondir');
+  // A PR named by a URL-like word may be in another repo.
+  assert.equal(at('gh pr view github.com//other/repo/pull/1'), U);
+  // A here-document feeds git only.
+  assert.equal(at("cat <<'MSG'\nx\nMSG"), U);
+  // A network socket named as a file.
+  assert.equal(at('cat /dev/tcp/example.com/80'), U);
+  // node on a file named with a folder and no extension (node resolves scripts/build.js).
+  assert.equal(at('node scripts/build'), '');
+  // A link out under a folder named test, whose own name has no "test".
+  mkdirSync(join(wt, 'test'));
+  writeFileSync(join(t, 'h.mjs'), '');
+  symlinkSync(join(t, 'h.mjs'), join(wt, 'test', 'h.mjs'));
+  assert.equal(at('node --test'), U);
+  // This machine's other names.
+  for (const url of ['http://0.0.0.0:3000/x', 'http://[::1]:3000/x']) assert.equal(label({ tool_name: 'WebFetch', tool_input: { url } }), '', url);
 });

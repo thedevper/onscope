@@ -100,3 +100,29 @@ test('#823: a ledger line torn by a crash does not take the next record with it'
   recordMissed(D, { at: new Date().toISOString(), worker: 'w', id: '2-2', what: 'Bash: npm publish', why: 'no answer within 600 s' });
   assert.match(catchUp(D, writeJsonAtomic), /1 worker request\(s\)[\s\S]*2-2: Bash: npm publish/);
 });
+
+// #862 item 1: the three reads in tail() and seenTo(), each pinned.
+test('#862: the catch-up reads only the ledger\'s last 256 KB', () => {
+  const D = tempDir();
+  const pad = 'x'.repeat(1000);
+  const lines = Array.from({ length: 300 }, (_, i) => JSON.stringify({ at: new Date(Date.now() - 1000).toISOString(), worker: 'w', id: `id-${i}`, what: `Bash: ${pad}`, why: 'y' }));
+  writeFileSync(join(D, 'missed.jsonl'), `${lines.join('\n')}\n`);
+  const n = Number(/(\d+) worker request\(s\)/.exec(catchUp(D, writeJsonAtomic))?.[1]);
+  const fit = lines.filter((_, i) => lines.slice(i).join('\n').length + 1 <= 256 * 1024).length;
+  assert.ok(n === fit || n === fit - 1, `${n} of 300 read, ${fit} fit in 256 KB`);
+});
+test('#862: a seen offset that is no whole number from 0 counts as none', () => {
+  for (const offset of [-5, 1.5, '3', null]) {
+    const D = tempDir();
+    recordMissed(D, { at: new Date().toISOString(), worker: 'w', id: '1-1', what: 'Bash: a', why: 'y' });
+    recordMissed(D, { at: new Date().toISOString(), worker: 'w', id: '2-2', what: 'Bash: b', why: 'y' });
+    writeFileSync(join(D, 'missed-seen.json'), JSON.stringify({ offset }));
+    assert.match(catchUp(D, writeJsonAtomic), /2 worker request\(s\)[\s\S]*1-1[\s\S]*2-2/, JSON.stringify(offset));
+  }
+});
+test('#862: a ledger shorter than the seen mark (replaced) is read from its start', () => {
+  const D = tempDir();
+  recordMissed(D, { at: new Date().toISOString(), worker: 'w', id: '7-7', what: 'Bash: new ledger', why: 'y' });
+  writeFileSync(join(D, 'missed-seen.json'), JSON.stringify({ offset: 10_000 }));
+  assert.match(catchUp(D, writeJsonAtomic), /1 worker request\(s\)[\s\S]*7-7: Bash: new ledger/);
+});

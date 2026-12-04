@@ -185,6 +185,9 @@ test('#724, #756: a granted push the grant rule refuses leads with the grant', a
   // "Not your own branch" gives way to the grant's own reason for a HEAD:<branch> push.
   assert.match(r.queued.pushAsks, /^feat\/a is in no push grant of yours \(granted: feat\/b\)$/);
   assert.equal(r.queued.asksBy, 'grant');
+  // #862 item 3: main with a grant for another branch says main is never granted, not that it is in no grant.
+  const m = await outcome(s, 'git push origin HEAD:main');
+  assert.match(m.queued.pushAsks, /^main is never pushed by a grant/);
   const t = setup({ grants: [grant(['feat/a'])], switches: { global: { push: 'ask' } } });
   git(t.wt, 'config', 'push.followTags', 'true');
   const f = await outcome(t, 'git push origin HEAD:feat/a');
@@ -280,4 +283,127 @@ test('#808: reads after the own push: each refused shape goes to the owner', asy
     `${own}; git log "x`, // a quote left open queues, never a deny
   ]) assert.ok((await outcome(s, c)).queued, c);
   assert.deepEqual(records(s), []);
+});
+
+// #876: workers commit and push their own branch in one call (`git add <files> && git commit -q -m "..." && git push
+// origin <branch>`); the push ask rule raised the request and ownPush let nothing run before the push, so each such line
+// waited 600 s in the pane. A plain add of named files and a commit with a quoted message, joined by &&, before the own
+// push now run; any other step before it, or the same steps around another branch's push, still go to the owner.
+const MSG = '"fix(a): keep b (#1) see c\n\nWhy: <x> & y; checked.\n\nCo-Authored-By: A <a@example.com>"';
+test('#876: git add of named files and git commit -m before the worker\'s own push run unasked', async () => {
+  const s = setup();
+  const lines = [
+    `git add src/a.mjs tests/a.test.mjs && git commit -q -m ${MSG} && git push origin fix/demo`,
+    `git add src/a.mjs && git commit -qm 'x: y' && git push origin fix/demo 2>&1 | tail -1; git log --oneline -1`,
+    `git commit -m "x: y" -m "body" && git push -u origin HEAD`,
+    `cd ${s.wt} && git add a.mjs && git commit -q -m "x" && git push origin fix/demo; git status`,
+    `cd ${s.wt} && git add a.mjs && git commit -q -m ${MSG} && git push origin fix/demo`, // a cd and a message on many lines
+    `git add a.mjs && git commit -m "x" && git push --force-with-lease origin fix/demo`,
+    // Master review of #908: the timed-out lines had a read between the commit and the push, or a `cd <worktree>;`.
+    `git add a.mjs && git commit -q -m "m" && git log --oneline -1 && git push origin fix/demo 2>&1 | tail -1`,
+    `git add a.mjs && git commit -q -m "m" && git rev-parse --short HEAD && git push origin fix/demo`,
+    `git add a.mjs && git commit -q -m "m" && git status --short; git push origin fix/demo`,
+    `git add a.mjs && git status --short && git commit -m "x" && git diff --stat HEAD~1 | tail -3 && git push origin fix/demo`,
+    `cd ${s.wt}; git add a.mjs && git commit -q -m "x" && git push origin fix/demo`,
+  ];
+  for (const c of lines) assert.deepEqual(await outcome(s, c), { allow: true }, c);
+  assert.deepEqual(records(s).map((r) => [r.by, r.proof]), lines.map((c) => ['switch', /lease/.test(c) ? 'own-lease' : 'push-auto']));
+});
+test('#876: any other step before the own push, or add and commit before another push, still goes to the owner', async () => {
+  const s = setup();
+  const own = 'git push origin fix/demo';
+  for (const c of [
+    `git add a.mjs && git commit -m "x" && git push origin main`, // the default branch
+    `git add a.mjs && git commit -m "x" && git push origin feat/a`, // another branch
+    `git add a.mjs && git commit -m "x" && git push origin +fix/demo`, // a force
+    `git add a.mjs && git switch feat/a && ${own}`, // a switch changes what HEAD names
+    `git add a.mjs; git commit -m "x"; ${own}`, // ; runs the push after a failed commit too
+    `git add a.mjs && git commit -m "x" || ${own}`,
+    `git add -A && ${own}`, // more than the named files
+    `git add . && ${own}`,
+    `git add ./ && git commit -m "x" && ${own}`, // the folder itself, spelled another way (code-review of 8b3881a)
+    `git add ./. && git commit -m "x" && ${own}`,
+    `git add src/ && git commit -m "x" && ${own}`,
+    `git add a.mjs && git commit -m "x" && cd ${s.wt} && ${own}`, // the push in another folder than the commit
+    `git add -- a.mjs && ${own}`,
+    `git add ../other/a.mjs && ${own}`,
+    `git add ${s.wt}/a.mjs && ${own}`,
+    `git add .git/config && ${own}`,
+    `git commit -am "x" && ${own}`,
+    `git commit -s -m "x" && ${own}`,
+    `git commit --git-dir=x -m "x" && ${own}`,
+    `git --git-dir=x commit -m "x" && ${own}`,
+    `git -C x commit -m "x" && ${own}`,
+    `git add a.mjs | tail -1 && ${own}`,
+    `git add a.mjs\ngit commit -m "x" && ${own}`,
+    `git add -f .env && ${own}`,
+    `git add $(ls) && ${own}`,
+    `git add *.mjs && ${own}`,
+    `git add a.mjs > tmp/x && ${own}`,
+    `git commit -m "$(rm -rf tmp)" && ${own}`,
+    `git commit -m "\`rm -rf tmp\`" && ${own}`,
+    `git commit -m "a\\" && rm -rf tmp && echo \\"" && ${own}`,
+    `git commit -m "x" --no-verify && ${own}`,
+    `git commit --amend -m "x" && ${own}`,
+    `git commit -m "x" -c core.hooksPath=tmp && ${own}`,
+    `git commit -F tmp/msg && ${own}`,
+    `git commit -q && ${own}`, // no message: an editor would open
+    `git -c core.hooksPath=tmp commit -m "x" && ${own}`,
+    `GIT_DIR=x git commit -m "x" && ${own}`,
+    `rm -rf tmp && git add a.mjs && ${own}`,
+    `git add a.mjs && git commit -m "x" && git -C ../other push origin fix/demo`, // the push in another folder
+    `cd /tmp && git add a.mjs && git commit -m "x" && ${own}`, // the commit outside the worktree
+    `git add a.mjs && git commit -m "x" && ${own} && git push origin main`,
+    `git add a.mjs && git commit -m 'x' && ${own} & `,
+    // Master review of #908: only plain reads between the commit and the push, and a cd; only to an absolute folder.
+    `git add a.mjs && git commit -m "x" && git tag v1 && ${own}`,
+    `git add a.mjs && git commit -m "x" && git log --output=tmp/x && ${own}`,
+    `git add a.mjs && git commit -m "x" && git diff -otmp/x && ${own}`,
+    `git add a.mjs && git commit -m "x" && git log > tmp/x && ${own}`,
+    `git add a.mjs && git commit -m "x" && git log "$(rm -rf tmp)" && ${own}`,
+    `git add a.mjs && git commit -m "x" && git log | sh && ${own}`,
+    `git status --short && ${own}`, // reads alone before the push: no add or commit to take off
+    `cd tmp; git add a.mjs && git commit -m "x" && ${own}`, // a relative cd (CDPATH)
+    // After cd … &&, a ; runs what follows in the starting folder when the cd fails.
+    `cd ${s.wt} && git log -1; git add a.mjs && git commit -m "m" && git push origin HEAD`,
+    `cd ${s.wt} && git add a.mjs && git commit -m "m" && git status; ${own}`,
+  ]) assert.ok((await outcome(s, c)).queued, c);
+  // From a folder outside the worktree (the owner's checkout), a commit there and a push named into the worktree.
+  const away = tempDir();
+  git(away, 'init', '-q', '-b', 'main');
+  // A cd; into the worktree: when it fails, the commit runs in the starting folder.
+  for (const c of [`git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`, `git commit -m "x" && cd ${s.wt} && ${own}`, `cd ${s.wt}; git add a.mjs && git commit -m "x" && ${own}`]) assert.ok((await outcome(s, c, { cwd: away })).queued, c);
+  // A folder outside the worktree whose .git file names the worktree's git dir: the same repo, outside the worktree.
+  const alias = tempDir();
+  writeFileSync(join(alias, '.git'), `gitdir: ${execFileSync('git', ['-C', s.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trim()}\n`);
+  assert.ok((await outcome(s, `git add a.mjs && git commit -m "x" && ${own}`, { cwd: alias })).queued, 'a folder outside with the same git dir');
+  // Master review of 517b7b0: the same folder, with the push named into the worktree by -C, from it, by cd && and by cd;.
+  const viaC = `git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`;
+  for (const [c, cwd] of [[viaC, alias], [`cd ${alias} && ${viaC}`, s.wt], [`cd ${alias}; ${viaC}`, s.wt]]) assert.ok((await outcome(s, c, { cwd })).queued, `${c} from ${cwd}`);
+  // From a clone made inside the worktree: the commit would land in that repo (code-review of 8b3881a).
+  const nested = join(s.wt, 'vendor');
+  mkdirSync(nested);
+  git(nested, 'init', '-q', '-b', 'fix/demo');
+  for (const c of [`git add a.mjs && git commit -m "x" && cd ${s.wt} && ${own}`, `cd ${nested} && git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`, `cd ${s.wt}; git add a.mjs && git commit -m "x" && ${own}`]) assert.ok((await outcome(s, c, { cwd: nested })).queued, c);
+  assert.ok((await outcome(s, `cd ${nested} && git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`)).queued, 'a nested repo by cd &&, run from the worktree');
+  assert.deepEqual(records(s), []);
+});
+
+// #846 item 4: the worker's own branch is the one it was started on (workers.json branch), not a shared branch it
+// switched to; a record without the field keeps reading HEAD's branch.
+test('#846: a push of a branch the worker switched to, other than its recorded branch, goes to the owner', async () => {
+  const s = setup();
+  const reg = JSON.parse(readFileSync(join(s.data, 'workers.json'), 'utf8'));
+  reg.workers[0].branch = 'fix/demo';
+  writeFileSync(join(s.data, 'workers.json'), JSON.stringify(reg));
+  assert.deepEqual(await outcome(s, 'git push origin fix/demo'), { allow: true });
+  git(s.wt, 'switch', '-q', 'feat/a');
+  for (const c of ['git push origin feat/a', 'git push origin HEAD', 'git push --force-with-lease origin feat/a']) {
+    const r = await outcome(s, c);
+    assert.match(r.queued?.pushAsks ?? '', /feat\/a is not the branch you were started on \(fix\/demo\)/, c);
+  }
+  // No branch in the record: HEAD's branch stands in, as before.
+  const old = setup();
+  git(old.wt, 'switch', '-q', 'feat/a');
+  assert.deepEqual(await outcome(old, 'git push origin feat/a'), { allow: true });
 });

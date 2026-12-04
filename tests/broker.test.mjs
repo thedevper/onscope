@@ -547,7 +547,10 @@ test('#766: approvals auto reads a write against the worker\'s worktree, not the
   const s = approvalsSetup('auto');
   // Run from the folder above the worktree, a write there is inside the request's folder but outside the worktree
   // (the broker only decides; nothing runs).
-  assert.equal(await chainOutcome(s, 'touch never-written.txt', dirname(s.wt)), 'queued');
+  // (#846 item 10: touch waits as an unknown program anywhere; echo with a redirect is a listed shape, so only the
+  // folder can make it wait.)
+  assert.equal(await chainOutcome(s, 'echo x > never-written.txt', dirname(s.wt)), 'queued');
+  assert.equal(await chainOutcome(s, 'echo x > tmp-written.txt', s.wt), 'allow');
   assert.equal(await chainOutcome(s, 'npm test', s.wt), 'allow');
   // A package folder outside the worktree: routine were the request's folder read as the worktree.
   const other = tempDir();

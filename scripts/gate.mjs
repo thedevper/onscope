@@ -11,7 +11,7 @@
 //   ToolSearch, TaskCreate, TaskUpdate, TaskGet, TaskList, TaskStop, ListAgents); WebFetch of this machine only; Bash
 //   and Monitor read as a shell line; and Write, Edit, MultiEdit or NotebookEdit when the tool's own path field names a
 //   file inside the worktree.
-//   Inside is outside its .git and .claude folders and the guarded names. /tmp and the system temp folder are not
+//   Inside is outside its .git and .claude folders and the guarded names (GUARDED); a path with an invisible letter waits. /tmp and the system temp folder are not
 //   inside; the worktree's own tmp/ is.
 // - A shell line of printable ASCII with no `$` or backtick (but in a quoted here-document's body) and no `<` (but the
 //   one here-document opener and `<<<`): at most one cd, as its first step joined by && (its folder a plain word, never
@@ -32,15 +32,18 @@
 //     node_modules/.bin program named like a listed one, a pnpm-workspace.yaml, or an .npmrc with a \r or a line other
 //     than a key on NPMRC_SAFE, from that folder up, waits;
 //   - ls, cat, grep, head, tail, wc, echo, pwd, and rg and find with only the options listed for each;
-//   - node on a file inside the worktree (never its inspect or debug subcommand), or node --test on files inside with
-//     no glob letter (node expands one itself); only the test and warning options listed, anywhere on a --test line;
+//   - node on a file inside the worktree and outside node_modules (never its inspect or debug subcommand), or node
+//     --test on words of PLAIN letters only (node expands a glob or extglob itself), each inside, and with no link
+//     leading outside under a folder it searches (the step's folder when no word is given); only the test and warning
+//     options listed, anywhere on a --test line;
 //   - gh pr view, checks or diff in the worktree's own repo, with a PR number or branch name;
 //   - cd into a folder inside the worktree.
-// Limits: a script the worker wrote and then runs is not read: the file node runs, the test files node --test finds,
+// Limits: code under node_modules runs when the worker's own file imports it (a package script's program waits as an
+// unknown one, and node on a file there waits). A script the worker wrote and then runs is not read: the file node runs, the test files node --test finds,
 // the files an npm script's body runs, and a git hook the repo's config points into the worktree. Reads outside the
 // worktree (cat, grep, find) are outside this threat model. The review and the master's go are that layer (owner, #766).
 import { homedir } from 'node:os';
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { configDir, under } from './lib/paths.mjs';
 import { shellWords } from './shell-words.mjs';
@@ -53,7 +56,9 @@ const UNSURE = 'cannot tell';
 // Files whose change loosens onscope or Claude Code itself (the switches and their marks, a pane answer, Claude Code's
 // settings and hooks, git's hooks and config): a worker that writes one could approve itself. Compared without case:
 // macOS finds SETTINGS.json as settings.json.
-const GUARDED = /safety(\.confirmed)?\.json|settings(\.local)?\.json|approvals\.jsonl|onscope\/queue\/|\.git\/(hooks|config)\b|\.claude\/hooks\b/i;
+// #846 item 3: files a later step loads and runs (Claude Code's .mcp.json, husky's hooks, direnv's .envrc, pnpm's
+// .pnpmfile.cjs or .mjs) wait as writes too.
+const GUARDED = /safety(\.confirmed)?\.json|settings(\.local)?\.json|approvals\.jsonl|onscope\/queue\/|\.git\/(hooks|config)\b|\.claude\/hooks\b|\.mcp\.json|\/\.husky(\/|$)|\.envrc|\.pnpmfile\.[cm]?js/i;
 const CONFIG = configDir();
 // Env names a step may set: none of them names a program, a config file or a folder a program reads.
 const SAFE_ENV = new Set(['CI', 'NODE_ENV', 'FORCE_COLOR', 'NO_COLOR', 'TZ', 'LANG']);
@@ -96,7 +101,9 @@ function realPath(p, depth = 0) {
 // is joined, never folded: `link/..` is the parent of the link's target, which only realPath's walk finds.
 function pathOf(x, cwd) {
   const t = x.t;
-  if (t.startsWith('~') && (x.src ?? t).startsWith('~')) return t === '~' || t.startsWith('~/') ? homedir() + t.slice(1) : null;
+  // #846 item 12: bash keeps ~''/x as a folder named ~, zsh expands it to the home folder: a quote before the first /
+  // reads two ways, so such a word names no known path (it waits).
+  if (t.startsWith('~')) return /^~[^'"/]*(\/|$)/.test(x.src ?? t) && (t === '~' || t.startsWith('~/')) ? homedir() + t.slice(1) : null;
   if (isAbsolute(t)) return t;
   return cwd ? `${resolve(cwd)}/${t}` : null;
 }
@@ -144,7 +151,7 @@ function linkOnWay(t, to, ctx) {
   return false;
 }
 // The folder a step runs in: known, there, and inside the worktree.
-const cwdInside = (ctx) => !!ctx.cwd && isDir(ctx.cwd) && insidePath(ctx.cwd, ctx);
+const cwdInside = (ctx) => isDir(ctx.cwd) && insidePath(ctx.cwd, ctx);
 
 // The repo git or gh acts on from dir: 'own' when the first folder up that holds .git is the worktree, 'none' when
 // there is none, else 'other' (a clone, submodule or .git file made inside, or a folder git reads as a bare repo).
@@ -283,19 +290,38 @@ function rcWhy(dir, rootDir) {
   }
   return '';
 }
+// A packageManager field (top level or under devEngines) in a package.json from dir up to the worktree's root.
+function pmUp(dir, rootDir) {
+  const root = realPath(rootDir);
+  for (let d = realPath(dir); under(d, root); d = dirname(d)) {
+    try {
+      const p = JSON.parse(readText(join(d, 'package.json')) || '{}');
+      if (p.packageManager !== undefined || p.devEngines?.packageManager !== undefined) return true;
+    } catch {
+      return true;
+    }
+    if (d === root) break;
+  }
+  return false;
+}
 function pkgWhy(prog, a, lvl, ctx) {
   const n = a.filter((t) => !/^(-s|--silent)$/.test(t));
   const name = n.length === 1 && (n[0] === 'test' || prog === 'pnpm') ? n[0] : n.length === 2 && n[0] === 'run' ? n[1] : '';
   if (!PKG_NAME.test(name)) return /^(publish|deploy|release)$/.test(n[0] ?? '') ? PROD : UNSURE;
   const dir = ctx.cwd;
   if (rcWhy(dir, ctx.root)) return UNSURE;
-  let scripts;
+  let pkg, scripts;
   try {
-    scripts = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).scripts ?? {};
+    pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    scripts = pkg.scripts ?? {};
   } catch {
     return UNSURE;
   }
   if (typeof scripts[name] !== 'string') return UNSURE;
+  // #846 item 3: pnpm loads its pnpmfile, and corepack fetches and runs the pnpm a packageManager field names (top
+  // level, or under devEngines since corepack 0.31).
+  // corepack reads the field from the nearest package.json up the folders (Gemini on 5eecc2c), so each one up to the worktree.
+  if (prog === 'pnpm' && (['.pnpmfile.cjs', '.pnpmfile.mjs', '.pnpmfile.js'].some((f) => existsSync(join(dir, f))) || pmUp(dir, ctx.root))) return UNSURE;
   // npm puts each node_modules/.bin from the folder up on PATH: a program there may stand in for a listed one.
   const bins = [];
   const root = realPath(ctx.root);
@@ -327,16 +353,53 @@ function nodeWhy(w, ctx) {
   if (test) {
     // node --test reads an option wherever it sits (a.test.mjs --import ./e.mjs), and expands a glob itself, so a
     // brace or ** may reach outside: every option is on NODE_OPT, and a word with a glob letter waits.
-    return files.every((x) => (x.t.startsWith('-') ? NODE_OPT.test(x.t) : !/[*?[\]{}]/.test(x.t) && inside(x, ctx))) ? '' : UNSURE;
+    // #846 item 1: a word only of PLAIN letters (no glob or extglob: @( ) ! + * ? [ ] { }), and node --test finds
+    // the test files under a folder itself (bare: the step's folder), so a link there that leads outside waits.
+    if (!files.every((x) => (x.t.startsWith('-') ? NODE_OPT.test(x.t) : PLAIN.test(x.t) && inside(x, ctx) && !inModules(x, ctx)))) return UNSURE;
+    // The folder walk last (160-315 ms on this repo), only for a line that passes everything else.
+    const words = files.filter((x) => !x.t.startsWith('-'));
+    const dirs = words.length ? words.map((x) => pathOf(x, ctx.cwd)).filter(isDir) : [ctx.cwd];
+    // Gemini on 5eecc2c and 7e8f78c: a folder under node_modules (bare, after cd), and a folder that is itself named
+    // test or under one, by its real path or by the path the line names (a link named test).
+    const rel = (d) => realPath(d).slice(realPath(ctx.root).length);
+    const named = (d) => /test/i.test(rel(d)) || /test/i.test(d.startsWith(ctx.root) ? d.slice(ctx.root.length) : d);
+    return dirs.some((d) => rel(d).split('/').includes('node_modules') || linkOut(d, ctx, 0, named(d))) ? UNSURE : '';
   }
   // With no file, node reads code from stdin. inspect and debug are node's own subcommands (a debugger that reaches a
   // host or runs code), never a file, and a word with no folder or script extension must be a file there. node <file>
   // passes the words after it to that file.
   const f = files[0];
-  if (!f || /^(inspect|debug)$/.test(f.t) || !inside(f, ctx)) return UNSURE;
+  // #846 item 2: a file under node_modules is a package's code, not the worker's: it waits.
+  if (!f || /^(inspect|debug)$/.test(f.t) || !inside(f, ctx) || inModules(f, ctx)) return UNSURE;
   return f.t.includes('/') || /\.[cm]?[jt]s$/.test(f.t) || isFile(pathOf(f, ctx.cwd)) ? '' : UNSURE;
 }
 
+const inModules = (x, ctx) => realPath(pathOf(x, ctx.cwd)).slice(realPath(ctx.root).length).split('/').includes('node_modules');
+// A link under folder d (node_modules and .git left out, as node --test leaves them) whose target is not inside, or is
+// under node_modules, and that node's default test patterns may take: a folder, or a name with "test" in it or in a
+// folder on the way (a superset of *.test.*, *-test.*, *_test.*, test-*.*, test.* and test/**). A folder it cannot
+// read counts as one (it waits).
+function linkOut(d, ctx, depth = 0, named = false, seen = new Set()) {
+  // A folder link that stays inside is walked at its real folder, once per reading (as a test folder or not: one seen
+  // outside a test folder first is walked again inside one, Gemini on 7e8f78c).
+  const key = `${named}:${realPath(d)}`;
+  if (seen.has(key)) return false;
+  seen.add(key);
+  let list;
+  try {
+    list = readdirSync(d, { withFileTypes: true });
+  } catch {
+    return true;
+  }
+  for (const e of list) {
+    if (e.name === 'node_modules' || e.name === '.git') continue;
+    const p = join(d, e.name);
+    const t = named || /test/i.test(e.name);
+    if (e.isSymbolicLink() && (t || isDir(p)) && (!insidePath(p, ctx) || inModules({ t: p }, ctx))) return true;
+    if (isDir(p) && (depth > 30 || linkOut(p, ctx, depth + 1, t, seen))) return true;
+  }
+  return false;
+}
 // find and rg: only the options listed; any other (find's -exec or -delete, rg's --pre or --hostname-bin, -z that
 // runs a decompressor) waits. A value-taking option's value is the next word.
 const FIND_OPT = /^(-name|-iname|-path|-ipath|-wholename|-iwholename|-regex|-iregex|-type|-xtype|-maxdepth|-mindepth|-newer|-mtime|-mmin|-atime|-amin|-ctime|-cmin|-size|-perm|-user|-group|-links|-empty|-not|-o|-or|-a|-and|-print|-print0|-prune|-true|-false|-readable|-writable|-executable|-L|-H|-P)$/;
@@ -378,8 +441,6 @@ function stepWhy(step, lvl, ctx) {
   if (!prog) return step.out.length || step.here ? UNSURE : '';
   // `>&word` with a word that is not a number or `-` writes to that file; this reader takes it as a copy of a number.
   if ([...step.raw.matchAll(/[<>]&(\S*)/g)].some((m) => !/^(\d+|-)?$/.test(m[1].replace(/[;|&)]+$/, '')))) return UNSURE;
-  // A file under /dev other than /dev/null (a socket, a terminal, a disk), judged on the unquoted word.
-  if (step.out.some((o) => o.t !== '/dev/null' && /^\/dev\//.test(o.t))) return UNSURE;
   if (step.out.some((o) => !PLAIN.test(o.t) || (o.t !== '/dev/null' && !inside(o, ctx)))) return labelOf(prog);
   if (prog === 'cd') {
     // cd -P, cd -- or cd +1 is an option or a stack entry, never a folder of that name. The shell's cd -L folds
@@ -444,6 +505,9 @@ function bashGate(command, lvl, ctx) {
   const from = hd ? command.indexOf('\n', hd.end) + 1 : 0;
   if (hd && from > 0 && command.startsWith(hd.body, from)) text = command.slice(0, from) + command.slice(from + hd.body.length);
   if (/[$`]/.test(hd && !hd.hereQuoted ? command : text)) return UNSURE;
+  // #846 item 6: an & outside a here-document's body (after its opener) backgrounds the step; the line-shape rule
+  // below does not read a here-document line's end.
+  if (hd && /&/.test(text.replace(/[<>]&(\d+|-)/g, () => ''))) return UNSURE;
   if (text.replace(/<<</g, () => '').replace(/<<-?/g, () => '').includes('<')) return UNSURE;
   // The line's shape: a here-document only as the line's one step; nothing after the last step but a `;`.
   if (steps.some((s) => s.here) ? steps.length !== 1 : !/^[\s;]*$/.test(command.slice(steps.at(-1)?.end ?? 0))) return UNSURE;
@@ -460,13 +524,14 @@ function bashGate(command, lvl, ctx) {
     if (prog === 'cd' && (i > 0 || (steps.length > 1 && command.slice(step.end, steps[1].start).trim() !== '&&'))) return UNSURE;
     const why = stepWhy(step, lvl, c);
     if (why) return why;
-    if (prog !== 'cd') shape.push({ read: isRead(step), piped: /^\|/.test(sep) });
+    if (prog !== 'cd') shape.push({ read: isRead(step), piped: /^\|/.test(sep), out: step.out.some((o) => o.t !== '/dev/null') });
   }
   // Each step is judged against the files as they are before the line runs, so a step that writes, switches or runs a
   // package script or node stands alone (after the one cd), with only a pipe into head or tail after it: a step
   // before it could change the package.json, .npmrc, branch or link it reads. Only reads chain.
   const w = shape.findIndex((s) => !s.read);
-  if (w >= 0 && (ctx.readsOnly || shape.some((s, j) => j !== w && !(j > w && s.piped)))) return UNSURE;
+  // #846 item 5: a redirect on another stage opens its file while the non-read step runs, which may have retargeted it.
+  if (w >= 0 && (ctx.readsOnly || shape.some((s, j) => j !== w && (s.out || !(j > w && s.piped))))) return UNSURE;
   return '';
 }
 
@@ -499,7 +564,7 @@ export function isLocal(u) {
 // waits: it may send, pay or delete somewhere else. WebSearch is read before this table, as sending.
 const KEYS = {
   Bash: ['command', 'description', 'timeout', 'run_in_background'],
-  Monitor: ['command', 'description', 'timeout_ms'],
+  Monitor: ['command', 'description', 'timeout_ms', 'persistent'],
   Write: ['file_path', 'content'],
   Edit: ['file_path', 'old_string', 'new_string', 'replace_all'],
   MultiEdit: ['file_path', 'edits'],
@@ -547,7 +612,8 @@ export function gateOf(input) {
   if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(tool)) {
     // The tool's own path field, inside (KEYS leaves no other path field).
     const file = ti[tool === 'NotebookEdit' ? 'notebook_path' : 'file_path'];
-    if (typeof file !== 'string' || !file || !inside({ t: file }, ctx)) return `${UNSURE}: ${tool} ${String(file ?? '(no path)').slice(0, 80)}`;
+    // #846 item 7: a format or other invisible letter (a zero-width space) may name another file than it shows.
+    if (typeof file !== 'string' || !file || /[\p{Cf}\p{Cc}\p{Co}\p{Cn}]/u.test(file) || !inside({ t: file }, ctx)) return `${UNSURE}: ${tool} ${String(file ?? '(no path)').slice(0, 80)}`;
   }
   return '';
 }

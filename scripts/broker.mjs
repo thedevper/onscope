@@ -185,19 +185,78 @@ const STEP = new RegExp(String.raw`^(?:cd \S+|git (?:-C \S+ )?(?:add|commit|push
 // #782: workers chain reads after the push (`… | tail -1; git rev-parse --short origin/<b>`), so the same push followed
 // only by READ steps, after `;` or `&&` (pipes between reads), runs too: ownPush judges the push part alone. Steps after the push cannot
 // change what it sent; a READ step only reads (no option that runs a program or writes a file, as STEP), so any other
-// step (rm, curl, node, echo, another push) still goes to the pane. Steps before the push still do (see above).
+// step (rm, curl, node, echo, another push) still goes to the pane. Steps before the push still do (see above), but the
+// strict git add and git commit -m steps commitless (#876) takes off first.
 async function ownPush(input, worker, why = {}) {
   if (!worker?.worktree) return false;
   const own = (inp) => (ownLease(inp, worker, PUSH, false, why) ? 'push-auto' : ownLease(inp, worker, LEASE, false, why) ? 'own-lease' : false);
   const whole = own(input);
   if (whole || input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return whole;
+  const raw = String(input.tool_input?.command ?? '');
+  const command = commitless(raw, String(input.cwd ?? ''), worker.worktree);
+  const plain = command !== raw && own({ ...input, tool_input: { ...input.tool_input, command } });
+  if (plain) return plain;
   let head;
   try {
-    head = await pushHead(String(input.tool_input?.command ?? ''), String(input.cwd ?? ''));
+    head = await pushHead(command, String(input.cwd ?? ''));
   } catch {
-    return false; // a parser that fails sends the line to the pane, never a deny
+    return false; // a parser that fails sends the line to the pane, never a deny (no known input reaches here, #862)
   }
   return head ? own({ ...input, tool_input: { ...input.tool_input, command: head } }) : false;
+}
+// #876: workers stage and commit on the line that pushes (`git add <files> && git commit -q -m "..." && git push origin
+// <own branch>`), and the push ask rule sent each such line to the pane. The line without its add and commit steps, when
+// each is one of these strict shapes joined by && (after at most the line's one `cd <dir> &&` or `cd <dir>;`), else the line as it is
+// (ownPush then judges what is left as before). git add takes only plain relative paths, never an option, `.`, a `..`
+// part or a .git part; git commit takes only -q and one or more -m with a quoted message (double quotes with no $,
+// backtick, backslash or !; or single quotes): no -a, --amend, -F, --no-verify, -c or -C. Plain git reads (READ, with
+// words of plain letters only, an output cut by | tail or | head -N) may sit between them and the push, joined by &&
+// or ; (the timed-out lines had `git log --oneline -1 &&` there; master review of #908), but after `cd <dir> &&` a read
+// joined by ; is refused (a failed cd would leave what follows in the starting folder). Neither step changes which
+// branch HEAD names or the push config, so ownLease's checks of the push hold, but the commit's hooks run before the
+// push and are trusted, as ownRepoPush trusts the clone's config (core.hooksPath): the guard is against a worker's own
+// wrong-ref push, not a steered one. The add and commit run in a folder inside the worktree and in its own repo, where
+// the push runs too (no second cd after them). The secret scan reads add, commit and push on one line already.
+const MSG = String.raw`(?:"[^"$\x60\\!]*"|'[^']*')`;
+const ADD = /^git add((?: [\w./@+,%-]+)+) && /;
+const COMMIT = new RegExp(String.raw`^git commit(?: -q| --quiet)*(?: -q?m ${MSG}(?: -q| --quiet)*)+ && `);
+const PRE_READ = /^(git (?:status|log|rev-parse|diff|show)(?: [\w./:@^~%=,+-]+)*)(?: \| (?:tail|head) -(?:n )?\d{1,4})?(?: &&|;) /;
+const CD_AND = new RegExp(String.raw`^cd ${DIR}(?: &&|;) `);
+// The git dir (by real path) is what a push reads, so it alone names the repo: a nested repo, a submodule and a repo
+// elsewhere whose core.worktree names the worktree (its top folder is the worktree too) each have their own.
+const gitDirOf = (d) => {
+  const r = spawnSync('git', ['-C', d, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8', timeout: 5000 });
+  return r.status === 0 ? real(r.stdout.trim()) : undefined;
+};
+// A path names files, never the folder itself (., ./, a/..) or a .git part; an empty part (a/ or a//b) waits too.
+const badPath = (p) => /^[-/]/.test(p) || p.split('/').some((x) => x === '' || x === '.' || x === '..' || /^\.git$/i.test(x));
+function commitless(command, cwd, worktree) {
+  // One cd joined by && or by ; (then the steps run in the starting folder too when the cd fails); pushOf reads the cd
+  // again on what is left and refuses a relative folder (CDPATH) or a .. part. Not CD itself: its (.*)$ stops at a
+  // message's line break.
+  const cd = CD_AND.exec(command);
+  const pre = cd?.[0] ?? '';
+  let rest = command.slice(pre.length);
+  let wrote = false;
+  for (;;) {
+    const a = ADD.exec(rest);
+    const c = !a && COMMIT.exec(rest);
+    const r = !a && !c && PRE_READ.exec(rest);
+    if (!(a || c || r)) break;
+    if ((a && a[1].trim().split(' ').some(badPath)) || (r && !READ.test(r[1]))) return command;
+    // After `cd <dir> &&`, a `;` would run the steps after it in the starting folder when the cd fails, unchecked.
+    if (r && cd && !pre.endsWith('; ') && r[0].endsWith('; ')) return command;
+    wrote ||= Boolean(a || c);
+    rest = rest.slice((a || c || r)[0].length);
+  }
+  // Each folder the add and commit may run in (the cd's, and the starting one when there is no cd or the cd may fail)
+  // is inside the worktree and in its own repo (a clone or submodule made inside is another; a folder outside whose
+  // .git names the worktree's git dir is outside): the push may name another folder (git -C <worktree> push), and
+  // pushedBranch and ownRepoPush read only the push's own. No cd after them.
+  const dirs = cd ? [unquote(cd[1]), ...(pre.endsWith('; ') ? [resolve(cwd || '.')] : [])] : [resolve(cwd || '.')];
+  const wt = gitDirOf(worktree);
+  if (!wrote || /^cd\b/.test(rest) || !wt || dirs.some((d) => !inside(d, worktree) || gitDirOf(d) !== wt)) return command;
+  return pre + rest;
 }
 const READ = new RegExp(String.raw`^(?:git (?:-C \S+ )?(?:status|log|rev-parse|diff|show)${NO_RUN}(?!.* -[^-\s=]*o)(?: .*)?|(?:tail|head) -(?:n )?\d{1,4})$`, 's');
 // A READ step after `join`; tail or head reads only a pipe (alone it would wait on the call's own stdin).
@@ -223,7 +282,7 @@ async function pushHead(command, cwd = '') {
   }
   return undefined;
 }
-const DEFAULT_AUTO = 'push auto here is the default, which runs unasked only a plain or --force-with-lease push of your own branch as its own call (git push origin <your branch>, or HEAD, with at most one cd before it and plain reads after it); this line is not that, so the owner answers it (push it as its own call; for another branch, an explicit push auto for the repo or a push grant lets it run)';
+const DEFAULT_AUTO = 'push auto here is the default, which runs unasked only a plain or --force-with-lease push of your own branch as its own call (git push origin <your branch>, or HEAD, with at most one cd, then git add <files>, git commit -m "<message>" and plain git read steps joined by && before it, and plain reads after it); this line is not that, so the owner answers it (push it as its own call; for another branch, an explicit push auto for the repo or a push grant lets it run)';
 // #679: a push the switch would let run but ownPush refused (serve ran it first, its reason in `refused.text`) leaves
 // that reason in `why.text`.
 export async function pushRunsBySwitch(input, worker, why = {}, refused = {}) {
@@ -295,12 +354,9 @@ function defaultOf(run, worktree, branch) {
 // #679: each refusal also leaves a short reason in plain words in `why.text`, which the queued request carries.
 function ownRepoPush(dir, worktree, branch, merge = false, why = {}) {
   const run = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', timeout: 5000 });
-  const no = (text) => ((why.text = text), (why.other = false), false);
-  // The git dir (by real path) is what a push reads, so it alone names the repo: a nested repo, a submodule and a repo
-  // elsewhere whose core.worktree names the worktree (its top folder is the worktree too) each have their own.
-  const gitDir = (d) => { const r = run(d, 'rev-parse', '--absolute-git-dir'); return r.status === 0 ? real(r.stdout.trim()) : undefined; };
-  const gd = gitDir(dir);
-  if (!gd || gd !== gitDir(worktree)) return no(gd && gitDir(worktree) ? `the push runs in another repo (${dir}), not your worktree's` : `the repo of ${dir} or of your worktree cannot be read`);
+  const no = (text) => ((why.text = text), false);
+  const gd = gitDirOf(dir);
+  if (!gd || gd !== gitDirOf(worktree)) return no(gd && gitDirOf(worktree) ? `the push runs in another repo (${dir}), not your worktree's` : `the repo of ${dir} or of your worktree cannot be read`);
   if (run(worktree, 'config', '--get-all', 'remote.origin.push').status !== 1) return no('the clone sets remote.origin.push, a push mapping that can send it to another ref');
   // push.default upstream (in any scope) sends `git push origin <b>` to the branch's upstream, so an upstream set to
   // origin/main pushes it to main. Only none, or its own name, keeps the destination <b> whatever push.default says.
@@ -334,6 +390,9 @@ function ownLease(input, worker, re, merge = false, why = {}) {
   const branch = pushedBranch(input, worker.worktree, re);
   if (!branch) return undefined;
   if (headBranch(worker.worktree) !== branch) return (why.text = `${branch} is not the branch checked out in your worktree`), (why.other = true), undefined;
+  // #846 item 4: own is the branch the worker was started on (workers.json branch), not one it switched to later (a
+  // shared branch); a record from before 0.4.23 has none, and then HEAD's branch stands in.
+  if (typeof worker.branch === 'string' && worker.branch !== branch) return (why.text = `${branch} is not the branch you were started on (${worker.branch})`), (why.other = true), undefined;
   return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, merge, why) ? branch : undefined;
 }
 // #625: the merge rule's last push, `git push origin <branch>:main` after the squash, runs on the master's go
@@ -401,15 +460,15 @@ async function grantPush(input, worker, D, why = {}) {
     // the branch is not the worker's own (why.other) gives way to the grant's (#724).
     const g = live.find((x) => x.branches.includes(branch));
     const no = (text) => ((!why.text || why.other) && ((why.text = text), (why.by = 'grant')), false);
-    // #756: a grant line written by hand may name what --ask refuses (main, a ref path).
-    const bad = g && lib.branchWhy(branch);
+    // #756: a grant line written by hand may name what --ask refuses (main, a ref path). #862 item 3: main is checked
+    // with no grant for it too, so the reason never reads as if a grant could carry it.
+    const bad = lib.branchWhy(branch);
     if (bad) return no(`${bad}, so no grant passes it`);
     if (!g) return no(`${branch} is in no push grant of yours (granted: ${[...new Set(live.flatMap((x) => x.branches))].join(', ')})`);
     if (!inside(p.cwd, worker.worktree) || (p.start !== undefined && !inside(p.start, worker.worktree))) return no('a granted push runs from your worktree');
     const run = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', timeout: 5000 });
-    const gitDir = (d) => { const r = run(d, 'rev-parse', '--absolute-git-dir'); return r.status === 0 ? real(r.stdout.trim()) : undefined; };
-    const gd = gitDir(p.cwd);
-    if (!gd || gd !== gitDir(worker.worktree)) return no(`the push runs in another repo (${p.cwd}), not your worktree's`);
+    const gd = gitDirOf(p.cwd);
+    if (!gd || gd !== gitDirOf(worker.worktree)) return no(`the push runs in another repo (${p.cwd}), not your worktree's`);
     if (run(worker.worktree, 'config', '--bool', 'push.followTags').stdout.trim() === 'true') return no('push.followTags is true, so the push sends tags too');
     if (run(worker.worktree, 'show-ref', '--verify', '--quiet', `refs/tags/${branch}`).status !== 1) return no(`${branch} is a tag in your clone (or cannot be read)`);
     // HEAD is the source, so it must be a branch: a HEAD file written to name refs/tags/<t> pushes a tag.
