@@ -1,6 +1,6 @@
 // worker.mjs tests, part of the split of tests/worker.test.mjs (#873); the shared fakes and helpers are in tests/lib/worker-fixture.mjs.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -643,7 +643,7 @@ test('#512: a start beside an idle or waiting worker prints no Tell line for it;
 });
 
 // A locale catalog every task adds keys to forced one merge order (2026-11-17): --shares lets each worker add its own.
-test('--shares: the brief says how to add to a shared file, the entry keeps it, --scope sets it alone', () => {
+test('--shares: the brief says how to add to a shared file, the entry keeps it, --scope --shares adds to it and keeps owns', () => {
   const s = setup();
   const res = start(s, 'i18n-a', ['--shares', 'messages/*.json CHANGELOG.md', '--dry-run']);
   assert.equal(res.code, 0, res.stderr);
@@ -694,8 +694,13 @@ test('--scope --shares adds like --owns; --replace sets it and names what was dr
   assert.equal(workers(s).find((x) => x.name === 'cat').owns, 'api/refunds/**', '--replace with --shares alone keeps owns');
   const empty = run(s, ['--scope', 'cat', '--shares', '']);
   assert.equal(empty.code, 1);
-  assert.match(empty.stderr, /--shares "" names no files: give the globs to add, or add --replace to clear them/);
+  assert.match(empty.stderr, /--shares "" names no files: give the globs to add, or clear them with --scope cat --shares "" --replace\n/);
   assert.equal(shares(), 'src/b.ts src/c.ts');
+  // #885: with --owns beside it, --replace would set owns too: the hint says to clear shares in a run of its own.
+  const both = run(s, ['--scope', 'cat', '--owns', 'api/q/**', '--shares', '']);
+  assert.equal(both.code, 1);
+  assert.match(both.stderr, /or clear them with --scope cat --shares "" --replace in a run of its own \(--replace sets every list given, owns too\)/);
+  assert.equal(workers(s).find((x) => x.name === 'cat').owns, 'api/refunds/**');
   const clear = run(s, ['--scope', 'cat', '--shares', '', '--replace']);
   assert.equal(clear.code, 0, clear.stderr);
   assert.equal(shares(), undefined);
@@ -1088,6 +1093,57 @@ test('--respawn-all respawns each running registered background worker and print
   assert.equal(s.claudeCalls().filter((c) => c.argv[0] === 'respawn').length, 1, 'nothing more respawned');
 });
 
+// #864 item 4: with two masters, --respawn-all of one restarted the other's workers. A worker whose master is another
+// session that still runs is skipped and named; one left on an ended master's id (a handoff that did not run) is still
+// respawned, as is one that names no master.
+test('--respawn-all respawns only this master\'s workers, never another running master\'s (#864)', (t) => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const second = start(s, 'orders', ['--thread', 'shop-demo/orders']);
+  assert.equal(second.code, 0, second.stderr);
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  reg.workers.find((x) => x.name === 'orders').master = 'other-master-sid';
+  reg.workers.find((x) => x.name === 'refund').master = 'ended-master-sid';
+  writeFileSync(s.registry, JSON.stringify(reg));
+  // Three live pids, one session file each: this test, its parent (the test runner) and the other master, a sleep.
+  const other = spawn('sleep', ['300'], { stdio: 'ignore' });
+  t.after(() => other.kill());
+  s.session(other.pid, { sessionId: 'other-master-sid', cwd: s.cwd, kind: 'interactive', name: 'onscope-master', status: 'idle' });
+  for (const [w, job, pid] of [[workers(s).find((x) => x.name === 'refund'), 'ab12cd34', process.pid], [workers(s).find((x) => x.name === 'orders'), 'cd34ef56', process.ppid]]) {
+    s.session(pid, { sessionId: w.session, cwd: w.worktree, kind: 'bg', jobId: job, name: w.name, status: 'idle' });
+  }
+  const res = run(s, ['--respawn-all']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(s.claudeCalls().map((c) => c.argv).filter((a) => a[0] === 'respawn'), [['respawn', 'ab12cd34']]);
+  assert.match(res.stdout, /^orders: another master's \(session other-master-sid, running\): not respawned$/m);
+  assert.match(res.stdout, /^refund: respawned \(job ab12cd34\)/m, 'an ended master\'s worker is respawned');
+  // Run by the other master (its own id read), the master that master-session.json records is another running one:
+  // its workers stay (the file names one master of two on this data folder).
+  const recorded = spawn('sleep', ['300'], { stdio: 'ignore' });
+  t.after(() => recorded.kill());
+  s.session(recorded.pid, { sessionId: 'master-sid', cwd: s.cwd, kind: 'interactive', name: 'onscope-master', status: 'idle' });
+  const byRefund = JSON.parse(readFileSync(s.registry, 'utf8'));
+  byRefund.workers.find((x) => x.name === 'refund').master = 'master-sid';
+  writeFileSync(s.registry, JSON.stringify(byRefund));
+  const fromOther = run(s, ['--respawn-all'], { CLAUDE_CODE_SESSION_ID: 'other-master-sid' });
+  assert.equal(fromOther.code, 0, fromOther.stderr);
+  assert.match(fromOther.stdout, /^orders: respawned \(job cd34ef56\)/m);
+  assert.match(fromOther.stdout, /^refund: another master's \(session master-sid, running\): not respawned$/m);
+  // Only running background workers: one resumed in a terminal is its own process, an adopted one or one whose start
+  // never bound a session is no background job of onscope's: neither is respawned or listed.
+  const reg2 = JSON.parse(readFileSync(s.registry, 'utf8'));
+  reg2.workers.find((x) => x.name === 'orders').master = 'master-sid';
+  reg2.workers.push({ ...reg2.workers[0], name: 'owned', kind: 'adopted', session: 'feed0002-0000-4000-8000-owned', worktree: s.repo }, { ...reg2.workers[0], name: 'unbound', session: null });
+  writeFileSync(s.registry, JSON.stringify(reg2));
+  const o = workers(s).find((x) => x.name === 'orders');
+  s.session(process.ppid, { sessionId: o.session, cwd: o.worktree, kind: 'interactive', name: 'orders', status: 'idle' });
+  const again = run(s, ['--respawn-all']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.match(again.stdout, /^orders: open in a terminal, its own process: not respawned$/m);
+  assert.doesNotMatch(again.stdout, /^(owned|unbound):/m);
+  assert.deepEqual(s.claudeCalls().map((c) => c.argv).filter((a) => a[0] === 'respawn'), [['respawn', 'ab12cd34'], ['respawn', 'cd34ef56'], ['respawn', 'ab12cd34']]);
+});
+
 // #820 item 4: heldPress's hour bound, its choices check and the press read with no transcript of the worker at all
 // were untested (a mutant of each left every test green).
 test('a held pane press counts within the hour only, for a choice its question offers, and with no transcript of the worker yet (#820)', () => {
@@ -1113,10 +1169,16 @@ test('a held pane press counts within the hour only, for a choice its question o
 // registered thread, so a press there never yielded APPROVED.
 test('--approved reads a press on a question in a second thread the worker\'s session wrote, never one of another session (#820)', async () => {
   const { questionId } = await import('../skills/master/scripts/lib/approve.mjs');
-  for (const [why, session, code] of [['its own session\'s second thread', null, 0], ['another session\'s thread', 'other-session-0001', 1]]) {
+  // #864: a thread its session wrote that another registered worker holds is that worker's, not this one's.
+  for (const [why, session, code, held] of [['its own session\'s second thread', null, 0], ['another session\'s thread', 'other-session-0001', 1], ['a thread another registered worker holds', null, 1, true]]) {
     const t = setup();
     const b = pressed(t, { question: '[อนุมัติ] run the migration? [run | wait]', other: null });
     b.own([b.reply('busy')]);
+    if (held) {
+      const reg = JSON.parse(readFileSync(t.registry, 'utf8'));
+      reg.workers.push({ ...reg.workers[0], name: 'refund-db', thread: 'thread:refund-db', session: 'feed0003-0000-4000-8000-db' });
+      writeFileSync(t.registry, JSON.stringify(reg));
+    }
     const second = join(dirname(threadFile(t, 'refund')), 'refund-db.md');
     writeFileSync(second, `---\nid: thread:refund-db\ndomain: shop-demo\nstatus: waiting\nsession: ${session ?? b.w.session}\nwaiting_on_owner: ${PUSH_Q}\nwaiting_at: ${b.asked}\nwaiting_stamps: ${b.asked}\nwaiting_stamps_at: ${b.asked}\n---\n# refund-db\n`);
     appendFileSync(join(t.data, PANE_PRESSES), pressLine({ worker: 'refund', what: PUSH_Q, at: Date.now(), choice: 'push', text: 'push' }));
@@ -1124,4 +1186,68 @@ test('--approved reads a press on a question in a second thread the worker\'s se
     assert.equal(out.code, code, `${why}: ${out.stdout}`);
     assert.equal(b.records().length, code ? 0 : 1, why);
   }
+});
+
+// #885: follow-ups of #872. A glob repeated in one --shares value is stored once, --replace stores the list as globs
+// (no repeat, no comma), ** added to shares keeps the named ones, and the "add --replace" hint shows when only shares
+// is kept.
+test('--scope --shares: one value\'s repeats stored once, --replace normalised, ** keeps the named shares (#885)', () => {
+  const s = setup();
+  assert.equal(start(s, 'cat').code, 0);
+  const shares = () => workers(s).find((x) => x.name === 'cat').shares;
+  const twice = run(s, ['--scope', 'cat', '--shares', 'a/x.md,a/x.md a/y.md']);
+  assert.equal(twice.code, 0, twice.stderr);
+  assert.equal(shares(), 'a/x.md a/y.md');
+  assert.match(twice.stdout, /\(added a\/x\.md a\/y\.md\)/);
+  const kept = run(s, ['--scope', 'cat', '--shares', 'a/y.md']);
+  assert.equal(kept.code, 0, kept.stderr);
+  assert.match(kept.stdout, /already shares a\/y\.md: shares stays a\/x\.md a\/y\.md\. To set a new list instead, add --replace\./);
+  const all = run(s, ['--scope', 'cat', '--shares', '**']);
+  assert.equal(all.code, 0, all.stderr);
+  assert.equal(shares(), 'a/x.md a/y.md **', 'the named shares stay');
+  assert.equal(workers(s).find((x) => x.name === 'cat').owns, 'api/refunds/**');
+  const rep = run(s, ['--scope', 'cat', '--shares', 'a/x.md,a/x.md', '--replace']);
+  assert.equal(rep.code, 0, rep.stderr);
+  assert.equal(shares(), 'a/x.md');
+  // Owns holding prose is stored as typed on --replace; one of globs alone, normalised the same way.
+  assert.equal(run(s, ['--scope', 'cat', '--owns', 'api/** (api only)', '--replace']).code, 0);
+  assert.equal(workers(s).find((x) => x.name === 'cat').owns, 'api/** (api only)');
+  assert.equal(run(s, ['--scope', 'cat', '--owns', 'api/**,api/**  lib/**', '--replace']).code, 0);
+  assert.equal(workers(s).find((x) => x.name === 'cat').owns, 'api/** lib/**');
+  // An owns stored as typed at its start (commas), set again space-separated: no change, no note, no scope event.
+  const typed = JSON.parse(readFileSync(s.registry, 'utf8'));
+  typed.workers.find((x) => x.name === 'cat').owns = 'api/**, lib/**';
+  writeFileSync(s.registry, JSON.stringify(typed));
+  const log = join(s.data, 'scope-events.jsonl');
+  const events = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').length : 0);
+  const before = events();
+  const spaced = run(s, ['--scope', 'cat', '--owns', 'api/** lib/**', '--replace']);
+  assert.equal(spaced.code, 0, spaced.stderr);
+  assert.doesNotMatch(spaced.stdout, /replaced/);
+  assert.equal(workers(s).find((x) => x.name === 'cat').owns, 'api/**, lib/**');
+  assert.equal(events(), before, 'no scope change logged');
+  // The same list set again, typed another way, replaces nothing: no replaced note.
+  const same = run(s, ['--scope', 'cat', '--owns', 'api/**, lib/**', '--replace']);
+  assert.equal(same.code, 0, same.stderr);
+  assert.match(same.stdout, /^cat now owns api\/\*\*, lib\/\*\* and /);
+  assert.doesNotMatch(same.stdout, /replaced/);
+  // A token in shares: --rebrief's advice names --replace, since --shares alone adds and cannot take it out.
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  reg.workers.find((x) => x.name === 'cat').shares = `a/x.md ghp_${'Zx9'.repeat(12)}`;
+  writeFileSync(s.registry, JSON.stringify(reg));
+  const refused = run(s, ['--rebrief', 'cat']);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.match(refused.stderr, /set the list again without it, with --scope cat --shares "<globs>" --replace \(#872: --shares alone adds\)/);
+});
+
+// #885 item 6: --scope with neither list read owns as ** and widened the worker to the whole clone.
+test('--scope with neither --owns nor --shares is refused and changes nothing (#885)', () => {
+  const s = setup();
+  assert.equal(start(s, 'cat').code, 0);
+  const r = run(s, ['--scope', 'cat']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /--scope takes --owns "<globs>", --shares "<globs>" or both: --scope cat --owns "<globs>" \(--owns "\*\*" for the whole clone\)\. Nothing was changed/);
+  assert.equal(workers(s).find((x) => x.name === 'cat').owns, 'api/refunds/**');
+  assert.equal(run(s, ['--scope', 'cat', '--owns', '**']).code, 0);
+  assert.equal(workers(s).find((x) => x.name === 'cat').owns, '**');
 });

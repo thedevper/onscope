@@ -69,7 +69,7 @@ test('the name agrees across plugin.json, the role file and the marketplace entr
   assert.equal(entry.name, plugin.name);
 });
 
-// A dry-run start in a throwaway home, as tests/worker.test.mjs's setup does: the brief is rendered and printed, nothing opens.
+// A dry-run start in a throwaway home, as the setup in tests/lib/worker-fixture.mjs does: the brief is rendered and printed, nothing opens.
 test('--role qa-app --dry-run: the brief carries its skill and rules, its report-only done-check and its review questions', () => {
   const home = tempDir();
   const bin = join(home, 'bin');

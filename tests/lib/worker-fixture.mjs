@@ -87,9 +87,15 @@ fs.appendFileSync(cfg.claudeLog, JSON.stringify({ argv, cwd: process.cwd(), env 
 // \`claude stop <job>\`: the session file of that job goes (\`nostop\`: it stays, as a stop that did not take).
 // \`stopfails\`: claude stop exits 1.
 if (argv[0] === 'stop' && mode.includes('stopfails')) process.exit(1);
+// \`stopstarts\`: as the stop ends it, another session starts in the stopped one's folder (under the caller's pid, which runs).
 if (argv[0] === 'stop' && !mode.includes('nostop')) {
   for (const f of fs.existsSync(cfg.sessions) ? fs.readdirSync(cfg.sessions) : []) {
-    try { if (JSON.parse(fs.readFileSync(cfg.sessions + '/' + f, 'utf8')).jobId === argv[1]) fs.rmSync(cfg.sessions + '/' + f); } catch {}
+    try {
+      const s = JSON.parse(fs.readFileSync(cfg.sessions + '/' + f, 'utf8'));
+      if (s.jobId !== argv[1]) continue;
+      fs.rmSync(cfg.sessions + '/' + f);
+      if (mode.includes('stopstarts')) fs.writeFileSync(cfg.sessions + '/' + process.ppid + '.json', JSON.stringify({ pid: process.ppid, sessionId: 'feed0004-0000-4000-8000-late', cwd: s.cwd, kind: 'interactive', name: 'late', status: 'busy', startedAt: Date.now() }));
+    } catch {}
   }
 }
 // \`claude agents --json\`: bin/agents.json as it is (\`[]\` when there is none), for the late-job lookup.

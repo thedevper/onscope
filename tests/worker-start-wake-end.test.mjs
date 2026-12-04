@@ -167,6 +167,8 @@ test('a late session of a start with no job line is looked up by name in claude 
   writeFileSync(join(s.bin, 'agents.json'), JSON.stringify([
     agentRow({ id: 'c0ffee12' }),
     agentRow({ id: 'a1d0b0b0', startedAt: Date.now() - 3600e3, state: 'done' }),
+    // Not done: only the since clause of jobsNamed keeps this job of an earlier start from being stopped (#895).
+    agentRow({ id: 'd00dfeed', startedAt: Date.now() - 3600e3 }),
     agentRow({ id: 'beef5678', name: 'other-work' }),
     { pid: 51295, cwd: '/w', kind: 'interactive', startedAt: Date.now() + 1000, sessionId: '10839577-db93-47a4-aa78-2cbfb8d4eb2b', name: 'refund', status: 'idle' },
   ], null, 2));
@@ -810,4 +812,30 @@ test('#510: tmp/ beside another untracked file, a tracked tmp/ file, or a trash 
   assert.match(none.stderr, /\?\? tmp\/.*Nothing ended/);
   assert.equal(workers(s5).length, 1);
   assert.ok(existsSync(join(t5, 'tmp', 'out.log')));
+});
+
+// #864 item 1: --end keeps a worktree's build output while any session works in it (one that starts in it while --end
+// runs) and while the worker's own session still runs anywhere: each check alone, so neither can be dropped.
+test('--end keeps the build output for another session in the worktree, and for its own session running elsewhere (#864)', () => {
+  for (const [why, over] of [
+    // Started as the stop ends the worker's own (the fake claude's stopstarts): only the re-read before the prune sees it.
+    ['another session starts in the worktree during the end', (s, t) => (writeFileSync(join(s.bin, 'mode'), 'stopstarts'), { sessionId: workers(s)[0].session, cwd: t, kind: 'bg', jobId: workers(s)[0].session.slice(0, 8), name: 'refund', status: 'idle' })],
+    ['its own session runs in another folder', (s) => ({ sessionId: workers(s)[0].session, cwd: s.repo, kind: 'interactive', name: 'refund', status: 'busy' })],
+  ]) {
+    const s = setup();
+    assert.equal(start(s, 'refund').code, 0);
+    const t = realTree(s, { push: true });
+    mkdirSync(join(s.repo, '.git', 'info'), { recursive: true });
+    writeFileSync(join(s.repo, '.git', 'info', 'exclude'), 'node_modules/\n');
+    writeFileSync(join(t, 'package.json'), '{}\n');
+    gitIn(t, 'add', 'package.json');
+    gitIn(t, 'commit', '-qm', 'chore: package');
+    mkdirSync(join(t, 'node_modules', 'x'), { recursive: true });
+    writeFileSync(join(t, 'node_modules', 'x', 'index.js'), '1\n');
+    s.session(process.pid, over(s, t));
+    const res = run(s, ['--end', 'refund']);
+    assert.equal(res.code, 0, `${why}: ${res.stderr}`);
+    assert.doesNotMatch(res.stdout, /removed its build output/, why);
+    assert.ok(existsSync(join(t, 'node_modules', 'x', 'index.js')), why);
+  }
 });

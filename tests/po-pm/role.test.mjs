@@ -59,7 +59,7 @@ test('the name is in one place per file: plugin.json, the marketplace, the role 
   assert.ok(file.brief.skills.includes(plugin.name));
 });
 
-// A dry-run start in a throwaway home, as tests/worker.test.mjs's setup does: the brief is rendered and printed, nothing opens.
+// A dry-run start in a throwaway home, as the setup in tests/lib/worker-fixture.mjs does: the brief is rendered and printed, nothing opens.
 test('--role po-pm --dry-run: the brief carries its skill and rules, its blocking done-check and its seven review questions', () => {
   const home = tempDir();
   const bin = join(home, 'bin');

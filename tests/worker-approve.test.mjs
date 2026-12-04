@@ -504,3 +504,128 @@ test('--ask of a question the worker holds, its spacing and (แนะนำ) ma
   // Other choices are another question.
   assert.doesNotMatch(run(s, ['--ask', 'refund', 'squash-merge PR #3 into main?', 'merge เลย', 'later']).stdout, new RegExp(id));
 });
+
+// #864 item 2: an allow given as --deploys <id> had no age once its question left the thread: a yes for an earlier PR
+// asked in the same words still passed. It counts for an hour, as --approved reads one.
+test('--go --deploys <id>: an allow over an hour old whose question has left the thread is no go (#864)', async () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'reviewed');
+  const head = git('rev-parse', 'HEAD');
+  const merge = '[อนุมัติ] merge PR #12 into main (deploys to live) [merge | not yet]';
+  const rec = (id, ago) => appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - ago).toISOString(), worker: 'refund', kind: 'question', what: merge, decision: 'allow', choice: 'merge', by: 'owner', via: 'master', id })}\n`);
+  rec('a-77777777', 61 * 60_000);
+  rec('a-88888888', 59 * 60_000);
+  // An old deny is refused for what it is, never called a yes.
+  appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - 2 * 3_600_000).toISOString(), worker: 'refund', kind: 'question', what: merge, decision: 'deny', by: 'owner', via: 'master', id: 'a-99990000' })}\n`);
+  const denied = run(s, ['--go', 'refund', head, '--deploys', 'a-99990000']);
+  assert.equal(denied.code, 1);
+  assert.match(denied.stderr, /no go: a-99990000 is no merge the owner allowed for refund \(its last decision is deny by owner/);
+  const old = run(s, ['--go', 'refund', head, '--deploys', 'a-77777777']);
+  assert.equal(old.code, 1, old.stdout);
+  assert.match(old.stderr, /no go: the owner's yes a-77777777 for refund is from .*, over an hour old, and the question is no longer open: ask the owner again/);
+  const fresh = run(s, ['--go', 'refund', head, '--deploys', 'a-88888888']);
+  assert.equal(fresh.code, 0, fresh.stderr);
+  assert.equal(a.records().filter((r) => r.kind === 'go').length, 1);
+  // While the question is still open in the thread, an allow given after its ask stands at any age: the hour counts only
+  // once it has left (the question's own ask time is what bounds it then).
+  const open = '[อนุมัติ] merge PR #14 into main (deploys to live) [merge | not yet]';
+  const { questionId } = await import('../skills/master/scripts/lib/approve.mjs');
+  const oid = questionId(open);
+  appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - 90 * 60_000).toISOString(), worker: 'refund', kind: 'question', what: open, decision: 'allow', choice: 'merge', by: 'owner', via: 'master', id: oid })}\n`);
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: waiting\nowner: ${a.w.session}\nwaiting_on_owner: ${open}\nwaiting_at: ${new Date(Date.now() - 2 * 3_600_000).toISOString()}\n---\n# refund\n`);
+  const stillOpen = run(s, ['--go', 'refund', head, '--deploys', oid]);
+  assert.equal(stillOpen.code, 0, stillOpen.stderr);
+});
+
+// #864 item 3: a flag where it does not apply was ignored; it is refused, and nothing runs.
+test('--deploys outside --go and --respawn-all with any other flag are refused (#864)', () => {
+  const s = setup();
+  const scope = run(s, ['--scope', 'refund', '--owns', 'api/**', '--deploys', 'no']);
+  assert.equal(scope.code, 1);
+  assert.match(scope.stderr, /--deploys goes only with --go <worker> <reviewed head>/);
+  const named = run(s, ['--respawn-all', '--name', 'refund']);
+  assert.equal(named.code, 1);
+  assert.match(named.stderr, /--respawn-all takes nothing else: --name goes on a run of its own/);
+  assert.match(run(s, ['--respawn-all', 'refund']).stderr, /--respawn-all takes nothing else: "refund" goes on a run of its own/);
+  assert.deepEqual(s.claudeCalls().filter((c) => c.argv[0] === 'respawn'), []);
+});
+
+// #864 item 1: --deploys full-control passing where the production switch is loosened had no test, and an allow of a
+// merge question whose words are no merge, or a decision of another kind, passed with either clause dropped.
+test('--go --deploys: full-control passes where production is auto; an allow that is no merge question is no go (#864)', () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'reviewed');
+  const head = git('rev-parse', 'HEAD');
+  const rec = (over) => appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', kind: 'question', decision: 'allow', by: 'owner', via: 'master', ...over })}\n`);
+  // No choices to pick from: only the question's own words say whether it is a merge.
+  rec({ id: 'a-12121212', what: '[อนุมัติ] push feat/refund and open the PR?' });
+  // A merge in its words, but a request, not an [อนุมัติ] question.
+  rec({ id: 'a-34343434', kind: 'request', what: 'merge PR #12 into main' });
+  for (const id of ['a-12121212', 'a-34343434']) {
+    const r = run(s, ['--go', 'refund', head, '--deploys', id]);
+    assert.equal(r.code, 1, id);
+    assert.match(r.stderr, new RegExp(`no go: ${id} is no merge the owner allowed for refund`));
+  }
+  // Production auto, confirmed by the owner's yes mark as safety.mjs set writes it: FULL CONTROL.
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const change = { scope: 'global', line: 'production', to: 'auto', request: 'req-1' };
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { production: 'auto' } }, log: [{ ...change, at }] }));
+  writeFileSync(join(s.data, 'safety.confirmed.json'), JSON.stringify({ marks: [{ ...change, used: true, usedAt: at }] }));
+  const full = run(s, ['--go', 'refund', head, '--deploys', 'full-control']);
+  assert.equal(full.code, 0, full.stderr);
+  assert.match(full.stdout, /say it deploys to live on FULL CONTROL/);
+  assert.equal(a.records().findLast((r) => r.kind === 'go').deploys, 'full-control');
+});
+
+// #864 item 1: approve() passes the id's last decision as `since` to ownerProof and orderProof; only the lib pinned it.
+// A typed yes or an earlier merge order from before a recorded no is no yes for the id now.
+test('--approve: a typed yes or a merge order from before the id\'s last decision is no yes (#864)', () => {
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  const s = setup();
+  const a = approvals(s);
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  listAgents(s, []);
+  assert.equal(run(s, ['--approve', 'refund', id, 'deny']).code, 0);
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), a.prompt('ok', { timestamp: ago(60_000) })]);
+  const typed = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(typed.code, 1, typed.stdout);
+  assert.match(typed.stderr, new RegExp(`from before ${id}'s last decision`));
+  const m = setup();
+  const b = approvals(m, { question: MERGE_Q });
+  const mid = b.qid.exec(run(m, ['--pending']).stdout)[1];
+  listAgents(m, []);
+  assert.equal(run(m, ['--approve', 'refund', mid, 'deny']).code, 0);
+  b.say([b.reply('refund PR #3 is green and ready to merge.'), b.prompt('merge refund', { timestamp: ago(60_000) }), b.reply('noted'), b.prompt('show me the CI log')]);
+  const order = run(m, ['--approve', 'refund', mid, 'allow', 'merge เลย']);
+  assert.equal(order.code, 1, order.stdout);
+  assert.match(order.stderr, /nor is there an earlier order: .*from before the id's last decision/);
+  assert.equal(b.records().filter((r) => r.decision === 'allow').length, 0);
+});
+
+// #864 item 3, the master's review of #903: --go given with --scope was dropped (the --scope run exited first, so no go
+// was recorded and the scope changed). --go takes only its worker, its head and --deploys; any other flag is refused in
+// either order, and nothing changes.
+test('--go with --scope or any other command flag is refused in either order, and nothing changes (#864)', () => {
+  const s = setup();
+  const a = approvals(s);
+  const before = JSON.stringify(workers(s));
+  for (const args of [
+    ['--go', 'refund', 'HEAD', '--deploys', 'no', '--scope', 'refund', '--owns', 'lib/**'],
+    ['--scope', 'refund', '--owns', 'docs/**', '--go', 'refund', 'HEAD', '--deploys', 'no'],
+    ['--go', 'refund', 'HEAD', '--deploys', 'no', '--end', 'refund'],
+  ]) {
+    const r = run(s, args);
+    assert.equal(r.code, 1, `${args.join(' ')}: ${r.stdout}`);
+    assert.match(r.stderr, /--go takes only the worker, the reviewed head and --deploys: --(scope|owns|end) goes on a run of its own\. Nothing was changed/);
+  }
+  assert.equal(JSON.stringify(workers(s)), before);
+  assert.deepEqual(a.records(), []);
+});

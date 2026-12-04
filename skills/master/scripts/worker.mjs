@@ -422,11 +422,15 @@ if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
 if (o.tmux && !(o['master-settings'] && o.open)) fail('--tmux goes with --master-settings --open');
 if (o['remove-worktree'] && !o.end) fail('--remove-worktree goes with --end <name>');
 if (o['keep-worktree'] && (!o.end || o['remove-worktree'])) fail(o.end ? '--keep-worktree and --remove-worktree say opposite things: give one' : '--keep-worktree goes with --end <name>');
+// A command that runs alone refuses any other flag or word (#864: --respawn-all --name refund respawned every worker).
+const alone = (flag, said, allowed = []) => {
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== flag && !allowed.includes(k));
+  if (extra.length || positionals.length) fail(`${said}: ${extra.length ? `--${extra[0]}` : `"${positionals[0].slice(0, 40)}"`} goes on a run of its own`);
+};
 // #821: --checks prints the PR body's Checks block for this worktree's HEAD from the saved run output (the tested-trees
 // ledger and the mutation probe file, scripts/lib/tested-trees.mjs); the worker pastes it as printed.
 if (o.checks) {
-  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'checks');
-  if (extra.length || positionals.length) fail(`--checks takes nothing else: ${extra.length ? `--${extra[0]}` : `"${positionals[0].slice(0, 40)}"`} goes on a run of its own`);
+  alone('checks', '--checks takes nothing else');
   try {
     process.stdout.write(`${checksBlock(CWD)}\n`);
   } catch (err) {
@@ -435,9 +439,14 @@ if (o.checks) {
   process.exit(0);
 }
 if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
-if (o.sweep || o.deps) {
-  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'sweep' && k !== 'deps' && !(o.sweep && k === 'dry-run'));
-  if (extra.length || positionals.length) fail(`${o.sweep ? '--sweep takes only --dry-run' : '--deps takes nothing else'}: ${extra.length ? `--${extra[0]}` : `"${positionals[0].slice(0, 40)}"`} goes on a run of its own`);
+if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
+if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
+if (o.deps) alone('deps', '--deps takes nothing else');
+if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
+// #864, the master's review of #903: --go with --scope was dropped (the --scope run exits before --go is read).
+if (o.go !== undefined) {
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys');
+  if (extra.length) fail(`--go takes only the worker, the reviewed head and --deploys: --${extra[0]} goes on a run of its own. Nothing was changed`);
 }
 // The sweep (#476): every Claude Code worktree of the registered repos, the clean, merged, idle ones removed (their
 // branches kept), the rest named with why. --deps: node_modules cloned into this worktree from the main clone when
@@ -885,11 +894,20 @@ async function wakeWorker(name, words, { record = true } = {}) {
 // `claude respawn --all`, which restarts the owner's own background sessions too, nor a daemon restart, which ends
 // them all); each then gets its own nudge line, its time in it. One not running needs none: its next wake starts it.
 async function respawnAll() {
-  const reg = (readRegistry().workers ?? []).filter((w) => w.kind === 'bg' && w.session);
+  // #864: with two masters, one restarted the other's workers. A worker is skipped only when its master is another
+  // session that still runs: not this one (its own id, else the one master-session.json records: with two masters on one
+  // data folder that file names only one of them), so a worker left on an ended master's id (a handoff that did not run)
+  // is still respawned, as is one that names no master.
+  const me = [ownSession().sid || quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null)].filter(Boolean).map((x) => sessionSlug(x));
+  const running = new Set(liveSessions(CFG).map((x) => sessionSlug(x.sessionId)));
+  const bg = (readRegistry().workers ?? []).filter((w) => w.kind === 'bg' && w.session);
+  const theirs = (w) => typeof w.master === 'string' && !me.includes(sessionSlug(w.master)) && running.has(sessionSlug(w.master));
+  const reg = bg.filter((w) => !theirs(w));
+  const others = bg.filter(theirs).map((w) => `${w.name}: another master's (session ${w.master}, running): not respawned\n`).join('');
   const live = await liveOf(reg);
   if (!live.read) fail('claude agents --json could not be read, so no running worker can be told apart: nothing was respawned');
   const claude = need('claude');
-  let out = '';
+  let out = others;
   for (const w of reg) {
     const s = live.of(w);
     if (s?.kind !== 'bg') {
@@ -1140,6 +1158,9 @@ function deployYes(name, w, said) {
   if (!r || r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || !isMerge(unTagged(r.what ?? '')) || (picked !== undefined && (!isMerge(picked) || isStop(picked)))) {
     fail(`no go: ${said} is no merge the owner allowed for ${name} (${r ? `its last decision is ${r.decision} by ${r.by}${r.what ? ` on "${String(r.what).slice(0, 80)}"` : ''}` : 'no decision recorded for it'}): ${how}`);
   }
+  // #864: once the question has left the thread, its allow counts for an hour, as --approved reads one (RELAY_MS): an
+  // older yes may be for an earlier PR asked in the same words.
+  if (!since.length && !(Date.now() - at < RELAY_MS)) fail(`no go: the owner's yes ${said} for ${name} is from ${r.at}, over an hour old, and the question is no longer open: ask the owner again. ${how}`);
   return said;
 }
 // Owner 2026-11-30 (gemini-proof): the review skill runs Gemini at depth 1 and 2 when the gemini-review plugin is
@@ -1230,12 +1251,13 @@ async function approve(name, [id, verdict, choice, ...more]) {
   if (choice !== undefined) choice = choiceLabel(choice);
   // #863: a fallback AskUserQuestion with options of the master's own gets a label none of them, so the owner is asked
   // twice: each refusal names the labels to offer, word for word.
-  const quoted = choices.map((c) => JSON.stringify(c));
+  // Raw inside the quotes, never JSON-escaped: a label holding a backslash or a quote is printed word for word (#881).
+  const quoted = choices.map((c) => `"${c}"`);
   const exactly = quoted.length ? ` and whose options are exactly ${quoted.join(' and ')}` : '';
   // The master's own --ask question is not in the pane (SKILL.md Approvals): it is asked here whether the pane runs or not.
   const askAgain = `ask the owner again in one AskUserQuestion whose question starts "${name} (${id})"${exactly}, nothing of your own, then pass the pressed label`;
   const next = verdict === 'deny' ? '. A no takes no choice: run this again with deny alone'
-    : !exactly ? ''
+    : !exactly ? '. A question with no choices takes a plain yes: run this again with allow alone'
     : q && asksOf(w).some((r) => r.what === q) ? `. Pass one of those labels word for word; ${id} is the master's own --ask question, which the pane does not show: ${askAgain}`
     : `. Pass one of those labels word for word; it still waits in the pane. Only if the pane is not running, ${askAgain}`;
   if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${quoted.length ? quoted.join(' or ') : 'no choices'}; "${choice}" is none of them${next}`);
@@ -1737,10 +1759,13 @@ try {
     // #800: an empty --owns is no list; it used to read as the whole clone and widen the worker to everything.
     if (o.owns !== undefined && !o.owns.trim()) fail('--owns "" names no files: give the globs to add, or leave --owns out to keep what it owns');
     // #872: --shares adds as --owns does; only --replace clears them with "".
-    if (o.shares !== undefined && !o.shares.trim() && !o.replace) fail('--shares "" names no files: give the globs to add, or add --replace to clear them');
+    // #885: --replace sets every list given, so with --owns beside it the hint says to clear shares in a run of its own.
+    if (o.shares !== undefined && !o.shares.trim() && !o.replace) fail(`--shares "" names no files: give the globs to add, or clear them with --scope ${o.scope} --shares "" --replace${o.owns !== undefined ? ' in a run of its own (--replace sets every list given, owns too)' : ''}`);
+    // #885: --scope with neither list read owns as ** and widened the worker to the whole clone; ** is given by name.
+    if (o.owns === undefined && o.shares === undefined) fail(`--scope takes --owns "<globs>", --shares "<globs>" or both: --scope ${o.scope} --owns "<globs>" (--owns "**" for the whole clone). Nothing was changed`);
     // --shares alone keeps owns; --owns alone keeps shares.
     const shares = sharesOf(o.shares);
-    const given = o.owns !== undefined || o.shares === undefined ? ownsOf(o.owns) : undefined;
+    const given = o.owns !== undefined ? ownsOf(o.owns) : undefined;
     // #768, #872: one rule for both lists. The master widens with --scope, so a list given adds what is new to it
     // (replacing it silently dropped files the worker was editing); --replace sets each list given instead and names
     // what it dropped. An owns naming no files (none, **, or prose, as scopeGlobs reads it) is the whole clone and
@@ -1749,10 +1774,15 @@ try {
     const merge = (prev, next, whole) => {
       const had = tokensOf(prev);
       const want = [...new Set(tokensOf(next))];
-      if (o.replace) return { value: next, dropped: had.filter((g) => !want.includes(g)) };
+      // #885: a list of globs alone is stored once each, space-separated; one holding prose (owns may) as typed.
+      const globsOnly = next !== undefined && next.split(/[\s,]+/).filter(Boolean).every(pathy);
+      // The same list set again, typed another way (commas, repeats), is no change: kept as stored, logged nowhere.
+      const same = globsOnly && prev?.split(/[\s,]+/).filter(Boolean).join(' ') === want.join(' ');
+      if (o.replace) return { value: same ? prev : globsOnly ? want.join(' ') : next, dropped: had.filter((g) => !want.includes(g)) };
       const added = want.filter((g) => !had.includes(g));
       if (whole?.(had) || !added.length) return { kept: true };
-      return { value: added.includes('**') ? '**' : prev ? `${prev} ${added.join(' ')}` : added.join(' '), added };
+      // ** is the whole clone for owns only (#885): in shares it is one more glob, and the named ones stay.
+      return { value: whole && added.includes('**') ? '**' : prev ? `${prev} ${added.join(' ')}` : added.join(' '), added };
     };
     // A printed owns or shares text never shows a credential shape's value, only its name (as briefSecret, #602).
     const hide = (v) => (typeof v === 'string' && shapeOf(v) ? `a text holding ${shapeOf(v)}` : v);
@@ -1777,7 +1807,7 @@ try {
     // #659: a scope changed after the start is an event the review lens reads (its know step named other files).
     if (was.owns !== w.owns || was.shares !== w.shares) appendFileSync(join(D, SCOPE_EVENTS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: o.scope, started: w.started ?? null, before: { owns: was.owns ?? null, shares: was.shares ?? null }, after: { owns: w.owns ?? null, shares: w.shares ?? null } })}\n`, { mode: 0o600 });
     // Each list as it is now, with what was added or, on --replace, dropped (#872).
-    const ownsNote = ownsTo.added ? ` (added ${hide(ownsTo.added.join(' '))})` : o.replace && given !== undefined && given !== was.owns ? ` (replaced ${shown(was.owns)})` : '';
+    const ownsNote = ownsTo.added ? ` (added ${hide(ownsTo.added.join(' '))})` : o.replace && w.owns !== was.owns ? ` (replaced ${shown(was.owns)})` : '';
     const sharesNote = sharesTo.added ? ` (added ${hide(sharesTo.added.join(' '))})` : sharesTo.dropped?.length ? ` (replaced: dropped ${hide(sharesTo.dropped.join(' '))})` : '';
     const owned = ownsTo.kept ? `already owns ${hide(given)}: owns stays ${shown(w.owns)}` : `now owns ${shown(w.owns)}${ownsNote}`;
     const shared = sharesTo.kept ? ` and already shares ${hide(shares)}: shares stays ${hide(w.shares)}`

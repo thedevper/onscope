@@ -247,7 +247,7 @@ project's tests fetch.
 
 The 9 tests still failing are master and worker tests (`tests/master-handoff.test.mjs`, the
 crossSessionInbound, peer-guard, unrecorded-master, start-killed, `--end` and cut-off start tests in
-`tests/worker.test.mjs`). This pass guessed at the sandbox's protection of Claude config files; the
+`tests/worker.test.mjs`, since split into `tests/worker-*.test.mjs`). This pass guessed at the sandbox's protection of Claude config files; the
 trial below found the cause: `/bin/ps` is setuid root and cannot run inside the sandbox ("ps could
 not list processes"), and these tests check processes through it. The done-check runs unsandboxed in
 the master.

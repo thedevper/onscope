@@ -303,3 +303,29 @@ test('--approve refusing a label that is none of the question\'s choices names t
   assert.match(wrong.stderr, new RegExp(`"go ahead" is none of them\\. Pass one of those labels word for word; ${own} is the master's own --ask question, which the pane does not show: ask the owner again in one AskUserQuestion whose question starts "refund \\(${own}\\)" and whose options are exactly "tag" and "not yet"`));
   assert.doesNotMatch(wrong.stderr, /waits in the pane/);
 });
+
+// #881: a question with no choices answered with a label gets the next step too, and the labels a refusal offers are
+// printed raw, so a label holding a backslash or a quote can be passed back word for word.
+test('--approve: a label on a question with no choices says to run it with allow alone; labels are printed raw', () => {
+  const home = tempDir();
+  const cfg = join(home, 'cfg');
+  const data = join(cfg, 'onscope');
+  const desk = join(home, 'desk');
+  const wt = join(home, 'wt');
+  for (const d of [join(data, 'domains', 'demo', 'threads'), desk, wt]) mkdirSync(d, { recursive: true });
+  const plain = '[อนุมัติ] delete the old seed files?';
+  const odd = String.raw`[อนุมัติ] copy the export? [C:\tmp\x | say "hi"]`;
+  writeFileSync(join(data, 'domains', 'demo', 'threads', 'refund.md'), `---\nid: thread:refund\ndomain: demo\nstatus: waiting\nwaiting_on_owner: ${plain} ;; ${odd}\n---\n# refund\n`);
+  writeFileSync(join(data, 'workers.json'), JSON.stringify({ workers: [{ name: 'refund', thread: 'thread:refund', domain: 'demo', worktree: wt, session: 's1' }] }));
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: home };
+  const worker = (args) => spawnSync(process.execPath, [WORKER, ...args], { env, cwd: desk, encoding: 'utf8' });
+  assert.equal(worker(['--master-settings']).status, 0);
+  Object.assign(env, JSON.parse(readFileSync(join(data, 'master-settings.json'), 'utf8')).env);
+  const none = worker(['--approve', 'refund', questionId(plain), 'allow', 'yes']);
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /offers no choices; "yes" is none of them\. A question with no choices takes a plain yes: run this again with allow alone/);
+  const r = worker(['--approve', 'refund', questionId(odd), 'allow', 'go']);
+  assert.equal(r.status, 1);
+  assert.ok(r.stderr.includes(String.raw`offers "C:\tmp\x" or "say "hi""; "go" is none of them`), r.stderr);
+  assert.ok(r.stderr.includes(String.raw`whose options are exactly "C:\tmp\x" and "say "hi""`), r.stderr);
+});

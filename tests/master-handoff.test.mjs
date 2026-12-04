@@ -10,7 +10,7 @@ import { contextOf, ROOT, tempDir } from './helpers.mjs';
 const OLD = '6f1c2d3e-0000-4000-8000-0000000000aa';
 const NEW = '6f1c2d3e-0000-4000-8000-0000000000bb';
 const START = join(ROOT, 'skills', 'master', 'scripts', 'master-start.mjs');
-// Run under a "claude" whose command line is `argv`, as tests/worker.test.mjs does: ps shows argv0 and the flags.
+// Run under a "claude" whose command line is `argv`, as tests/lib/worker-fixture.mjs does: ps shows argv0 and the flags.
 const RELAY = `const { spawnSync } = require('node:child_process');
 const r = spawnSync(process.execPath, process.argv.slice(process.argv.indexOf('--') + 1), { stdio: 'inherit' });
 process.exit(r.status ?? 1);

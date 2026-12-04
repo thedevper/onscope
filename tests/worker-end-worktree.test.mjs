@@ -869,7 +869,7 @@ test('--scope --owns adds to the files a worker owns and names the full list; --
   assert.equal(workers(s)[0].owns, 'api/orders/**');
   assert.match(replaced.stdout, /^refund now owns api\/orders\/\*\* \(replaced api\/refunds\/\*\*, docs\/refunds\.md tests\/refunds\/\*\*\)\./);
   // Adding the whole clone makes it the whole clone; once there, adding keeps it and narrowing takes --replace.
-  assert.match(run(s, ['--scope', 'refund']).stdout, /^refund now owns the whole clone \(added \*\*\)\./);
+  assert.match(run(s, ['--scope', 'refund', '--owns', '**']).stdout, /^refund now owns the whole clone \(added \*\*\)\./);
   assert.equal(workers(s)[0].owns, '**');
   assert.match(run(s, ['--scope', 'refund', '--owns', 'api/**']).stdout, /^refund already owns api\/\*\*: owns stays the whole clone\. To set a new list instead, add --replace\./);
   assert.equal(workers(s)[0].owns, '**');
@@ -938,6 +938,11 @@ test('--scope refuses a credential-shaped text or an empty --owns, stores nothin
     assert.match(r.stderr, /holds .*a scope names files, never a credential/);
   }
   assert.equal(workers(s)[0].owns, 'api/refunds/**');
+  // #864: a credential-shaped worker name is refused and not echoed either.
+  const named = run(s, ['--scope', `Bearer ${value}`, '--owns', 'api/**']);
+  assert.equal(named.code, 1);
+  assert.match(named.stderr, /--scope holds .*: give a worker's name\. Nothing was changed/);
+  assert.ok(!(named.stdout + named.stderr).includes(value), named.stderr);
   assert.ok(!existsSync(log) || !readFileSync(log, 'utf8').includes(value));
   // A start's refusal of prose masks it too.
   const prose = start(s, 'other', ['--owns', `Bearer ${value}`]);

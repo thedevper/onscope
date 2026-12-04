@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 import { readStarts } from '../scripts/lib/sessions.mjs';
-import { cloneDeps, ignoredLost, lockHeld, readLive, removeTree, sessionLock, sweep, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
+import { cloneDeps, ignoredLost, lockHeld, pruneBuilt, readLive, removeTree, sessionLock, sweep, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
 
 const LIB = join(ROOT, 'skills/master/scripts/lib/worktrees.mjs');
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=/dev/null'];
@@ -581,4 +581,53 @@ test('deps counts package-lock.json files that differ only in the root version a
     assert.match(verdict(f), /macOS \(APFS\) only/, `the same ${f} bytes clone`);
     assert.match(verdict(f, lock('1.0.3')), new RegExp(`${f.replace('.', '\\.')} differs`), `only npm's lockfiles drop the root version (${f})`);
   }
+});
+
+// #864: a build-named folder is build output only beside its marker file (package.json, pubspec.yaml, Cargo.toml, a
+// Gradle script); the same name anywhere else may be the only copy of something and stays.
+test('pruneBuilt removes a build-named folder only beside its build marker', () => {
+  const r = repo();
+  commit(r, '.gitignore', 'node_modules/\nbuild/\n.dart_tool/\ntarget/\n.gradle/\n');
+  git(r, 'push', '-q', 'origin', 'main');
+  const p = add(r, 'built');
+  const marked = ['web/package.json', 'app/pubspec.yaml', 'rs/Cargo.toml', 'jvm/settings.gradle.kts'];
+  for (const f of marked) {
+    mkdirSync(join(p, f, '..'), { recursive: true });
+    writeFileSync(join(p, f), '\n');
+  }
+  const gone = ['web/node_modules', 'app/.dart_tool', 'app/build', 'rs/target', 'jvm/build', 'jvm/.gradle'];
+  const kept = ['loose/node_modules', 'loose/build', 'loose/.dart_tool', 'loose/target', 'loose/.gradle', 'rs/build'];
+  for (const d of [...gone, ...kept]) {
+    mkdirSync(join(p, d), { recursive: true });
+    writeFileSync(join(p, d, 'f'), 'x');
+  }
+  const dry = pruneBuilt(p, { dryRun: true });
+  assert.deepEqual(dry.folders.sort(), gone.map((d) => `${d}/`).sort());
+  assert.ok(gone.every((d) => existsSync(join(p, d))), 'a dry run removes nothing');
+  assert.deepEqual(pruneBuilt(p).folders.sort(), gone.map((d) => `${d}/`).sort());
+  for (const d of gone) assert.equal(existsSync(join(p, d)), false, d);
+  for (const d of kept) assert.equal(readFileSync(join(p, d, 'f'), 'utf8'), 'x', d);
+});
+
+// #864: a session that starts in an idle worktree after sweep judged it keeps its build output: the live sessions are
+// read again before the prune.
+test('sweep keeps the build output of a worktree a session started in after it was judged', () => {
+  const r = repo();
+  commit(r, '.gitignore', 'node_modules/\n');
+  commit(r, 'package.json', '{}\n');
+  git(r, 'push', '-q', 'origin', 'main');
+  const p = add(r, 'late');
+  writeFileSync(join(p, 'wip.md'), 'mine\n'); // uncommitted work: kept, idle
+  mkdirSync(join(p, 'node_modules', 'x'), { recursive: true });
+  writeFileSync(join(p, 'node_modules', 'x', 'index.js'), '1');
+  let reads = 0;
+  const later = () => (++reads === 1 ? [] : [{ cwd: p, pid: process.pid, kind: 'bg', name: 'late', sessionId: 'beef0010-0000-4000-8000-late' }]);
+  const [row] = sweep([r], { read: later });
+  assert.ok(reads >= 2, 'read again before the prune');
+  assert.equal(row.built, undefined);
+  assert.ok(existsSync(join(p, 'node_modules', 'x', 'index.js')));
+  // A read that fails then keeps it too; one that shows no session prunes.
+  const failed = sweep([r], { read: (() => { let n = 0; return () => (++n === 1 ? [] : { error: 'unreadable' }); })() });
+  assert.equal(failed[0].built, undefined);
+  assert.deepEqual(sweep([r], { read: none })[0].built?.folders, ['node_modules/']);
 });
