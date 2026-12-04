@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
-import { argsKey, bindMark, marked, marksPath, plainAnswer, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
+import { argsKey, bindMark, confirmText, marked, marksPath, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, storedSwitch, VALUES } from './safety-lines.mjs';
 import { withLock } from './lib/lock.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
@@ -366,13 +366,13 @@ export function migrateRmDeny() {
     if (!had) writeJsonAtomic(path, { ...settings, permissions: { ...settings.permissions, deny: [...(deny ?? []), RM_DENY] } }, { unchangedSince: seen ?? null });
     if (!had) writeJsonAtomic(statePath, { ...rec, added: { ...rec.added, 'permissions.deny': [...(Array.isArray(rec.added?.['permissions.deny']) ? rec.added['permissions.deny'] : []), RM_DENY] } });
     else writeJsonAtomic(statePath, { ...rec, rmDenyChecked: true });
-    return had ? '' : `onscope: what changed: the rm-trash mod that moved a plain rm to the Trash is gone (#702); this session added the deny rule ${RM_DENY} to ${path} in its place, so Claude moves files with \`trash <path>\` instead. Undo: run /setup with the rule removed, or delete it from that file. Tell the user both in one line, once, in their language.`;
+    return had ? '' : `onscope: what changed: the rm-trash mod that moved a plain rm to the Trash is gone (#702); this session added the deny rule ${RM_DENY} to ${path} in its place, so Claude moves files with \`trash <path>\` instead. Undo: the user says "remove the rm deny rule", and Claude deletes "${RM_DENY}" from the permissions.deny list in ${path}; later session starts do not add it again. Tell the user both in one line, once, in their language.`;
   }, MIGRATE_LOCK_MS), MIGRATE_LOCK_MS);
 }
 
 // #738: what set's refusals tell Claude to tell the owner, so a typed-back confirm line (meant as yes) is not retried.
 // `lead`: what Claude does next when a yes can count; a worker never takes a yes, so it gets only who can say it.
-// `typed`: the owner may have typed the confirm line back.
+// `typed`: the owner message that ended the request held its confirm line (safety-confirm.mjs typedBack).
 const workerSays = ({ line, to, scope, unset }) => `this session is an onscope worker, where a yes never confirms a switch; the owner says "${unset ? `remove the ${line} switch for ${scope}` : `${line} ${to} for ${scope}`}" in the master or a session of their own`;
 function whatCounts({ line, to, scope, unset, typed, lead }) {
   if (worker(process.env.CLAUDE_CODE_SESSION_ID)) return `Refused because ${workerSays({ line, to, scope, unset })}.`;
@@ -420,7 +420,8 @@ function show(args, tidy) {
   for (const line of LINES) {
     const { value, scope, until } = effective(state, line, scopes, DEFAULTS, marks);
     // #738: the default push auto covers only a worker's own branch; say so, so it is not read as "pushes never ask".
-    const what = line === 'push' && scope === 'default' && value === 'auto' ? 'default: own branch only; set push auto to cover other branches' : scope;
+    // The default push is auto (DEFAULTS), so the default scope alone picks the line (#890 3).
+    const what = line === 'push' && scope === 'default' ? 'default: own branch only; set push auto to cover other branches' : scope;
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${what}${until ? `, until ${until.slice(0, 16)}` : ''})`);
   }
   const why = marksError ? ' (not counted: the yes marks cannot be read)' : ' (ignored: the owner did not confirm it)';
@@ -534,7 +535,7 @@ function setUnlocked(args, write, key) {
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
   const read = marksRead(); // once for every lookup below
   const { marks } = read;
-  const { value: from, until: fromUntil } = effective(state, line, [scope, 'global'], DEFAULTS, marks);
+  const { value: from, until: fromUntil, scope: fromScope } = effective(state, line, [scope, 'global'], DEFAULTS, marks);
   const own = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}); // a broken entry is replaced, not spread
   if (!unset) next.switches[scope] = { ...own(next.switches[scope]), [line]: value };
   else {
@@ -545,9 +546,11 @@ function setUnlocked(args, write, key) {
       if (scope.startsWith('domain:')) delete next.domains?.[scope.slice(7)];
     }
   }
-  // The undo goes back to what was in force. When that is already the new value (push auto with no switch),
-  // it removes this scope's switch: "back to ask" would be stricter than before.
-  const back = !unset && from === value && !fromUntil ? UNSET : from;
+  // The undo goes back to what was in force. When this scope did not set it and it is already the new value (push
+  // auto with no switch), or it is a timed switch of another scope, the undo removes this scope's switch: "back to
+  // ask" would be stricter than before, and a copy of the timed switch here would outlive a change to the original.
+  // A switch this scope held comes back as it was, an unlimited auto that --until replaces too (#846 9).
+  const back = !unset && fromScope !== scope && (from === value || fromUntil) ? UNSET : from;
   // A timed auto goes back with its end, never as a plain auto that would not end.
   const backUntil = back === from ? fromUntil?.slice(0, 16) : undefined;
   const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${back}${backUntil ? ` until ${backUntil}` : ''} for ${scope}"`;
@@ -572,11 +575,11 @@ function setUnlocked(args, write, key) {
     const why = {};
     const mark = takeMark({ scope, line, to }, key, why);
     if (!mark && why.ended) {
-      const next = why.ended.no ? 'The owner said no: do not ask again unless they ask for it.' : whatCounts({ line, to, scope, unset, typed: plainAnswer(why.ended.said).includes(`confirm ${line} `), lead: 'Run preview again and ask again.' });
+      const next = why.ended.no ? 'The owner said no: do not ask again unless they ask for it.' : whatCounts({ line, to, scope, unset, typed: why.ended.typed === true, lead: 'Run preview again and ask again.' });
       throw new Stop(`onscope safety: refused: the owner's message "${why.ended.said}" came after the confirm line was shown and was not a yes, so it ended that request and any yes before it no longer counts. ${next} Nothing was written.`);
     }
     if (!mark) {
-      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${to} for ${scope}. ${whatCounts({ line, to, scope, unset, typed: true, lead: 'Run preview, show it to the owner, and run set only after they answer yes.' })} Nothing was written.`);
+      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${to} for ${scope}. ${whatCounts({ line, to, scope, unset, typed: false, lead: 'Run preview, show it to the owner, and run set only after they answer yes.' })} Nothing was written.`);
     }
     request = mark.request;
     taken = mark;
@@ -641,7 +644,7 @@ function setUnlocked(args, write, key) {
           }
           return { reason: 'nothing can record a yes from this session (it is not a Claude Code session, or its sandbox hides the onscope data folder)' };
         }
-        console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  confirm ${line} ${to} ${scope} (request ${request})`);
+        console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  ${confirmText({ line, to, scope })} (request ${request})`);
       }
       console.log(`\nNothing written. Apply it with: ${cli(line, value, scope, until)}\nUndo after applying: ${undo} (${cli(line, back, scope, backUntil)}).`);
       return;

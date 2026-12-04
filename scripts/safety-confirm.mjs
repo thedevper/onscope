@@ -126,6 +126,11 @@ export const isYes = (prompt) => YES.has(plainAnswer(prompt));
 // A plain no: set's refusal then does not tell Claude to ask again (#404).
 const NO = new Set(['no', 'n', 'nope', 'not now', 'cancel', 'stop', "don't", 'ไม่', 'ไม่เอา', 'ไม่ใช่', 'ยกเลิก', 'อย่า']);
 export const isNo = (prompt) => NO.has(plainAnswer(prompt));
+// Whether the owner's whole message (not its cut quote) holds this request's confirm line, `confirm <line> <to> <scope>`,
+// quoted or not (#890 4): set's refusal then says a typed-back line is no yes.
+export const confirmText = ({ line, to, scope }) => `confirm ${line} ${to} ${scope}`; // safety.mjs preview prints it, then the request id
+const flat = (t) => t.toLowerCase().replace(/[`'"]/g, '').replace(/\s+/g, ' ');
+export const typedBack = (prompt, request) => flat(plainAnswer(prompt)).includes(flat(plainAnswer(confirmText(request))));
 // The owner's message as set's refusal quotes it: credentials and private text taken out, cut to 60 characters
 // (not UTF-16 units) with … when cut, and a placeholder when nothing is left to show.
 const SAID = 60;
@@ -316,7 +321,7 @@ export function confirmPrompt(input) {
       const p = pending();
       if (p.sessions[sid]?.request?.request !== entry.request.request) return;
       delete p.sessions[sid];
-      if (!isYes(input.prompt)) p.ended[sid] = { ...entry.request, at: Date.now(), said: quoted(input.prompt), no: isNo(input.prompt) };
+      if (!isYes(input.prompt)) p.ended[sid] = { ...entry.request, at: Date.now(), said: quoted(input.prompt), no: isNo(input.prompt), typed: typedBack(input.prompt, entry.request) };
       save(p);
     });
   }

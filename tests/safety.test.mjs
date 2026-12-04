@@ -8,6 +8,8 @@ import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 import { runEntry } from './secret-scan-helpers.mjs';
 import { PUSH_ALLOW } from '../scripts/safety.mjs';
+import { isoLocal } from '../scripts/lib/time.mjs';
+import { typedBack as confirmTyped } from '../scripts/safety-confirm.mjs';
 
 // The owner's way to loosen a line, end to end through the real hooks: the PreToolUse entry sees
 // `preview` run in a session, preview names the request, the owner's next prompt in that session
@@ -515,7 +517,8 @@ test('#738: a typed-back confirm line is no yes, and the refusal says why and wh
   const none = setAs(env, 'session-b', args);
   assert.equal(none.code, 2, none.stderr);
   assert.match(none.stderr, /the owner has not confirmed push auto for global\./);
-  assert.match(none.stderr, typedBack);
+  // #890 5: the owner typed nothing here, so the refusal does not say a typed-back line is no yes.
+  assert.doesNotMatch(none.stderr, typedBack);
   assert.match(none.stderr, whatCounts);
   assert.equal(existsSync(safetyFile), false);
   // A worker's yes never counts: its refusal sends the owner elsewhere instead of asking for a yes there.
@@ -2000,4 +2003,89 @@ test('#766: approvals refuses off, and --until goes only with approvals auto and
   const plain = arm(env, ['approvals', 'auto', '--scope', 'global'], 'test-session-766c');
   assert.equal(plain.code, 0, plain.stderr);
   assert.match(plain.stdout, /confirm approvals auto global \(request/);
+});
+
+// #890 4: whether the owner typed the confirm line back is read from their whole message, not from a cut quote of it
+// holding "confirm <line> " anywhere.
+test('#890 4: the typed-back sentence follows the confirm line in the whole message, not a substring of its quote', () => {
+  const { env } = sandbox();
+  const args = ['push', 'auto', '--scope', 'global'];
+  const typedBack = /A typed-back confirm line, with or without its request id, is not a yes/;
+  const ended = (said, session) => {
+    const pre = arm(env, args, session);
+    say(env, session, said(confirmLine(pre.stdout)), transcript(pre.stdout));
+    const res = setAs(env, session, args);
+    assert.equal(res.code, 2, res.stderr);
+    assert.match(res.stderr, /came after the confirm line was shown and was not a yes/);
+    return res.stderr;
+  };
+  assert.doesNotMatch(ended(() => 'please do not confirm push auto yet', 's-890-a'), typedBack, 'a mention of confirm is no typed-back line');
+  assert.match(ended((line) => `${'a long note about the release plan first, '.repeat(3)}then ${line}`, 's-890-b'), typedBack, 'the line after the cut of the quote');
+  // A scope path with a quote or two spaces reads the same in the owner's words and in the line (review of #890 4).
+  const req = { line: 'push', to: 'auto', scope: "/tmp/it's  here" };
+  assert.ok(confirmTyped(`yes: confirm push auto /tmp/it's here`, req), 'a quote and spaces in the scope path');
+});
+
+// #890 2: a worker's refusal to remove a switch names the removal the owner says, not a value.
+test('#890 2: a worker removing a switch is refused with the removal the owner says', () => {
+  const { env, safetyFile } = sandbox();
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+  const wenv = { ...env, CLAUDE_CODE_SESSION_ID: 'worker-1' };
+  const res = setAs(wenv, 'worker-1', ['push', 'unset', '--scope', 'global']);
+  assert.equal(res.code, 2, res.stderr);
+  assert.match(res.stderr, /Refused because this session is an onscope worker, where a yes never confirms a switch; the owner says "remove the push switch for global" in the master or a session of their own/);
+  assert.equal(load(safetyFile).switches.global.push, 'ask');
+});
+
+// #846 9: the undo of an --until change goes back to what the scope held, and an override of another scope's timed
+// switch is undone by removing the override.
+test('#846 9: --until over an unlimited auto undoes to that auto; overriding an inherited timed switch undoes by removal', () => {
+  const { env, repo, key, owner } = sandbox();
+  const until = isoLocal(Date.now() + 3 * 3600_000).slice(0, 16);
+  assert.equal(owner('approvals', 'auto', '--scope', 'global').code, 0);
+  const timed = arm(env, ['approvals', 'auto', '--scope', 'global', '--until', until], 's-846-a');
+  assert.equal(timed.code, 0, timed.stderr);
+  assert.match(timed.stdout, /Undo after applying: say "set approvals back to auto for global" \(node .* set 'approvals' 'auto' --scope 'global' --yes\)/);
+  assert.equal(owner('approvals', 'auto', '--scope', 'global', '--until', until).code, 0);
+  const over = arm(env, ['approvals', 'ask', '--scope', 'repo', '--cwd', repo], 's-846-b');
+  assert.equal(over.code, 0, over.stderr);
+  assert.match(over.stdout, new RegExp(`Undo after applying: say "remove the approvals switch for ${esc(key)}" \\(node .* set 'approvals' 'unset' --scope '${esc(key)}' --yes\\)`));
+  // The scope's own timed switch still comes back with its end.
+  const away = arm(env, ['approvals', 'ask', '--scope', 'global'], 's-846-c');
+  assert.match(away.stdout, new RegExp(`Undo after applying: say "set approvals back to auto until ${until} for global"`));
+});
+
+// #867 6, 7: the session-start migration of the Bash(rm *) deny rule, called directly: its guards for a missing record,
+// a record already checked and a deny that is not a list, each pinned by what it leaves untouched.
+test('#867 6, 7: migrateRmDeny leaves a machine with no record, a checked record and a deny that is no list alone, and says plainly how to undo', async () => {
+  const { migrateRmDeny, RM_DENY } = await import('../scripts/safety.mjs');
+  const saved = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const setup = (record, settings) => {
+      const config = join(tempDir(), 'config');
+      mkdirSync(join(config, 'onscope'), { recursive: true });
+      if (record) writeFileSync(join(config, 'onscope', 'setup-state.json'), JSON.stringify(record));
+      if (settings) writeFileSync(join(config, 'settings.json'), JSON.stringify(settings));
+      process.env.CLAUDE_CONFIG_DIR = config;
+      return { settings: () => (existsSync(join(config, 'settings.json')) ? load(join(config, 'settings.json')) : undefined), record: () => load(join(config, 'onscope', 'setup-state.json')), config };
+    };
+    const none = setup(undefined, {});
+    assert.equal(migrateRmDeny(), '', 'no /setup record');
+    assert.deepEqual(none.settings(), {});
+    const checked = setup({ version: 1, added: {}, rmDenyChecked: true }, {});
+    assert.equal(migrateRmDeny(), '', 'a record already checked');
+    assert.deepEqual(checked.settings(), {});
+    const odd = setup({ version: 1, added: {} }, { permissions: { deny: 'Bash(ls *)' } });
+    assert.equal(migrateRmDeny(), '', 'a deny that is no list');
+    assert.deepEqual(odd.settings(), { permissions: { deny: 'Bash(ls *)' } });
+    assert.deepEqual(odd.record(), { version: 1, added: {} });
+    const fresh = setup({ version: 1, added: {} }, {});
+    const said = migrateRmDeny();
+    assert.match(said, new RegExp(`Undo: the user says "remove the rm deny rule", and Claude deletes "${esc(RM_DENY)}" from the permissions\\.deny list in ${esc(join(fresh.config, 'settings.json'))}; later session starts do not add it again\\.`));
+    assert.deepEqual(fresh.settings().permissions.deny, [RM_DENY]);
+  } finally {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+  }
 });

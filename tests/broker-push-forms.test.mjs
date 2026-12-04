@@ -71,7 +71,7 @@ async function outcome(s, command, { wait = false, cwd = s.wt } = {}) {
 }
 const records = (s) => (existsSync(join(s.data, 'approvals.jsonl')) ? readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
-// #738: `safety show` prints the default as `push auto (default)`, and the worker's own branch, in every form git
+// #738: `safety show` prints the default as `push auto (default: own branch only; set push auto to cover other branches)`, and the worker's own branch, in every form git
 // takes for it, runs unasked under it (as under every other switch value, owner 2026-11-27).
 const OWN_FORMS = [
   'git push origin fix/demo',

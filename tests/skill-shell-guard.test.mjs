@@ -41,7 +41,7 @@ test('an ordinary skill command runs: no output', () => {
 });
 
 test("the kill guard's and the here-document guard's deny refuse a skill command, named by the skill", () => {
-  for (const [command, why] of [['pkill -f node', /kill only the PIDs/], ['cat > a.txt <<EOF\nx\nEOF\ny\nEOF', /here-document|EOF/]]) {
+  for (const [command, why] of [['pkill -f node', /kill only the PIDs/], ['KILL' + 'ALL node', /kill only the PIDs/], ['cat > a.txt <<EOF\nx\nEOF\ny\nEOF', /here-document|EOF/]]) {
     const res = load(command);
     assert.equal(res.status, 0, res.stderr);
     assert.equal(res.decision, 'deny', command);
@@ -144,4 +144,14 @@ test('a guard that hangs is killed at its time limit and refuses', async () => {
   assert.ok(Date.now() - started < 10000, 'killed at the limit, not left to run');
   assert.equal(res.status, null);
   assert.match(readGuard('slow.mjs', res).refuse, /could not run \(timed out after 0\.3 s\)/);
+});
+
+// #856 1: a guard gets at least the time its own PreToolUse entry gives it, and answers well inside this hook's own limit,
+// so its refusal carries its own reason, not Claude Code's timeout.
+test('the time limit of each guard is at least its PreToolUse limit and well under this hook\'s', async () => {
+  const { GUARD_TIMEOUT_MS } = await guard();
+  const own = hooks.PreToolUse.flatMap((g) => g.hooks).filter((h) => h.args?.some((a) => /(kill|heredoc)-guard\.mjs$/.test(a)));
+  assert.equal(own.length, 2);
+  for (const h of own) assert.ok(GUARD_TIMEOUT_MS >= h.timeout * 1000, `${h.args.at(-1)}: ${GUARD_TIMEOUT_MS} ms < its ${h.timeout} s`);
+  assert.ok(GUARD_TIMEOUT_MS + 10_000 <= entry.timeout * 1000, `${GUARD_TIMEOUT_MS} ms leaves under 10 s of the hook's ${entry.timeout} s`);
 });

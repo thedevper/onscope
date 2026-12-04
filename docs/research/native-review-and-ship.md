@@ -20,7 +20,7 @@ Docs change often: recheck these claims after 2027-01-02, or sooner when the cha
 
 | Piece | Where it runs | Plan | What it does | Merges? |
 |---|---|---|---|---|
-| `/ship` | your local session | any; counts against your usage [ship] | commits, pushes, opens the PR as you, runs `/code-review`, then watches the PR [ship] | no: "merge the pull request yourself" [ship] |
+| `/ship` | your local session | any; counts against your usage [ship] | commits, pushes, opens the PR as you, runs `/code-review`, then watches the PR [ship] | no: "Merge the pull request yourself." [ship] |
 | `/steward` | your local session | any [ship] | the watch part of `/ship` only, on an open PR: fixes failing checks, merges the base branch in on a conflict, answers review comments, for up to 7 days [ship] | no [ship] |
 | `/code-review` | a background subagent in your session | any [local-review] | reviews a branch, PR, path or range; `--fix` applies findings, `--comment` posts them [local-review] | no |
 | `/code-review ultra` | cloud sandbox | Pro, Max, Ultra (3 free runs, then usage credits) [ultrareview] | a deep multi-agent review, 5 to 15 minutes [ultrareview] | no |

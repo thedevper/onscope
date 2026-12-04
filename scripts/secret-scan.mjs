@@ -17,17 +17,21 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdinText } from './lib/io.mjs';
 import { dataDir, home, real, settingsPath } from './lib/paths.mjs';
-import { AWS_SECRET, STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
+import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { approvableWorker, entries, note, scanApproved } from './safety-confirm.mjs';
 import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
-// The shapes are redact's VENDOR_SHAPES and AWS_SECRET (lib/redact.mjs), one list for both: vendor token formats, private key
+// The shapes are redact's VENDOR_SHAPES (lib/redact.mjs), one list for both, and an AWS secret key: vendor token formats, private key
 // blocks, a JWT, a URL with user:password@ and a Bearer token, high-confidence by their own prefix or structure.
 // Nothing else is read (owner, 2026-11-27: the generic key = value and quoted-password heuristics asked mostly on
 // fixtures and the scanner's own source).
-const EVERY = [...VENDOR_SHAPES, AWS_SECRET].map((re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`));
+// #865 2: an AWS secret access key under redact's AWS_SECRET name, which this pattern covers, and the other names it goes
+// by (aws_secret_key, AWS_SECRET_KEY, aws-secret, SecretAccessKey as aws iam create-access-key prints it,
+// secret_access_key), with AWS_SECRET's value rule. Redaction still knows only the first name (a card).
+const AWS_SECRET_NAMES = /(?:aws[_-]?secret(?:[_-]?access)?(?:[_-]?key)?|secret[_-]?access[_-]?key)["']?\s*[:=]\s*["']?(?=[A-Za-z0-9/+]*[0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/i;
+const EVERY = [...VENDOR_SHAPES, AWS_SECRET_NAMES].map((re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`));
 // A URL's password or a Bearer token that only stands in for one: a template or variable (${pass}, {cfg.password},
 // $PASS, %s), an ordinary word (postgres, secret), or words joined by - _ or . with up to 4 digits after, one of them a
 // word that marks a stand-in (test-secret, dummy-password). word: whether one ordinary word counts (not for a URL to
@@ -580,17 +584,27 @@ const runsProgram = (value) => value === undefined || !NO_PROGRAM.test(value.tri
 // words, no option that writes a file or runs a program and no redirect: its call is no hidden step (#802 16).
 const BODY_READS = new Set([...STILL].filter((sub) => !/^(push|tag|ls-remote)$/.test(sub)));
 // Options of a read that write a file or run a program (log --output=.git/refs/tags/v1, ls-remote --upload-pack; #703).
-// git takes a prefix of --upload-pack and --exec (ls-remote --upl=…).
+// git takes a prefix of --upload-pack and --exec (ls-remote --upl=…). An option that only turns on what the step already
+// runs by default adds nothing (#865 4): git diff runs the textconv program and the external diff a config file sets, git
+// log -p the textconv program; on any other read it counts (log --ext-diff, cat-file and diff-tree --textconv, and show
+// --textconv, which runs it on a blob, HEAD:file, where plain git show does not). It still counts when the step sets a
+// program (-c diff.external, GIT_EXTERNAL_DIFF: runs) or the line may set one in an earlier step (export, git config, an
+// attributes file), which this scan does not follow; without the option such a step reads as before (#794 review).
 const READ_RUNS = /^--(output|u(p(l(o(a(d(-(p(a(ck?)?)?)?)?)?)?)?)?)?|e(x(ec?)?)?|ext-diff|textconv)(=|$)/;
+const BY_DEFAULT = { diff: ['--textconv', '--ext-diff'], log: ['--textconv'] };
+let setsUp = false; // the line being read names a step that may set a diff or textconv program
+const SETS_UP = /\bexport\b|\bconfig\b|attributes|\bGIT_\w*=/;
+const readRuns = (sub, t, runs = false) => READ_RUNS.test(t) && (runs || setsUp || !BY_DEFAULT[sub]?.includes(t));
 function readsOnly(body) {
   const segs = shellWords(body.replace(/^\s*(function\s+)?[^\s(){}]+\s*(\(\s*\))?\s*[{(]/, ''));
-  return segs.length > 0 && segs.every((c) => !c.out.length && !c.here && c.w[0]?.t === 'git' && BODY_READS.has(c.w[1]?.t) && c.w.every((x) => !x.dyn && !READ_RUNS.test(x.t)));
+  return segs.length > 0 && segs.every((c) => !c.out.length && !c.here && c.w[0]?.t === 'git' && BODY_READS.has(c.w[1]?.t) && c.w.every((x) => !x.dyn && !readRuns(c.w[1].t, x.t)));
 }
 
 // The git steps in a shell line: commit, push, or "any" (a hidden step, see scanAny), with the repo
 // context each runs in.
 export function gitActions(command, cwd) {
   moveKeys.clear(); // one line's reading: a folder may become a repo of its own between two
+  setsUp = SETS_UP.test(command);
   const actions = [];
   const release = releaseLine(command);
   const added = new Map();
@@ -830,6 +844,9 @@ export function gitActions(command, cwd) {
         stack.splice(0, Infinity, ...keep.stack);
         continue;
       }
+      // A line that defines a function named git may run its body at any git word (#865 6): one hidden step, since a hidden
+      // step scans the repo as it is now and those of a line collapse. Each git step is still read, its push ask and scan too.
+      if (!prog.dyn && name === 'git' && defs.has(prog.t)) uncertain();
       if (prog.dyn || name !== 'git') {
         const safe = KNOWN_SAFE.has(prog.t) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
         const code = (INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t))) || (SHELLS.test(name) && (seg.piped || seg.here) && lineGit);
@@ -909,7 +926,7 @@ export function gitActions(command, cwd) {
       if (runs && READS.includes(sub)) bad = true;
       // A read whose own option writes a file (log --output=.git/refs/tags/v1) or runs a program (ls-remote --upload-pack)
       // may move a ref: it is read as an unknown step (#703).
-      if (STILL.has(sub) && !/^(push|tag)$/.test(sub) && args.some((a) => READ_RUNS.test(a.t) || (sub === 'ls-remote' && /^-u/.test(a.t)))) bad = true;
+      if (STILL.has(sub) && !/^(push|tag)$/.test(sub) && args.some((a) => readRuns(sub, a.t, runs) || (sub === 'ls-remote' && /^-u/.test(a.t)))) bad = true;
       if (bad || (unsure && upload)) {
         uncertain(!lost && upload, bad ? [] : args);
         continue;
@@ -1040,6 +1057,7 @@ export function gitActions(command, cwd) {
       } else if (wt && sub === 'commit') still = true;
       else if (wt && !STILL.has(sub) && !BLIND.has(sub) && !/^(add|config)$/.test(sub)) wt.wide = true;
       if (sub === 'tag') {
+        const madeTag = tagMade(args);
         // An annotated tag's message file leaves with the tag: a push after it in this repo reads the file (#703 1).
         for (let k = 0; k < args.length; k++) {
           const a = args[k];
@@ -1055,12 +1073,12 @@ export function gitActions(command, cwd) {
             if (at && a.t[at] === 'F') file = value;
           }
           if (file?.dyn) blind ||= 'an expansion names the message file of git tag';
-          else if (file && file.t !== '-') tagFiles.push({ key: moveKey(ctx), path: resolve(ctx.here ?? ctx.dir, untilde(file.t)) });
+          else if (file && file.t !== '-') tagFiles.push({ key: moveKey(ctx), path: resolve(ctx.here ?? ctx.dir, untilde(file.t)), name: madeTag?.name });
         }
         // A tag step it cannot read (or whose commit it cannot find) may move any tag. Its commit
         // counts only when named by HEAD, a local branch or tag, its id, or a remote-tracking ref no
         // push earlier on the line moved (a fetch ends tags already; #354). FETCH_HEAD never counts.
-        const made = tags && tagMade(args);
+        const made = tags && madeTag;
         // A target that names a tag made or moved earlier on the line reads, when the line runs, the
         // commit that step gave it, not the one there is now (git tag -f v1 x && git tag v9 v1).
         const madeHere = (t) => [...tags.keys()].some((k) => k === `${repoKey(ctx)}\0${t.replace(/^(refs\/)?tags\//, '')}`);
@@ -1085,7 +1103,7 @@ export function gitActions(command, cwd) {
           still = false;
           // A tag step not followed above (a delete, after another move, at a tag made on the line) moves a tag a push may
           // then send, read as it is now (#703 2): a later push reads the commit it names, or every branch and tag.
-          const target = tagMade(args)?.target;
+          const target = madeTag?.target;
           const ids = target ? idsOf(ctx, target) : [];
           // A delete brings no commit, so what a fetch brought is not put on a ref by it.
           moves.push({ key: moveKey(ctx), ids: new Set(ids), from: /^(-d|--delete)$/.test(args[0]?.t ?? '') ? [] : [...fetched], pulled: false, open: !ids.length });
@@ -1213,7 +1231,7 @@ export function gitActions(command, cwd) {
           const steps = here.filter((m) => !m.pulled);
           // A step none of whose words names a commit (git merge -, a rebase onto the upstream) may bring any local branch.
           const moved = steps.length ? { ids: [...new Set(steps.flatMap((m) => [...m.ids]))], open: steps.some((m) => m.open) } : null;
-          const files = tagFiles.filter((f) => f.key === moveKey(c)).map((f) => f.path);
+          const files = tagFiles.filter((f) => f.key === moveKey(c));
           actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...g, tags: new Map(tags ?? []), release, moved, files });
         }
       }
@@ -1283,7 +1301,9 @@ export function findInDiff(text) {
 // release: the call is the release line (releaseLine), whose push names a tag as git push origin tag v1 does.
 // moved: when a step earlier on the line in this repo may move a branch or HEAD (#694), the commit ids those steps name
 // (ids) and whether one names none (open: read every branch); else null.
-function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false, moved = null) {
+// sent: filled with the name each refspec source names, refs/tags/ or tags/ taken off, lower case (a case-insensitive
+// disk resolves refs/tags/V0 to the tag v0) (a tag's message file goes only with its tag).
+function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false, moved = null, sent = new Set()) {
   const revs = new Set();
   // The tags made earlier on the line in this repo, by name.
   const repo = made.size ? `${repoKey(ctx)}\0` : '';
@@ -1316,6 +1336,7 @@ function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false,
   for (const spec of del ? [] : specs) {
     const src = spec.replace(/^\+/, '').split(':')[0];
     if (!src) continue;
+    sent.add(src.replace(/^(refs\/)?tags\//, '').toLowerCase());
     // A tag made earlier on the line counts with its new commit, beside whatever the name reads as now.
     const shas = tags.get(src.replace(/^refs\/tags\//, ''));
     for (const sha of shas ?? []) revs.add(sha);
@@ -1350,11 +1371,14 @@ function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false,
   return [...revs];
 }
 
-// What the pushed remote already has: its remote-tracking refs. A push whose target it cannot read (--repo, a push
-// option, an expansion) excludes every remote's refs. A remote this clone never fetched, or a URL no configured
-// remote has, holds nothing it can see, so nothing is excluded: a commit already on origin is still read when it
-// goes to a second remote (#395). The first push there reads the history it sends; git push then records it in
-// that remote's refs. A mirror's refs alone never count: a commit pushed to an internal mirror first is still
+// What the pushed remote already has, as git log arguments after --not: its remote-tracking refs
+// (--glob=refs/remotes/<name>/*, without those of a remote named <name>/x). Every remote's refs (--remotes) when the
+// push names its target by --repo, --receive-pack, --exec or an expansion, when git's own pick (pushRemote,
+// pushDefault, the branch's remote, origin) names no configured remote, or when the name holds a glob character.
+// Nothing ([]) when its words name the remote two ways, when a URL is the URL of no configured remote or of more than
+// one, or when the remote has no tracking refs of its own (never fetched): a commit already on origin is still read
+// when it goes to a second remote (#395). The first push there reads the history it sends; git push then records it
+// in that remote's refs. A mirror's refs alone never count: a commit pushed to an internal mirror first is still
 // scanned when it goes to GitHub.
 function targetHas(ctx, args) {
   const every = ['--remotes'];
@@ -1444,10 +1468,16 @@ function scan(action) {
   const hits = [];
   // What the remote has already: the push's target, or for a commit any remote.
   let target = ['--remotes'];
+  let files = action.files ?? [];
   if (action.kind === 'push') {
     const pushedTags = [];
-    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags, pushedTags, action.release, action.moved);
-    tooLarge ||= tagMessages(ctx, revs.some((r) => r === '--tags' || r === '--all') ? ['refs/tags/'] : pushedTags, found);
+    const sent = new Set();
+    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags, pushedTags, action.release, action.moved, sent);
+    const everyTag = revs.some((r) => r === '--tags' || r === '--all');
+    tooLarge ||= tagMessages(ctx, everyTag ? ['refs/tags/'] : pushedTags, found);
+    // A tag's message file is read only when the push may send that tag (#865 4): every tag (--tags, --follow-tags, a
+    // mirror, push.followTags, a glob, an expansion, a wide read), a refspec naming it, or a tag step whose name it did not read.
+    files = files.filter((f) => everyTag || !f.name || sent.has(f.name.toLowerCase())).map((f) => f.path);
     target = targetHas(ctx, action.args);
     if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:%x00commit %H %P%n%B', ...revs, '--not', ...target]));
   }
@@ -1479,7 +1509,7 @@ function scan(action) {
     }
     if (add) tooLarge ||= scanUntracked(ctx, { ignored: add.force, specs: add.specs?.every(inside) ? add.specs : null }, found, unscannable, hits);
   }
-  for (const file of action.files ?? []) {
+  for (const file of files) {
     try {
       if (readFileSync(file, 'utf8').split('\n').some(hit)) found.push(`the message file ${basename(file)}`);
     } catch {}

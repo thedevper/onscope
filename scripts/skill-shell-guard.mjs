@@ -1,12 +1,12 @@
 // The PreSkillShellCommand hook (Claude Code 2.1.332 and later, #772): a skill's injected shell command (!`cmd` or a
 // ```! block) runs while the skill loads, and PreToolUse hooks do not fire for it (hooks docs, "PreSkillShellCommand",
-// read 2026-12-02). This hook puts the same command through the guards PreToolUse Bash runs (secret-scan, kill-guard,
-// heredoc-guard; hooks/hooks.json), with the same input: the event's input has the PreToolUse shape (tool_name,
-// tool_input.command, permission_mode, cwd).
+// read 2026-12-02). This hook puts the same command through the guards PreToolUse Bash runs (kill-guard,
+// heredoc-guard; hooks/hooks.json; the secret scan's reading of git runs in-process, below), with the same input: the
+// event's input has the PreToolUse shape (tool_name, tool_input.command, permission_mode, cwd).
 // - A guard's deny or exit 2 refuses the command.
 // - A guard's ask refuses it too: on this event nobody can be asked (the docs: ask counts as deny). The reason tells
 //   Claude to run it as its own Bash call, where PreToolUse asks as usual.
-// - A guard's systemMessage (secret-scan's bypassPermissions notes) is passed on, and the command runs.
+// - A guard's systemMessage is passed on, and the command runs.
 // - A guard that crashes or times out refuses the command, as onFailure block does on PreToolUse.
 // - A commit, a push or a hidden git step (eval, sh -c; secret-scan's gitActions) is refused outright, never scanned:
 //   Claude Code collects every hook answer of a skill before its first command runs, so a commit after a separate
@@ -25,15 +25,18 @@ import { gitActions } from './secret-scan.mjs';
 import { pluginRoot, real } from './lib/paths.mjs';
 
 // Each guard with the gate its PreToolUse sh wrapper uses (hooks/hooks.json), read on the command with quotes,
-// backslashes and line breaks taken out (gi\<newline>t is git to the shell), so a command no guard reads starts no guard: the secret scan for git (any case), a $, a
-// backtick or safety; the kill guard for pkill or killall; the here-document guard for <<. The input is already JSON
-// decoded here, so a \uXXXX escape the sh gates match on is read as its character.
+// backslashes and line breaks taken out (the shell joins a word split by a backslash-newline), so a command no guard
+// reads starts no guard: the kill guard for pkill or killall; the here-document guard for <<. The input is
+// already JSON decoded here, so a \uXXXX escape the sh gates match on is read as its character.
+// The secret scan is not run here (#856 1): it answers only on a line whose gitActions holds a step, and decide()
+// refuses every such line before any guard runs, so its run could change no answer.
 const GUARDS = [
-  ['secret-scan.mjs', /git|\$|`|safety/i],
   ['kill-guard.mjs', /pkill|killall/i],
   ['heredoc-guard.mjs', /<</],
 ];
-const GUARD_TIMEOUT_MS = 25_000;
+// Each guard gets at least the 15 s its own PreToolUse entry has, and answers well inside this hook's 60 s, so a slow
+// guard refuses with its own reason rather than with Claude Code's timeout.
+export const GUARD_TIMEOUT_MS = 25_000;
 
 // One guard's run on the input: { status, stdout, stderr }; a timeout or a failed start reads as status null.
 export function runGuard(file, text, root, timeoutMs = GUARD_TIMEOUT_MS) {
@@ -99,9 +102,8 @@ async function decide(text, root = pluginRoot()) {
   }
   if (git) return deny(`onscope: a skill's injected git commit or push is not run, since the secret scan reads it before the skill's earlier commands (a git add) have run.\nonscope blocked this injected shell command${where}; Claude can run it as its own Bash call, where the usual checks apply.`);
   const bare = command.replace(/[\\"'\r\n]/g, '');
-  // The guards get the input without its session id: the secret scan records a `safety.mjs preview` or `set` it reads
-  // for the owner's confirm flow by session (scripts/safety-confirm.mjs note), which only Claude's own Bash call may
-  // do. A session-keyed approval it would look up is then not found, which refuses: the safe side.
+  // The guards get the input without its session id, so none keys anything to the session; a session-keyed approval
+  // one would look up is then not found, which refuses: the safe side.
   const forwarded = JSON.stringify({ ...input, session_id: undefined });
   const runs = await Promise.all(GUARDS.filter(([, gate]) => gate.test(bare)).map(([g]) => runGuard(g, forwarded, root).then((res) => readGuard(g, res))));
   const refuse = runs.map((r) => r.refuse).filter(Boolean);

@@ -362,7 +362,7 @@ test('an older /setup install gets the Bash(rm *) deny rule once, recorded, with
   const w = oldDefault({ ours: false, rm: true });
   const said = w.start();
   assert.match(said, /the rm-trash mod that moved a plain rm to the Trash is gone \(#702\); this session added the deny rule Bash\(rm \*\)/);
-  assert.match(said, /Undo: run \/setup with the rule removed, or delete it from that file\./);
+  assert.match(said, /Undo: the user says "remove the rm deny rule", and Claude deletes "Bash\(rm \*\)" from the permissions\.deny list in .*settings\.json; later session starts do not add it again\./);
   assert.deepEqual(w.settings().permissions.deny, [RM_DENY]);
   assert.deepEqual(w.record().added['permissions.deny'], [RM_DENY]);
   assert.deepEqual(w.settings().permissions.ask, [PUSH_ASK, CLONE_ASK], 'the rest of settings stays');
