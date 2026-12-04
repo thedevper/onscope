@@ -17,7 +17,8 @@ reviewers (depth 1 and 2) sends its diff to Google; nothing has to be turned on 
 "turn off Gemini review here": Claude runs `scripts/gemini-review.mjs off`, which sets `onscope.geminiReview=false` in
 that clone's local git config (`git config --local`, never committed, shared by the clone's worktrees). `on` removes
 that opt-out, and `status` shows it. git reads the value as a boolean, so `no`, `off` and `0` are an opt-out too, and a
-value git cannot read as one counts as off. The check reads every scope git reads (system, global, the clone's local
+value git cannot read as one counts as off; only the value read last counts, so a bad value in one scope does not
+hide a later one. The check reads every scope git reads (system, global, the clone's local
 config, a worktree's own config, `include.path` files, and a value given for one command with `git -c` or the
 `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` variables; the last value wins), so `git config --global
 onscope.geminiReview false` turns it off in every repo, and a local `true` turns one repo back on under it: `on` removes
@@ -34,8 +35,17 @@ In a repo where it is on, each review sends:
   digits`>`), so no line of the diff can close them: a commit range (`base...head`), or the working tree against a
   commit plus every untracked file that `.gitignore` does not ignore (an untracked nested repo is skipped and named in
   the output; an untracked link, to a file or a folder, is sent as a link: its target path, not what it leads to).
-  Removed and context lines are part of a diff, so they are sent too. Renames are not detected, so a renamed file is
-  sent as a deletion and an addition, with its whole text, and both names are checked;
+  Removed and context lines are part of a diff, so they are sent too. Renames and copies are detected (`-M -C`), so a
+  renamed file sends only what changed, and both names are checked. A block of 4 or more lines (80 or more characters
+  that are not white space) removed in one place and added unchanged in another, in the same order, is sent as one
+  `~` note on each side (`~ 30 line(s) added here, moved unchanged from <file> (left out)`), with the hunk around it
+  cut into hunks whose `@@` headers keep every line number true, so a file split costs almost nothing. Gemini does
+  not see the moved lines in their new place: a block moved into another function or scope, where its names bind to
+  something else, is not reviewed there. Lockfiles
+  (`package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `bun.lockb`, `Cargo.lock`,
+  `go.sum`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `pubspec.lock`, `Podfile.lock`,
+  `packages.lock.json`) and minified or map files (`*.min.js`, `*.min.css`, `*.map`) are not sent and are named in
+  the output's `left_out`;
 - a fixed review prompt and the JSON schema of the answer;
 - whatever agy itself sends with a request (your account, the model and its own metadata).
 
@@ -52,11 +62,22 @@ Before anything is sent, every line of the diff is scanned for what looks like a
   `*.tfvars`, `*.tfvars.json` and `terraform.tfstate` (its `.backup` too);
 - by content: a private key block (PGP included), a GitHub (`ghp_`, `github_pat_`), `sk-` (with a digit in it),
   Stripe (`sk_live_`, `rk_live_`), AWS (`AKIA`, `ASIA`, a line setting the secret access key), Slack (`xox…`) or
-  Google (`AIza…`) key or token, a JWT, an npm token (`npm_` and 36 characters anywhere, or any value the `_authToken` key is set to after its `=`,
-  however it is quoted, escaped or bracketed; only the line's end, a closing quote or backtick then a space or the line's end, and a
-  `${…}`, `$VAR`, `${{ … }}` or `<…>` placeholder are no value), an
-  `Authorization: Bearer` value of 16 or more characters, a password in a URL (a user and a password before the host's `@`; a user holding `#` or `?`, or, after a host such as `localhost`, an IP or a dotted name, a port followed by `#` or `?` as in `localhost:1#@…`, is a fragment or query, not a password; not a
-  password that starts with `$`, `%`, `*`, `{` or `<`, such as a `${…}`, `<…>` or `***` placeholder), and a key that names a secret set to a value, after `=` or `:` (code, JSON, YAML,
+  Google (`AIza…`) key or token, a JWT, an npm token (`npm_` and 36 characters anywhere; any value the `_authToken` key is set to after
+  its `=`, however it is quoted, escaped or bracketed; or the key, a space and a run of 16 letters, digits, `_` or `-` holding a digit,
+  as `npm config set …:_authToken <token>` writes it. No value: the line's end; a quote or backtick then the line's end, or then
+  spaces and the line's end, a quote, or a word of letters and `-` then a space or the line's end; a `${…}`, `$VAR`, `${{ … }}` or
+  `<…>` placeholder (each run up to 200 characters, `<…>` up to 80) not run on into a letter, digit, `_` or `-`;
+  `process.env.<NAME>`; and, after a space, a word of letters and `-` (up to 201) then a space, which is prose such as
+  `set _authToken= in .npmrc`), an
+  `Authorization: Bearer` value of 16 or more characters, a password in a URL (a user and a password before the host's `@`; a user
+  holding `#` or `?`, or one that starts with `[` (an IPv6 host), is no user; after a host such as `localhost`, an IP or a dotted name,
+  a port followed by `#` or `?` is a fragment or query, not a password, when what follows the `#` or `?` is empty or holds `=` or `&`,
+  or what follows the `@` is no dotted name, as in `localhost:1#@…` and `example.com:3000?u=a@b`, so a dotted user such as
+  `john.doe:1234#x@db.corp.lan` still counts; not a password that starts with `$`, `%`, `*`, `{` or `<`, such as a `${…}`, `<…>`
+  or `***` placeholder; and not one for a placeholder host, which the world cannot reach or which is kept for examples:
+  `localhost`, `127.x.x.x`, `0.0.0.0`, `[::1]`, `example.com`, `example.org`, `example.net` and their subdomains, and names
+  under `.test`, `.example`, `.invalid` and `.localhost`; a host list such as `mongodb://…@h1:27017,h2:27017/x` passes only when
+  every host in it is one), and a key that names a secret set to a value, after `=` or `:` (code, JSON, YAML,
   `.env`, `export`). The key is split into parts at `_`, `.`, `-` and a case change. A quoted value of 8 or more
   characters counts when any part is `password`, `passwd`, `pwd`, `secret`, `token`, `credential` or `apikey` (plural
   or with digits, such as `password1`), or the key holds `private_key` or `api_key`, or the key ends in such a word:
@@ -65,10 +86,29 @@ Before anything is sent, every line of the diff is scanned for what looks like a
   `--api-token`; not `token_url` or `password_min_length`), and the value is 8 or more characters, not all digits and holds a character no code name
   has, such as a digit or a `-`, so code such as `token = readToken(cfg)` passes. Only a value that is wholly a
   `${…}`, `$VAR`, `<…>`, `{{…}}` or `%…%` reference is skipped: one that merely starts with `$`, such as a bcrypt
-  hash, counts. Every repeat in these patterns is capped (a key of 81 characters, a value of 500), so one long line is
+  hash, counts. A value that is a regex source (a backslash escape such as `\$` or `\w`, a bracketed class, and no run of
+  20 letters and digits, which a random token has) is no value.
+
+  In a test file of source code (a file with a code extension such as `.js`, `.ts`, `.py`, `.go` or `.rb`, in a folder
+  named `test`, `tests`, `__tests__`, `spec`, `specs`, `fixtures`, `__fixtures__`, `testdata`, `test-data` or `__mocks__`,
+  or named `*.test.*`, `*.spec.*`, `*_test.*`, `*-test.*`, `*_spec.*`, `*-spec.*` or `test_*.py`; never a YAML, JSON,
+  properties, Terraform, shell or env file, one under a config, deploy, Helm, Kubernetes, infra or CI folder such as
+  `.github/`, or one named for production or staging), and, for a renamed file, whose old name was one too, the generic
+  shapes pass: a key set to a value, the `_authToken` key and the AWS secret access key line, whose values have no shape
+  of their own, so a made-up one there was refused before. A provider's shape is refused in a test file too: a key
+  block, `ghp_`, `sk-`, `AKIA`, `xox…`, `AIza…`, a JWT, `npm_`, a bearer token; 40 characters of base64 after a key
+  whose name holds `secret`, however it is spelled (`secretAccessKey`, `AWS_SECRET_KEY`, `aws.secretKey`) and the value
+  wrapped (quotes, escaped quotes, backticks, `"""`, `$'…'`, parentheses, or on the next line after a backslash); a
+  value starting with a provider's prefix (`glpat-`, `GOCSPX-`, `xapp-`, `sk_test_`, `SG.`, `hf_`, `dop_v1_`, `pypi-`,
+  `shpat_` and others) set to a key that names a secret; and a password in a URL for a host that is no placeholder.
+  The refusal names the kind of shape that matched (never the value), and
+  the run log keeps it, so false refusals can be counted. Every repeat in these patterns is capped (a key of 81 characters, a value of 500), so one long line is
   scanned in linear time; a longer key or value is not matched.
 
-The scan knows only these shapes: it is a net, not a guarantee. Known misses, so a review of such a diff is sent:
+The scan knows only these shapes: it is a net, not a guarantee. It stops a real secret of a known shape from going to
+Google; nothing stops one with no known shape, so what goes out is still the user's own review. Known misses, so a
+review of such a diff is sent: a password in a URL for a placeholder host (`localhost`, `example.com`); any value of a
+generic shape with no provider prefix in a test file of source code; a quoted value that reads as a regex source;
 an all-letter unquoted value (`DB_PASSWORD=changemeplease`); an unquoted value holding `#`, `(` or another stop
 character; a quoted value with a space, holding the other quote, in backticks or shorter than 8 characters; Go's `:=`,
 Ruby's `=>` and a typed TypeScript field (`apiKey: string = "…"`); a fallback literal after `||`, `or` or a getenv
@@ -76,7 +116,8 @@ default; an XML element such as `<password>…</password>`; a command-line flag 
 (`--password value`); a key word that is not the key (`const conn = "postgres-password-x1"`); a secret split across
 lines or built from parts; an unquoted value inside a quoted whole pair (compose's `"K=V"`,
 `curl -H "X-Api-Key: …"`); a URL with an empty user (`redis://:pass@host`), and one whose user looks like a host
-(`db.example.com`) and whose password is up to 5 digits then `#` or `?` (read as a port and a fragment); the token shapes of a Slack webhook URL,
+(`db.corp.lan`) and whose password is up to 5 digits then `#` or `?` then text holding `=` or `&`, or before an `@` and no
+dotted name (read as a port and a query or fragment); the token shapes of a Slack webhook URL,
 SendGrid `SG.`, the newer npm `npm_`, GitLab `glpat-` and Stripe `whsec_`; `Basic` auth, `curl -u` and `mysql -p`; the
 key names `passphrase` and `auth`, and an unquoted `*_ACCESS_KEY`, `ENCRYPTION_KEY` or `PRIVATE_KEY`; the file names
 `service_account.json`, `serviceAccountKey.json`, `secrets.json`, a bare `credentials`, `.dockercfg`, `wp-config.php`,
@@ -139,11 +180,15 @@ turned off.
 
 `node scripts/gemini-review.mjs run <base> [<head>] [--model <id>] [--timeout <seconds>]`, anywhere in the repo (it reads the whole change from the top folder):
 
-1. It refuses (exit 3) when the repo is turned off, and (exit 2) on a bad ref, a failed `git diff`, an empty diff, a
-   diff over 120,000 bytes, a diff holding a NUL byte (a binary file diffed as text, such as through a `*.bin diff`
-   attribute), or what looks like a secret in it. The diff is one argument of agy's command line, and Linux takes at
-   most 128 KiB in one argument, so a bigger diff is refused rather than cut; review a narrower range. Every `git diff`
-   runs with `--no-ext-diff --no-textconv --submodule=short --ignore-submodules=none --no-renames` and its
+1. It refuses (exit 2, saying nothing was sent) when the repo is turned off (exit 3), and on a bad ref, a failed `git
+   diff`, an empty diff, a diff holding a NUL byte (a binary file diffed as text, such as through a `*.bin diff`
+   attribute), one that needs more than 8 parts or holds one hunk over 120,000 bytes, or what looks like a secret in
+   it. The diff is one argument of agy's command line, and Linux takes at most 128 KiB in one argument, so a diff over
+   120,000 bytes (after the moves and the left-out files above) is split by file, and a file over it by hunk under its
+   own header, into parts of at most 120,000 bytes; each part is one agy run, two at a time, and its prompt says it is
+   part k of n. Every `git diff`
+   runs with `--no-ext-diff --no-textconv --submodule=short --ignore-submodules=none -M -C`, `diff.suppressBlankEmpty`
+   off (so a blank context line keeps its space and the moves' line numbers hold), and its
    prefixes pinned to `a/` and `b/`, so the repo's config cannot change what is sent: no external diff or textconv
    driver (a git-crypt or sops one would put decrypted text in the diff), and a submodule only as its commit line,
    never its files, and never left out by an ignore setting (`diff.ignoreSubmodules`, a `.gitmodules` `ignore`).
@@ -153,14 +198,22 @@ turned off.
    kills that group (agy and anything it started) 5 s after the timeout if agy has not ended, or as soon as agy
    exits. A SIGTERM, SIGINT, SIGHUP or SIGQUIT to the script kills that group and removes the temp folder too.
 3. It prints one JSON line: `{"ok":true,"model":…,"findings":[{"file","line","claim"}]}` (exit 0), or
-   `{"ok":false,"why":…}` (exit 1). The temp folder is removed either way.
+   `{"ok":false,"why":…}` (exit 1). The temp folder is removed either way. A split diff adds `parts`; it is ok only
+   when every part is, else `why` is the first failed part's, `part` names it and `partial_findings` holds what the
+   other parts found; no part starts after one fails. A soft deny (below) is tried once more, with a fresh folder,
+   before it fails; `retried: true` says so. `--timeout` is per agy run, so a run of 8 parts, two at a time, can take
+   about 4 times it, and 8 times with a retry in each. `left_out` names the files not sent and `skipped` the nested repos.
 4. Every run that reaches an exit of its own (0, 1, 2 or 3, a throw, a signal once agy started) adds one line to
    `<config>/onscope/gemini-runs.jsonl` (`<config>` is `CLAUDE_CONFIG_DIR`, else the folder `CLAUDE_PLUGIN_DATA` names,
    else `~/.claude`, as onscope finds it; under a relative or root `CLAUDE_CONFIG_DIR` the run goes on, logs no line
    and warns, and `status` exits 1 naming it); a
    SIGKILL, a signal before agy starts or a throw in the ref or diff reads writes none. A refusal that reads no diff of the head (a bad option, base equal
    to head, a bad ref or a failed diff read, an opt-out) logs no head, so it never counts as tried. Each line holds the date, the repo's name, the base and head commits, ok, a short why, the
-   seconds it took and the model. No diff text, no finding and no path goes in it. `status` prints its path as `runs`.
+   seconds it took and the model, and for a run that did not review, `skip`, its reason in one word (`size`, `secret`,
+   `soft-deny`, `timeout`, `signal`, `error`, or `off`, `input` and `empty`, which asked nothing of Gemini); `parts` and
+   `retried` when they apply. No diff text, no finding and no path goes in it. `status` prints its path as `runs`,
+   and `gemini-review.mjs runs [--since <date>]` counts it: `{"runs","ok","skipped","skip_rate","by_reason"}`, the runs
+   that asked nothing of Gemini left out, an older line read by its `why`.
    onscope's `worker.mjs --go` reads it
    to refuse a merge go for a head Gemini was never tried on (onscope's `docs/formats.md`).
 
@@ -169,7 +222,7 @@ A failed run is never a clean review. These all fail:
 - anything in the workspace;
 - empty stdout (seen in agy issues #76 and #318);
 - a soft-deny notice on stderr (any of the words denied, blocked, rejected, refused, requires approval, not permitted,
-  allow rule);
+  allow rule), after the one more try a soft deny gets (the prompt also says every file is in it and no tool is needed);
 - a key in the reply naming a refusal with a value, at any depth: one with a part `blocked`, `denied`, `disallowed`,
   `denial(s)`, `rejected` or `refusal(s)`, or `permission` then `errors`, `violations`, `denied`, `denials` or
   `requests`, split at `_`, `.`, `-` and a case change (`denied_actions`, `blocked_tools`, `deniedCount`,
@@ -206,7 +259,8 @@ test calls Google. It covers:
 - a review with findings and a clean one, `structured_output` read over prose, and the whole of a 100 KB diff reaching
   the prompt;
 - the per-run tag (a diff line `</diff>` closes nothing, a diff holding the tag is refused), a Thai file name in the
-  headers and in `reviewed_files`, a C-quoted name, a renamed file sent whole with both names checked, and untracked
+  headers and in `reviewed_files`, a C-quoted name, a rename sent as a rename with both names checked, a block moved to another file sent as a `~` note with true line
+  numbers after it, lockfiles and minified files left out, and untracked
   links to a file and to a folder;
 - the five deny rules, the empty workspace and a file, folder or link left in it;
 - each failure above, `reviewed_files` leaving out one file of two included, and keys such as `permission_mode` that
@@ -216,10 +270,15 @@ test calls Google. It covers:
 - a run from a subfolder (an `agy` at the repo top refused) or through a link to the script;
 - `base...head`, ignored and nested-repo untracked files, an unreadable one, each failing git step, an external diff
   or textconv driver that is not used, `diff.submodule=diff`, `diff.ignoreSubmodules=all`, a `.gitmodules`
-  `ignore = all` and changed diff prefixes that change nothing, a bad or option-like ref, bad options, an empty diff, one holding a NUL byte, and the size cut at exactly 120,000 bytes;
+  `ignore = all` and changed diff prefixes that change nothing, a bad or option-like ref, bad options, an empty diff, one holding a NUL byte, the split into parts by file and by hunk (one
+  agy run each, findings merged, a failed part failing the run with the others' findings kept), more than 8 parts and a
+  hunk over 120,000 bytes refused, one more try on a soft deny and none on another failure, and the `runs` count by reason;
 - each secret shape on added, removed and context lines with a near miss for each, the key names that count and
   those that do not, the length cuts (a value of 8, a bearer token of 16, each against one character less), a 200 KB
-  line of several backtracking shapes scanned in under 1 s, and each refused file name (other case, backup suffix)
+  line of several backtracking shapes each scanned in under 20 times the CPU time of plain linear work over it (CPU
+  time, so a loaded machine does not stretch it; #879, #894), placeholder hosts against look-alikes
+  (`example.com.evil.io`), the generic shapes passing in test and fixture files while a provider's shape is refused
+  there, regex sources against real-shaped tokens, and each refused file name (other case, backup suffix)
   with the names that are not refused; a reply nested 20 deep checked and 21 deep failed.
   A mutation probe (each new regex bound, list entry and check changed one at a time) is run before each push; it
   checks these guards, not every line of the script;

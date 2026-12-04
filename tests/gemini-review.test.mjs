@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSyn
 import { delimiter, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { configDir, findAgy, judge, MAX_DIFF, MODEL, shortWhy, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
+import { collapseMoves, configDir, filesIn, findAgy, judge, MAX_DIFF, MAX_PARTS, MODEL, partsOf, runsSummary, shortWhy, skipOf, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
 import { tempDir } from './helpers.mjs';
 import { configDir as onscopeConfigDir } from '../scripts/lib/paths.mjs';
 
@@ -28,7 +28,12 @@ const arg = (f) => process.argv[process.argv.indexOf(f) + 1];
 const prompt = arg('-p');
 const tag = /<(diff-[0-9a-f]{16})>\\n/.exec(prompt)[1];
 const diff = prompt.slice(prompt.indexOf('<' + tag + '>\\n') + tag.length + 3, prompt.lastIndexOf('\\n</' + tag + '>'));
-const files = [...new Set([...diff.matchAll(/^(?:\\+\\+\\+ b|--- a)\\/(.+)$/gm)].map((m) => m[1]))];
+const files = [...new Set([...diff.matchAll(/^(?:\\+\\+\\+ b|--- a)\\/(.+)$|^diff --git a\\/.+ b\\/(.+)$/gm)].map((m) => m[1] ?? m[2]))];
+// the call's number, taken with an exclusive create so two parts run at once never get the same one
+let calls = 1;
+for (;; calls++) { try { fs.closeSync(fs.openSync(cfg.log + '.call' + calls, 'wx')); break; } catch { /* taken */ } }
+fs.writeFileSync(cfg.log + '.n', String(Math.max(calls, Number((() => { try { return fs.readFileSync(cfg.log + '.n', 'utf8'); } catch { return 0; } })()))));
+fs.appendFileSync(cfg.log + '.prompts', JSON.stringify(prompt) + '\\n');
 fs.writeFileSync(cfg.log, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), ls: fs.readdirSync('.'), env: process.env, prompt, tag, diff, settings: JSON.parse(arg('--settings')), schema: JSON.parse(arg('--json-schema')) }));
 const ok = (body) => { body = { reviewed_files: files, ...body }; process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(body), structured_output: body }) + '\\n'); };
 switch (cfg.mode) {
@@ -36,6 +41,13 @@ switch (cfg.mode) {
   case 'clean': ok({ findings: [] }); break;
   case 'json': process.stdout.write(JSON.stringify(cfg.reply)); break; // the reply as given
   case 'stderr': process.stderr.write(cfg.stderr); ok({ findings: [] }); break;
+  case 'denyonce': if (calls === 1) process.stderr.write('Permission denied for read_file(a.js)\\n'); ok({ findings: [] }); break;
+  case 'failsecond': if (calls === 2) { process.stdout.write('not json'); break; } ok({ findings: [{ file: files[0], line: calls, claim: 'part finding ' + calls }] }); break;
+  case 'failfirst': // the first call fails at once, the others answer after a while: no part starts after the failure
+    if (calls === 1) { process.stdout.write('not json'); break; }
+    setTimeout(() => ok({ findings: [] }), 1500);
+    break;
+  case 'perpart': ok({ findings: [{ file: files[0], line: calls, claim: 'part finding ' + calls }] }); break;
   case 'writes': fs.writeFileSync('notes.md', 'x'); ok({ findings: [] }); break;
   case 'mkdir': fs.mkdirSync('.agy'); ok({ findings: [] }); break;
   case 'link': fs.symlinkSync('/nonexistent', 'out'); ok({ findings: [] }); break;
@@ -224,6 +236,32 @@ test('an opt-out in any git config scope holds: an include.path file, the worktr
   assert.deepEqual(st(ro), { on: true });
 });
 
+test('#860: a global value git cannot read as a boolean is off, and on turns this clone on under it; a system false holds', () => {
+  const home = mkdtempSync(join(root, 'home-'));
+  const st = (d, env) => run(d, 'success', ['status'], { env }).out.on;
+  const glob = { GIT_CONFIG_GLOBAL: join(home, '.gitconfig') };
+  git(home, 'config', '--file', glob.GIT_CONFIG_GLOBAL, 'onscope.geminiReview', 'maybe');
+  const dir = repo();
+  assert.equal(st(dir, glob), false);
+  assert.deepEqual(run(dir, 'success', ['on'], { env: glob }).out, { on: true });
+  assert.equal(localValue(dir).stdout, 'true\n');
+  assert.equal(st(dir, glob), true);
+  assert.equal(run(dir, 'success', ['run', 'HEAD'], { env: glob }).code, 0);
+  for (const v of ['2', '-1', 'On', 'YES']) { git(dir, 'config', '--local', 'onscope.geminiReview', v); assert.equal(st(dir, glob), true, v); }
+  for (const v of ['00', 'Off', 'nope', '', '0x0', '0k']) { git(dir, 'config', '--local', 'onscope.geminiReview', v); assert.equal(st(dir, glob), false, v); }
+  for (const v of ['1k', '0x10', '010']) { git(dir, 'config', '--local', 'onscope.geminiReview', v); assert.equal(st(dir, glob), true, v); } // as git reads them
+  writeFileSync(join(dir, '.git', 'config'), `${readFileSync(join(dir, '.git', 'config'), 'utf8').replace(/\n\s*geminiReview = .*\n/i, '\n')}[onscope]\n\tgeminiReview\n`);
+  assert.equal(st(dir, glob), true); // a key with no value is true to git
+  // #860 5: the system scope (GIT_CONFIG_SYSTEM, with GIT_CONFIG_NOSYSTEM unset)
+  const sys = { GIT_CONFIG_SYSTEM: join(home, 'system.gitconfig'), GIT_CONFIG_NOSYSTEM: '' };
+  git(home, 'config', '--file', sys.GIT_CONFIG_SYSTEM, 'onscope.geminiReview', 'false');
+  const other = repo();
+  assert.equal(st(other, sys), false);
+  assert.equal(run(other, 'success', ['run', 'HEAD'], { env: sys }).code, 3);
+  assert.deepEqual(run(other, 'success', ['on'], { env: sys }).out, { on: true });
+  assert.equal(st(other, sys), true);
+});
+
 test('#730: status is off outside a git repo; status, on and off take no other argument', () => {
   const none = mkdtempSync(join(root, 'norepo-'));
   assert.equal(spawnSync('git', ['rev-parse', '--git-dir'], { cwd: none }).status, 128); // the temp folder is in no repo
@@ -328,16 +366,17 @@ test('an untracked link to a folder is sent as a link (its target), as a link to
   assert.match(r.called.diff, /\+inner/); // the folder's own file is sent once, under its own name
 });
 
-test('a renamed file is a deletion and an addition (--no-renames): its whole text is sent and both names are checked', () => {
+test('#897: a renamed file is sent as a rename (-M -C), only what changed; both names are checked by name', () => {
   const dir = repo();
   on(dir);
-  writeFileSync(join(dir, 'old.js'), 'moved line\n');
+  writeFileSync(join(dir, 'old.js'), Array.from({ length: 20 }, (_, i) => `moved line ${i}\n`).join(''));
   commit(dir, 'old.js');
   git(dir, 'mv', 'old.js', 'renamed.js');
   const r = run(dir, 'clean', ['run', 'HEAD']);
   assert.equal(r.code, 0, JSON.stringify(r.out));
-  // with rename detection a pure rename has no text in the diff at all
-  for (const l of ['-moved line', '+moved line', '--- a/old.js', '+++ b/renamed.js']) assert.ok(r.called.diff.split('\n').includes(l), l);
+  const lines = r.called.diff.split('\n');
+  for (const l of ['rename from old.js', 'rename to renamed.js']) assert.ok(lines.includes(l), l);
+  assert.ok(!lines.some((l) => /^[-+]moved line/.test(l)), 'a pure rename sends no text');
   // the old name is listed too: a .env renamed away is still refused by its name
   const other = repo();
   on(other);
@@ -348,6 +387,71 @@ test('a renamed file is a deletion and an addition (--no-renames): its whole tex
   assert.equal(e.code, 2, JSON.stringify(e.out));
   assert.match(e.out.why, /a \.env file in \.env; nothing was sent/);
   assert.equal(e.called, null);
+});
+
+test('#897, #895: a block moved unchanged to another file is a ~ note, and every line number after it still reads true', () => {
+  const block = Array.from({ length: 30 }, (_, i) => `  assert.equal(compute(${i}), expected[${i}], 'case number ${i}');`);
+  const dir = repo();
+  on(dir);
+  writeFileSync(join(dir, 'all.test.js'), ['// all', '', ...block, '', '// end', ''].join('\n'));
+  commit(dir, 'all.test.js');
+  writeFileSync(join(dir, 'all.test.js'), ['// all', '', '', '// end changed', ''].join('\n'));
+  writeFileSync(join(dir, 'part.test.js'), ['// part', 'const changed = 1;', ...block, 'const after = 2;', ''].join('\n'));
+  const r = run(dir, 'clean', ['run', 'HEAD']);
+  assert.equal(r.code, 0, JSON.stringify(r.out));
+  const d = r.called.diff;
+  assert.ok(!d.includes('case number 7'), 'the moved block is not sent');
+  assert.match(d, /^~ 30 line\(s\) removed here, moved unchanged to part\.test\.js \(left out\)$/m);
+  assert.match(d, /^~ 30 line\(s\) added here, moved unchanged from all\.test\.js \(left out\)$/m);
+  // the hunk after the note starts where the new file's line really is: const after = 2 is line 33
+  assert.match(d, /^@@ -\d+,0 \+33,1 @@\n\+const after = 2;$/m);
+  assert.match(d, /^@@ -0,0 \+1,2 @@\n\+\/\/ part\n\+const changed = 1;$/m);
+  assert.match(r.called.prompt, /A line starting with ~ notes lines left out/);
+  // a repo that prints a blank context line as an empty one (diff.suppressBlankEmpty) gets the same headers (code-review on this PR)
+  git(dir, 'config', '--local', 'diff.suppressBlankEmpty', 'true');
+  const blankCtx = run(dir, 'clean', ['run', 'HEAD']);
+  assert.equal(blankCtx.called.diff, d);
+  // a moved last line's "No newline at end of file" marker goes with it, never opening a hunk
+  const nl = ['diff --git a/a.js b/a.js', '--- a/a.js', '+++ b/a.js', '@@ -1,5 +1,1 @@', ' keep', ...block.slice(0, 4).map((l) => `-${l}`), '\\ No newline at end of file',
+    'diff --git a/b.js b/b.js', '--- /dev/null', '+++ b/b.js', '@@ -0,0 +1,5 @@', ...block.slice(0, 4).map((l) => `+${l}`), '+x', ''].join('\n');
+  assert.doesNotMatch(collapseMoves(nl), /\\ No newline/);
+  const nl2 = nl.replace('\\ No newline at end of file\n', '\\ No newline at end of file\n+new last\n').replace('@@ -1,5 +1,1 @@', '@@ -1,5 +1,2 @@');
+  assert.doesNotMatch(collapseMoves(nl2), /^@@ [^\n]*\n\\/m); // no hunk opens on the marker
+  assert.match(collapseMoves(nl), /^@@ -0,0 \+5,1 @@\n\+x$/m); // b.js is new: line 5 is x
+  // a short run, or one of braces and blank lines, is sent as is: three long lines are fewer than MOVE_LINES
+
+  const text = 'diff --git a/x.js b/x.js\n--- a/x.js\n+++ b/x.js\n@@ -1,4 +1,4 @@\n-}\n-}\n-}\n-}\n+}\n+}\n+}\n+}\n';
+  assert.equal(collapseMoves(text), text);
+  // runs of blank lines moved are never a block, and cost little however long (the review lens on this PR)
+  const blank = (n) => `diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,${n} +0,0 @@\n${'-\n'.repeat(n)}diff --git a/b b/b\n--- /dev/null\n+++ b/b\n@@ -0,0 +1,${n} @@\n${'+\n'.repeat(n)}`;
+  const t0 = performance.now();
+  assert.equal(collapseMoves(blank(8000)), blank(8000));
+  assert.ok(performance.now() - t0 < 10_000, `${Math.round(performance.now() - t0)} ms`);
+  // a moved block whose order changed is no move
+  const two = (a, b) => `diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1,${a.length} +0,0 @@\n${a.map((l) => `-${l}`).join('\n')}\ndiff --git a/b.js b/b.js\n--- /dev/null\n+++ b/b.js\n@@ -0,0 +1,${b.length} @@\n${b.map((l) => `+${l}`).join('\n')}\n`;
+  const three = two(block.slice(0, 3), block.slice(0, 3));
+  assert.equal(collapseMoves(three), three); // three long lines: fewer than MOVE_LINES
+  const shuffled = two(block.slice(0, 4), [block[1], block[0], block[3], block[2]]);
+  assert.equal(collapseMoves(shuffled), shuffled);
+  assert.match(collapseMoves(two(block.slice(0, 4), block.slice(0, 4))), /^~ 4 line\(s\) added here/m);
+});
+
+test('#897: lockfiles and minified or map files are left out and named; nothing else is', () => {
+  const dir = repo();
+  on(dir);
+  for (const f of ['package-lock.json', 'app/yarn.lock', 'dist/app.min.js', 'dist/app.js.map', 'Cargo.lock']) {
+    mkdirSync(join(dir, f, '..'), { recursive: true });
+    writeFileSync(join(dir, f), '{"lockfileVersion": 3}\n');
+  }
+  commit(dir, 'package-lock.json', 'app/yarn.lock', 'dist/app.min.js', 'dist/app.js.map', 'Cargo.lock');
+  for (const f of ['package-lock.json', 'app/yarn.lock', 'dist/app.min.js', 'dist/app.js.map', 'Cargo.lock']) writeFileSync(join(dir, f), '{"lockfileVersion": 4}\n');
+  writeFileSync(join(dir, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n'); // untracked too
+  const r = run(dir, 'clean', ['run', 'HEAD']);
+  assert.equal(r.code, 0, JSON.stringify(r.out));
+  assert.deepEqual(r.out.left_out.sort(), ['Cargo.lock', 'app/yarn.lock', 'dist/app.js.map', 'dist/app.min.js', 'package-lock.json', 'pnpm-lock.yaml']);
+  assert.ok(!/lockfileVersion/.test(r.called.diff));
+  assert.match(r.called.diff, /^\+\+\+ b\/a\.js$/m); // the rest is sent
+  assert.match(r.called.diff, /^\+\+\+ b\/new\.js$/m);
 });
 
 test('an external diff driver set in the repo is never used: the diff is git\'s own', () => {
@@ -417,11 +521,98 @@ test('a diff holding a NUL byte (a binary file diffed as text) is refused, and a
   assert.equal(r.called, null);
 });
 
-test('the size cut is at MAX_DIFF bytes, counted as UTF-8', () => {
-  assert.equal(unsendable('x'.repeat(MAX_DIFF)), null);
-  assert.match(unsendable('x'.repeat(MAX_DIFF + 1)), new RegExp(`${MAX_DIFF + 1} bytes, over ${MAX_DIFF}`));
-  assert.match(unsendable('ก'.repeat(Math.ceil(MAX_DIFF / 3)) + 'x'), /over/); // 3 bytes a character
-  assert.equal(unsendable('ก'.repeat(MAX_DIFF / 3)), null);
+test('#897: a diff over MAX_DIFF bytes is split by file, a file by hunk, into parts of at most MAX_DIFF; past MAX_PARTS or with a hunk over it, nothing is sent', () => {
+  const file = (name, kb) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1,1 +1,1 @@\n-old\n+${'x'.repeat(kb * 1000)}\n`;
+  assert.deepEqual(partsOf(file('a', 1)), [file('a', 1)]);
+  const three = file('a', 50) + file('b', 50) + file('c', 50);
+  const parts = partsOf(three);
+  assert.equal(parts.length, 2);
+  assert.equal(parts.join(''), three); // nothing lost, nothing repeated
+  assert.ok(parts.every((p) => Buffer.byteLength(p) <= MAX_DIFF));
+  assert.deepEqual(parts.map((p) => filesIn(p, ['a', 'b', 'c'])), [['a', 'b'], ['c']]);
+  // one file over the size: its hunks in runs, each under the file's header
+  const head = 'diff --git a/big b/big\n--- a/big\n+++ b/big\n';
+  const hunk = (n) => `@@ -${n},1 +${n},1 @@\n-old\n+${'ก'.repeat(15_000)}\n`; // 45 KB of UTF-8 each
+  const big = head + hunk(1) + hunk(10) + hunk(20);
+  const bp = partsOf(big);
+  assert.deepEqual(bp, [head + hunk(1) + hunk(10), head + hunk(20)]);
+  // a hunk over the size, and more than MAX_PARTS parts, are refused, saying nothing was sent (#884 3)
+  assert.match(unsendable(head + `@@ -1,1 +1,1 @@\n+${'x'.repeat(MAX_DIFF)}\n`), /one hunk of a file is over 120000; nothing was sent: a\/big b\/big$/);
+  assert.equal(MAX_PARTS, 8); // the README's limit
+  const many = Array.from({ length: MAX_PARTS + 1 }, (_, i) => file(`f${i}`, 100)).join('');
+  assert.match(unsendable(many), new RegExp(`^the diff is ${Buffer.byteLength(many)} bytes, over ${MAX_PARTS} parts of ${MAX_DIFF}; nothing was sent`));
+  assert.equal(unsendable(Array.from({ length: MAX_PARTS }, (_, i) => file(`f${i}`, 100)).join('')), null);
+  // a file with no hunk to cut at, over the size, is refused, never sent whole (Gemini on this PR)
+  assert.match(unsendable(`diff --git a/n b/n\n${'~ note\n'.repeat(MAX_DIFF / 6)}${file('m', 1)}`), /a file with no hunk to split at is over 120000; nothing was sent$/);
+  // a part holds a file only by its diff --git line, never by a body line that ends the same way
+  assert.deepEqual(filesIn(`${file('a', 1)}+cp x b/c\n`, ['a', 'c']), ['a']);
+});
+
+test('#897: a split diff is one agy run per part; the findings are merged, a failed part fails the run and keeps the others\' findings', () => {
+  const dir = repo();
+  on(dir);
+  for (const n of ['p1.txt', 'p2.txt', 'p3.txt']) writeFileSync(join(dir, n), `${`${n} ${'y'.repeat(70)}\n`.repeat(700)}`);
+  const r = run(dir, 'perpart', ['run', 'HEAD']);
+  assert.equal(r.code, 0, JSON.stringify(r.out).slice(0, 300));
+  assert.equal(r.out.parts, 2);
+  assert.equal(r.out.findings.length, 2);
+  const prompts = readFileSync(`${r.log}.prompts`, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(prompts.length, 2);
+  for (const p of prompts) assert.match(p, /It is part [12] of 2 of one change/);
+  assert.equal(r.runs[0].parts, 2);
+  const f = run(dir, 'failsecond', ['run', 'HEAD']);
+  assert.equal(f.code, 1, JSON.stringify(f.out).slice(0, 300));
+  assert.match(f.out.why, /^agy's reply is not JSON/);
+  assert.ok([1, 2].includes(f.out.part));
+  assert.equal(f.out.partial_findings.length, 1); // the part that answered
+  // after a part fails no new part starts: three parts, two at once, the first fails at once, the third never runs
+  writeFileSync(join(dir, 'p4.txt'), `${`p4.txt ${'y'.repeat(70)}\n`.repeat(700)}`);
+  writeFileSync(join(dir, 'p5.txt'), `${`p5.txt ${'y'.repeat(70)}\n`.repeat(700)}`);
+  const g = run(dir, 'failfirst', ['run', 'HEAD']);
+  assert.equal(g.code, 1);
+  assert.ok(!existsSync(`${g.log}.call3`), 'a third part started after one failed');
+  assert.ok(existsSync(`${g.log}.call2`), 'the second part ran beside the first (two at a time)');
+  assert.equal(f.runs[0].parts, 2);
+});
+
+test('#897: the prompt says every file is in it and no tool is needed; a soft deny is tried once more, then fails', () => {
+  const dir = repo();
+  on(dir);
+  const once = run(dir, 'denyonce', ['run', 'HEAD']);
+  assert.equal(once.code, 0, JSON.stringify(once.out));
+  assert.equal(once.out.retried, true);
+  assert.equal(once.runs[0].retried, true);
+  assert.equal(readFileSync(`${once.log}.n`, 'utf8'), '2');
+  assert.match(once.called.prompt, /Everything you are to review is already in this prompt, in that diff: you need no tool/);
+  const twice = run(dir, 'stderr', ['run', 'HEAD'], { stderr: 'Permission denied for read_file(a.js)\n' });
+  assert.equal(twice.code, 1);
+  assert.match(twice.out.why, /^agy refused a tool \(soft deny\)/);
+  assert.equal(readFileSync(`${twice.log}.n`, 'utf8'), '2'); // once more, not again and again
+  assert.equal(twice.runs[0].skip, 'soft-deny');
+  // any other failure is not retried
+  const bad = run(dir, 'json', ['run', 'HEAD'], { reply: { status: 'ERROR' } });
+  assert.equal(bad.code, 1);
+  assert.equal(readFileSync(`${bad.log}.n`, 'utf8'), '1');
+});
+
+test('#897: runs counts the run log by reason, an old line by its why; a run that asked nothing of Gemini is not counted', () => {
+  const rows = [{ ok: true }, { ok: true }, { ok: false, why: 'the diff is 196199 bytes, over 120000' }, { ok: false, skip: 'secret', why: 'x' },
+    { ok: false, why: 'agy refused a tool (soft deny)' }, { ok: false, why: 'gemini-review is off for this repo (git config onscope.geminiReview)' },
+    { ok: false, why: 'bad --model' }, { ok: false, why: 'the diff is empty' }, { ok: false, why: 'agy exited 3: print timeout' }];
+  const text = [...rows.map((r, i) => JSON.stringify({ date: `2026-12-0${i < 4 ? 1 : 3}T00:00:00Z`, ...r })), 'not json', '{"ok":"x"}', ''].join('\n');
+  assert.deepEqual(runsSummary(text), { runs: 6, ok: 2, skipped: 4, skip_rate: 0.667, by_reason: { size: 1, secret: 1, 'soft-deny': 1, timeout: 1 } });
+  assert.deepEqual(runsSummary(text, Date.parse('2026-12-02')).by_reason, { 'soft-deny': 1, timeout: 1 });
+  for (const [why, k] of [['the diff holds what looks like an npm token; nothing was sent', 'secret'], ['the diff holds a NUL byte (a binary file diffed as text); nothing was sent', 'size'],
+    ['stopped by SIGTERM', 'signal'], ['agy was stopped by SIGKILL', 'signal'], ['agy timed out', 'timeout'], ['not a commit: x', 'input'], ['agy printed nothing (exit 0)', 'error'],
+    ['base and head are the same commit', 'empty'], ['agy exited 3: print timeout', 'timeout'], ['agy exited 3', 'error']]) {
+    assert.equal(skipOf(why), k, why);
+  }
+  // a reason is read from its head, the part before a quote of agy's reply (Gemini on this PR)
+  assert.deepEqual(runsSummary(`${JSON.stringify({ ok: false, why: 'agy\'s reply is not JSON: the diff holds what looks like a key; the diff is empty' })}\n`).by_reason, { error: 1 });
+  const dir = repo();
+  const r = run(dir, 'clean', ['runs']);
+  assert.deepEqual(r.out, { runs: 0, ok: 0, skipped: 0, skip_rate: null, by_reason: {} }); // no log yet
+  assert.equal(run(dir, 'clean', ['runs', '--since', 'yesterday-ish']).code, 2);
 });
 
 test('a committed range is base...head: what the base gained since is not sent as removed', () => {
@@ -570,8 +761,8 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
     ['an AWS access key', `${'AS'}IA${'C3'.repeat(8)}`, `${'AS'}IA${'C3'.repeat(7)}`],
     ['a bearer token', `Authorization: ${'Bear'}er ${'t0'.repeat(10)}`, 'Authorization: Bearer ${token}'],
     ['a bearer token', `"authorization": "${'Bear'}er ${'t0'.repeat(10)}"`, `Authorization: ${'Bear'}er ${'t0'.repeat(7)}`],
-    ['a password in a URL', ['postgres://app', 'pw9secret@db.example.com/app'].join(':'), 'postgres://app:${PG_PASS}@db.example.com/app'],
-    ['a password in a URL', ['https://user', 'tok3n@git.example.com/x.git'].join(':'), 'http://localhost:8080/x and https://user@git.example.com/x.git'],
+    ['a password in a URL', ['postgres://app', 'pw9secret@db.corp.lan/app'].join(':'), 'postgres://app:${PG_PASS}@db.corp.lan/app'],
+    ['a password in a URL', ['https://user', 'tok3n@git.corp.lan/x.git'].join(':'), 'http://localhost:8080/x and https://user@git.corp.lan/x.git'],
     ['an AWS secret key', `${'aws_secret'}_access_key = ${'q'.repeat(40)}`, 'read aws_secret_access_key from the environment'],
     ['a Slack token', `${'xo'}xb-${'1234'.repeat(4)}`, `${'xo'}xb-123`],
     ['a Google API key', `${'AI'}za${'D4'.repeat(17)}x`, `${'AI'}za${'D4'.repeat(17)}`],
@@ -588,19 +779,19 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   }
   // #827: an @ after a # fragment or a ? query is no userinfo, so no password; a real user:pass@ is still caught
   // built from parts, as above, so this file holds no URL the repo's own scan reads as one with a password
-  for (const url of [['http://localhost', '1#@evil.example.com/'], ['http://localhost', '3000?u=a:b@c'], ['http://a#x', 'y@z.example.com/'],
-    ['https://h.example.com?x', 'y@z'], ['http://h.example.com', '1#frag:x@y']].map((p) => p.join(':'))) {
+  for (const url of [['http://localhost', '1#@evil.corp.lan/'], ['http://localhost', '3000?u=a:b@c'], ['http://a#x', 'y@z.corp.lan/'],
+    ['https://h.corp.lan?x', 'y@z'], ['http://h.corp.lan', '1#frag:x@y']].map((p) => p.join(':'))) {
     assert.equal(secretIn(`+++ b/t.js\n+fetch('${url}')\n`), null, url);
   }
   // a real user:pass@ is still caught, a password holding a literal # or ? too
   // a port skip is for a host before the colon (localhost, an IP, a dotted name), never a user: admin:1234#abc@ counts
-  for (const pass of ['p4ss@h.example.com/?q=1#f', 'pa#ss9@db.example.com/app', 'pa?ss9@db.example.com/app', '12ab#x@db.example.com']) {
+  for (const pass of ['p4ss@h.corp.lan/?q=1#f', 'pa#ss9@db.corp.lan/app', 'pa?ss9@db.corp.lan/app', '12ab#x@db.corp.lan']) {
     assert.deepEqual(secretIn(`+++ b/t.js\n+fetch('${['https://user', pass].join(':')}')\n`), { file: 't.js', kind: 'a password in a URL' }, pass);
   }
-  for (const pass of ['1234#abc@db.example.com/x', '123?x@db.example.com/x']) {
+  for (const pass of ['1234#abc@db.corp.lan/x', '123?x@db.corp.lan/x']) {
     assert.deepEqual(secretIn(`+++ b/t.js\n+const u = '${['postgres://admin', pass].join(':')}';\n`), { file: 't.js', kind: 'a password in a URL' }, pass);
   }
-  for (const url of [['http://example.com', '3000?u=a@b'], ['http://10.0.0.1', '80#@x.example.com'], ['http://LOCALHOST', '1#@evil.example.com/']].map((p) => p.join(':'))) {
+  for (const url of [['http://corp.lan', '3000?u=a@b'], ['http://10.0.0.1', '80#@x.corp.lan'], ['http://LOCALHOST', '1#@evil.corp.lan/']].map((p) => p.join(':'))) {
     assert.equal(secretIn(`+++ b/t.js\n+fetch('${url}')\n`), null, url);
   }
   // a key that names a secret, set to a value: code, JSON, YAML, .env and export lines, added or removed
@@ -650,17 +841,27 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   }
   // one long line is scanned in linear time: 200 KB of shapes that would backtrack. Each is timed against plain linear
   // work over the same line (20 passes of a char-code hash, no regex, so a slower pattern cannot slow it too), measured
-  // just before it in the same run, so a busy machine slows both (#700); a pair over the bound is timed again, up to 3
-  // times, so a one-off stall passes. Idle or at load 50, every shape takes 0.1-4.6x its reference; a backtracking
-  // pattern takes far more (the sk- lookahead made unbounded: 451x).
-  const time = (f) => { const t0 = performance.now(); f(); return performance.now() - t0; };
+  // just before it in the same run (#700). #879, #894: wall time failed under load (a stall of the scan alone, 1117 ms
+  // against 17 ms), and the reference sped up as V8 optimized it (30 ms to 5 ms over rounds, 4x to 28x), so both are
+  // timed in this process's CPU time, which a busy machine does not stretch, the reference warmed on the line first and
+  // each the least of up to 3 tries. At load 124 every shape took 4.5x its reference or less; a backtracking pattern
+  // takes far more (the sk- lookahead made unbounded: over 100 s for one scan).
+  const cpu = (f) => { const t0 = process.cpuUsage(); f(); const d = process.cpuUsage(t0); return (d.user + d.system) / 1000; };
   const linear = (line) => { let h = 0; for (let k = 0; k < 20; k++) for (let i = 0; i < line.length; i++) h = (h * 31 + line.charCodeAt(i)) | 0; return h; };
-  linear('x'.repeat(10_000)); // warm, so the first reference is not timed cold
   for (const long of ['a='.repeat(100_000), 'a:'.repeat(100_000) + '(', `${'sk'}-`.repeat(66_000), 'x://u:'.repeat(33_000), 'password="'.repeat(20_000), `password=${'a'.repeat(200_000)}`,
     `DB_PASS=${'9'.repeat(100_000)}.${'9'.repeat(100_000)}e`, `DB_PASS:${'9'.repeat(1000)}x `.repeat(200), `${'a'.repeat(80)}=${'9'.repeat(1000)}x `.repeat(185)]) {
-    let base, took;
-    for (let i = 0; i < 3 && !(took < 20 * base + 5); i++) [base, took] = [time(() => linear(long)), time(() => secretIn(`+++ b/c.yml\n+${long}\n`))];
-    assert.ok(took < 20 * base + 5, `${long.slice(0, 12)}… took ${Math.round(took)} ms, ${Math.round(took / base)}x plain linear work over it (${Math.round(base)} ms)`);
+    for (let i = 0; i < 5; i++) linear(long);
+    let base = Infinity, took = Infinity;
+    const tries = [];
+    for (let i = 0; i < 3 && !(took < 20 * base + 5); i++) {
+      const b = cpu(() => linear(long));
+      const t = cpu(() => secretIn(`+++ b/c.yml\n+${long}\n`));
+      tries.push(`${Math.round(t)}/${Math.round(b)} ms`);
+      [base, took] = [Math.min(base, b), Math.min(took, t)];
+    }
+    const why = `${long.slice(0, 12)}… took ${Math.round(took)} ms of CPU, ${Math.round(took / base)}x plain linear work over it (${Math.round(base)} ms); tries (scan/reference): ${tries.join(', ')}`;
+    if (!(took < 20 * base + 5)) console.error(`gemini-review secret scan timing: ${why}`); // #894: shown as soon as a slow scan returns, even when the suite is cut before its summary; a scan that never returns is ended by the suite's time limit
+    assert.ok(took < 20 * base + 5, why);
   }
   // refused by name alone, whatever they hold: compared lower case, a backup suffix taken off
   const named = {
@@ -798,6 +999,27 @@ test('failed runs are never a clean review: empty stdout, soft deny, bad JSON, p
   }
   // a bare string reply parses as JSON but is no object
   assert.match(run(dir, 'json', ['run', 'HEAD'], { reply: 'plain' }).out.why, /not a JSON object/);
+});
+
+test('#860 3: the findings answer is taken out of a response exactly; anything else beside it is prose a refusal is read in', () => {
+  const ans = (claim = 'checks permission before the write') => ({ reviewed_files: ['a.js'], findings: [{ file: 'a.js', line: 1, claim }] });
+  const one = JSON.stringify(ans());
+  const judged = (response) => judge({ status: 0, stdout: JSON.stringify({ status: 'SUCCESS', response, structured_output: ans() }), stderr: '' }, ['a.js']);
+  const ok = (response) => assert.equal(judged(response).ok, true, response);
+  const refused = (response) => assert.match(judged(response).why ?? 'ok', /^agy refused a tool \(soft deny\)/, response);
+  ok(`${one}\nAll good.`); // a one-line answer ends on its own line
+  ok(`${one}  \nAll good.`); // trailing space after it too
+  ok(`${JSON.stringify(ans(), null, 2)}\nAll good.`); // a multi-line answer ends at its } in column 0
+  refused(`{"note": "could not read b.js"\n${one}`); // an unclosed value ends where the next one starts, as prose
+  // a line that is only a fence (```, ```json, trailing blanks) is dropped wherever it stands, inside a value too
+  const [first, ...rest] = JSON.stringify(ans(), null, 2).split('\n');
+  for (const fence of ['```', '```json', '```json  ']) ok([first, fence, ...rest].join('\n'));
+  refused(`${one}\n{"error": "could not read b.js"`); // an unclosed value at the end is prose
+  refused(`${one}\n{"error":"could not read b.js"}`); // JSON that is no answer is prose
+  refused(JSON.stringify({ ...ans(), note: 'could not read b.js' })); // a key beside the answer
+  refused(JSON.stringify({ reviewed_files: ['a.js'], findings: [{ file: 'a.js', line: 1, claim: 'x', note: 'could not read b.js' }] })); // beside a finding
+  refused(JSON.stringify({ reviewed_files: ['a.js'], findings: 'could not read b.js' })); // findings not a list
+  refused(`I could not read b.js.\n${one}`); // a prose line
 });
 
 test('agy that cannot start fails the run', () => {
@@ -1010,7 +1232,7 @@ test('run log: one line per attempt, ok, failed, refused and opted out, with its
   assert.equal(ok.code, 0);
   assert.equal(ok.runs.length, 1);
   const [line] = ok.runs;
-  assert.deepEqual({ ...line, date: 0, secs: 0 }, { date: 0, secs: 0, repo: 'example-org/example-app', base, head, ok: true, why: null, model: MODEL });
+  assert.deepEqual({ ...line, date: 0, secs: 0 }, { date: 0, secs: 0, repo: 'example-org/example-app', base, head, ok: true, why: null, skip: null, model: MODEL });
   assert.ok(!Number.isNaN(Date.parse(line.date)) && typeof line.secs === 'number' && line.secs >= 0);
   const text = JSON.stringify(line);
   assert.doesNotMatch(text, /brand new|two|off-by-one|a\.js/, 'no diff text, finding text or path');
@@ -1021,10 +1243,11 @@ test('run log: one line per attempt, ok, failed, refused and opted out, with its
   assert.equal(bad.runs[0].ok, false);
   assert.equal(bad.runs[0].head, head);
   assert.equal(bad.runs[0].why, 'the review is not the findings JSON');
+  assert.equal(bad.runs[0].skip, 'error'); // #897: the skip counted by reason
   // A timeout too (#797), and a refused one (exit 2: an empty diff) and an opted-out one (exit 3).
   const slow = run(dir, 'timeout', ['run', 'HEAD~1', 'HEAD', '--timeout', '1']);
   assert.equal(slow.code, 1);
-  assert.deepEqual([slow.runs[0].ok, slow.runs[0].why, slow.runs[0].head], [false, 'agy timed out', head]);
+  assert.deepEqual([slow.runs[0].ok, slow.runs[0].why, slow.runs[0].head, slow.runs[0].skip], [false, 'agy timed out', head, 'timeout']);
   // #801: a refusal for the run's own arguments, base equal to head among them, read no diff of the head: head null, so
   // it never counts as tried at that head.
   const same = run(dir, 'success', ['run', 'HEAD', 'HEAD']);
@@ -1136,6 +1359,105 @@ test('configDir: the run log\'s config folder is the one onscope reads, for each
 // #847 and its review: after the `_authToken` key's `=` any value counts except the known-safe forms (end of line, a closing quote or
 // backtick then whitespace or end of line, a ${…}, $VAR, ${{ … }} or <…> placeholder); a keyless npm_ token counts too.
 // Built from parts, so no line of this file looks like a token to the plugin's own scan.
+test('#897, #860, #884: placeholder hosts, test files, regex sources and npm token shapes', () => {
+  // built from parts, so this file holds no line the repo's own scan reads as a secret
+  const url = (user, pass, rest) => `${user}:${pass}@${rest}`;
+  const hit = (line, file = 'app/db.js') => secretIn(`+++ b/${file}\n+${line}\n`);
+  const kind = (line, file) => hit(line, file)?.kind ?? null;
+  // a password for a placeholder host passes; for any other host it counts, in a test file too
+  for (const host of ['localhost/db', 'LOCALHOST:5432/db', '127.0.0.1:5432/db', '0.0.0.0/x', '[::1]:5432/db', 'db.example.com/app', 'example.org',
+    'api.example.net/v1', 'db.test/app', 'svc.example/x', 'x.invalid', 'app.localhost:3000/']) {
+    assert.equal(kind(url('postgres://app', 'pw9secret', host)), null, host);
+  }
+  for (const host of ['db.corp.lan/app', 'example.com.evil.io/x', 'localhost.evil.io/x', '127.0.0.1.evil.io/', 'examplexcom/x', 'test/x']) {
+    assert.equal(kind(url('postgres://app', 'pw9secret', host)), 'a password in a URL', host);
+    assert.equal(kind(url('postgres://app', 'pw9secret', host), 'tests/db.test.js'), 'a password in a URL', `${host} in a test file`);
+  }
+  // #860 1: a user with a dot is no host, so its password and a fragment after it count; #860 2: an IPv6 host is no user
+  assert.equal(kind(url('postgres://john.doe', '1234#x', 'db.corp.lan/app')), 'a password in a URL');
+  assert.equal(kind(url('postgres://john.doe', '1234?x', 'db.corp.lan/app')), 'a password in a URL');
+  for (const u of [url('http://[::1]', '8080?u=a', 'b'), url('http://[fe80::1]', '8080?u=a', 'b.corp.lan'), url('http://localhost', '8080?u=a', 'b.corp.lan'), url('http://h.corp.lan', '80?q=1&r=2', 'x.corp.lan')]) {
+    assert.equal(kind(u), null, u);
+  }
+  // a generic shape (a key set to a value, the npm _authToken key, the AWS secret key line) passes in a test or fixture
+  // file; a provider's shape is refused there too
+  const generic = [`db_password = "${'hunter2'.repeat(2)}"`, `${'_auth'}Token=${'a1b2c3d4'}`, `${'aws_secret'}_access_key = \${v('/')}`];
+  for (const file of ['tests/db.test.mjs', 'test/x.js', 'src/__tests__/a.js', 'spec/models/user_spec.rb', 'fixtures/a.js', 'pkg/testdata/x.go', 'app/user.spec.ts', 'db_test.go', 'test_db.py', 'web/form-spec.tsx']) {
+    for (const line of generic) assert.equal(kind(line, file), null, `${file}: ${line}`);
+    // the AWS secret's own shape (40 of base64) is a provider's shape: refused in a test file too
+    const awsKey = 'wJa1rXUtnF+MI/K7'.repeat(3).slice(0, 40);
+    for (const line of [`${'aws_secret'}_access_key = ${awsKey}`, `{"${'aws_secret'}_access_key": "${awsKey}"}`, `TF_VAR_${'aws_secret'}_access_key = "${awsKey}"`,
+      `${'awsSecret'}AccessKey: "${awsKey}"`, `MY_${'AWS_SECRET'}_ACCESS_KEY=${awsKey}`]) {
+      assert.equal(kind(line, file), 'an AWS secret key', `${file}: ${line}`);
+    }
+    assert.equal(kind(`${'gh'}p_${'A1'.repeat(18)}`, file), 'a GitHub token', file);
+    assert.equal(kind(`${'AK'}IA${'C3'.repeat(8)}`, file), 'an AWS access key', file);
+    assert.equal(kind(`npm_${'e5'.repeat(18)}`, file), 'an npm token', file);
+  }
+  // the file a line is in comes from its header only (Gemini on this PR): a body line shaped like a header naming a
+  // test file, or a C-quoted header after a test file, does not make the next lines a test file's
+  const pw = generic[0];
+  const two = (bodyOrHeader) => secretIn(`diff --git a/tests/a.test.js b/tests/a.test.js\n--- a/tests/a.test.js\n+++ b/tests/a.test.js\n@@ -1 +1 @@\n+x\n${bodyOrHeader}`);
+  assert.deepEqual(two(`diff --git "a/src/t\\tdb.js" "b/src/t\\tdb.js"\n--- "a/src/t\\tdb.js"\n+++ "b/src/t\\tdb.js"\n@@ -1 +1 @@\n+${pw}\n`), { file: 'src/t\\tdb.js', kind: 'a password or token value' });
+  assert.deepEqual(secretIn(`diff --git a/src/db.js b/src/db.js\n--- a/src/db.js\n+++ b/src/db.js\n@@ -1,2 +1,2 @@\n--- a/tests/x.test.js\n+${pw}\n`), { file: 'src/db.js', kind: 'a password or token value' });
+  // a file renamed into a test folder is no test file for the lines it brings (code-review on this PR)
+  const realPw = `DB_PASSWORD="${'r3al-Pa55'}word"`;
+  const moved = (from, to) => secretIn(`diff --git a/${from} b/${to}\nsimilarity index 90%\nrename from ${from}\nrename to ${to}\n--- a/${from}\n+++ b/${to}\n@@ -1,2 +1,2 @@\n ${realPw}\n-a\n+b\n`);
+  assert.deepEqual(moved('src/config.js', 'tests/config.js'), { file: 'tests/config.js', kind: 'a password or token value' });
+  assert.equal(moved('tests/old.test.js', 'tests/config.js'), null);
+  // the master's review of #918: a secret main refuses that this head sent
+  // 1. 40 of base64 after a key naming a secret, any spelling and any wrapper, on every path; a line continued by a backslash
+  const k40 = 'wJalrXUtnFEMI/K7MDENG+bPxRfiCY' + 'zzQ1w2E3r4';
+  for (const key of ['secretAccessKey', 'AWS_SECRET_KEY', 'SecretAccessKey', 'aws_secret_key', 'secret_key', 'aws.secretKey', 'aws-secret-access-key']) {
+    for (const wrap of [(v) => v, (v) => `"${v}"`, (v) => `\\"${v}\\"`, (v) => `\`${v}\``, (v) => `"""${v}"""`, (v) => `$'${v}'`, (v) => `(${v})`]) {
+      for (const file of ['tests/a.test.js', 'src/a.js']) assert.equal(kind(`${key}: ${wrap(k40)}`, file), 'an AWS secret key', `${file}: ${key} ${wrap('v')}`);
+    }
+  }
+  assert.equal(secretIn(`diff --git a/tests/a.test.js b/tests/a.test.js\n--- a/tests/a.test.js\n+++ b/tests/a.test.js\n@@ -0,0 +1,2 @@\n+AWS_SECRET_KEY=\\\n+${k40}\n`)?.kind, 'an AWS secret key');
+  assert.equal(kind(`secret_hint = "${'see the docs'}"`, 'tests/a.test.js'), null); // no run of 40: prose passes
+  // 2. a provider's prefix with no rule of its own, set to a key naming a secret: refused in a test file too
+  for (const v of ['glpat-', 'GOCSPX-', 'xapp-1-', 'sk_test_', 'SG.', 'hf_', 'dop_v1_']) {
+    assert.equal(kind(`token = "${v}AbCdEf1234567890xYz9"`, 'tests/a.test.js'), 'a password or token value', v);
+  }
+  assert.equal(kind(`token = "${'made-up'}-token-1234"`, 'tests/a.test.js'), null);
+  // 3. a test file is source code: config, CI, deploy and production-named files are none, wherever they sit
+  for (const file of ['helm/values-test.yaml', 'config/application-test.properties', 'deploy/docker-compose.test.yml', '.github/workflows/e2e-test.yml',
+    'spec/deployment.yaml', 'api/spec/openapi.yaml', 'tests/docker-compose.yml', 'tests/config/prod.js', 'fixtures/prod_users.json', 'tests/run-test.sh', 'test/main.tf']) {
+    assert.equal(kind(`DB_PASSWORD="${'Xk9#mQ2v'}Lp8wRt"`, file), 'a password or token value', file);
+  }
+  // 4. a host list passes only when every host is a placeholder
+  assert.equal(kind(`mongodb://${url('u', `${'Xk9mQ2v'}Lp8w`, 'localhost:27017,db.corp.lan:27017/x')}`), 'a password in a URL');
+  assert.equal(kind(`mongodb://${url('u', `${'Xk9mQ2v'}Lp8w`, 'localhost:27017,db.test:27017,127.0.0.1/x')}`), null);
+  for (const file of ['src/testing.js', 'contest/a.js', 'attestation/x.yml', 'lib/spectrum.js', 'latest.js']) {
+    assert.equal(kind(generic[0], file), 'a password or token value', file);
+  }
+  // a regex source set to a key is no secret; a real-shaped token is, with or without regex characters beside it
+  const re = (v) => `const token = "${v}";`;
+  assert.equal(kind(re(`\\$([A-Za-z_]\\w*)`)), null);
+  assert.equal(kind(`GH_TOKEN="${'\\'}$([A-Za-z_]${'\\'}w*)"`), null);
+  for (const v of [`aB3dE5fG7hJ9kL1mN3pQ5rS`, `\\$[a]aB3dE5fG7hJ9kL1mN3pQ5rS`, `[x]${'k9'.repeat(5)}`, `\\d${'k9'.repeat(5)}`]) {
+    assert.equal(kind(re(v)), 'a password or token value', v);
+  }
+  // #884 1: shapes that passed before: a quote then a space then the token, a token run on after a placeholder, the space form
+  const T = `${'_auth'}Token`;
+  const uuid = ['00000000', '1111', '2222', '3333', '444444444444'].join('-');
+  for (const line of [`${T}=" ${uuid}"`, `${T}=\${NPM_TOKEN}${uuid}`, `${T}=<x>${uuid}`, `${T}=$NPM_TOKEN-${uuid}`, `npm config set //registry.example/:${T} ${uuid}`, `${T} = ${uuid}`]) {
+    assert.equal(kind(line), 'an npm token', line);
+  }
+  // a word after a space is prose only when it is letters alone (Gemini on this PR): a placeholder or a run of
+  // base64 or dots after the space is a value
+  for (const line of [`${T} = \${NPM_TOKEN}${uuid}`, `${T} = <x>${uuid}`, `${T}= /${'aB3+'.repeat(6)}==`, `${T} = abc.def${'12'.repeat(8)}`, `${T}= +${'k9'.repeat(10)}`]) {
+    assert.equal(kind(line), 'an npm token', line);
+  }
+  // letters alone after a space are prose only before another word (the review lens on this PR): at the line's end,
+  // or after a quote and a space before a closing quote, they are a value
+  for (const line of [`${T} = changemeplease`, `//r/:${T}= ${'AbCd'.repeat(6)}`, `${T}=" realpass"`]) assert.equal(kind(line), 'an npm token', line);
+  // #884 2: prose naming the key and a process.env reference are no value; a placeholder in quotes still passes
+  for (const line of [`"${T}=" is set`, `${T}=" "`, `set ${T}= in .npmrc`, `${T}=process.env.NPM_TOKEN`, `the \`${T}=\` line`, `${T}="\${NPM_TOKEN}"`, `${T}=$NPM_TOKEN`, `${T}=<token>`, `${T}`, `${T} setting`]) {
+    assert.equal(kind(line), null, line);
+  }
+});
+
 test('npm token: every value after the key is refused but the safe forms, however it is wrapped', () => {
   const k = '_auth' + 'Token';
   const uuid = ['00000000', '1111', '2222', '3333', '444444444444'].join('-');
