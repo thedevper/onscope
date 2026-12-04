@@ -394,7 +394,7 @@ test('a check leaves the module as it was: providers go to a temp dir, a lock fi
   assert.deepEqual([build.status, build.note], ['pass', 'context .']);
 });
 
-test('onscope reads the role file: the skill, the rules, a blocking done-check on changed files, six review questions', () => {
+test('onscope reads the role file: the skill, the rules, a blocking done-check on changed files, seven review questions', () => {
   const file = JSON.parse(readFileSync(join(PLUGIN, 'onscope-role.json'), 'utf8'));
   const r = readRole({ id: 'dev-ops@onscope', dir: PLUGIN, version: '0.1.0', file });
   assert.deepEqual(r.notes, []);
@@ -403,7 +403,8 @@ test('onscope reads the role file: the skill, the rules, a blocking done-check o
   assert.match(r.brief.rules, /\[อนุมัติ\]/);
   assert.equal(r.doneCheck.blocks, true);
   assert.match(r.doneCheck.run, /scripts\/ops\.mjs['"]? check --changed --trusted$/);
-  assert.equal(r.review.questions.length, 6);
+  assert.equal(r.review.questions.length, 7);
+  assert.ok(r.review.questions.some((q) => /^Data scripts:/.test(q)), 'the one-off data-script question (#922)');
 });
 
 test('the skill: short, names the production and money gate, and every reference it routes to exists and points to the dated research', () => {

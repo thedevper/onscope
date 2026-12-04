@@ -22,8 +22,8 @@ test('dev-backend declares all three points at versions this onscope reads, and 
   assert.match(file.doneCheck.run, /^node \{\{plugin\}\}\/scripts\/backend\.mjs check$/);
   assert.ok(statSync(join(DEV_BACKEND, 'scripts', 'backend.mjs')).isFile());
   assert.match(file.doneCheck.pass, /exits 0 with failed 0/);
-  assert.equal(r.review.questions.length, 9);
-  for (const topic of [/^Authorization:/, /^Input at the boundary:/, /^Queries:/, /^Migration safety:/, /^Contract:/, /^Logs and secrets:/, /^Breaking changes:/, /^Running twice:/, /^Webhooks:/]) {
+  assert.equal(r.review.questions.length, 10);
+  for (const topic of [/^Authorization:/, /^Input at the boundary:/, /^Queries:/, /^Migration safety:/, /^Contract:/, /^Logs and secrets:/, /^Breaking changes:/, /^Running twice:/, /^Webhooks:/, /^Data scripts:/]) {
     assert.ok(r.review.questions.some((q) => topic.test(q)), String(topic));
   }
 });
@@ -59,7 +59,7 @@ test('the marketplace entry names the plugin', () => {
 });
 
 // A dry-run start in a throwaway home, as the setup in tests/lib/worker-fixture.mjs does: the brief is rendered and printed, nothing opens.
-test('--role dev-backend --dry-run: the brief carries its skill and rules, its blocking done-check and its nine review questions', () => {
+test('--role dev-backend --dry-run: the brief carries its skill and rules, its blocking done-check and its ten review questions', () => {
   const home = tempDir();
   const bin = join(home, 'bin');
   const cfg = join(home, 'cfg');

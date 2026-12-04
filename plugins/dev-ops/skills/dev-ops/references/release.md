@@ -29,6 +29,15 @@ Moving a service to a new host, platform, region or account sets every config va
 - **Keep the old host** and its rollback path until that comparison is clean. [R-release-1] [R-release-5]
 - **Report** each secret probed with its result, and name every secret not exercised, with why. [R-incident-8]
 
+## A one-off script that changes stored data
+A backfill, a repair or a migration's data step run once against production waits for the owner's yes (SKILL.md, the gate), and carries these six before that yes:
+- **Dry run is the apply path with writes off:** one code path, where `--dry-run` turns only the writes off, and it prints every target id with the change for each (old and new value), never only a count. [R-release-15] [R-ops-method]
+- **Apply prints every id it changed** and two totals, changed and already gone, which together must equal the dry run's total; a different sum is stopped and reported, not explained away. [R-ops-method]
+- **The target is a required flag** (`--project`, `--database`, `--env`) with no default, and it must equal the target of the credential the script runs with; a mismatch stops the script before it reads or writes any target data (the lookup of the credential's own target is the one read allowed first). [R-ops-method]
+- **A way back is written and checked before the run:** a snapshot or export of the rows it will touch, or the inverse statement, tried on a copy; a backup counts only once a restore from it worked (resilience.md). [R-resilience-3] [R-resilience-4]
+- **Revoking access revokes live sessions:** a script that removes a sign-in method, a role or an account also ends that user's live sessions and refresh tokens, not only the stored link. [R-release-16] [R-ops-method]
+- **"Not found" for the record itself is a state, not an error:** when the store or provider says the target record is already gone, the script logs that id as already gone, counts it in that total and goes on; it never counts it as a failure that leaves the record unprocessed. [R-ops-method]
+
 ## A deploy that fails ("deploy ไม่ขึ้น")
 1. Read the failing step's log in full, from the first error, not the last line. [R-ci-3]
 2. Sort it: **build** (dependencies, a Dockerfile step), **push** (registry auth, permissions), **apply** (IaC plan errors, quota), **start** (crash loop, missing config or secret, wrong port), **health** (readiness failing, a dependency down), **traffic** (DNS, TLS, load balancer target). [R-ci-4]

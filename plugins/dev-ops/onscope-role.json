@@ -17,7 +17,8 @@
       "For a user-facing change: is the SLO it affects named, and do its alerts burn on that SLO rather than on causes such as CPU?",
       "Are secrets kept out of the code, images, CI logs and app logs, read from a secret manager or OIDC at run time?",
       "Least privilege: does every job, role and token get only the permissions and resources it needs, with no wildcard left unexplained?",
-      "Was production changed, or money spent, by this work? Only with the owner's yes or FULL CONTROL for the project, recorded."
+      "Was production changed, or money spent, by this work? Only with the owner's yes or FULL CONTROL for the project, recorded.",
+      "Data scripts: in a one-off script that changes stored data, is the dry run the apply path with writes off, listing each target id and change; does apply list each changed id, with changed plus already gone equal to the dry run's total; must a target flag match the credential's before touching data; is a way back checked; does revoking access end sessions and refresh tokens; is not-found a state?"
     ]
   },
   "recommend": { "v": 1, "catalog": "recommend.json" }

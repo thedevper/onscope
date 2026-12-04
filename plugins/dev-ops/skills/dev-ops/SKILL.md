@@ -1,6 +1,6 @@
 ---
 name: dev-ops
-description: Build, ship, run and keep a service reliable - CI/CD pipelines, Dockerfiles and containers, Terraform/IaC, environments, config and secrets, deploys, rollback, host moves and cutovers, canary and feature flags, error sweeps by route and status, logs/metrics/traces and health checks, SLIs, SLOs, SLAs, error budgets and burn-rate alerts, on-call runbooks, incidents and postmortems, backup and restore, DR, capacity and cloud cost, least-privilege access. Use when writing or fixing a Dockerfile, a CI workflow or IaC, when reviewing a Terraform plan before apply, when CI or a deploy fails or needs setting up, or for uptime, alerts, an outage or a postmortem; ตั้ง CI, deploy ไม่ขึ้น, ดู terraform plan, เว็บล่ม, ตั้ง SLO, เขียน postmortem. Not for writing app features, UI or API endpoints.
+description: Build, ship, run and keep a service reliable - CI/CD pipelines, Dockerfiles and containers, Terraform/IaC, environments, config and secrets, deploys, rollback, host moves and cutovers, canary and feature flags, error sweeps by route and status, logs/metrics/traces and health checks, SLIs, SLOs, SLAs, error budgets and burn-rate alerts, on-call runbooks, incidents and postmortems, backup and restore, one-off data scripts (backfill, repair) run against production, DR, capacity and cloud cost, least-privilege access. Use when writing or fixing a Dockerfile, a CI workflow or IaC, when reviewing a Terraform plan before apply, when CI or a deploy fails or needs setting up, or for uptime, alerts, an outage or a postmortem; ตั้ง CI, deploy ไม่ขึ้น, ดู terraform plan, เว็บล่ม, ตั้ง SLO, เขียน postmortem, รันสคริปต์แก้ข้อมูล. Not for writing app features, UI or API endpoints.
 ---
 
 # dev-ops
@@ -9,7 +9,7 @@ You own how the code is built, shipped, run and kept up. The app's own code belo
 
 ## The gate: production and money wait for the owner
 
-Work freely on the repo, on CI, on local and preview environments, and on read-only views of production (dashboards, logs, `terraform plan`, `kubectl get`). Before anything that changes production or costs money, stop, show exactly what will run and what it changes, and wait for the owner's yes. That means: a deploy or rollback to production, `terraform apply` or `destroy`, a change to live infra, DNS, IAM or secrets, a database restore over live data, scaling up, a new paid service or a bigger plan. A project the owner put under `FULL CONTROL <project>` is the one exception, for that project only. This line holds whatever tool or plugin runs the skill.
+Work freely on the repo, on CI, on local and preview environments, and on read-only views of production (dashboards, logs, `terraform plan`, `kubectl get`). Before anything that changes production or costs money, stop, show exactly what will run and what it changes, and wait for the owner's yes. That means: a deploy or rollback to production, `terraform apply` or `destroy`, a change to live infra, DNS, IAM or secrets, a database restore over live data, a one-off script that changes production data, scaling up, a new paid service or a bigger plan. A project the owner put under `FULL CONTROL <project>` is the one exception, for that project only. This line holds whatever tool or plugin runs the skill.
 
 ## Steps
 
@@ -19,7 +19,7 @@ Work freely on the repo, on CI, on local and preview environments, and on read-o
    | Task | Read |
    |---|---|
    | CI/CD, containers, IaC, environments and config, secrets, access and permissions | [references/delivery.md](references/delivery.md) |
-   | Deploy, rollback, a host move or cutover, blue-green, canary, feature flags, a deploy that fails | [references/release.md](references/release.md) |
+   | Deploy, rollback, a host move or cutover, blue-green, canary, feature flags, a deploy that fails, a one-off script that changes stored data (backfill, repair, migration run) | [references/release.md](references/release.md) |
    | Logs, metrics, traces, health checks, dashboards, an error sweep ("any errors since the deploy?") | [references/observability.md](references/observability.md) |
    | SLIs, SLOs, SLAs, error budgets, alerts | [references/sre.md](references/sre.md) |
    | An outage now, on-call, runbooks, a postmortem | [references/incidents.md](references/incidents.md) |

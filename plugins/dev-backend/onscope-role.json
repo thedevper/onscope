@@ -26,7 +26,8 @@
       "Logs and secrets: are passwords, tokens, keys, connection strings and personal data never logged or returned, and every secret read at runtime, never from code or a committed file, with startup failing when a required secret or setting is missing rather than falling back to a default?",
       "Breaking changes: does any change remove, rename or retype a field, endpoint or status a client uses, or add a required input? If so, is it a new version beside the old one, which keeps working?",
       "Running twice: can each write that a retry, a double click, a redelivered webhook or a second instance repeats run twice safely (an idempotency key claimed atomically and scoped to the caller, a unique constraint or a lock), with a test that sends the same request concurrently?",
-      "Webhooks: does each receiver verify the signature over the raw body with a replay window before it parses anything, dedupe on the event id, and have tests for a bad signature, a stale timestamp and a duplicate event?"
+      "Webhooks: does each receiver verify the signature over the raw body with a replay window before it parses anything, dedupe on the event id, and have tests for a bad signature, a stale timestamp and a duplicate event?",
+      "Data scripts: in a one-off script that changes stored data, is the dry run the apply path with writes off, listing each target id and change; does apply list each changed id, with changed plus already gone equal to the dry run's total; must a target flag match the credential's before touching data; is a way back checked; does revoking access end sessions and refresh tokens; is not-found a state?"
     ]
   },
   "recommend": { "v": 1, "catalog": "recommend.json" }

@@ -108,6 +108,8 @@ Read this only to check why a practice in the other reference files says what it
 - **[R-release-12]** A Deployment's rolling update replaces Pods within `maxUnavailable` and `maxSurge`, counting only ready Pods. — https://kubernetes.io/docs/concepts/workloads/controllers/deployment/ (2026-07-07)
 - **[R-release-13]** `kubectl describe pod` and `kubectl logs --previous` show why a container crashed. — https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/ (2026-08-25)
 - **[R-release-14]** k8sgpt's analyzers make a cluster triage list: Pods, PVCs, ReplicaSets, Services, events, Ingresses, StatefulSets, Deployments, Jobs, CronJobs, nodes, admission webhooks and ConfigMaps by default; HPAs, PodDisruptionBudgets, NetworkPolicies, logs, storage and security optionally. — https://github.com/k8sgpt-ai/k8sgpt (no date shown)
+- **[R-release-15]** (read 2026-12-04) Kubernetes' dry run takes a request through the usual stages (admission, validation, merge conflicts) up to persisting it, and guarantees no write or other side effect: the model for a dry run that runs the real path with only the writes off. — https://kubernetes.io/docs/reference/using-api/api-concepts/#dry-run (2026-07-03)
+- **[R-release-16]** (read 2026-12-04) OWASP ASVS 5.0 V7.4: terminate all active sessions when an account is disabled or deleted (7.4.2); offer to terminate all other sessions after any authentication factor is changed or removed (7.4.3); self-contained tokens need extra measures to be revoked. — https://asvs.dev/v5.0.0/V7-Session-Management/ (no date shown)
 
 ## SLIs, SLOs and alerts (read 2026-11-17)
 - **[R-sre-1]** Idea from *The Site Reliability Workbook*, "Implementing SLOs": an SLI is good events over valid events; the error budget is 100% minus the SLO. Load balancer or client metrics sit closer to the user than the server's own logs. — https://sre.google/workbook/implementing-slos/ (no date shown)
@@ -164,3 +166,6 @@ Read this only to check why a practice in the other reference files says what it
 - **[R-resilience-24]** S3 lifecycle rules move objects to cheaper storage classes or delete them when they expire. — https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html (no date shown)
 - **[R-resilience-25]** FinOps principles: everyone owns their technology usage, and cost data is accessible, timely and accurate. — https://www.finops.org/framework/ (no date shown)
 - **[R-resilience-26]** The AWS Cost Optimization pillar. — https://docs.aws.amazon.com/wellarchitected/latest/cost-optimization-pillar/welcome.html (2024-06-27)
+
+## Method
+**[R-ops-method]** Our own method, no outside source: the one-off data-script lines in `release.md` tagged with it come from a review that missed those gaps in 2026-11.

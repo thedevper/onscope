@@ -39,7 +39,7 @@ Say to Claude:
 
 ## With onscope
 
-dev-backend works alone. With onscope installed too, an onscope master can start a server worker with `--role dev-backend`: [onscope-role.json](onscope-role.json) declares what that worker's brief gets (the skill and the rules in [onscope-role.md](onscope-role.md), the repo's own checks plus the migrations check as a done-check that blocks, and review questions on authorization, input validation, queries, migration safety, the contract and error shape, logs and secrets, breaking changes, writes that run twice, and webhooks). Without onscope the two files are never read.
+dev-backend works alone. With onscope installed too, an onscope master can start a server worker with `--role dev-backend`: [onscope-role.json](onscope-role.json) declares what that worker's brief gets (the skill and the rules in [onscope-role.md](onscope-role.md), the repo's own checks plus the migrations check as a done-check that blocks, and review questions on authorization, input validation, queries, migration safety, the contract and error shape, logs and secrets, breaking changes, writes that run twice, webhooks, and one-off data scripts). Without onscope the two files are never read.
 
 ## Files
 

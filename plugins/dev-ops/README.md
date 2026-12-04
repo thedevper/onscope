@@ -47,7 +47,7 @@ Say to Claude:
 
 ## With onscope
 
-dev-ops works alone. With onscope installed too, an onscope master can start a worker with `--role dev-ops`: [onscope-role.json](onscope-role.json) gives that worker the rules in [onscope-role.md](onscope-role.md), `ops.mjs check --changed --trusted` as a blocking done-check (the worker checks its own branch), and six review questions (rollback, health check and alert, SLO, secrets, least privilege, the production gate). Without onscope the two files are never read.
+dev-ops works alone. With onscope installed too, an onscope master can start a worker with `--role dev-ops`: [onscope-role.json](onscope-role.json) gives that worker the rules in [onscope-role.md](onscope-role.md), `ops.mjs check --changed --trusted` as a blocking done-check (the worker checks its own branch), and seven review questions (rollback, health check and alert, SLO, secrets, least privilege, the production gate, one-off data scripts). Without onscope the two files are never read.
 
 ## Files
 
