@@ -60,3 +60,16 @@ test('checks-head.mjs run through a link answers, and a PR gh cannot read exits 
   assert.equal(u.status, 2);
   assert.match(u.stderr, /usage/);
 });
+
+// #898: a body pasted with CRLF line ends, and the block's end at the next heading.
+test('a CRLF body reads as the same block; a later section is no part of it', () => {
+  const crlf = (t) => t.replace(/\n/g, '\r\n');
+  assert.equal(blockHead(crlf(body('abc1234'))), 'abc1234');
+  assert.equal(verdict(crlf(body('abc1234')), HEAD), 'checks: the Checks block names the PR head abc1234');
+  assert.match(verdict(crlf('### Checks\nHead `abc1234` (tree `1111111`).\n\n- No check recorded on this tree: run it.\n'), HEAD), /no check ran on it/);
+  const later = body('abc1234') + '\n## Notes\n- `npm test` exit 1 on an older head.\n';
+  for (const b of [later, crlf(later)]) assert.equal(verdict(b, HEAD), 'checks: the Checks block names the PR head abc1234', 'a red run under the next heading is not the block\'s');
+  const none = '### Checks\nHead `abc1234` (tree `1111111`).\n\n- No check recorded on this tree: run it.\n\n### Typed\n- `npm test` exit 0: 1881 pass.\n';
+  assert.match(verdict(none, HEAD), /no check ran on it/, 'a typed run under the next heading does not fill an empty block');
+  assert.match(verdict('### Checks\nHead `abc1234` (tree `1111111`).\n\n- `npm test` exit 0.\n#hashtag, no heading\n- `lint` exit 1.\n', HEAD), /exited non-zero/, 'a # with no space opens no heading');
+});

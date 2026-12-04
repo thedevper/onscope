@@ -521,3 +521,64 @@ test('#821: a reader that leaves early (| head) does not stop the run or its rec
   assert.equal(m.code, 0);
   assert.match(m.stdout, /mutant "x is 2" survived .*; cannot write the probe file \(EISDIR\), not recorded/);
 });
+
+// #898: the --mutant branches #877's mutation probe left without a test of their own.
+test('#898: a mutant whose check is stopped by a signal, times out or cannot start counts neither killed nor survived', () => {
+  const s = setup();
+  // the check: exits as src.mjs's x says (a signal for 2, timeout(1)'s 124 for 3, 128+SIGKILL for 4, a plain 1 for 5, 128 and 160 for 7 and 8)
+  const chk = join(s.home, 'chk.cjs');
+  writeFileSync(chk, "#!/usr/bin/env node\nconst x = +require('fs').readFileSync('src.mjs','utf8').match(/\\d+/)[0];\nif (x === 2) process.kill(process.pid, 'SIGTERM');\nprocess.exit({ 3: 124, 4: 137, 5: 1, 7: 128, 8: 160 }[x] ?? 0);\n", { mode: 0o755 });
+  const dc = (args) => run(SCRIPT, { args: [...args, '--', chk], env: { HOME: s.home }, cwd: s.repo });
+  assert.equal(dc([]).code, 0, 'the baseline');
+  const probe = join(s.repo, '.git', 'onscope-mutation-probe');
+  for (const [x, why] of [[2, /stopped by SIGTERM; mutant not recorded/], [3, /exit 124: timed out or stopped by a signal; mutant not recorded/], [4, /exit 137: timed out or stopped by a signal; mutant not recorded/]]) {
+    write(s.repo, 'src.mjs', `export const x = ${x};\n`);
+    const r = dc(['--mutant', `x is ${x}`]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stdout, why);
+    assert.doesNotMatch(r.stdout, /killed|survived/);
+    assert.equal(existsSync(probe), false, `x is ${x} wrote the probe file`);
+  }
+  write(s.repo, 'src.mjs', 'export const x = 5;\n');
+  assert.match(dc(['--mutant', 'x is 5']).stdout, /mutant "x is 5" killed/, 'a plain failure is still a kill');
+  for (const x of [7, 8]) { // 128 and 160 lie just outside the signal range: a kill
+    write(s.repo, 'src.mjs', `export const x = ${x};\n`);
+    assert.match(dc(['--mutant', `x is ${x}`]).stdout, new RegExp(`mutant "x is ${x}" killed`));
+  }
+  // the check is gone by the mutant's run: it could not start, which says nothing about the mutant
+  rmSync(chk);
+  write(s.repo, 'src.mjs', 'export const x = 6;\n');
+  const gone = dc(['--mutant', 'x is 6']);
+  assert.equal(gone.code, 1);
+  assert.match(gone.stdout, /could not run .*; mutant not recorded/);
+  assert.deepEqual(readFileSync(probe, 'utf8').trim().split('\n').map((l) => JSON.parse(l).label), ['x is 5', 'x is 7', 'x is 8']);
+});
+
+test('#898: --mutant refuses an empty or blank label', () => {
+  const s = setup();
+  for (const label of ['', '  ']) {
+    const r = s.dc(['--mutant', label]);
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /--mutant needs a label/);
+  }
+  assert.equal(s.runs(), 0);
+});
+
+test('#898: totals are read from the check\'s stdout only: a summary on stderr is no count', () => {
+  const s = setup();
+  const r = run(SCRIPT, { args: ['--', process.execPath, '-e', `process.stderr.write(${JSON.stringify(totals(4, 0))})`], env: { HOME: s.home }, cwd: s.repo });
+  assert.equal(r.code, 0, r.stderr);
+  const rec = JSON.parse(readFileSync(s.ledger(), 'utf8').trim());
+  assert.equal('pass' in rec, false, JSON.stringify(rec));
+});
+
+test('#898: worker.mjs --checks names cancelled and todo tests when there are any, and a run with no totals', () => {
+  const s = setup();
+  const tree = git(s.repo, 'rev-parse', 'HEAD^{tree}'), head = git(s.repo, 'rev-parse', 'HEAD');
+  const rec = (command, extra) => JSON.stringify({ command, exit: 1, tree, head, ...extra, time: '2026-12-03T00:00:00.000Z' }) + '\n';
+  appendFileSync(s.ledger(), rec('npm test', { pass: 7, fail: 1, cancelled: 2, skipped: 0, todo: 3, summaries: 1 }) + rec('make lint', {}));
+  const r = run('skills/master/scripts/worker.mjs', { args: ['--checks'], env: { HOME: s.home }, cwd: s.repo });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^- `npm test` exit 1: 7 pass, 1 fail, 2 cancelled, 0 skipped, 3 todo \(at /m);
+  assert.match(r.stdout, /^- `make lint` exit 1: no test totals in its output \(at /m);
+});

@@ -14,6 +14,7 @@
 //     A mutation probe (#821): on a worktree whose only change is one mutant (an edit to tracked files, uncommitted),
 //     runs the command and appends {tree, head, label, diff, exit} to <git common dir>/onscope-mutation-probe, the tree
 //     being HEAD's, so `worker.mjs --checks` can total the mutants run on the head. Exit 0 is a mutant that survived.
+//     A run that could not start, was stopped by a signal or timed out (exit 124, or 129-159) is not recorded (#898).
 // The check's output is passed through as it runs and read for node --test's totals, kept in the record (#821).
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -150,6 +151,9 @@ if (o.mutant !== undefined) {
   const res = await runCheck();
   if (res.error) console.log(`done-check: could not run ${command} (${res.error.message}); mutant not recorded.`);
   else if (res.signal) console.log(`done-check: ${command} stopped by ${res.signal}; mutant not recorded.`);
+  // #898: timeout(1)'s 124, or 128+N as timeout and a shell report a child stopped by signal N: a timed-out or stopped
+  // run says nothing of the mutant, so it counts neither killed nor survived
+  else if (res.exit === 124 || (res.exit > 128 && res.exit < 160)) console.log(`done-check: ${command} exit ${res.exit}: timed out or stopped by a signal; mutant not recorded.`);
   else if (treeOf(dir, 'HEAD') !== t || diffHash() !== d || untracked()) console.log(`done-check: the worktree changed during the run; mutant not recorded.`);
   else {
     const how = `${res.exit ? 'killed' : 'survived'} (${command} exit ${res.exit})`;
