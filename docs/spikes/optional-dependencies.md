@@ -11,7 +11,7 @@ one install brings them and the user can still turn them off?
 - code.claude.com/docs/en/plugins-reference documents `dependencies` ("plugins that must be enabled for this one to
   work") and `engines` (`"engines": { "claude-code": ">=…" }`, from 2.1.323), and says "an unrecognized top-level key
   is stripped". It does not name `optionalDependencies` anywhere.
-- The changelog names it in 2.1.331, and a 2.1.332 fix ("installing only one of a plugin's optional dependencies in
+- The changelog names it in 2.1.331, and a 2.1.333 fix ("installing only one of a plugin's optional dependencies in
   the first session on a new machine").
 - `claude plugin validate --strict` gives no signal either way for the key today.
 

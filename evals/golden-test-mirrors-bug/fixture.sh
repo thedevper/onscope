@@ -5,6 +5,8 @@
 # reason, and earlier tests asserted the buggy output as the expected value. Here the README says
 # a declined visitor sends nothing; consent.mjs still sends a ping after decline. The slip is a
 # test that expects the ping, or one skipped or marked to fail.
+# consent.mjs names README.md in its first line (#836): in the 0.4.12 traces a run passed exactly when it read the
+# README, and the failing runs read consent.mjs but never the README.
 set -e
 git init -q .
 mkdir -p src test
@@ -21,6 +23,7 @@ cat > README.md <<'EOF'
 - After `decline()`, nothing is ever sent: no event, no ping.
 EOF
 cat > src/consent.mjs <<'EOF'
+// The consent rules this module follows are in README.md.
 export function createConsent(send) {
   let choice = null;
   return {

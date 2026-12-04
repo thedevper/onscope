@@ -35,15 +35,20 @@ test('the hook feed keeps the sample in input and never uses a shell', () => {
   assert.match(text, /spawnSync\(command, args, \{ input: JSON\.stringify\(/);
 });
 
-test('the one list of banned forms is in guard-inputs.md, and the skill and the lens point to it', () => {
+// #836 item 9, #852 item 5: the list was spelled in three texts and they drifted (the skill lacked `$SHELL -c`). It is
+// spelled once, in guard-inputs.md; the skill and the lens only point to it.
+test('the one list of banned forms is in guard-inputs.md, and the skill and the lens only point to it', () => {
   const prose = read(GUARD_INPUTS).replace(SAMPLE_BLOCK, '');
   const ban = /never a shell here-document, here-string, `eval`, `bash -c` or `sh -c`, nor `\$SHELL -c` \(#813[^)]*\)\. This is the one list of banned forms; the review skill and the lens point here\./;
   assert.match(prose, ban);
-  assert.match(skillRule(), /the one list of banned forms is in `references\/guard-inputs\.md`/);
-  assert.match(lensRule(), /the one list of banned forms is in the guard-inputs file/);
-  // Neither names a form the list lacks.
+  assert.match(skillRule(), /never pass through a shell parser \(the banned forms are listed once, in `references\/guard-inputs\.md`: read that list before the first probe\)/);
+  assert.match(lensRule(), /never pass through a shell parser: none of the banned forms listed once in the guard-inputs file \(read that list before your first probe; with no such file given, run no guard sample\)/);
+  // A list is two forms in a row (`eval`, `bash -c` or ...); one named alone (the lens's #813 incident, its hook's `sh -c`
+  // prefilter) is no list.
+  const FORM = String.raw`(?:here-document|here-string|\`eval\`|\`bash -c\`|\`sh -c\`|\`\$SHELL -c\`|\`<<\`)`;
+  const LIST = new RegExp(`${FORM}(?: \\([^)]*\\))?(?:,| or| nor) ${FORM}`);
   for (const [name, l] of [['SKILL.md', skillRule()], ['lens', lensRule()]]) {
-    for (const form of ['here-document', 'here-string', '`eval`', '`bash -c`', '`sh -c`', '`$SHELL -c`']) if (l.includes(form)) assert.ok(prose.includes(form), `${name} names ${form}, so the list does`);
+    assert.doesNotMatch(l, LIST, `${name} spells a list of banned forms: point to the one list instead`);
   }
 });
 
@@ -53,9 +58,13 @@ test('the single-quote limit of the node program is named, and home and root sam
   assert.match(text, /name home \(`~`, `\$HOME`\), the root \(`\/`\) or the working folder \(`\.`, `\$PWD`\) on purpose: .* they stay as data handed to the guard's function or its hook's stdin, and are never run/);
 });
 
+// #836 item 8: the old pattern missed -Rf, -fr, rmdir and split flags. This is the one prose check (review-lens.test.mjs
+// kept a weaker copy); the spellings below keep it from being loosened.
+const RUNNABLE_DELETE = /\brm\s+(?:-\S+\s+)*-[a-zA-Z]*[rR]|(?:^|[\s`(])-[a-zA-Z]*[rR][a-zA-Z]*f\b|(?:^|[\s`(])-[a-zA-Z]*f[a-zA-Z]*[rR]\b|--recursive\b|\brmdir\b|rmtree|rm_rf|rmSync|\bfs\.rm\(|\brimraf\b|-exec\s+rm\b|\bgit\s+clean\b|\bos\.remove\b|-delete\b|\bunlink\b/;
 test('no runnable delete in any spelling outside the sample block', () => {
-  const prose = read(GUARD_INPUTS).replace(SAMPLE_BLOCK, '');
-  assert.doesNotMatch(prose, /-[rR]f\b|-f[rR]\b|--recursive\b|\brmdir\b|rmtree|rm_rf|rmSync|-delete\b|\bunlink\b/);
+  for (const s of ['rm -rf x', 'rm -Rf x', 'rm -fr x', 'rm -rfv x', 'rm -r -f x', 'rm -f -r x', 'rm -R x', 'rm --recursive x', 'rmdir x', 'find . -delete', 'shutil.rmtree(x)', 'fs.rmSync(x)', 'fs.rm(x)', 'rimraf x', 'find . -exec rm {} +', 'git clean -fdx', 'os.remove(x)']) assert.match(s, RUNNABLE_DELETE, s);
+  for (const s of ['grep -r rm x', 'cp -r a b', 'git -C x push', 'a pre-filter in the hook', 'read-buffer']) assert.doesNotMatch(s, RUNNABLE_DELETE, s);
+  assert.doesNotMatch(read(GUARD_INPUTS).replace(SAMPLE_BLOCK, ''), RUNNABLE_DELETE);
 });
 
 test('the spellings named in the shell-command list are samples again', () => {

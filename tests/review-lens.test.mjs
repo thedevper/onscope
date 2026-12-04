@@ -140,7 +140,6 @@ const samplesRule = () => read('agents/review-lens.md').split('\n').find((l) => 
 test('the lens never lets a shell parse a sample and runs probes inside the throwaway copy', () => {
   const l = samplesRule();
   assert.ok(l, 'the lens has the samples-are-data paragraph');
-  assert.match(l, /no shell here-document \(`<<`\), here-string, `eval`, `bash -c`, `sh -c` or `\$SHELL -c` of sample text/);
   assert.match(l, /write a file only with `node -e` inside the throwaway copy \(a sample file from `JSON\.stringify` of data, a mutation as `readFileSync`, a replace and `writeFileSync` of the copy's source\), or not at all/);
   assert.match(l, /a raw `'` ends the shell quote/);
   assert.match(l, /the guard's exported function, or spawn its hook from node as `hooks\/hooks\.json` lists it, any `sh -c` prefilter included, with the JSON on stdin/);
@@ -164,15 +163,12 @@ test('guard-inputs keeps its runnable samples in a JSON block a pasted line cann
   assert.ok(inputs.some((i) => i.includes('$(')), 'command substitution is kept as data');
   // In the file, $ and the backtick are written as \u0024 and \u0060, so a line pasted into a shell expands nothing.
   assert.doesNotMatch(block, /[$`]/);
-  const prose = text.replace(SAMPLE_BLOCK, '');
-  assert.doesNotMatch(prose, /-rf\b|-delete\b|rmtree|rm_rf|rmSync/, 'no runnable destructive sample outside the block');
-  assert.match(prose, /never a shell here-document, here-string, `eval`, `bash -c` or `sh -c`/);
-  assert.match(prose, /spawnSync\(/);
+  // The prose outside the block and its one list of banned forms: tests/review-samples.test.mjs.
 });
 
 test('the review skill carries the samples-are-data rule for the master and the second reviewer', () => {
   const text = read('skills/review/SKILL.md');
   assert.match(text, /\*\*Samples are data\*\* \(#813\)/);
-  assert.match(text, /never through a shell here-document, here-string, `eval`, `bash -c` or `sh -c`/);
+  assert.match(text, /samples reach the guard from node and never pass through a shell parser/);
   assert.match(text, /the second reviewer gets the same rule through the lens/);
 });

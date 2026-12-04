@@ -74,3 +74,16 @@ test('a project with no .git under a repo at HOME reads only the folder above it
   const f = flowsAt(app, 'design', { ...process.env, HOME: home });
   assert.equal(f.requirements, undefined);
 });
+
+// #852 item 6: reversing the walk (root first) passed every test above. With qa/requirements.md both in docs/ (right
+// above docs/design) and at the repo root, the nearest one is read: its ids decide the check.
+test('the nearest qa/requirements.md above the contract folder wins over the repo root one', () => {
+  const { root } = repo();
+  mkdirSync(join(root, 'qa'));
+  writeFileSync(join(root, 'qa', 'requirements.md'), '# Requirements\n\n## R9 Other\n\n- AC9.1 other\n');
+  mkdirSync(join(root, 'docs', 'qa'));
+  writeFileSync(join(root, 'docs', 'qa', 'requirements.md'), REQS);
+  const f = flows(root);
+  assert.equal(realpathSync(f.requirements), realpathSync(join(root, 'docs', 'qa', 'requirements.md')));
+  assert.deepEqual(f.problems, ['Sign in: AC1.2 is not a live id in qa/requirements.md']);
+});

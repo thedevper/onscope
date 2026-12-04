@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -60,7 +60,7 @@ test('the hook logs one run with time, session, skill, plugin version and repo f
   assert.equal(statSync(file).mode & 0o777, 0o600);
 });
 
-// #773: Claude Code 2.1.331+ shows a skill an MCP server ships as `server:skill`. A server that shares an installed
+// #773: Claude Code 2.1.332+ shows a skill an MCP server ships as `server:skill`. A server that shares an installed
 // plugin's name must not take that plugin's version: a `name:skill` is a plugin's only when the plugin ships it.
 test('the hook tells a plugin skill from an MCP server skill (server:skill) and a local one', () => {
   const { env, file, repo, home } = setup();
@@ -78,7 +78,8 @@ test('the hook tells a plugin skill from an MCP server skill (server:skill) and 
   assert.deepEqual(rows(file).map((r) => [r.skill, r.source, r.version]), [
     ['dev-web:dev-web', 'plugin', '1.2.3'],
     ['dev-web:renamed', 'plugin', '1.2.3'],
-    ['dev-web:ship', 'plugin', '1.2.3'],
+    // plugin.json sets `commands`, which replaces the default commands/ folder (#852), so commands/ship.md is not loaded.
+    ['dev-web:ship', 'mcp', null],
     ['dev-web:tune', 'plugin', '1.2.3'],
     ['dev-web:review', 'mcp', null],
     ['example-server:review', 'unknown', null],
@@ -95,6 +96,63 @@ test('the hook tells a plugin skill from an MCP server skill (server:skill) and 
   ]);
   const sum = summarize(env).skills;
   assert.deepEqual([sum['example-server:review'].source, sum['dev-web:dev-web'].source, sum.simplify.source], ['unknown', 'plugin', 'local']);
+});
+
+// #852 items 1, 6 and 7: the plugin layouts the plugins reference documents (read 2026-12-03): an object map of
+// `commands` (name to source or content), a key that replaces the default commands/ folder, a SKILL.md at the plugin
+// root with no skills/ folder and no `skills` key (one skill), an install entry with no version. Names match by exact
+// case, also on a case-insensitive disk, and a frontmatter `name:` is read past a long description.
+test('the hook reads object-map commands, a root SKILL.md, a replaced commands folder, exact case and long frontmatter', () => {
+  const { env, file, repo, home } = setup();
+  const cache = join(home, 'cfg', 'plugins', 'cache', 'example');
+  const make = (name, manifest, files, version = '') => {
+    const at = join(cache, name, version);
+    mkdirSync(join(at, '.claude-plugin'), { recursive: true });
+    writeFileSync(join(at, '.claude-plugin', 'plugin.json'), JSON.stringify({ name, ...manifest }));
+    for (const [f, body] of Object.entries(files)) {
+      mkdirSync(join(at, f, '..'), { recursive: true });
+      writeFileSync(join(at, f), body);
+    }
+    return at;
+  };
+  const objcmd = make('objcmd', { commands: { status: { source: './commands/status.md' }, about: { content: 'Explain it.' } } }, { 'commands/status.md': 'x\n', 'commands/old.md': 'x\n' });
+  const rootskill = make('rootskill', {}, { 'SKILL.md': '---\ndescription: one skill at the root\n---\n' });
+  const named = make('named', {}, { 'SKILL.md': '---\nname: inner\n---\n' });
+  const listed = make('listed', { commands: ['./extra/'] }, { 'extra/go.md': 'x\n', 'commands/old.md': 'x\n', 'skills/dev-web/SKILL.md': `---\ndescription: ${'d'.repeat(2500)}\nname: late\n---\n` });
+  const noversion = make('noversion', {}, { 'skills/one/SKILL.md': 'x\n' });
+  // No plugin.json: the root skill is named for the installed id. `commands: null` keeps commands/.
+  const solo = make('solo', {}, { 'SKILL.md': '---\ndescription: x\n---\n' });
+  rmSync(join(solo, '.claude-plugin'), { recursive: true });
+  // A root SKILL.md beside a `skills` key is no single skill; with `skills: ['.']` the root is named for the plugin, not the version folder.
+  const keyed = make('keyed', { skills: ['./extra'] }, { 'SKILL.md': 'x\n', 'extra/a/SKILL.md': 'x\n' });
+  const dotted = make('dotted', { skills: ['.'] }, { 'SKILL.md': 'x\n' }, '9.0.0');
+  const nullcmd = make('nullcmd', { commands: null }, { 'commands/ship.md': 'x\n' });
+  const entry = (installPath, version) => [{ scope: 'user', installPath, ...(version ? { version } : {}) }];
+  writeFileSync(join(home, 'cfg', 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'objcmd@example': entry(objcmd, '1.0.0'), 'rootskill@example': entry(rootskill, '2.0.0'), 'named@example': entry(named, '3.0.0'), 'listed@example': entry(listed, '4.0.0'), 'noversion@example': entry(noversion), 'solo@example': entry(solo, '5.0.0'), 'nullcmd@example': entry(nullcmd, '6.0.0'), 'keyed@example': entry(keyed, '8.0.0'), 'dotted@example': entry(`${dotted}/`, '9.0.0'), 'junk@example': [{ scope: 'user' }, { scope: 'user', installPath: noversion, version: '7.0.0' }] } }));
+  const want = [
+    ['objcmd:status', 'plugin', '1.0.0'],
+    ['objcmd:about', 'plugin', '1.0.0'],
+    ['objcmd:old', 'mcp', null],
+    ['objcmd:source', 'mcp', null],
+    ['rootskill:rootskill', 'plugin', '2.0.0'],
+    ['rootskill:other', 'mcp', null],
+    ['named:inner', 'plugin', '3.0.0'],
+    ['listed:go', 'plugin', '4.0.0'],
+    ['listed:old', 'mcp', null],
+    ['listed:dev-web', 'plugin', '4.0.0'],
+    ['listed:DEV-WEB', 'mcp', null],
+    ['listed:late', 'plugin', '4.0.0'],
+    ['noversion:one', 'plugin', null],
+    ['solo:solo', 'plugin', '5.0.0'],
+    ['nullcmd:ship', 'plugin', '6.0.0'],
+    ['keyed:keyed', 'mcp', null],
+    ['dotted:dotted', 'plugin', '9.0.0'],
+    ['dotted:9.0.0', 'mcp', null],
+    // An entry with neither a version nor an installPath is no install: the real one after it decides.
+    ['junk:review', 'mcp', null],
+  ];
+  want.forEach(([s], n) => assert.equal(hook(env, skillCall(s, `t${n}`, { cwd: repo })).code, 0));
+  assert.deepEqual(rows(file).map((r) => [r.skill, r.source, r.version]), want);
 });
 
 test('the hook writes nothing for other tools, other events, a bad skill name or bad input, and never fails', () => {
