@@ -93,12 +93,14 @@ Before anything is sent, every line of the diff is scanned for what looks like a
   named `test`, `tests`, `__tests__`, `spec`, `specs`, `fixtures`, `__fixtures__`, `testdata`, `test-data` or `__mocks__`,
   or named `*.test.*`, `*.spec.*`, `*_test.*`, `*-test.*`, `*_spec.*`, `*-spec.*` or `test_*.py`; never a YAML, JSON,
   properties, Terraform, shell or env file, one under a config, deploy, Helm, Kubernetes, infra or CI folder such as
-  `.github/`, or one named for production or staging), and, for a renamed file, whose old name was one too, the generic
+  `.github/`, or one named for production or staging; `live` only as the name's last part, so `live-reload.test.js` is a
+  test file), and, for a renamed file, whose old name was one too, the generic
   shapes pass: a key set to a value, the `_authToken` key and the AWS secret access key line, whose values have no shape
   of their own, so a made-up one there was refused before. A provider's shape is refused in a test file too: a key
   block, `ghp_`, `sk-`, `AKIA`, `xox…`, `AIza…`, a JWT, `npm_`, a bearer token; 40 characters of base64 after a key
   whose name holds `secret`, however it is spelled (`secretAccessKey`, `AWS_SECRET_KEY`, `aws.secretKey`) and the value
-  wrapped (quotes, escaped quotes, backticks, `"""`, `$'…'`, parentheses, or on the next line after a backslash); a
+  wrapped (quotes, escaped quotes, backticks, `"""`, `$'…'`, parentheses, or on the next line after a backslash), except 40 of hex under a key that names a SHA after `secret`
+  (`secretCommit`, `secret_sha`: a git SHA); a
   value starting with a provider's prefix (`glpat-`, `GOCSPX-`, `xapp-`, `sk_test_`, `SG.`, `hf_`, `dop_v1_`, `pypi-`,
   `shpat_` and others) set to a key that names a secret; and a password in a URL for a host that is no placeholder.
   The refusal names the kind of shape that matched (never the value), and
@@ -275,8 +277,8 @@ test calls Google. It covers:
   hunk over 120,000 bytes refused, one more try on a soft deny and none on another failure, and the `runs` count by reason;
 - each secret shape on added, removed and context lines with a near miss for each, the key names that count and
   those that do not, the length cuts (a value of 8, a bearer token of 16, each against one character less), a 200 KB
-  line of several backtracking shapes each scanned in under 20 times the CPU time of plain linear work over it (CPU
-  time, so a loaded machine does not stretch it; #879, #894), placeholder hosts against look-alikes
+  line of several backtracking shapes each scanned in under 8 times its CPU time at 50 KB and under 2 s (CPU time, so a
+  loaded machine does not stretch it; #879, #894, #941), placeholder hosts against look-alikes
   (`example.com.evil.io`), the generic shapes passing in test and fixture files while a provider's shape is refused
   there, regex sources against real-shaped tokens, and each refused file name (other case, backup suffix)
   with the names that are not refused; a reply nested 20 deep checked and 21 deep failed.

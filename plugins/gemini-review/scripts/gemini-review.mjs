@@ -331,6 +331,7 @@ function folderLink(p) {
 // a guarantee: it knows only these shapes. Every repeat is bounded, so one long line costs linear time, not quadratic.
 // A shape that names a provider is refused on every path; a generic one (marked true: a key set to a value, the npm
 // _authToken key) passes in a test or fixture file (#897), where a made-up value stands in for a real one.
+const AWS_SECRET = /secret([\w.-]{0,40})[^A-Za-z0-9\n]{1,20}(?<![A-Za-z0-9/+])([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])/gi;
 const SECRETS = [
   ['a private key', /-----BEGIN [A-Z ]{0,40}PRIVATE KEY( BLOCK)?-----/],
   ['a GitHub token', /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22})/],
@@ -339,8 +340,12 @@ const SECRETS = [
   ['an AWS access key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
   // its own shape, 40 of base64 after a key naming a secret, however the key is spelled (secretAccessKey, AWS_SECRET_KEY,
   // aws.secretKey, aws-secret-access-key) and the value wrapped (\", `, """, $'…', (…), a line continued by a backslash):
-  // refused on every path (the master's review of #918)
-  ['an AWS secret key', /secret[\w.-]{0,40}[^A-Za-z0-9\n]{1,20}(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/i],
+  // refused on every path (the master's review of #918). #940: 40 of hex alone under a key whose last name part is sha,
+  // commit, rev, hash or digest (secretCommit, secret_sha, SECRET_HASH, secret-digest) is a git SHA, no key; split as
+  // parts() splits, so a word inside another (secretPrevious, secret_shared, SECRET_HASHED) is no such part. 40 of hex
+  // under any other key still counts (a GitHub OAuth client secret, a webhook secret from openssl rand -hex 20).
+  ['an AWS secret key', { test: (line) => [...line.matchAll(AWS_SECRET)].some(([m, key, v]) => !(/^[0-9a-f]{40}$/i.test(v)
+    && /(?:^|_)(?:sha|commit|rev|hash|digest)$/.test(parts(m.slice(0, 6) + key).replace(/_+$/, '')))) }],
   ['an AWS secret key', /\baws_secret_access_key\s{0,20}[=:]\s{0,20}\S/i, true], // the key with any other value: generic
   ['a Slack token', /\bxox[abposr]-[A-Za-z0-9-]{10}/],
   ['a Google API key', /\bAIza[0-9A-Za-z_-]{35}/],
@@ -400,9 +405,11 @@ const regexLike = (v) => /\\[$()[\]{}.^*+?|/dDwWsSb]/.test(v) && /\[[^\]]{1,100}
 // #897: a test file of source code, by a folder or a file name: tests, __tests__, spec, fixtures, testdata, __mocks__, or
 // *.test.*, *.spec.*, *_test.*, *-test.*, *_spec.*, *-spec.*, test_*.py. A generic shape passes there; a provider's
 // shape does not. Never a config, CI or deploy file (YAML, JSON, properties, Terraform, shell, env: no code extension),
-// one under a config, deploy or CI folder, or one named for production or staging (the master's review of #918).
+// one under a config, deploy or CI folder, or one named for production or staging (the master's review of #918). Live
+// counts only as the name's last part before a .test or .spec (app.live.js, settings-live.ts), so tests/live-reload.test.js
+// and tests/live.test.js are test files (#940).
 const CODE = /\.(?:[cm]?[jt]sx?|py|go|rb|java|kt|kts|scala|groovy|cs|fs|php|rs|swift|c|cc|cpp|h|hpp|m|mm|ex|exs|erl|clj|dart|lua|pl|r|jl|hs|ml|elm|vue|svelte)$/i;
-const NOT_TEST = /(?:^|\/)(?:\.github|\.gitlab|\.circleci|config|configs|conf|settings|deploy|deployment|deployments|helm|charts|k8s|kubernetes|infra|terraform|ansible)\/|(?:^|[/._-])(?:prod|production|staging|stage|live)(?=[._-]|\.[^/]*$|$)/i;
+const NOT_TEST = /(?:^|\/)(?:\.github|\.gitlab|\.circleci|config|configs|conf|settings|deploy|deployment|deployments|helm|charts|k8s|kubernetes|infra|terraform|ansible)\/|(?:^|[/._-])(?:prod|production|staging|stage)(?=[._-]|\.[^/]*$|$)|(?:^|[/._-])live(?=\.(?!(?:test|spec)\.)[^/]*$|$)/i;
 const testPath = (p) => CODE.test(p) && !NOT_TEST.test(p)
   && (/(?:^|\/)(?:tests?|__tests__|specs?|fixtures|__fixtures__|testdata|test-data|__mocks__)\//i.test(p)
     || /(?:^|\/)(?:[^/]+[._-](?:test|spec)\.[^/]+|test_[^/]+\.py)$/i.test(p));

@@ -839,29 +839,36 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   for (const line of ['DB_PASS: 1.2.3.4.5', 'DB_PASS: 0x1234abcd', 'DB_PASS: 1e-3xyz12', 'DB_PASS: 12345678e', 'DB_PASS: 1234-5678', 'DB_PASS: 12345e67890', `DB_PASS: "${'0.38'}011474"`]) { // quoted, so a string; built at run time so this file's own diff passes the check
     assert.deepEqual(secretIn(`+++ b/c.env\n+${line}\n`), { file: 'c.env', kind: 'a password or token value' }, line);
   }
-  // one long line is scanned in linear time: 200 KB of shapes that would backtrack. Each is timed against plain linear
-  // work over the same line (20 passes of a char-code hash, no regex, so a slower pattern cannot slow it too), measured
-  // just before it in the same run (#700). #879, #894: wall time failed under load (a stall of the scan alone, 1117 ms
-  // against 17 ms), and the reference sped up as V8 optimized it (30 ms to 5 ms over rounds, 4x to 28x), so both are
-  // timed in this process's CPU time, which a busy machine does not stretch, the reference warmed on the line first and
-  // each the least of up to 3 tries. At load 124 every shape took 4.5x its reference or less; a backtracking pattern
-  // takes far more (the sk- lookahead made unbounded: over 100 s for one scan).
+  // one long line is scanned in linear time: 200 KB of shapes that would backtrack. #941: each shape is timed at 50 KB and
+  // at 200 KB, in this process's CPU time (#879, #894: a busy machine does not stretch it as it does wall time), both
+  // warmed first and each the least of up to 5 tries, the two sizes taken in turn so a slow spell hits both. Linear work
+  // grows 4x (measured: 3.2x to 4.1x for every shape); quadratic grows 16x, so 200 KB must take under 8x 50 KB, plus
+  // 5 ms for the shapes that take under a millisecond, and under 2 s of CPU in all (the slowest takes 140 ms alone), so a
+  // bound raised 100-fold, linear but slow, fails too. The old judge, a ratio to a char-code hash loop, failed when V8 made
+  // the loop 6x faster (#941: 154 ms against 5 ms). A backtracking pattern takes far more (the sk- lookahead made
+  // unbounded: 16.4x, 13.4 s at 200 KB). Each slow try is printed as it returns (#894).
   const cpu = (f) => { const t0 = process.cpuUsage(); f(); const d = process.cpuUsage(t0); return (d.user + d.system) / 1000; };
-  const linear = (line) => { let h = 0; for (let k = 0; k < 20; k++) for (let i = 0; i < line.length; i++) h = (h * 31 + line.charCodeAt(i)) | 0; return h; };
-  for (const long of ['a='.repeat(100_000), 'a:'.repeat(100_000) + '(', `${'sk'}-`.repeat(66_000), 'x://u:'.repeat(33_000), 'password="'.repeat(20_000), `password=${'a'.repeat(200_000)}`,
-    `DB_PASS=${'9'.repeat(100_000)}.${'9'.repeat(100_000)}e`, `DB_PASS:${'9'.repeat(1000)}x `.repeat(200), `${'a'.repeat(80)}=${'9'.repeat(1000)}x `.repeat(185)]) {
-    for (let i = 0; i < 5; i++) linear(long);
-    let base = Infinity, took = Infinity;
+  const scan = (line) => cpu(() => secretIn(`+++ b/c.yml\n+${line}\n`));
+  const shapes = [(s) => 'a='.repeat(25_000 * s), (s) => 'a:'.repeat(25_000 * s) + '(', (s) => `${'sk'}-`.repeat(16_500 * s), (s) => 'x://u:'.repeat(8_250 * s),
+    (s) => 'password="'.repeat(5_000 * s), (s) => `password=${'a'.repeat(50_000 * s)}`, (s) => `DB_PASS=${'9'.repeat(25_000 * s)}.${'9'.repeat(25_000 * s)}e`,
+    (s) => `DB_PASS:${'9'.repeat(1000)}x `.repeat(50 * s), (s) => `${'a'.repeat(80)}=${'9'.repeat(1000)}x `.repeat(46 * s),
+    (s) => `${'secret'}_sha="${'0123456789abcdef'.repeat(2)}01234567" `.repeat(875 * s), (s) => 'secret'.repeat(8_250 * s),
+    (s) => `${'secret'}${'_x'.repeat(20)}=${'0123456789abcdef'.repeat(2)}01234567 `.repeat(570 * s)];
+  const fast = (one, four) => four < 8 * one + 5 && four < 2000;
+  for (const shape of shapes) {
+    const [small, big] = [shape(1), shape(4)];
+    scan(small); scan(big);
+    let one = Infinity, four = Infinity;
     const tries = [];
-    for (let i = 0; i < 3 && !(took < 20 * base + 5); i++) {
-      const b = cpu(() => linear(long));
-      const t = cpu(() => secretIn(`+++ b/c.yml\n+${long}\n`));
-      tries.push(`${Math.round(t)}/${Math.round(b)} ms`);
-      [base, took] = [Math.min(base, b), Math.min(took, t)];
+    for (let i = 0; i < 5 && !fast(one, four); i++) {
+      const [s1, s4] = [scan(small), scan(big)];
+      tries.push(`${Math.round(s1)}/${Math.round(s4)} ms`);
+      [one, four] = [Math.min(one, s1), Math.min(four, s4)];
+      // #894: shown as soon as a slow try returns, even when the suite is cut before its summary
+      if (!fast(s1, s4)) console.error(`gemini-review secret scan timing: ${big.slice(0, 12)}… try ${i + 1}: ${Math.round(s1)}/${Math.round(s4)} ms`);
     }
-    const why = `${long.slice(0, 12)}… took ${Math.round(took)} ms of CPU, ${Math.round(took / base)}x plain linear work over it (${Math.round(base)} ms); tries (scan/reference): ${tries.join(', ')}`;
-    if (!(took < 20 * base + 5)) console.error(`gemini-review secret scan timing: ${why}`); // #894: shown as soon as a slow scan returns, even when the suite is cut before its summary; a scan that never returns is ended by the suite's time limit
-    assert.ok(took < 20 * base + 5, why);
+    const why = `${big.slice(0, 12)}… took ${Math.round(four)} ms of CPU at ${big.length} characters, ${(four / one).toFixed(1)}x its ${Math.round(one)} ms at a quarter of it; tries (50 KB/200 KB): ${tries.join(', ')}`;
+    assert.ok(fast(one, four), why);
   }
   // refused by name alone, whatever they hold: compared lower case, a backup suffix taken off
   const named = {
@@ -1415,6 +1422,29 @@ test('#897, #860, #884: placeholder hosts, test files, regex sources and npm tok
   }
   assert.equal(secretIn(`diff --git a/tests/a.test.js b/tests/a.test.js\n--- a/tests/a.test.js\n+++ b/tests/a.test.js\n@@ -0,0 +1,2 @@\n+AWS_SECRET_KEY=\\\n+${k40}\n`)?.kind, 'an AWS secret key');
   assert.equal(kind(`secret_hint = "${'see the docs'}"`, 'tests/a.test.js'), null); // no run of 40: prose passes
+  // #940: 40 of hex under a key that names a SHA after secret (commit, sha, hash, rev, digest) is a git SHA, no AWS key, in
+  // either case; in a source file a quoted one is still refused by the generic rule, an unquoted one under a key not ending
+  // in secret passes. 40 of hex under any other key naming a secret is still an AWS key, a real hex secret such as a GitHub
+  // OAuth client secret (code-review on this PR), and a key of base64 under a SHA-named key still counts.
+  const sha = '0123456789abcdef' + '0123456789abcdef01234567';
+  for (const [line, src] of [[`const secretCommit = "${sha}"`, 'a password or token value'], [`secret_sha: ${sha.toUpperCase()}`, null],
+    [`secretHash = '${sha}'`, 'a password or token value'], [`secret.rev=${sha}`, null], [`secret_digest: "${sha}"`, 'a password or token value'],
+    [`SECRET_HASH=${sha}`, null], [`secret-digest: ${sha}`, null], [`SecretSHA = ${sha}`, null]]) {
+    assert.equal(kind(line, 'tests/a.test.js'), null, line);
+    assert.equal(kind(line, 'src/a.js'), src, line);
+  }
+  for (const [line, file] of [[`curl --client-${'secret'} ${sha}`, 'deploy.sh'], [`config.client_secret => "${sha}"`, 'src/app.rb'],
+    [`oauth.setClientSecret("${sha}")`, 'src/app.js'], [`client_secret_value: ${sha}`, 'config/app.yml'], [`const SECRET_ACCESS_KEY = ${sha}`, 'src/app.js'],
+    [`clientSecret = "${sha}"`, 'tests/a.test.js'], [`secretRef = '${sha}'`, 'tests/a.test.js'], [`secretCommit: "${k40}"`, 'tests/a.test.js'],
+    [`secret_sha = ${sha} ; aws_secret = ${k40}`, 'tests/a.test.js'], [`secret_access_key: ${sha}`, 'c.yml'], [`${'secret'} ${sha}`, 'a.py'],
+    // the master's review of #947: a SHA word inside another word, or not the key's last part, exempts nothing
+    [`client_secret_previous: ${sha}`, 'config/app.yml'], [`clientSecretPrevious = ${sha}`, 'src/app.js'], [`oauth.setSecretShared("${sha}")`, 'src/app.js'],
+    [`secretKey_shared ${sha}`, 'src/app.js'], [`GITHUB_SECRET_REVOKED=${sha}`, '.env.example'], [`WEBHOOK_SECRET_HASHED=${sha}`, '.env.example'],
+    [`export OAUTH_SECRET_PREV=${sha}`, 'deploy.sh'], [`curl --client-${'secret'}-prev ${sha}`, 'deploy.sh'], [`- JWT_SECRET_PREVIOUS=${sha}`, 'docker-compose.yml'],
+    [`secrets.sharedKey: ${sha}`, 'c.yml'], [`app.secret.revoked=${sha}`, 'c.properties'], [`const clientSecretPrevious = "${sha}"`, 'tests/a.test.js'],
+    [`secret_sha_key = ${sha}`, 'tests/a.test.js'], [`secretShaPrev: ${sha}`, 'tests/a.test.js']]) {
+    assert.equal(kind(line, file), 'an AWS secret key', `${file}: ${line}`);
+  }
   // 2. a provider's prefix with no rule of its own, set to a key naming a secret: refused in a test file too
   for (const v of ['glpat-', 'GOCSPX-', 'xapp-1-', 'sk_test_', 'SG.', 'hf_', 'dop_v1_']) {
     assert.equal(kind(`token = "${v}AbCdEf1234567890xYz9"`, 'tests/a.test.js'), 'a password or token value', v);
@@ -1428,6 +1458,13 @@ test('#897, #860, #884: placeholder hosts, test files, regex sources and npm tok
   // 4. a host list passes only when every host is a placeholder
   assert.equal(kind(`mongodb://${url('u', `${'Xk9mQ2v'}Lp8w`, 'localhost:27017,db.corp.lan:27017/x')}`), 'a password in a URL');
   assert.equal(kind(`mongodb://${url('u', `${'Xk9mQ2v'}Lp8w`, 'localhost:27017,db.test:27017,127.0.0.1/x')}`), null);
+  // #940: live is production only as the name's last part, so a test of live reload is a test file
+  for (const file of ['tests/live-reload.test.js', 'tests/live/a.test.js', 'test/delivery-live-feed.spec.ts', 'tests/live.test.js', 'tests/stream-live.spec.ts']) {
+    assert.equal(kind(generic[0], file), null, file);
+  }
+  for (const file of ['tests/config.live.js', 'tests/settings-live.ts', 'tests/live.js', 'tests/prod-reload.test.js']) {
+    assert.equal(kind(generic[0], file), 'a password or token value', file);
+  }
   for (const file of ['src/testing.js', 'contest/a.js', 'attestation/x.yml', 'lib/spectrum.js', 'latest.js']) {
     assert.equal(kind(generic[0], file), 'a password or token value', file);
   }
