@@ -40,8 +40,13 @@ after(async () => {
   await endChild(peer);
 });
 
-// Each hook call gets the timeout hooks.json gives it, as Claude Code does; the harness as a whole gets that much per call.
+// Each hook call gets the timeout hooks.json gives it, as Claude Code does. The harness stops at the first call that
+// times out, and as a whole gets that much per call up to HARNESS_CAP_MS: the bad list alone holds ~160 calls, and
+// 160 * 15 s is past the suite's 1800 s run limit (tests/lib/isolated.mjs), which would cut a hanging file naming only
+// the file (#845 item 4). The file's guard() calls together stay under that limit: 2 lists * 600 s + the rest.
 const callMs = entry.timeout * 1000;
+const HARNESS_CAP_MS = 600_000;
+const harnessMs = (n) => Math.min(n * callMs + 10000, HARNESS_CAP_MS);
 
 // The harness: from inside the fake session, starts the helper, runs each command through the hook entry and prints
 // each hook's { status, stdout, stderr }. args: [entry, inBin, inTag, commands, mode, pluginRoot, callMs].
@@ -54,25 +59,31 @@ import { once } from 'node:events';
 const [h, inBin, inTag, cmds, mode, root, callMs] = JSON.parse(process.argv[2]);
 const child = spawn(inBin, ['-e', ${JSON.stringify(keep)}, inTag], { stdio: ['pipe', 'ignore', 'ignore'] });
 await once(child, 'spawn');
-const out = cmds.map((command) => {
+const out = [];
+for (const command of cmds) {
   const input = JSON.stringify({ session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', permission_mode: mode, tool_input: { command, description: 'x' } });
   const r = spawnSync(h.command, h.args.map((a) => a.replace('\${CLAUDE_PLUGIN_ROOT}', root)), { input, encoding: 'utf8', timeout: callMs });
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
-});
+  out.push({ status: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: r.error?.code === 'ETIMEDOUT', error: r.error?.message });
+  if (r.error) break; // a hook that hangs once fails here, not after every other call has hung too
+}
 child.kill('SIGKILL');
 console.log(JSON.stringify(out));
 `,
   );
   return [link(`root${Math.random().toString(36).slice(2, 8)}/claude`), file];
 }
-const harnessArgs = (commands, mode) => JSON.stringify([entry, join(dir, IN, IN), IN, commands, mode, ROOT, callMs]);
+const harnessArgs = (commands, mode, h = entry, ms = callMs) => JSON.stringify([h, join(dir, IN, IN), IN, commands, mode, ROOT, ms]);
 
 // Runs each command through the hook entry from inside the fake session and gives each hook's stdout.
 function guard(commands, mode = 'default') {
   const [root, file] = harness();
-  const r = spawnSync(root, [file, harnessArgs(commands, mode)], { encoding: 'utf8', timeout: commands.length * callMs + 10000 });
-  assert.equal(r.status, 0, r.stderr);
-  return JSON.parse(r.stdout);
+  const ms = harnessMs(commands.length);
+  const r = spawnSync(root, [file, harnessArgs(commands, mode)], { encoding: 'utf8', timeout: ms });
+  assert.equal(r.status, 0, r.error?.code === 'ETIMEDOUT' ? `the harness ran past its ${ms} ms cap` : r.stderr);
+  const out = JSON.parse(r.stdout);
+  const bad = out.findIndex((x) => x.error);
+  assert.equal(bad, -1, `the hook call failed (${out[bad]?.timedOut ? `timed out after ${callMs} ms` : out[bad]?.error}) on ${JSON.stringify(commands[bad])}`);
+  return out;
 }
 const denied = (res) => res.status === 0 && JSON.parse(res.stdout || '{}').hookSpecificOutput?.permissionDecision === 'deny';
 
@@ -394,6 +405,18 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
 });
 
 // #835: the session's helper outlived a harness its timeout killed, and was then a process outside the session's tree.
+test('the harness stops at the first hook call that times out (#845 item 4)', () => {
+  const [root, file] = harness();
+  const hang = { command: 'sleep', args: ['30'] };
+  const t0 = Date.now();
+  const r = spawnSync(root, [file, harnessArgs(['true', 'true', 'true', 'true'], 'default', hang, 500)], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.length, 1, 'no call after the one that hung');
+  assert.equal(out[0].timedOut, true);
+  assert.ok(Date.now() - t0 < 15000, `took ${Date.now() - t0} ms`);
+});
+
 test('a harness killed mid-run leaves no helper running', async () => {
   const [root, file] = harness();
   const h = spawn(root, [file, harnessArgs(Array(200).fill(`pkill -f ${OUT}`), 'default')], { stdio: 'ignore' });
@@ -450,4 +473,40 @@ test('a run of # after a pipe reads in linear time (code review: the comment cho
   const t0 = Date.now();
   assert.equal(killCommands(`cat data |\n${'#'.repeat(60)}\ngrep x\npkill -f ${OUT}`).length > 0, true);
   assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+});
+
+// #867 item 2: ssh runs a ProxyCommand, LocalCommand or KnownHostsCommand, and mosh its --ssh, on this machine; the
+// remote command and an option that runs nothing here stay the remote's. Read with killCommands alone: no process needed.
+test('an ssh option that runs a local command line is read as one; the remote command is not', () => {
+  const T = 'pk' + 'ill'; // the word itself would stop this file's own Bash calls, not the test
+  for (const c of [
+    `ssh -o ProxyCommand='${T} -f x' host true`,
+    `ssh -o 'ProxyCommand ${T} -f x' host`,
+    `ssh -oProxyCommand="sh -c '${T} -f x'" host`,
+    `ssh -o proxycommand=${T} host`,
+    `ssh -p 22 -o LocalCommand='${T} -f x' -o PermitLocalCommand=yes host`,
+    `ssh -o KnownHostsCommand="${T} -f x" host`,
+    `mosh --ssh="${T} -f x" host`,
+    `mosh --ssh "ssh -o ProxyCommand='${T} -f x'" host`,
+    `ssh -qo ProxyCommand='${T} -f x' host`, // Gemini review: -o bundled after flags that take no value
+    `ssh -qoProxyCommand='${T} -f x' host`,
+  ]) assert.ok(killCommands(c).some((k) => k.unreadable), c);
+  for (const c of [
+    `ssh -o ProxyCommand='nc %h %p' host '${T} -f gunicorn'`,
+    `ssh -o ServerAliveInterval=30 host ${T} -f gunicorn`,
+    `mosh --ssh="ssh -p 2222" host -- ${T} -f gunicorn`,
+  ]) assert.deepEqual(killCommands(c), [], c);
+});
+
+// #867 item 7: an interpreter's code refuses any mention of the tool, also where no word runs it as a command (an argv
+// list), which only the interpreter clause of says() reads.
+test('an interpreter\'s code that names the tool in an argv list is unreadable', () => {
+  const T = 'pk' + 'ill';
+  for (const c of [`python3 -c "import subprocess; subprocess.run(['${T}', '-f', 'x'])"`, `node -e "require('child_process').spawnSync('${T}', ['-f', 'x'])"`, `ruby -e'Process.spawn(["${T}", "${T}"], "-f", "x")'`])
+    assert.ok(killCommands(c).some((k) => k.unreadable), c);
+  // PR #925 review: R by either name (this guard reads names lowercased), and python -m timeit's code.
+  for (const c of [`Rscript -e 'p <- "${T}"; system2(p, "-f x")'`, `R -e 'p <- "${T}"; system2(p, "-f x")'`, `python3 -m timeit "import subprocess; subprocess.run(['${T}', '-f', 'x'])"`])
+    assert.ok(killCommands(c).some((k) => k.unreadable), c);
+  assert.deepEqual(killCommands(`python3 tools/report.py --args "['${T}', '-f', 'x']"`), [], 'a script file\'s argument is its data');
+  assert.deepEqual(killCommands(`python3 tools/report.py -e "['${T}', '-f', 'x']"`), [], 'a script file\'s -e is its own option');
 });

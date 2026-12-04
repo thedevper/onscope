@@ -14,6 +14,7 @@
 //   piped  its input comes from a pipe (| or |&); here: from a here-document or here-string
 //   body   its here-document text (hereQuoted: every delimiter was quoted, so it runs no $(…)); raw, start, end: its source text and span in the line
 //   depth  how many ( ) groups or command substitutions hold it (0 at top level)
+//   inSub  it sits inside a command or process substitution ($(…), backquotes, <(…), >(…)), at any depth
 // Command substitutions $( ) ` ` <( ) >( ) come out as commands of their own, before the command
 // that holds them. ANSI-C quotes $'…' are decoded (\xHH, \NNN, \uHHHH, \n …), so they are not
 // expansions. A here-string's word goes to body, like a here-document's text. Comments are dropped.
@@ -70,7 +71,27 @@ export const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') 
 // Shells that run a -c string, or text fed through a pipe, here-document or here-string.
 export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 // Interpreters whose code string (-c, -e, eval) can run any program without naming it as a shell word.
-export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|pypy[\d.]*|perl|ruby|php|osascript|lua|Rscript)$/
+export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|pypy[\d.]*|perl|ruby|php|osascript|lua|[Rr]script|[Rr])$/ // R and Rscript; the kill guard reads names lowercased
+// An interpreter's code words among its args (the words after the program): the word after -c, -e, -E, -r, -p,
+// --eval, --print, --command (a bundle such as perl's -le too) or eval, one attached to it (-e'…', -le'…', --eval=…),
+// and every word after deno eval but its options (deno eval -q --ext js '…'). Shared by the kill guard and the interpreter-delete check.
+const CODE = /^(-[a-zA-Z]*[ceEprRB]|--(eval|print|command|import|loader)|eval)$/ // php -r, -R, -B; node --import data:…
+const CODE_ATTACHED = /^(-[a-zA-Z]*[ceEprRB].|--(eval|print|command|import|loader)=)/ // -e'…', perl -le'…', node -p"…"
+// Options end at the script file (a word with a / or a script extension, not after an option) or --: what follows is the script's own data
+// (python3 tools/report.py -e "…", PR #925 review). python -m timeit runs its words as code.
+const SCRIPT = /[/\\]|\.(py|pyw|js|mjs|cjs|ts|mts|cts|jsx|tsx|rb|pl|pm|php|[Rr]|lua|scpt|applescript)$/
+export function codeWords(name, args) {
+  const deno = name === 'deno' && args[0]?.t === 'eval' // every word after eval but an option: --ext js takes a value
+  const out = []
+  for (const [i, x] of args.entries()) {
+    if (deno) { if (i > 0 && !/^-/.test(x.t)) out.push(x); continue }
+    if ((i > 0 && CODE.test(args[i - 1].t)) || CODE_ATTACHED.test(x.t)) { out.push(x); continue }
+    if (/^(python|pypy)/.test(name) && x.t === '-m') { if (args[i + 1]?.t === 'timeit') out.push(...args.slice(i + 2)); break }
+    // A file word right after an option may be that option's value (node --require ./x.js -e …): reading on only adds words.
+    if (x.t === '--' || (!x.t.startsWith('-') && SCRIPT.test(x.t) && !/^-[^=]*$/.test(args[i - 1]?.t ?? ''))) break
+  }
+  return out
+}
 // Wrappers that run their argument as the command, each with its own flags that take a value (short letters, long
 // names; opt: letters whose value can only be attached, GNU xargs -i -e -l and procps watch -d; split: the flags whose
 // value is a command line, read again through the wrapper itself when again is set), the words it reads as
@@ -395,7 +416,8 @@ export function shellWords(line, depth = 0, offset = 0) {
     } else if (c === '`' || ((c === '$' || (!q && (c === '<' || c === '>'))) && line[k + 1] === '(')) {
       const from = k + (c === '`' ? 1 : 2);
       const j = subEnd(line, from, c === '`' ? '`' : ')');
-      out.push(...shellWords(line.slice(from, j), depth + group + 1, offset + from));
+      // inSub: the shell uses its output as words or a script file, like a pipe's (delete-match keeps a printed literal there).
+      for (const sub of shellWords(line.slice(from, j), depth + group + 1, offset + from)) out.push({ ...sub, inSub: true });
       mark(true);
       at().dyn = true;
       at().sub = true;

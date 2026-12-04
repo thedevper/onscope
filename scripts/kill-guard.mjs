@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { basename } from 'node:path';
 import { readStdin } from './lib/io.mjs';
 import { real } from './lib/paths.mjs';
-import { INTERP, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
+import { codeWords, INTERP, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
 // on its case-blind disk.
@@ -244,6 +244,18 @@ function testRun(name, a) {
 const RUNS_TEXT = /^(tmux|screen|watch|concurrently|parallel|script|entr|nodemon|flock|su|runuser|expect|gdb|lldb|unbuffer|nohup|setsid|caffeinate|chronic|ts-node|tsx|dtach|abduco|zellij|byobu|osascript|launchctl|at|batch|crontab|systemd-run|start-stop-daemon|daemonize)$/;
 const REMOTE = /^(ssh|mosh|docker|podman|kubectl|oc|adb|limactl|multipass|vagrant)$/;
 // ssh localhost and a container that shares this machine's process table (--pid=host) reach this machine's processes.
+// ssh runs a ProxyCommand, LocalCommand or KnownHostsCommand (-o, attached or not, = or a blank, any case) and mosh its
+// --ssh on this machine (#867): their text is a local command line, read as one.
+const LOCAL_RUN = /^\s*(proxycommand|localcommand|knownhostscommand)\b/i;
+// An -o after ssh's flags that take no value, bundled or not (-qo, -qoProxyCommand=…).
+const SSH_O = /^-[46AaCfGgKkMNnqsTtVvXxYy]*o(.*)$/;
+const runsHere = (a) =>
+  a.filter((x, i) => {
+    const o = SSH_O.exec(x)?.[1];
+    if (o) return LOCAL_RUN.test(o);
+    const prev = a[i - 1] ?? '';
+    return /^--ssh=/.test(x) || prev === '--ssh' || (SSH_O.exec(prev)?.[1] === '' && LOCAL_RUN.test(x));
+  });
 const local = (a) => a.some((x) => /^(?:[^@\s]*@)?(localhost|127\.0\.0\.1|::1|\[::1\])$/i.test(x) || /^--pid(=|$)/.test(x) && /host/.test(x + ' ' + a[a.indexOf(x) + 1]));
 // A word that runs the tool as a command, read with quotes and backslashes taken out: the tool alone or by path, or the
 // tool after a command boundary or a word that runs the rest (concurrently 'pkill -f x', tmux send-keys 'a; pkill',
@@ -251,16 +263,15 @@ const local = (a) => a.some((x) => /^(?:[^@\s]*@)?(localhost|127\.0\.0\.1|::1|\[
 // in a file name (scripts/killall.js, pkill.log) is not (#826).
 const RUNS_TOOL = /(?:^|[;&|(){}`\n!=]|(?:^|\s)-[a-zA-Z]+?(?=pkill|killall)|\b(?:then|do|else|exec|sudo|env|nohup|time|command|xargs|nice|spawn|shell|system|timeout \S+))\s*(?:[^\s;&|()]*\/)?(?:pkill|killall)(?=$|[\s;&|)`])/i;
 const runsTool = (s = '') => RUNS_TOOL.test(s.replace(/[\\'"]/g, ''));
-// An interpreter's code: the word after -c, -e, -E, -r, -p, --eval, --print (or attached), or deno eval's.
-const CODE = /^(-[a-zA-Z]*[ceEpr]|--(eval|print|command)|eval)$/;
-const CODE_ATTACHED = /^(-[ceEr].|--(eval|print|command)=)/;
 // The command's words as written (quotes and substitutions included, comments not); a test run's are text. A program
 // this guard reads in its unsafe form (git, rg, man, gh, sed, awk, sort, find) and an interpreter's code refuse any
 // mention; another program only a word that runs the tool (runsTool), and a remote runner none.
 function says(c, name) {
   const at = c.w.findIndex((x) => basename(x.t).toLowerCase() === name);
   if (testRun(name, c.w.slice(at + 1).map((x) => x.t))) return false;
-  if (REMOTE.test(name) && !local(c.w.slice(at + 1).map((x) => x.t))) return false;
+  const args = c.w.slice(at + 1).map((x) => x.t);
+  if (REMOTE.test(name) && runsHere(args).some((x) => mentions(x))) return true;
+  if (REMOTE.test(name) && !local(args)) return false;
   const words = [...c.w, ...c.out].map((x) => x.src ?? x.t);
   if (INERT.has(name) || FORMS[name] || name === 'sed' || /^[gmn]?awk$/.test(name)) return words.some((x) => mentions(x));
   const a = c.w.slice(at + 1);
@@ -269,7 +280,7 @@ function says(c, name) {
   const sub = a.filter((x) => !x.t.startsWith('-')).map((x) => basename(x.t)); // npx concurrently, pnpm dlx tsx
   const via = /^(npx|bunx|pnpx)$/.test(name) ? sub[0] : /^(pnpm|yarn)$/.test(name) && /^(dlx|exec)$/.test(sub[0] ?? '') ? sub[1] : name;
   if (RUNS_TEXT.test(via)) return words.some((x) => mentions(x));
-  if (INTERP.test(name) && a.some((x, i) => (CODE_ATTACHED.test(x.t) || (i > 0 && CODE.test(a[i - 1].t))) && mentions(x.src ?? x.t))) return true;
+  if (INTERP.test(name) && codeWords(name, a).some((x) => mentions(x.src ?? x.t))) return true;
   return a.map((x) => x.t).concat(c.out.map((x) => x.src ?? x.t)).some(runsTool);
 }
 function xargsSafe(w) {

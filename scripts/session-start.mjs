@@ -156,7 +156,22 @@ function versionLine(master) {
 
 const input = await readStdin();
 const rules = readFileSync(join(pluginRoot(), 'rules', 'rules.md'), 'utf8').trim();
-let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${rules}`;
+// #867: a plugin cannot ship a permission rule, so a machine that never ran /setup has no Bash(rm *) deny rule unless the
+// user wrote one. Claude is told at each start (compacted too: the line is for Claude, not a once-only note to the user),
+// with the fallback where trash is missing: it ships with macOS 15 and later. Not in a worker (its master was told), and
+// ahead of the rules page, out of the memory part and its budget (PR #925 review).
+const RM_DENY = /^Bash\(rm[ :]\*\)$/
+function rmDenied(cwd) {
+  const files = [join(configDir(), 'settings.json'), ...(cwd ? ['settings.json', 'settings.local.json'].map((f) => join(cwd, '.claude', f)) : [])];
+  return files.some((f) => {
+    try { return JSON.parse(readFileSync(f, 'utf8')).permissions?.deny?.some?.((r) => RM_DENY.test(r)) ?? false } catch { return false }
+  });
+}
+let noSetup = '';
+try {
+  if (!process.env.ONSCOPE_CLAIM && !existsSync(setupStatePath()) && !rmDenied(input.cwd)) noSetup = `onscope: /setup has not run on this machine, so no Bash(rm *) deny rule holds and a plain rm deletes outright. Move user files to the Trash: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`). If the user asks about onscope's safety lines, offer /setup.\n\n`;
+} catch {}
+let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${noSetup}${rules}`;
 try {
   const memory = resume(input);
   if (memory) context += `\n\n${memory}`;

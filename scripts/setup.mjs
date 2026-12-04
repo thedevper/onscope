@@ -24,7 +24,7 @@ const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin market
 // an explicit ask rule prompts in auto mode too (not in bypassPermissions). The safety-guard mod
 // denies any other spelling of the command, so this rule is the one that matches.
 const SAFETY_ASK = 'Bash(node *safety.mjs* set *)';
-// A plain rm is refused (#702): user files go to the Trash with `trash <path>` (macOS 15 and later ship it), and a
+// A plain rm is refused (#702): user files go to the Trash with `trash <path>` (macOS 15 and later ship it; older macOS `mv <path> ~/.Trash/`, Linux `gio trash <path>`), and a
 // deny holds in every mode, bypassPermissions too. It replaces the rm-trash mod, which rewrote rm into a move.
 const RM_DENY = 'Bash(rm *)';
 

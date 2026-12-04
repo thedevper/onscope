@@ -20,7 +20,7 @@ Every change and every release is judged against these five (set by the owner, 2
 
 - **Master and workers.** Say "split this across the repos" in the master; it starts a new session for each worker in its own git worktree (never one of your own open sessions), gives each a brief with its destination, and closes the loop when each one reports. Workers keep their names across restarts, and the master finds them by session id, not by a name that may have drifted.
 - **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away.
-- **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits and plain pushes run freely (say "ask me again before push" to have pushes ask), money and production need your own words, and `rm` moves files to the Trash instead.
+- **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits and plain pushes run freely (say "ask me again before push" to have pushes ask), money and production need your own words, and a plain `rm` is denied, so files go to the Trash with `trash` instead.
 - **Memory that follows the work.** Each domain (a system, a business) keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits.
 - **Role plugins, each usable alone.** qa-web, qa-backend, qa-app, qa-cli, dev-web, dev-backend, dev-app, dev-ops, po-pm and ux-ui are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations. The optional invest plugin (personal investing analysis with scored calls, never orders) is there too and works with `--role invest`.
 - **Quiet tool calls.** In the terminal each tool call is one dim line (`⏺ Bash · Run the cart tests`) with its output hidden; a call that was refused, failed or did not run is one line too, with what became of it (`⏺ Bash · Deploy the shop · refused: <reason>`, `· failed (exit 1)`, `· not run`); ctrl+o shows everything. Type `/compact-tools off` to get the full rows back (a slash command: Claude cannot run it for you).
@@ -39,7 +39,6 @@ onscope is used every day to run a dozen repos at once, and each failure in that
 | The quota meters went blank after every reload. | The last reading is kept and shown with its age, or "reset" once the window has rolled over. |
 | A worker asked the owner to confirm a safety switch twice; a worker can never take that yes. | The preview says at once that the yes has to come from the owner's own session. |
 | Eleven questions a worker asked by chat never reached the owner. | Questions go into the worker's thread, so they show in the pane with answer buttons. |
-| `rm -r dir 2>/dev/null` was refused as "shell syntax". | A trailing `2>/dev/null` is kept on the move to the Trash. |
 
 The full history is in the [release notes](docs/).
 

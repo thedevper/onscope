@@ -396,6 +396,28 @@ test('a deny rule the user already had is kept as theirs; a worker, a compacted 
   assert.equal(none.settings().permissions.deny, undefined);
 });
 
+// #867 item 1: a plugin cannot ship a permission rule, so a machine that never ran /setup has no Bash(rm *) deny rule.
+// Claude is told so at each start, with the Trash command and its fallback where trash is missing (before macOS 15).
+test('a machine with no /setup record is told no rm deny rule holds, and how to move files to the Trash', () => {
+  const none = oldDefault({ ours: false });
+  rmSync(join(none.cfg, 'onscope', 'setup-state.json'));
+  for (const source of ['startup', 'compact']) {
+    const said = none.start({ source });
+    assert.match(said, /\/setup has not run on this machine, so no Bash\(rm \*\) deny rule holds/, source);
+    assert.match(said, /`trash <path>` \(macOS 15 and later; older macOS `mv <path> ~\/\.Trash\/`, Linux `gio trash <path>`\)/, source);
+  }
+  assert.equal(none.settings().permissions.deny, undefined, 'nothing written');
+  assert.ok(none.start().indexOf('/setup has not run') < none.start().indexOf('# Working rules'), 'ahead of the rules page, out of the memory part');
+  assert.doesNotMatch(oldDefault({ ours: false }).start(), /\/setup has not run/, 'a machine with a record');
+  // PR #925 review: not in a worker, and not where the user's own settings already hold the rule.
+  assert.doesNotMatch(none.start({ env: { ONSCOPE_CLAIM: 'w' } }), /\/setup has not run/, 'a worker');
+  for (const rule of ['Bash(rm *)', 'Bash(rm:*)']) {
+    const own = oldDefault({ ours: false, settings: { permissions: { deny: [rule] } } });
+    rmSync(join(own.cfg, 'onscope', 'setup-state.json'));
+    assert.doesNotMatch(own.start(), /\/setup has not run/, rule);
+  }
+});
+
 test('a session whose record does not hold the push ask rule never loads safety.mjs for it', () => {
   const preload = { NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'log-safety-load.mjs')}` };
   const none = oldDefault({ ours: false });

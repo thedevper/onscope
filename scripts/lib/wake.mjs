@@ -157,13 +157,15 @@ export const shellsIn = (stdout, pid) =>
 
 // A claude process (a session, `claude bg-spare`, the daemon and its supervisor), by its program: `claude` in any
 // case, the installed binary `…/claude/versions/<version>` (both seen in ps, 2026-11-29), that script run by an
-// interpreter (`node …/claude`, `bun --flag …/claude`, an npm install) or by `env [NAME=value…]`. Only the program is
-// read, never its arguments: a shell's command line holds the owner's own text (`-c … cd ~/claude`). ps prints no
+// interpreter (`node …/claude`, `bun --flag …/claude`, `bun run …/claude`, `deno run -A …/claude`, an npm install)
+// or by `env [NAME=value…]`. Only the program is read, never its arguments: a shell's command line holds the owner's own text (`-c … cd ~/claude`). ps prints no
 // quotes, so a program under a folder with a space (`/Users/a/Application Support/x/claude`) is read on past a space
 // while the next word continues the path (no leading /, ~ or -). A wrong yes only refuses a kill (#760): `/usr/bin/vim notes/claude` reads as claude. Limit: an env value with a space (`env A=x y claude`; ps prints no quotes) is not read through.
 const CLAUDE_EXE = /(^|\/)claude$|\/claude\/versions\/[^/]+$/i
 const SHELL = /(^|\/)(sh|bash|zsh|dash)$/
 const RUNTIME = /(^|\/)(node|bun|deno)$/
+// deno run's and bun run's own options that take the next word (-c deno.json, --filter x).
+const RUN_VALUE = /^(-c|--config|--import-map|--location|--lock|--cert|--filter|--preload|--seed|--inspect-wait)$/
 const RUNTIME_VALUE = /^(-r|--require|--import|--loader|--experimental-loader|--cwd|-C|--env-file|--conditions|--title)$/
 const programIs = (words, i) => {
   let p = words[i] ?? ''
@@ -188,6 +190,11 @@ export const isClaude = (command) => {
   // The runtime's own flags; those that take a value as the next word (-r, --require, --import, --loader, --cwd …) skip it.
   let j = i + 1
   while (j < words.length && /^-/.test(words[j])) j += RUNTIME_VALUE.test(words[j]) ? 2 : 1
+  // bun run and deno run (-A …) name the script after the subcommand and its own flags (#866).
+  if (words[j] === 'run' && /(^|\/)(bun|deno)$/.test(exe)) {
+    j++
+    while (j < words.length && /^-/.test(words[j])) j += RUNTIME_VALUE.test(words[j]) || RUN_VALUE.test(words[j]) ? 2 : 1
+  }
   return programIs(words, j)
 }
 // #697: ends the process groups of `groups` (each a shell as shellsIn lists it, captured before the stop), SIGTERM, then

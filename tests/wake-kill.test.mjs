@@ -82,6 +82,14 @@ test('isClaude reads the program under a folder with a space, through env and ru
     '/opt/homebrew/bin/bun /opt/made-up/claude daemon run',
     'node /Users/someone/Application Support/x/claude',
     '/Applications/Example.app/Contents/MacOS/Claude',
+    // #866 item 3: a runtime's run subcommand, with its own flags before and after it.
+    'bun run /opt/made-up/claude daemon run',
+    'deno run -A /opt/made-up/claude',
+    'deno run --allow-all --unstable /opt/made-up/bin/claude --resume x',
+    '/opt/homebrew/bin/bun --smol run --bun /opt/made-up/claude',
+    'deno run -c deno.json /opt/made-up/claude', // code review: run options that take a value
+    'deno run --import-map m.json -A /opt/made-up/claude',
+    'bun run --filter x /opt/made-up/claude',
   ]) assert.equal(isClaude(c), true, c);
   for (const c of [
     "/bin/zsh -c source /made/up/shell-snapshots/snapshot-zsh-1.sh && eval 'cd /work/claude && npm test'",
@@ -91,6 +99,9 @@ test('isClaude reads the program under a folder with a space, through env and ru
     '/usr/bin/less /work/claude',
     '/usr/bin/tail -f /work/claude',
     'bun run claude.ts',
+    'bun run test /work/claude',
+    'deno run -A server.ts /work/claude',
+    'node run /work/claude.js',
     'node /opt/made-up/claude.js',
   ]) assert.equal(isClaude(c), false, c);
 });
