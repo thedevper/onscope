@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadFeatureMap } from './lib/feature-map.mjs';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
-import { addHistory, parseHistory, compose, count, flatten, historyEntry, openBugFailure, platforms, replayed } from './lib/report.mjs';
+import { addHistory, bugTitle, parseHistory, compose, count, flatten, historyEntry, openBugFailure, platforms, replayed } from './lib/report.mjs';
 import { envFor, findPreview, localTarget, optionalLayers, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -258,14 +258,42 @@ const SERVER_ERROR = /server answered 5xx|\b5\d\d (Internal Server Error|Bad Gat
 // A trace save that failed: the zip written at a context close (yazl) or read back (yauzl) when the runner joins them.
 // Only as the error's own first line, and never at the check step: a check that quotes the phrase is a real failure.
 const TRACE_SAVE = /file data stream has unexpected number of bytes|End of central directory record signature not found/;
-const traceSaveFailure = (t) => t.layer === 'bugs' && t.status === 'failed' && t.failedAt !== 'check' && TRACE_SAVE.test(t.error.split('\n')[0]);
-// Each bug test that failed on a trace save, replaced by its result in the run with no trace when that run has exactly
-// one test of the same file, title path and project; else the traced failure stays.
-const withoutTrace = (tests, untraced) => tests.map((t) => {
-  if (!traceSaveFailure(t)) return t;
-  const same = untraced.filter((x) => x.file === t.file && x.path === t.path && x.project === t.project);
-  return same.length === 1 ? same[0] : t;
+// A test marked test.fail() that lost its trace is a known bug by that throw alone, so known-bug counts too.
+const traceSaveFailure = (t) => (t.status === 'failed' || t.status === 'known-bug') && t.failedAt !== 'check' && TRACE_SAVE.test(t.error.split('\n')[0]);
+// Which tests a lost trace is rerun for: the bug run's, and under `bug-tests: expected-fail` the main run's bug tests
+// (a BUG-<n> title in the repo's suite, as replayed() knows them). bug-test reruns any test it was given but the sign-in.
+const rerunFor = { bugs: (t) => t.layer === 'bugs', main: (t) => t.layer === 'regression' && bugTitle(t.title) };
+// Each test that failed on a trace save, replaced by its result in the run with no trace when that run has as many
+// tests of the same file, title path and project as the traced run (one, or one per --repeat-each, which Playwright's
+// JSON lists in the same order): the one at its place among them. Else the traced failure stays.
+const withoutTrace = (tests, untraced, which) => tests.map((t) => {
+  if (!which(t) || !traceSaveFailure(t)) return t;
+  const key = (x) => x.file === t.file && x.path === t.path && x.project === t.project;
+  const mine = tests.filter(key);
+  const same = untraced.filter(key);
+  return same.length === mine.length ? same[mine.indexOf(t)] : t;
 });
+// Playwright reads each file argument as a regular expression on the file's absolute path (forceRegExp in its
+// createFiltersFromArguments), so a path holding ( ) + [ ] would not match itself (#880): each is passed escaped, from
+// a folder boundary to the end of the path.
+const fileArg = (f) => `(?:^|[\\\\/])${f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`;
+// Playwright saves a test's trace inside each context close, and a save that fails there (#871: a trace file still
+// growing under load) throws from the test's own close(). Each test of `r` that failed so is run again with no trace:
+// that result is its own (after the other tests' writes, like any rerun), and its trace is named lost. A rerun that
+// wrote no results (a Playwright with no --trace flag) leaves the failure as it was, named not run again. `r.tests` is
+// replaced by the results that stand; returns the rerun (or null) and the traces lost. No run `r`: nothing lost.
+function retrace(ctx, r, { phase, name, which, args = [], serverFile }) {
+  const lost = !r ? [] : r.tests.filter((t) => which(t) && traceSaveFailure(t));
+  if (!lost.length) return { again: null, traceLost: [] };
+  const again = playwright(ctx, { phase, name, args: ['--trace', 'off', ...new Set(lost.map((t) => fileArg(t.file))), ...args], optional: true, ...(serverFile && { serverFile }) });
+  const traced = r.tests;
+  r.tests = withoutTrace(traced, again?.tests ?? [], which);
+  const traceLost = lost.map((t) => {
+    const now = r.tests[traced.indexOf(t)];
+    return { title: t.path, file: t.file, project: t.project, phase, error: t.error.split('\n')[0].slice(0, 200), status: now === t ? 'not run' : now.status };
+  });
+  return { again, traceLost };
+}
 const OWN_BUG = /\.qa\.[cm]?[jt]sx?$/; // the bug project's testMatch in qa/bugs/ (templates/qa-web.config.mjs)
 const ownBugTests = () => existsSync(join(root, 'qa', 'bugs')) && readdirSync(join(root, 'qa', 'bugs')).some((f) => OWN_BUG.test(f));
 
@@ -280,7 +308,7 @@ function run() {
   if (qa.hide?.length && !playwrightAtLeast(root, 1, 41)) fail(3, 'hide: needs Playwright 1.41 or newer (toHaveScreenshot\'s stylePath), and the @playwright/test found from the repo root is older or could not be read; update it, or use mask: for now.');
   // Nothing from an earlier run may pass for this one: its results always, its notes when it was for another PR.
   const before = existsSync(join(out, 'run.json')) ? JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) : null;
-  for (const f of ['run.json', 'results.json', 'bugs.json', 'bugs-alone.json', 'bugs-notrace.json', 'server.json']) rmSync(join(out, f), { force: true });
+  for (const f of ['run.json', 'results.json', 'results-notrace.json', 'bugs.json', 'bugs-alone.json', 'bugs-alone-notrace.json', 'bugs-notrace.json', 'server.json']) rmSync(join(out, f), { force: true });
   if (before && String(before.pr ?? '') !== String(where.pr ?? '')) for (const f of ['review.md', 'explore.md', 'proposed.md']) rmSync(join(out, f), { force: true });
 
   // Accepting a UI change rewrites only qa-web's own baselines, never a screenshot the repo's e2e suite compares.
@@ -289,27 +317,15 @@ function run() {
   const update = opt['accept-ui'] ? (modern ? '--update-snapshots=changed' : '--update-snapshots')
     : opt.rebaseline ? (modern ? '--update-snapshots=all' : '--update-snapshots') : null;
   const main = playwright(ctx, { phase: 'main', name: 'results', args: update ? [update, '--project', 'qa-web-desktop', '--project', 'qa-web-mobile'] : [] });
+  // expected-fail keeps the bug tests in the repo's suite: one that lost its trace there is run again too.
+  const mainRetrace = retrace(ctx, !update && qa.bugTests === 'expected-fail' ? main : null, { phase: 'main', name: 'results-notrace', which: rerunFor.main });
   // The bug tests run on their own, after: a failure in one run never skips the other, and their writes never reach
   // the repo's suite or the screenshots. expected-fail keeps them in the repo's suite, so there is no second run.
   const bugRun = !update && qa.bugTests !== 'expected-fail' && (qa.bugTests === 'tagged' || ownBugTests())
     ? playwright(ctx, { phase: 'bugs', name: 'bugs', args: ['--pass-with-no-tests'] })
     : null;
-  // Playwright saves a test's trace inside each context close, and a save that fails there (#871: a trace file still
-  // growing under load) throws from the test's own close(). A bug test that failed so is run again with no trace: that
-  // result is its own (after the other bug tests' writes, like any rerun), and its trace is named lost. A rerun that
-  // wrote no results (a Playwright with no --trace flag) leaves the failure as it was, named not run again.
-  const lost = !bugRun ? [] : bugRun.tests.filter(traceSaveFailure);
-  let again = null;
-  const traceLost = [];
-  if (lost.length) {
-    again = playwright(ctx, { phase: 'bugs', name: 'bugs-notrace', args: ['--trace', 'off', ...new Set(lost.map((t) => t.file))], optional: true });
-    const traced = bugRun.tests;
-    bugRun.tests = withoutTrace(traced, again?.tests ?? []);
-    for (const t of lost) {
-      const now = bugRun.tests[traced.indexOf(t)];
-      traceLost.push({ title: t.path, file: t.file, project: t.project, error: t.error.split('\n')[0].slice(0, 200), status: now === t ? 'not run' : now.status });
-    }
-  }
+  const bugRetrace = retrace(ctx, bugRun, { phase: 'bugs', name: 'bugs-notrace', which: rerunFor.bugs });
+  const traceLost = [...mainRetrace.traceLost, ...bugRetrace.traceLost];
 
   // A new bug's test that passes in the full bug run, or fails there before its check step, is run again alone: if it
   // then fails at its check, it depends on data the other bug tests changed.
@@ -321,7 +337,8 @@ function run() {
     return off ? [{ id: b.meta.id, test: b.meta.test, full: off.status === 'passed' ? how(off) : `${how(off)}: ${off.error.split('\n')[0].slice(0, 200)}` }] : [];
   });
   if (odd.length) {
-    const alone = playwright(ctx, { phase: 'bugs', name: 'bugs-alone', args: [...new Set(odd.map((o) => o.test))] });
+    const alone = playwright(ctx, { phase: 'bugs', name: 'bugs-alone', args: [...new Set(odd.map((o) => fileArg(o.test)))] });
+    traceLost.push(...retrace(ctx, alone, { phase: 'bugs', name: 'bugs-alone-notrace', which: rerunFor.bugs }).traceLost);
     for (const o of odd) o.alone = how(alone.tests.find((x) => x.file === o.test));
   }
 
@@ -344,7 +361,7 @@ function run() {
   const record = {
     ...where, date: today(), platform: process.platform, server, exitCode: main.exitCode, results: main.results,
     ...(bugRun && { bugResults: bugRun.results, bugExitCode: bugRun.exitCode }),
-    ...(again && { bugNoTraceResults: again.results }), traceLost,
+    ...(mainRetrace.again && { noTraceResults: mainRetrace.again.results }), ...(bugRetrace.again && { bugNoTraceResults: bugRetrace.again.results }), traceLost,
     bugTests: qa.bugTests, layers: ctx.layers, serverErrors, provisional: existsSync(provisional) ? JSON.parse(readFileSync(provisional, 'utf8')) : null, odd, notRun,
   };
   writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
@@ -395,9 +412,14 @@ function bugTest() {
   const name = `bug-test-${process.pid}`;
   const own = [`${name}.json`, `${name}-server.json`, name].map((f) => join(out, f));
   process.on('exit', () => { for (const f of own) rmSync(f, { recursive: true, force: true }); });
-  const r = playwright(ctx, { phase, name, args: [...files, ...(n ? ['--repeat-each', n] : [])], serverFile: own[1] });
+  const repeat = n ? ['--repeat-each', n] : [];
+  const r = playwright(ctx, { phase, name, args: [...files.map(fileArg), ...repeat], serverFile: own[1] });
+  // A test that failed only on its trace save is run again with no trace, as in qa.mjs run (#880).
+  const notrace = `${name}-notrace`;
+  own.push(...[`${notrace}.json`, notrace].map((f) => join(out, f)));
   // The sign-in the tests depend on runs too; it is not one of them (a failure there shows as their skip).
   const signIn = [ctx.meta.auth, 'qa-web-auth'];
+  const { traceLost } = retrace(ctx, r, { phase, name: notrace, which: (t) => !signIn.includes(t.project), args: repeat, serverFile: own[1] });
   // A failed test's trace is copied out of this call's output folder, which goes when the call ends, to read after.
   let kept = 0;
   const keep = (trace) => {
@@ -407,7 +429,7 @@ function bugTest() {
     copyFileSync(trace, to);
     return relative(root, to);
   };
-  return { ok: true, tests: r.tests.filter((t) => !signIn.includes(t.project)).map(({ title, file, project, status, failedAt, error, trace }) => ({ title, file, project, status, failedAt, error: error.split('\n').slice(0, 6).join('\n'), ...((status === 'failed' || status === 'known-bug') && trace && { trace: keep(trace) }) })) };
+  return { ok: true, ...(traceLost.length && { traceLost }), tests: r.tests.filter((t) => !signIn.includes(t.project)).map(({ title, file, project, status, failedAt, error, trace }) => ({ title, file, project, status, failedAt, error: error.split('\n').slice(0, 6).join('\n'), ...((status === 'failed' || status === 'known-bug') && trace && { trace: keep(trace) }) })) };
 }
 
 function report() {
@@ -418,7 +440,7 @@ function report() {
   if (opt.pr) record.pr = opt.pr;
   // The bug run also ran the sign-in, already counted in the main run.
   const read1 = (f) => (f && existsSync(f) ? flatten(JSON.parse(readFileSync(f, 'utf8'))) : []);
-  const tests = [...read1(record.results), ...withoutTrace(read1(record.bugResults), read1(record.bugNoTraceResults)).filter((t) => t.layer === 'bugs')];
+  const tests = [...withoutTrace(read1(record.results), read1(record.noTraceResults), rerunFor.main), ...withoutTrace(read1(record.bugResults), read1(record.bugNoTraceResults), rerunFor.bugs).filter((t) => t.layer === 'bugs')];
   const read = (f) => (existsSync(join(out, f)) ? readFileSync(join(out, f), 'utf8') : '');
   const all = bugs();
   const { body, attach, missing, full, warnings } = compose({ map: featureMap(), run: record, tests, criteria: requirements().checks, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), proposed: read('proposed.md'), history: history(), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync, changed: changedReports(), blob: blobBase(record.sha) });

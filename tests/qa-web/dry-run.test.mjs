@@ -334,11 +334,12 @@ test('dry run: a preview address replaces the local server, which is then never 
 // #871: under load, Playwright's trace save at a context close failed ("file data stream has unexpected number of
 // bytes") and threw from the test's own page.close(), so a bug test that passes was reported failing. Here the bug
 // test makes that save throw on purpose, the way Playwright's runner calls it (tracing.stopChunk inside close).
+// #880: its path holds ( ), which Playwright reads as a regular expression unless qa.mjs escapes it.
 test('dry run: a trace that cannot be saved never fails a bug test; the run names the trace lost', { skip, timeout: 300_000 }, async () => {
   const dir = sandbox();
   const env = { PORT: String(await freePort()) };
   const today = new Date().toLocaleDateString('sv-SE');
-  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-7-lost.qa.mjs'), [
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-7-lost(1).qa.mjs'), [
     "import { expect, test } from '@playwright/test';",
     "test('BUG-7 AC1.2 a count after a second page', async ({ browser, request }) => {",
     '  const a = await browser.newPage();',
@@ -349,7 +350,7 @@ test('dry run: a trace that cannot be saved never fails a bug test; the run name
     '});',
   ].join('\n'));
   writeFileSync(join(dir, 'qa', 'bugs', 'BUG-7-lost.md'), ['---', 'qa-web-bug: 1', 'id: BUG-7', 'title: lost', 'severity: low', 'status: open', 'criteria: [AC1.2]',
-    `found: ${today}`, 'test: qa/bugs/BUG-7-lost.qa.mjs', '---', '## Steps', '1. a', '## Expected', 'e', '## Actual', 'a'].join('\n'));
+    `found: ${today}`, 'test: qa/bugs/BUG-7-lost(1).qa.mjs', '---', '## Steps', '1. a', '## Expected', 'e', '## Actual', 'a'].join('\n'));
   const r = qa(dir, env, 'run');
   assert.equal(r.code, 0, r.stderr);
   const bug = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'bugs.json'), 'utf8'))).find((t) => t.title.startsWith('BUG-7'));

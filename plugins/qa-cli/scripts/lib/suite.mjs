@@ -58,12 +58,14 @@ export function scenarioResult(p) {
 //   open + passes                  -> resolved: looks fixed; the developer confirms, then status: fixed
 //   open + fails before its check  -> broken: the test's own setup broke; fix the test
 //   fixed + passes                 -> passed
-//   fixed + fails                  -> regressed: the bug came back, a failure
+//   fixed + fails at its check     -> regressed: the bug came back, a failure
+//   fixed + fails before its check -> broken: its setup broke (not signed in, the session cap, a timeout), so it shows
+//                                     nothing about the bug (#778)
 // A wontfix report's test is not run (qa.mjs leaves it out).
 export function bugOutcome(result, bug) {
-  if (bug.meta.status === 'fixed') return result.status === 'passed' ? 'passed' : 'regressed';
-  if (result.status === 'passed') return 'resolved';
-  return result.failedAt === 'check' ? 'known' : 'broken';
+  if (result.status === 'passed') return bug.meta.status === 'fixed' ? 'passed' : 'resolved';
+  if (result.failedAt !== 'check') return 'broken';
+  return bug.meta.status === 'fixed' ? 'regressed' : 'known';
 }
 
 // The run's summary. failed: kept checks that failed, bugs that came back and bug tests that broke, what the

@@ -60,6 +60,9 @@ export function untested(criteria, tests) {
 // A role cell's role may hold a dash (P1/staff-lead), so after a cell id a dash goes on the name.
 const names = (id, title) => new RegExp(`(^|\\W)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${id.includes('/') ? '(?![\\w-])' : '(\\W|$)'}`).test(title);
 
+// A bug's test in the repo's suite (bug-tests: expected-fail) is known by its BUG-<n> title.
+export const bugTitle = (title) => /(^|\W)BUG-\d+\b/.test(title);
+
 // What the regression suite (the repo's tests and the checks qa-web kept) replayed of each criterion this run:
 // passed = every test naming it that ran passed (one skipped on a browser is no failure), so a person need not check
 // it again by hand unless it changed; failing = one failed, was flaky or is a known bug (expected to fail), or every
@@ -68,7 +71,7 @@ const names = (id, title) => new RegExp(`(^|\\W)${id.replace(/[.*+?^${}()|[\]\\]
 // BUG-<n> title (formats.md).
 export function replayed(criteria, tests) {
   const out = { passed: [], failing: [], none: [] };
-  const suite = tests.filter((t) => t.layer === 'regression' && (t.status === 'known-bug' || !/(^|\W)BUG-\d+\b/.test(t.title)));
+  const suite = tests.filter((t) => t.layer === 'regression' && (t.status === 'known-bug' || !bugTitle(t.title)));
   for (const c of criteria) {
     const mine = suite.filter((t) => names(c.id, t.title));
     const ran = mine.filter((t) => t.status !== 'skipped');
@@ -284,9 +287,10 @@ function build({ map = { broken: [], problems: [] }, run, tests, criteria, bugs,
   // An open bug whose test ran in neither run guards nothing (#534: a spec no project of the qa-web config matches).
   for (const n of run.notRun ?? []) out.push('', `⚠️ ${n.id}'s test (\`${n.test}\`) did not run: ${n.why}`);
   for (const o of run.odd ?? []) out.push('', `${o.id}'s test (\`${o.test}\`) ${o.full} in the full bug run and ${o.alone} alone${o.alone === 'fails at its check' ? ': it depends on data the other bug tests change' : ''}.`);
-  // #871: a trace that could not be saved is lost; the bug test's result is from the run with no trace.
+  // #871: a trace that could not be saved is lost; the bug test's result is from the run with no trace (#880: of the
+  // main run's bug tests too, under bug-tests: expected-fail).
   const HOW = { passed: 'passes', failed: 'fails', flaky: 'is flaky', skipped: 'is skipped', 'known-bug': 'is a known bug (expected to fail)' };
-  for (const l of run.traceLost ?? []) out.push('', `⚠️ **${l.title}** (\`${l.file}\`): Playwright could not save its trace (${l.error}), so the trace is lost; ${l.status === 'not run' ? 'it could not be run again with no trace, so its failure above may be only that' : `run again with no trace after the other bug tests, it ${HOW[l.status] ?? l.status}`}.`);
+  for (const l of run.traceLost ?? []) out.push('', `⚠️ **${l.title}** (\`${l.file}\`): Playwright could not save its trace (${l.error}), so the trace is lost; ${l.status === 'not run' ? 'it could not be run again with no trace, so its failure above may be only that' : `run again with no trace after ${l.phase === 'main' ? 'the rest of the suite' : 'the other bug tests'}, it ${HOW[l.status] ?? l.status}`}.`);
 
   const shots = tests.filter((t) => t.layer === 'screenshot');
   const baselines = shots.filter((t) => t.status === 'baseline');

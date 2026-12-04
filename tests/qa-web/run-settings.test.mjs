@@ -220,7 +220,7 @@ writeFileSync(qa.results, JSON.stringify({ suites: [{ file: 'qa/bugs/x.qa.ts', s
   const r = cli(dir, 'bug-test', 'qa/bugs/x.qa.ts', '--repeat-each', '3', '--preview', 'https://example.test');
   assert.equal(r.code, 0, JSON.stringify(r.json));
   const seen = JSON.parse(readFileSync(join(dir, 'seen.json'), 'utf8'));
-  assert.deepEqual(seen.args.slice(-3), ['qa/bugs/x.qa.ts', '--repeat-each', '3']);
+  assert.deepEqual(seen.args.slice(-3), ['(?:^|[\\\\/])qa/bugs/x\\.qa\\.ts$', '--repeat-each', '3'], 'each file is passed as Playwright reads it: a regular expression, escaped (#880)');
   assert.equal(seen.qa.uiTolerance, 0.05);
   assert.deepEqual(seen.qa.hide, ['/app .now-line', '.ad']);
   const [t] = r.json.tests;
@@ -413,7 +413,7 @@ writeFileSync(qa.results, JSON.stringify({ suites: [{ title: 'x.qa.ts', file: 'q
   const lostOf = (r) => r.run.traceLost.map((l) => [l.title, l.status]);
   const r = qaRun();
   const runs = readFileSync(join(dir, 'bug-runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepEqual(runs, [['--pass-with-no-tests'], ['--trace', 'off', 'qa/bugs/x.qa.ts']], 'one more bug run, with no trace, of the file that lost one');
+  assert.deepEqual(runs, [['--pass-with-no-tests'], ['--trace', 'off', '(?:^|[\\\\/])qa/bugs/x\\.qa\\.ts$']], 'one more bug run, with no trace, of the file that lost one');
   // The guest twin keeps its own failure, never the owner twin's pass; the check that quotes the phrase and the sign-in
   // are no trace loss.
   assert.deepEqual(lostOf(r), [['BUG-1 a', 'passed'], ['BUG-4 d', 'passed'], ['as guest › BUG-3 c', 'failed']]);
@@ -433,4 +433,113 @@ writeFileSync(qa.results, JSON.stringify({ suites: [{ title: 'x.qa.ts', file: 'q
   assert.deepEqual(lostOf(old), [['BUG-1 a', 'not run'], ['BUG-4 d', 'not run'], ['as guest › BUG-3 c', 'not run']]);
   assert.equal(old.summary.failed, 4, 'every failure stays');
   assert.match(cli(dir, 'report').json.body, /BUG-1 a.*so the trace is lost; it could not be run again with no trace, so its failure above may be only that\./);
+});
+
+// #880: a stand-in for `playwright test` that picks files as Playwright does: each file argument is a regular
+// expression tested on the file's absolute path (forceRegExp in createFiltersFromArguments, Playwright 1.65), after a
+// `:line:col` suffix is cut. tests.json lists every test: { file, title, project, phase, fail? } where traced and
+// untraced say how it ends with the trace on and off: 'pass', 'lost' (the trace save throws at a close), 'check'.
+const PICKY_PW = `import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const qa = JSON.parse(process.env.QA_WEB_SETTINGS);
+const args = process.argv.slice(2);
+const VALUED = new Set(['--config', '--trace', '--repeat-each', '--project']);
+const picks = [];
+for (let i = 0; i < args.length; i++) { if (VALUED.has(args[i])) i++; else if (!args[i].startsWith('--')) picks.push(args[i]); }
+const re = (p) => { const f = /^(.*?):(\\d+):?(\\d+)?$/.exec(p)?.[1] ?? p; const m = f.match(/^\\/(.*)\\/([gi]*)$/); return m ? new RegExp(m[1], m[2]) : new RegExp(f, 'gi'); };
+const chosen = (file) => !picks.length || picks.some((p) => { const r = re(p); r.lastIndex = 0; return r.test(join(process.cwd(), file)); });
+const traced = !args.includes('--trace');
+const repeat = Number(args[args.indexOf('--repeat-each') + 1] || 1) || 1;
+const LOST = 'Error: file data stream has unexpected number of bytes';
+const end = (how, expectFail) => {
+  const steps = how === 'check' ? [{ title: 'check', error: {} }] : [];
+  const threw = how !== 'pass';
+  const status = expectFail ? (threw ? 'expected' : 'unexpected') : (threw ? 'unexpected' : 'expected');
+  const message = how === 'lost' ? LOST : how === 'check' ? 'Error: expect(received).toBe(expected)' : 'Expected to fail, but passed.';
+  return { status, expectedStatus: expectFail ? 'failed' : 'passed', results: [status === 'expected' && !expectFail ? {} : { error: { message }, steps }] };
+};
+const all = JSON.parse(readFileSync('tests.json', 'utf8')).filter((t) => t.phase === qa.phase && chosen(t.file));
+writeFileSync('runs.jsonl', JSON.stringify({ phase: qa.phase, name: qa.results.split(/[\\/]/).pop(), picks, ran: all.map((t) => t.title) }) + '\\n', { flag: 'a' });
+const suites = [...new Set(all.map((t) => t.file))].map((file) => ({ file, title: file, specs: all.filter((t) => t.file === file).map((t) => ({ title: t.title, tests: Array.from({ length: repeat }, () => ({ projectName: t.project, ...end(traced ? t.traced : t.untraced, t.expectFail) })) })) }));
+writeFileSync(qa.results, JSON.stringify({ suites }));
+`;
+function pickySite(front, tests) {
+  const dir = tmp();
+  cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
+  const req = join(dir, 'qa', 'requirements.md');
+  writeFileSync(req, readFileSync(req, 'utf8').replace('qa-web: 1', `qa-web: 1\n${front}test: node pw.mjs`));
+  writeFileSync(join(dir, 'pw.mjs'), PICKY_PW);
+  writeFileSync(join(dir, 'tests.json'), JSON.stringify(tests));
+  for (const t of tests) {
+    mkdirSync(dirname(join(dir, t.file)), { recursive: true });
+    writeFileSync(join(dir, t.file), '');
+  }
+  standIn(dir);
+  writeFileSync(join(dir, 'node_modules', '@playwright', 'test', 'index.js'), "export const defineConfig = (c) => c; export const devices = {}; export const chromium = { launch: async () => ({ close: async () => {} }) };\n");
+  assert.equal(cli(dir, 'init').code, 0);
+  const runs = () => readFileSync(join(dir, 'runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  return { dir, runs };
+}
+const bugReport = (dir, id, test) => writeFileSync(join(dir, 'qa', 'bugs', `${id}-x.md`), ['---', 'qa-web-bug: 1', `id: ${id}`, 'title: x', 'severity: low', 'status: open', 'criteria: [AC1.2]',
+  `found: ${new Date().toLocaleDateString('sv-SE')}`, `test: ${test}`, '---', '## Steps', '1. a', '## Expected', 'e', '## Actual', 'a'].join('\n'));
+
+test('#880: a bug test path with ( ) or + still matches itself in the rerun with no trace and in the run alone', () => {
+  const lost = 'qa/bugs/BUG-1-a(1).qa.ts';
+  const odd = 'qa/bugs/BUG-2-b(2)+.qa.ts';
+  const { dir, runs } = pickySite('', [
+    { file: lost, title: 'BUG-1 a', project: 'qa-web-bugs', phase: 'bugs', traced: 'lost', untraced: 'pass' },
+    // A new bug's test that loses its trace in the full run and alone (both traced): each time run again with no trace,
+    // where it passes, so it is odd and run alone.
+    { file: odd, title: 'BUG-2 b', project: 'qa-web-bugs', phase: 'bugs', traced: 'lost', untraced: 'pass' },
+  ]);
+  bugReport(dir, 'BUG-2', odd);
+  const json = join(dir, 'tests.json');
+  const r = run('plugins/qa-web/scripts/qa.mjs', { args: ['run', '--preview', 'https://example.test'], cwd: dir, env: { HOME: tmp() } });
+  assert.equal(r.code, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  const ran = Object.fromEntries(runs().map((x) => [x.name, x.ran]));
+  assert.deepEqual(ran['bugs-notrace.json'], ['BUG-1 a', 'BUG-2 b'], 'the rerun with no trace found the files with ( ) and + in their paths');
+  assert.deepEqual(ran['bugs-alone.json'], ['BUG-2 b'], 'the run alone found the file with ( ) and + in its path');
+  assert.deepEqual(ran['bugs-alone-notrace.json'], ['BUG-2 b'], 'a trace lost in the run alone is run again with no trace too');
+  assert.equal(out.run.odd[0].alone, 'passes');
+  assert.deepEqual(out.run.traceLost.map((t) => [t.title, t.status]), [['BUG-1 a', 'passed'], ['BUG-2 b', 'passed'], ['BUG-2 b', 'passed']]);
+  // The filter is the whole path, from a folder boundary to its end: look-alikes whose name only starts or ends the
+  // same are not picked.
+  const look = [`${lost}x`, `x${lost}`].map((file, i) => ({ file, title: `BUG-${8 + i} other`, project: 'qa-web-bugs', phase: 'bugs', traced: 'pass', untraced: 'pass' }));
+  writeFileSync(json, JSON.stringify([JSON.parse(readFileSync(json, 'utf8'))[0], ...look]));
+  for (const t of look) {
+    mkdirSync(dirname(join(dir, t.file)), { recursive: true });
+    writeFileSync(join(dir, t.file), '');
+  }
+  assert.equal(run('plugins/qa-web/scripts/qa.mjs', { args: ['run', '--preview', 'https://example.test'], cwd: dir, env: { HOME: tmp() } }).code, 0);
+  assert.deepEqual(runs().at(-1).ran, ['BUG-1 a'], 'the rerun with no trace runs only the file that lost one');
+});
+
+test('#880: under bug-tests: expected-fail, a bug test in the repo suite that lost its trace is run again with no trace', () => {
+  const { dir, runs } = pickySite('bug-tests: expected-fail\n', [
+    // test.fail(): the trace save throwing makes it "fail as expected", a known bug, though with no trace it passes.
+    { file: 'e2e/bug-5 (x).spec.ts', title: 'BUG-5 c', project: 'chromium', phase: 'main', expectFail: true, traced: 'lost', untraced: 'pass' },
+    { file: 'e2e/bug-6.spec.ts', title: 'BUG-6 d', project: 'chromium', phase: 'main', expectFail: true, traced: 'check', untraced: 'check' },
+    // A suite test that is no bug test is not run again.
+    { file: 'e2e/booking.spec.ts', title: 'AC1.1 slots', project: 'chromium', phase: 'main', traced: 'lost', untraced: 'pass' },
+  ]);
+  const r = run('plugins/qa-web/scripts/qa.mjs', { args: ['run', '--preview', 'https://example.test'], cwd: dir, env: { HOME: tmp() } });
+  assert.equal(r.code, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(runs().map((x) => [x.name, x.ran]), [['results.json', ['BUG-5 c', 'BUG-6 d', 'AC1.1 slots']], ['results-notrace.json', ['BUG-5 c']]]);
+  assert.deepEqual(out.run.traceLost.map((t) => [t.title, t.phase, t.status]), [['BUG-5 c', 'main', 'failed']], 'with no trace it passes: test.fail() reports that as failed, the bug looks fixed');
+  assert.equal(out.summary['known-bug'], 1, 'only BUG-6 is still a known bug');
+  const body = cli(dir, 'report').json.body;
+  assert.match(body, /⚠️ \*\*BUG-5 c\*\* \(`e2e\/bug-5 \(x\)\.spec\.ts`\): Playwright could not save its trace .* run again with no trace after the rest of the suite, it fails\./);
+});
+
+test('#880: bug-test runs a test that lost its trace again with no trace, each --repeat-each copy in its place', () => {
+  const file = 'qa/bugs/BUG-3 (r).qa.ts';
+  const { dir, runs } = pickySite('', [{ file, title: 'BUG-3 d', project: 'qa-web-bugs', phase: 'bugs', traced: 'lost', untraced: 'check' }]);
+  const r = cli(dir, 'bug-test', file, '--repeat-each', '2', '--preview', 'https://example.test');
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(runs().map((x) => x.ran), [['BUG-3 d'], ['BUG-3 d']], 'the file with ( ) in its path is found both times');
+  assert.deepEqual(r.json.tests.map((t) => [t.status, t.failedAt]), [['failed', 'check'], ['failed', 'check']], 'each copy\'s result is from the run with no trace');
+  assert.deepEqual(r.json.traceLost.map((t) => [t.title, t.status]), [['BUG-3 d', 'failed'], ['BUG-3 d', 'failed']]);
+  assert.equal(existsSync(join(dir, '.qa-web', `${runs()[1].name}`)), false, 'the rerun\'s results go when the call ends');
 });

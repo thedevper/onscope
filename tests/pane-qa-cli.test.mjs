@@ -108,3 +108,53 @@ test('the reserved names, the XDG dirs, the real-home guard, a marker split acro
   assert.equal(qa(['run', '--pr', '2']).status, 0);
   assert.ok(!existsSync(join(root, '.qa-cli', 'review.md')), 'a run for another PR drops the last PR\'s review');
 });
+
+// #778 (#770 review): a fixed bug whose test fails before its QA-CHECK line (not signed in, the session cap hit, a
+// timeout in setup) shows nothing about the bug, so it is broken, not "came back"; a kept check that fails before its
+// marker says so in the comment instead of a bare "exit 1".
+test('a fixed bug whose test fails before QA-CHECK is broken, not regressed; a kept check failing before its marker says so', () => {
+  const { root, env } = setup('cli: node "$QA_ROOT/bin/notes.mjs"');
+  const report = join(root, 'qa', 'bugs', 'BUG-1-add-empty.md');
+  writeFileSync(report, readFileSync(report, 'utf8').replace('status: open', 'status: fixed'));
+  const bugTest = join(root, 'qa', 'cli', 'bugs', 'BUG-1-add-empty.sh');
+  writeFileSync(bugTest, readFileSync(bugTest, 'utf8').replace('set -u\n', 'set -u\nfalse || exit 4\n'));
+  write(root, 'qa/cli/AC1.3-setup.sh', '# qa: AC1.3\necho no sign-in >&2\nexit 3\necho QA-CHECK\n');
+  const qa = (args) => json(spawnSync(process.execPath, [QA, ...args, '--root', root], { env, encoding: 'utf8' }));
+  const r = qa(['run']);
+  assert.deepEqual(r.failing.filter((f) => f.bug).map((f) => [f.bug, f.outcome, f.failedAt]), [['BUG-1', 'broken', 'before']]);
+  assert.equal(r.summary.regressed, 0);
+  assert.equal(r.summary.broken, 1);
+  const body = qa(['report']).body;
+  assert.doesNotMatch(body, /came back/);
+  assert.match(body, /\| BUG-1 .*\| its test broke before the check \|/);
+  assert.match(body, /- `qa\/cli\/AC1\.3-setup\.sh` \(AC1\.3\): exit 3, before its QA-CHECK line \(its own setup broke\)/);
+});
+
+// Mutation probe (#778): the run's own sessions folder is emptied at its start. A folder left under this pid (a pid
+// reused after a run that was killed) would else count its sessions against this run.
+test("a run's session count starts at 0 even when a folder under its own pid is left full", () => {
+  const { dir, root, env } = setup('cli-plugin: plugin\ncli-sessions: 2\ncli: node "$QA_ROOT/bin/notes.mjs"');
+  write(root, 'plugin/.claude-plugin/plugin.json', '{"name":"example"}\n');
+  write(dir, 'bin/claude', '#!/bin/sh\necho fake-answer\n');
+  chmodSync(join(dir, 'bin', 'claude'), 0o755);
+  write(root, 'qa/cli/AC1.3-one.sh', '# qa: AC1.3\nclaude -p a >/dev/null\necho QA-CHECK\n');
+  // Loaded before qa.mjs in the same process, so it fills the folder qa.mjs will call its own.
+  write(dir, 'prefill.mjs', "import { mkdirSync, writeFileSync } from 'node:fs';\nconst d = `${process.env.QA_PREFILL}/.qa-cli/sessions-${process.pid}`;\nmkdirSync(d, { recursive: true });\nfor (const n of ['0', '1']) writeFileSync(`${d}/${n}`, 'old\\n');\n");
+  const r = spawnSync(process.execPath, ['--import', join(dir, 'prefill.mjs'), QA, 'run', '--yes-spend', '1', '--root', root], { env: { ...env, QA_PREFILL: root }, encoding: 'utf8' });
+  const out = json(r);
+  assert.deepEqual(out.failing.filter((f) => f.file === 'qa/cli/AC1.3-one.sh'), [], out.failing.map((f) => f.error).join('\n'));
+  assert.equal(out.cost.sessions, 1);
+});
+
+// Mutation probe (#778): the sandbox keeps the caller's LANG, or C.UTF-8 when it has none, so a tool's text is read in
+// a known encoding.
+test("a scenario sees the caller's LANG, else C.UTF-8", () => {
+  const { root, env } = setup('cli: node "$QA_ROOT/bin/notes.mjs"');
+  write(root, 'qa/cli/AC1.3-lang.sh', '# qa: AC1.3\nprintf "%s" "$LANG" > "$QA_ROOT/lang"\necho QA-CHECK\n');
+  const lang = (extra) => {
+    spawnSync(process.execPath, [QA, 'bug-test', 'qa/cli/AC1.3-lang.sh', '--root', root], { env: { ...env, ...extra }, encoding: 'utf8' });
+    return readFileSync(join(root, 'lang'), 'utf8');
+  };
+  assert.equal(lang({ LANG: 'th_TH.UTF-8' }), 'th_TH.UTF-8');
+  assert.equal(lang({}), 'C.UTF-8');
+});

@@ -9,7 +9,7 @@ It works alone. It needs no other plugin. It shares its two hand-off files (the 
 | Layer | How |
 |---|---|
 | Kept checks | Each hand check that passed for a criterion no test named yet, kept as a shell or Node scenario in `qa/cli/` (`AC1.2-add-empty.sh`), so the next run replays it and checks by hand only what is new or changed. |
-| Bug tests | One scenario per bug found (`qa/cli/bugs/`), asserting the right behaviour after a `QA-CHECK` line, so it fails until the bug is fixed. The bug report's `status` decides what a failure means: an open bug still there is `known`, a fixed one that fails again is `regressed`. |
+| Bug tests | One scenario per bug found (`qa/cli/bugs/`), asserting the right behaviour after a `QA-CHECK` line, so it fails until the bug is fixed. The bug report's `status` decides what a failure means: an open bug still there is `known`, a fixed one that fails again at its check is `regressed`. |
 | Sandbox | Each scenario gets its own `HOME`, `CLAUDE_CONFIG_DIR`, XDG dirs, git config and git repo, an environment with only `PATH` and the names you allow, and a time limit. It is removed after. |
 | Claude Code plugins | With `cli-plugin:` set, a `claude` call in a scenario (any but a free one such as `claude plugin validate`) starts a real headless session with the plugin loaded, a spending cap per session and a cap on sessions per run. |
 | Trend | The report compares the pass rate, known bugs, checks with no test and sessions spent with the last run (`.qa-cli/history.jsonl`). |
