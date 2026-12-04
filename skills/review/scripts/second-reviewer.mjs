@@ -1,8 +1,10 @@
 // The second reviewer's model for a master's review of a worker's PR (#577): one more onscope:review-lens agent on a
 // model other than the master's own, so the writer and the judge do not share one model's blind spots.
-//   second-reviewer.mjs --depth <0|1|2> --self <this session's model id>
+//   second-reviewer.mjs --depth <0|1|2> [--risky] --self <this session's model id>
+// --risky: the master read the diff as in the riskiest depth-2 rows (approvals, a guard that allows or blocks a merge,
+// push, deploy or delete, money, auth or secrets); other depth-2 diffs keep one reviewer (#956: tokens).
 // Prints the Agent tool's model alias (opus, sonnet, haiku, fable) on stdout, or `none: <why>` when this review keeps one
-// reviewer (depth 0 and 1, or the setting is off). The setting is ONSCOPE_SECOND_REVIEWER: a model id or alias
+// reviewer (depth 0 and 1, depth 2 without --risky, or the setting is off). The setting is ONSCOPE_SECOND_REVIEWER: a model id or alias
 // (claude-fable-5-2, sonnet; an id's version is dropped, since the Agent tool takes only the family alias) or `off`; unset, fable. When it names the session's own model family, the first of
 // fable and opus that differs runs instead (not sonnet: the first lens already runs on it), and stderr says so.
 // Exit 1 on a bad flag or value: no guess (the Agent tool takes only these four aliases).
@@ -26,7 +28,7 @@ const familyOf = (model) => {
 
 let values;
 try {
-  ({ values } = parseArgs({ options: { depth: { type: 'string' }, self: { type: 'string' } } }));
+  ({ values } = parseArgs({ options: { depth: { type: 'string' }, risky: { type: 'boolean' }, self: { type: 'string' } } }));
 } catch (err) {
   fail(err.message);
 }
@@ -44,6 +46,11 @@ const self = familyOf(values.self ?? '');
 if (!self) fail(`--self must name this session's model (such as claude-opus-5-5); got "${values.self ?? ''}"`);
 const wanted = setting === '' ? DEFAULT : familyOf(setting);
 if (!wanted) fail(`ONSCOPE_SECOND_REVIEWER must be off or name one of ${FAMILIES.join(', ')}; got "${setting}"`);
+// After the checks, so a bad --self or setting is refused at every depth 2, not hidden until a risky one.
+if (!values.risky) {
+  console.log('none: depth 2 outside the riskiest rows keeps one reviewer');
+  process.exit(0);
+}
 if (wanted !== self) {
   console.log(wanted);
 } else {
