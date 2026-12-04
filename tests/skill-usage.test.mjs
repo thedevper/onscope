@@ -182,10 +182,10 @@ test('correction words read as corrections, ordinary prompts do not', () => {
 
 test('signals: a correction in the next two typed prompts, an error before the first, injected lines skipped', () => {
   const lines = [use('t1'), result('t1'), meta('Base directory for this skill: …'), use('b1', 'Bash'), result('b1', true), prompt('<task-notification>done</task-notification>'), prompt('ok'), prompt('ไม่ใช่ อันนี้'), prompt('no')];
-  assert.deepEqual(signalsFrom(lines, 't1'), { correction: true, error: true, prompts: 2 });
+  assert.deepEqual(signalsFrom(lines, 't1'), { correction: true, error: true, exit: false, prompts: 2 });
   // The third prompt is outside the window; an error after the first prompt is a later turn's.
   const later = [use('t1'), result('t1'), prompt('ok'), use('b1', 'Bash'), result('b1', true), prompt('thanks'), prompt('wrong')];
-  assert.deepEqual(signalsFrom(later, 't1'), { correction: false, error: false, prompts: 2 });
+  assert.deepEqual(signalsFrom(later, 't1'), { correction: false, error: false, exit: false, prompts: 2 });
   assert.equal(signalsFrom(later, 'missing'), null);
   // A compaction summary and a self-closing harness tag are no typed prompt.
   const compacted = [use('t1'), result('t1'), { ...prompt('summary: that was wrong'), isCompactSummary: true }, prompt('<notice/> wrong'), prompt('ok'), prompt('next')];
@@ -216,7 +216,7 @@ test('summary counts runs and rates per skill, settles signals so they outlive t
 
   const s = summarize(env, ['--since', '2026-01-01']);
   assert.equal(s.runs, 3);
-  assert.deepEqual(s.skills['onscope:review'], { source: 'plugin', runs: 2, known: 2, unmeasured: 0, status: 'measured', corrections: 1, errors: 1, versions: { '9.9.9': 2 }, correction_rate: 0.5, error_rate: 0.5 });
+  assert.deepEqual(s.skills['onscope:review'], { source: 'plugin', runs: 2, known: 2, unmeasured: 0, status: 'measured', corrections: 1, errors: 1, exits: 0, mixed: 0, versions: { '9.9.9': 2 }, correction_rate: 0.5, error_rate: 0.5, exit_rate: 0 });
   // t3 has no prompts after it yet: read, not settled, so it is read again next time.
   assert.equal(s.skills['onscope:map'].known, 1);
   const settled = rows(file).filter((r) => r.signal).map((r) => r.signal).sort();
@@ -290,7 +290,7 @@ test('summary marks a skill whose runs are mostly unmeasured as unmeasured, not 
   assert.deepEqual([summarize(env).skills['onscope:map'].known, summarize(env).skills['onscope:map'].status], [2, 'unmeasured']);
   // No measured run at all: unmeasured, and its rates are null, not 0.
   writeFileSync(file, gone('u9', 'simplify'));
-  assert.deepEqual(summarize(env).skills.simplify, { source: null, runs: 1, known: 0, unmeasured: 1, status: 'unmeasured', corrections: 0, errors: 0, versions: { '9.9.9': 1 }, correction_rate: null, error_rate: null });
+  assert.deepEqual(summarize(env).skills.simplify, { source: null, runs: 1, known: 0, unmeasured: 1, status: 'unmeasured', corrections: 0, errors: 0, exits: 0, mixed: 0, versions: { '9.9.9': 1 }, correction_rate: null, error_rate: null, exit_rate: null });
 });
 
 test('summary refuses a bad date and reads a missing log as no runs', () => {
@@ -299,4 +299,42 @@ test('summary refuses a bad date and reads a missing log as no runs', () => {
   const r = run(SCRIPT, { args: ['summary', '--since', '2026-02-31'], env });
   assert.equal(r.code, 1);
   assert.match(r.stderr, /not a date/);
+});
+
+// #920: a Bash result's exit code is only in its text ("Exit code 8\n…"; read from real transcripts, 2026-12-04).
+// A command that exits non-zero by design (gh pr checks: 8 pending, 1 no checks) is an exit, not a skill error.
+const failed = (id, text) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: text }] } });
+
+test('signals: a plain non-zero Bash exit is an exit, apart from a tool error; a timed-out command stays an error', () => {
+  const exitOnly = [use('t1'), result('t1'), use('b1', 'Bash'), failed('b1', 'Exit code 8\nci  pending  3s'), use('b2', 'Bash'), failed('b2', [{ type: 'text', text: 'Exit code 1\nno checks reported on the example branch' }])];
+  assert.deepEqual(signalsFrom(exitOnly, 't1'), { correction: false, error: false, exit: true, prompts: 0 });
+  const both = [...exitOnly, use('e1', 'Edit'), failed('e1', '<tool_use_error>String to replace not found in file.</tool_use_error>')];
+  assert.deepEqual(signalsFrom(both, 't1'), { correction: false, error: true, exit: true, prompts: 0 });
+  const timedOut = [use('t1'), result('t1'), use('b1', 'Bash'), failed('b1', 'Exit code 143\nCommand timed out after 2m 0s')];
+  const imageFirst = [use('t1'), result('t1'), use('b1', 'Bash'), failed('b1', [{ type: 'image', source: {} }, { type: 'text', text: 'Exit code 8\npending' }])];
+  assert.equal(signalsFrom(imageFirst, 't1').exit, true);
+  assert.deepEqual(signalsFrom(timedOut, 't1'), { correction: false, error: true, exit: false, prompts: 0 });
+  // A hook's refusal of a Bash command and an "Exit code" line from another tool are errors.
+  const refused = [use('t1'), result('t1'), use('b1', 'Bash'), failed('b1', 'PreToolUse:Bash hook error: blocked'), use('m1', 'mcp__example__run'), failed('m1', 'Exit code 2')];
+  assert.deepEqual(signalsFrom(refused, 't1'), { correction: false, error: true, exit: false, prompts: 0 });
+});
+
+test('summary counts a run whose only failures were plain exits in exits, not in errors, and settles it so', () => {
+  const { env, file, home } = setup();
+  const transcript = join(home, 'session.jsonl');
+  writeFileSync(transcript, jsonl([
+    use('t1'), result('t1'), use('b1', 'Bash'), failed('b1', 'Exit code 8\nci  pending'), prompt('ok'), prompt('next'),
+    use('t2'), result('t2'), use('e1', 'Edit'), failed('e1', '<tool_use_error>String to replace not found in file.</tool_use_error>'), prompt('ok'), prompt('next'),
+  ]));
+  for (const id of ['t1', 't2']) hook(env, skillCall('onscope:review', id, { transcript_path: transcript }));
+  const k = summarize(env).skills['onscope:review'];
+  assert.deepEqual([k.known, k.errors, k.exits, k.error_rate, k.exit_rate], [2, 1, 1, 0.5, 0.5]);
+  assert.deepEqual(rows(file).filter((r) => r.signal).map((r) => [r.signal, r.error, r.exit]), [['t1', false, true], ['t2', true, false]]);
+  writeFileSync(transcript, '');
+  const again = summarize(env).skills['onscope:review'];
+  assert.deepEqual([again.errors, again.exits, again.mixed], [1, 1, 0]);
+  // A signal line settled before #920 has no exit: its error may be a plain exit, so it is counted in mixed.
+  writeFileSync(file, readFileSync(file, 'utf8') + JSON.stringify({ at: '2026-01-01T00:00:00.000Z', session: 's0', skill: 'onscope:review', version: '9.9.9', repo: 'r', id: 'p1', transcript: null }) + '\n' + JSON.stringify({ signal: 'p1', at: '2026-01-02T00:00:00.000Z', correction: false, error: true }) + '\n');
+  const before = summarize(env).skills['onscope:review'];
+  assert.deepEqual([before.known, before.errors, before.exits, before.mixed], [3, 2, 1, 1]);
 });

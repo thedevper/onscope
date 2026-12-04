@@ -170,6 +170,15 @@ const RUN_TOOLS = 10;
 const content = (l) => (Array.isArray(l?.message?.content) ? l.message.content : []);
 const runEnds = (l) => (l?.type === 'system' && /^(turn_duration|stop_hook_summary)$/.test(l.subtype)) || l?.message?.stop_reason === 'end_turn' || (l?.type === 'assistant' && content(l).some((x) => x?.type === 'tool_use' && x.name === 'Skill'));
 
+// A Bash result that only exited non-zero: the exit code is only in its text, "Exit code N" on the
+// first line (real transcripts, 2026-12-04). Some commands exit non-zero by design (gh pr checks: 8
+// pending, 1 no checks), so this is counted apart from an error (#920). A timeout stays an error.
+const plainExit = (x, bash) => {
+  if (!bash.has(x.tool_use_id)) return false;
+  const text = typeof x.content === 'string' ? x.content : Array.isArray(x.content) ? x.content.filter((c) => c?.type === 'text').map((c) => String(c.text ?? '')).join('\n') : '';
+  return /^Exit code \d+(\n(?!Command timed out)|$)/.test(text);
+};
+
 // The two signals of one run from its transcript's lines: a correction in the next two typed
 // prompts, and a tool error before the run ends. null when the run is not in the transcript.
 // Tools called in the same answer as the skill (one message id, written as several lines) are
@@ -181,10 +190,13 @@ export function signalsFrom(lines, id) {
   const same = new Set([id]);
   for (const l of mid ? lines : [lines[at]]) if (l === lines[at] || (l?.type === 'assistant' && l.message?.id === mid)) for (const x of content(l)) if (x?.type === 'tool_use') same.add(x.id);
   let error = false;
+  let exit = false;
   let running = true;
-  let tools = 0;
+  const bash = new Set(); // the run's Bash tool_use ids
+  let results = 0;
   const prompts = [];
   for (const l of lines.slice(at + 1)) {
+    for (const x of running && l?.type === 'assistant' ? content(l) : []) if (x?.type === 'tool_use' && x.name === 'Bash') bash.add(x.id);
     const text = typedText(l);
     if (text) {
       running = false;
@@ -194,12 +206,13 @@ export function signalsFrom(lines, id) {
     else if (running && l?.type === 'user') {
       for (const x of content(l)) {
         if (x?.type !== 'tool_result' || same.has(x.tool_use_id)) continue;
-        if (x.is_error) error = true;
-        if (++tools >= RUN_TOOLS) running = false;
+        if (x.is_error && plainExit(x, bash)) exit = true;
+        else if (x.is_error) error = true;
+        if (++results >= RUN_TOOLS) running = false;
       }
     }
   }
-  return { correction: prompts.some(isCorrection), error, prompts: prompts.length };
+  return { correction: prompts.some(isCorrection), error, exit, prompts: prompts.length };
 }
 
 const parseLines = (raw) => raw.split('\n').filter(Boolean).map((l) => quiet(() => JSON.parse(l), null));
@@ -268,7 +281,7 @@ export function summary({ since = null, until = null, now = new Date(), settle =
       const old = now - new Date(r.at) >= SETTLE_MS;
       if (got) signals.set(r.id, got);
       if (!settle || !(old || got?.prompts === 2)) continue;
-      const row = got ? { signal: r.id, at: now.toISOString(), correction: got.correction, error: got.error } : { signal: r.id, at: now.toISOString(), unknown: true };
+      const row = got ? { signal: r.id, at: now.toISOString(), correction: got.correction, error: got.error, exit: got.exit } : { signal: r.id, at: now.toISOString(), unknown: true };
       append(row);
       signals.set(r.id, row);
     }
@@ -276,7 +289,7 @@ export function summary({ since = null, until = null, now = new Date(), settle =
   const skills = {};
   for (const r of runs) {
     const s = r.id ? signals.get(r.id) : undefined;
-    const k = (skills[r.skill] ??= { source: null, runs: 0, known: 0, corrections: 0, errors: 0, versions: {} });
+    const k = (skills[r.skill] ??= { source: null, runs: 0, known: 0, corrections: 0, errors: 0, exits: 0, mixed: 0, versions: {} });
     k.runs++;
     if (typeof r.source === 'string') k.source = r.source; // the newest run's; a line from before #773 has none
     const v = r.version ?? 'none';
@@ -285,6 +298,8 @@ export function summary({ since = null, until = null, now = new Date(), settle =
       k.known++;
       if (s.correction) k.corrections++;
       if (s.error) k.errors++;
+      else if (s.exit) k.exits++; // a run with an error too counts once, in errors
+      if (typeof s.signal === 'string' && !('exit' in s)) k.mixed++; // settled before #920: its error counts plain exits too
     }
   }
   const rate = (n, d) => (d ? Math.round((n / d) * 1000) / 1000 : null);
@@ -292,7 +307,7 @@ export function summary({ since = null, until = null, now = new Date(), settle =
   for (const k of Object.values(skills)) {
     k.unmeasured = k.runs - k.known;
     k.status = k.known > k.unmeasured ? 'measured' : 'unmeasured';
-    Object.assign(k, { correction_rate: rate(k.corrections, k.known), error_rate: rate(k.errors, k.known) });
+    Object.assign(k, { correction_rate: rate(k.corrections, k.known), error_rate: rate(k.errors, k.known), exit_rate: rate(k.exits, k.known) });
   }
   const sorted = Object.fromEntries(Object.entries(skills).sort((a, b) => b[1].runs - a[1].runs || a[0].localeCompare(b[0])));
   return { runs: runs.length, skills: sorted };
