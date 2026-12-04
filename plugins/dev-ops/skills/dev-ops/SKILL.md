@@ -27,6 +27,8 @@ Work freely on the repo, on CI, on local and preview environments, and on read-o
 
    Each practice there is tagged with its dated source in [research.md](references/research.md); open that only to check a practice.
 
+   A key or credential for a one-off command goes in by an environment variable or stdin, never a file (see Secrets in delivery.md).
+
 3. **Make the change** in the repo: the workflow, Dockerfile, Terraform, config, alert rule, runbook or doc. Prefer the tool the repo already uses over a new one; a new tool or service is named with its cost before it is added.
 4. **Check it.** Run `ops.mjs check --changed --trusted` on your own branch (only the ops files this branch changed); every check it ran passes. A failure that was there before your change is reported, not hidden. For Terraform, a `plan` read with the owner's credentials shows the exact change; it is read-only and needs no yes, the `apply` does.
 5. **Report** what changed and, for each that applies, where it is: the rollback path, the health check and the alert, the SLO a user-facing change affects, where the secrets live, the permissions it uses, and every production or paid step still waiting for the owner.

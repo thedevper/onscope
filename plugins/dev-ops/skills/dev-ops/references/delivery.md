@@ -51,6 +51,7 @@
 ## Secrets
 - In a secret manager (cloud KMS-backed manager, Vault, the CI platform's secrets, SOPS-encrypted files), never in the repo, an image, a log line or a URL. [R-access-1] [R-container-4] [R-access-5]
 - Short-lived over long-lived: OIDC federation, workload identity, dynamic database credentials. [R-access-1] [R-ci-14]
+- A key for one local command never becomes a file, not even a temporary one under `tmp/`: a removed file lands in the Trash as plain text. Pass its content in an environment variable or on stdin (the Google Terraform provider reads the key's JSON from `GOOGLE_CREDENTIALS`, a short-lived token from `GOOGLE_OAUTH_ACCESS_TOKEN`, for example `GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token --impersonate-service-account=<sa>) terraform plan`). When a tool takes only a path, use a short-lived token or impersonation (`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT`, `gcloud --impersonate-service-account`, workload identity) instead of a key. If a key file was written anyway, tell the owner at once: deleting it for good is the owner's call. [R-access-8] [R-access-9] [R-access-1]
 - Rotate on a schedule and at once when one may have leaked; a leaked secret is revoked first, then removed from history. [R-access-1] [R-access-2]
 - The repo runs a secret scanner (gitleaks, trufflehog, GitHub push protection) when it has one. [R-access-4] [R-access-3]
 - Logs redact tokens, passwords, cookies and `Authorization` headers. [R-access-5]
