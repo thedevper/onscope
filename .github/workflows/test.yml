@@ -1,13 +1,23 @@
 name: test
 
-# Runs on a self-hosted runner on the owner's Mac (labels self-hosted, onscope): the account's
-# free GitHub-hosted minutes ran out for the month (2026-11-16), so ubuntu-latest jobs stopped
-# starting. The runner is the owner's own machine and runs as the owner's macOS user, so the job
-# keeps off the owner's files: every step runs under a throwaway HOME in the runner's temp
-# folder, Claude Code installs into a job-local npm prefix there with its auto-updater off (put
-# first on PATH, so the owner's own claude is never used or replaced), and the npm cache lives
-# in the runner's work folder. A HOME is not a sandbox (the Keychain and anything that reads the
-# user account still reach the owner's), so fork PRs are skipped.
+# Runs on the runner the repo variable CI_RUNS_ON names, as JSON; unset, it is GitHub-hosted
+# macos-latest: the suite assumes macOS (on ubuntu-latest 5 tests fail: BSD ps options, ps comm
+# names), a hosted runner keeps the self-hosted machine's name out of public logs, and hosted
+# minutes are free once the repo is public. While it is private, a macOS minute counts as 10 of
+# the account's free monthly minutes. When those run out (jobs sit queued, never failing, as on
+# 2026-11-16), the master moves CI to the self-hosted runner on the owner's Mac:   gh variable set CI_RUNS_ON -R thedevper/onscope --body '["self-hosted","onscope"]'
+# and back once the minutes reset:   gh variable delete CI_RUNS_ON -R thedevper/onscope
+# (or --body '"macos-latest"'). A value that is not valid JSON fails every run at its start.
+# A run already queued keeps the runner it was queued for: after a flip, cancel and re-run
+# each queued PR run (gh run cancel <id>, then gh run rerun <id>).
+# The job name stays "test" on both: onscope-merge reads the PR check by that name.
+# The self-hosted runner is the owner's own machine and runs as the owner's macOS user, so the
+# job keeps off the owner's files on every runner: every step runs under a throwaway HOME in the
+# runner's temp folder, Claude Code installs into a job-local npm prefix there with its
+# auto-updater off (put first on PATH, so the owner's own claude is never used or replaced), and
+# the npm cache lives in the runner's work folder. A HOME is not a sandbox (the Keychain and
+# anything that reads the user account still reach the owner's), so fork PRs are skipped; on a
+# hosted runner the same steps are harmless and kept, so a flip changes nothing else.
 # A change that touches only Markdown in the board (.onscope/) or under docs/ skips this
 # workflow; one that also touches any other file still runs it. Nothing CI runs (npm test,
 # plugin validate, budget-check) reads that Markdown. A code file in either folder still runs
@@ -42,13 +52,14 @@ permissions:
 # recorded, or whose lookup fails, runs the full job.
 jobs:
   test:
-    # A fork PR is skipped, not run: its code would run on the owner's Mac. This is a backstop;
-    # the boundary is the repo's Actions settings (approval for outside contributors' runs).
+    # A fork PR is skipped, not run: with CI_RUNS_ON set its code would run on the owner's Mac. This is
+    # a backstop; the boundary is the repo's Actions settings (approval for outside contributors' runs).
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, onscope]
-    # 30, not 15 (#695): the one runner is the owner's Mac, so the suite slows with whatever else runs there (worker
-    # suites); a run takes 7-9 min alone and 13-16 under that load, and 15 cancelled passing suites mid-step.
-    timeout-minutes: 30
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"macos-latest"') }}
+    # 60 (owner, 2026-12-04): a GitHub-hosted runner runs the suite slower (its tests took 22.5 min on
+    # ubuntu-latest), and hosted minutes are free once the repo is public. On the owner's Mac a run
+    # takes 7-9 min alone and 13-16 under other worker suites (#695: 15 cancelled passing suites).
+    timeout-minutes: 60
     steps:
       # A throwaway HOME, Claude config folder and TMPDIR for every later step (validate, gh, npm,
       # the tests' temp dirs), never the owner's; the job's claude never updates itself (an update
@@ -58,14 +69,18 @@ jobs:
       # emptied here first, so a cancelled or timed-out run's leftovers go at the next run.
       - run: |
           mkdir -p "$RUNNER_TEMP/home/.claude"
-          tmp="/tmp/onscope-ci-$RUNNER_NAME"
+          tmp="/tmp/onscope-ci-${RUNNER_NAME// /-}" # a hosted runner's name has spaces
           rm -rf "$tmp" && mkdir "$tmp"
-          echo "HOME=$RUNNER_TEMP/home" >> "$GITHUB_ENV"
-          echo "CLAUDE_CONFIG_DIR=$RUNNER_TEMP/home/.claude" >> "$GITHUB_ENV"
-          echo "TMPDIR=$tmp" >> "$GITHUB_ENV"
-          echo "DISABLE_AUTOUPDATER=1" >> "$GITHUB_ENV"
-          echo "npm_config_cache=$RUNNER_WORKSPACE/.npm-cache" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v7
+          {
+            echo "HOME=$RUNNER_TEMP/home"
+            echo "CLAUDE_CONFIG_DIR=$RUNNER_TEMP/home/.claude"
+            echo "TMPDIR=$tmp"
+            echo "DISABLE_AUTOUPDATER=1"
+            echo "npm_config_cache=$RUNNER_WORKSPACE/.npm-cache"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # no step pushes; gh reads GH_TOKEN from its own env
       - id: tree
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - name: tree already tested in a PR
@@ -80,7 +95,7 @@ jobs:
           n=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-tree-$tree&per_page=100" --jq "[.artifacts[] | select((.expired | not) and .workflow_run.repository_id == $REPO_ID and .workflow_run.head_repository_id == $REPO_ID)] | length") || n=0
           echo "tree $tree passed in $n PR run(s) of this repo"
           if [ "$n" -gt 0 ]; then echo hit=true >> "$GITHUB_OUTPUT"; fi
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.tested.outputs.hit != 'true'
         with:
           node-version: '26'
@@ -114,8 +129,10 @@ jobs:
       # lookup ignores one from another repo anyway.
       - name: record the tested tree
         if: github.event_name == 'pull_request'
-        run: echo "${{ steps.tree.outputs.tree }}" > tested-tree.txt
-      - uses: actions/upload-artifact@v7
+        env:
+          tree: ${{ steps.tree.outputs.tree }}
+        run: echo "$tree" > tested-tree.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'pull_request'
         with:
           name: tested-tree-${{ steps.tree.outputs.tree }}
@@ -124,4 +141,4 @@ jobs:
       # By its own name, never "$TMPDIR": if the first step failed, TMPDIR is still the owner's.
       - name: remove the job's TMPDIR
         if: always()
-        run: rm -rf "/tmp/onscope-ci-$RUNNER_NAME"
+        run: rm -rf "/tmp/onscope-ci-${RUNNER_NAME// /-}"
