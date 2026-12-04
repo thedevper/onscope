@@ -207,12 +207,19 @@ if (a[0] === 'stop') { try { process.kill(Number(a[1].slice(1))); } catch {} pro
 if (a[0] === 'rm') process.exit(0);
 if (process.env.FAKE_MODE === 'untrusted') { process.stderr.write('Workspace not trusted.\\n'); process.exit(1); }
 const set = JSON.parse(a[a.indexOf('--settings') + 1]).env;
-const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.FAKE_MODE === 'busy' ? 'for (;;);' : 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+// #951: the pane's poll.start is written by the child itself once its code runs, past node's start-up, as a real
+// pane writes it once it polls: written here, before the child had booted, it let a loaded machine's start-up CPU
+// (20-40% of a core) fall into the measured window.
+const pane = set.ONSCOPE_MASTER && process.env.FAKE_MODE !== 'nopane' ? \`require('fs').mkdirSync(\${JSON.stringify(set.ONSCOPE_MASTER)}, { recursive: true }); require('fs').writeFileSync(\${JSON.stringify(set.ONSCOPE_MASTER + '/pane-events.jsonl')}, '{"kind":"poll.start"}\\\\n');\` : '';
+// The bare session has no pane to wait on: its child writes its own session file once running, for the same reason.
+// The pane session's file is written here at once, so a "nopane" run reads a pid and no poll.start.
+const sessions = set.CLAUDE_CONFIG_DIR + '/sessions';
+fs.mkdirSync(sessions, { recursive: true });
+const own = set.ONSCOPE_MASTER ? '' : \`require('fs').writeFileSync(\${JSON.stringify(sessions)} + '/' + process.pid + '.json', JSON.stringify({ pid: process.pid, jobId: 'b' + process.pid }));\`;
+const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.FAKE_MODE === 'busy' ? pane + own + 'for (;;);' : 'setInterval(() => {}, 1000);' + pane + own], { detached: true, stdio: 'ignore' });
 c.unref();
 const id = (set.ONSCOPE_MASTER ? 'a' : 'b') + c.pid;
-fs.mkdirSync(set.CLAUDE_CONFIG_DIR + '/sessions', { recursive: true });
-fs.writeFileSync(set.CLAUDE_CONFIG_DIR + '/sessions/' + c.pid + '.json', JSON.stringify({ pid: c.pid, jobId: id }));
-if (set.ONSCOPE_MASTER && process.env.FAKE_MODE !== 'nopane') { fs.mkdirSync(set.ONSCOPE_MASTER, { recursive: true }); fs.writeFileSync(set.ONSCOPE_MASTER + '/pane-events.jsonl', '{"kind":"poll.start"}\\n'); }
+if (set.ONSCOPE_MASTER) fs.writeFileSync(sessions + '/' + c.pid + '.json', JSON.stringify({ pid: c.pid, jobId: id }));
 process.stdout.write((process.env.FAKE_MODE === 'newwords' ? 'Started job ' : 'backgrounded · ') + id + ' · x (idle — send a prompt to start)\\n');
 `, { mode: 0o755 });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
@@ -225,7 +232,10 @@ function assertC1(stdout, mark) {
   assert.ok(c1, stdout);
   assert.ok(Number(c1[1]) < 30, `C1 measured ${c1[1]} s: the test's ONSCOPE_CPU_WINDOW_MS was not used`);
 }
-const fastCpu = { ONSCOPE_CPU_SETTLE_MS: '1', ONSCOPE_CPU_WINDOW_MS: '300', ONSCOPE_CPU_START_MS: '3000' };
+// #951: ps reads CPU time in 10 ms steps, so one step in a 300 ms window read 3.3%, past the 3% budget: over 1000 ms
+// one step is 1%. ONSCOPE_CPU_START_MS bounds the wait for the fake's poll.start and bare session file, which the
+// children write once node has started: 60 s, far past a loaded start-up (the not-measured cases below keep 500 ms, as nothing comes there).
+const fastCpu = { ONSCOPE_CPU_SETTLE_MS: '1', ONSCOPE_CPU_WINDOW_MS: '1000', ONSCOPE_CPU_START_MS: '60000' };
 
 test('C1 is listed but not measured without --cpu, and starts nothing', () => {
   const fake = fakeBgClaude();

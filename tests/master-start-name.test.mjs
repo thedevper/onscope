@@ -14,7 +14,8 @@ import { contextOf, ROOT, tempDir } from './helpers.mjs';
 const NEW = '6f1c2d3e-0000-4000-8000-0000000000bb';
 const START = join(ROOT, 'skills', 'master', 'scripts', 'master-start.mjs');
 const lstart = (pid) => spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' } }).stdout.trim().split(/\s+/).join(' ');
-// Every fake claude here runs 60 s at most, so one done() never kills (a run cut off) still goes (#466).
+// Every fake claude here runs 60 s at most (the STAY relay 60 s after its hook, which it cuts at 120 s), so one done()
+// never kills (a run cut off) still goes (#466).
 // The hook's own claude: a master-shaped command line; with SELF_ID it writes its own session file first (the
 // session it was before a /clear, same process, an older id), as Claude Code does.
 const RELAY = `const { spawnSync } = require('node:child_process');
@@ -36,8 +37,10 @@ if (process.env.NEWER_ID) {
 }
 // STAY: this claude runs on after its hook, as a master does: the hook's output goes to relay.out, and it waits to be killed.
 if (process.env.STAY) {
-  const r = spawnSync(process.execPath, process.argv.slice(process.argv.indexOf('--') + 1), { stdio: ['inherit', 'pipe', 'inherit'] });
-  fs.writeFileSync(process.env.HOME + '/relay.part', r.stdout);
+  // A hook that never ends is cut at 120 s, ten times its slowest run seen under load (#905), so the test fails here.
+  const r = spawnSync(process.execPath, process.argv.slice(process.argv.indexOf('--') + 1), { stdio: ['inherit', 'pipe', 'inherit'], timeout: 120_000 });
+  fs.writeFileSync(process.env.HOME + '/relay.status', JSON.stringify({ status: r.status, signal: r.signal, error: r.error?.code ?? null }));
+  fs.writeFileSync(process.env.HOME + '/relay.part', r.stdout ?? '');
   fs.renameSync(process.env.HOME + '/relay.part', process.env.HOME + '/relay.out');
   setTimeout(() => {}, 60_000);
 } else {
@@ -89,8 +92,12 @@ function setup() {
     kids.push(p);
     p.gone = gone(p);
     p.stdin.end(input);
+    // #905: the hook's output, or the relay's end: a 10 s cap here was passed by a hook slowed by load, and the cleanup
+    // that followed closed the pipe the hook still wrote to (its EPIPE). The relay cuts a hook that never ends at 120 s.
     const out = join(home, 'relay.out');
-    for (let i = 0; i < 200 && !existsSync(out); i++) await sleep(50);
+    while (!existsSync(out) && alive(p)) await sleep(50);
+    // A hook that failed or was cut off gives no context: say so here, not as a later check that reads an empty one.
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'relay.status'), 'utf8')), { status: 0, signal: null, error: null }, 'the hook ended on its own, exit 0');
     return { ctx: contextOf(readFileSync(out, 'utf8')), claude: p };
   };
   const alive = (p) => p.exitCode === null && p.signalCode === null;

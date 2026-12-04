@@ -217,24 +217,26 @@ test('a scenario past cli-timeout is killed with its children and fails as timed
   assert.ok(gone(Number(readFileSync(join(env.root, 'child.pid'), 'utf8'))), 'the scenario\'s child was killed with it');
 });
 
+// #906: whether the run waited for a child is read from the child's own end, not a wall clock a loaded machine can
+// pass: each child writes its ended-file when it ends by itself (30 s, six times the 5 s a loaded run once took), so
+// the file there when the run returns means the run waited for it.
 test('a scenario that passes still has the children it left running killed when it ends', () => {
   const env = setup();
-  write(env, 'qa/cli/AC1.3-daemon.sh', '# qa: AC1.3\n(sleep 30) &\necho $! > "$QA_ROOT/child.pid"\necho QA-CHECK\n');
-  const t0 = Date.now();
+  write(env, 'qa/cli/AC1.3-daemon.sh', '# qa: AC1.3\n(sleep 30; touch "$QA_ROOT/daemon.ended") &\necho $! > "$QA_ROOT/child.pid"\necho QA-CHECK\n');
   assert.equal(qa(env, ['bug-test', 'qa/cli/AC1.3-daemon.sh']).json.tests[0].status, 'passed');
-  assert.ok(Date.now() - t0 < 10_000, 'the run did not wait for the daemon, which holds its output pipe');
   const pid = Number(readFileSync(join(env.root, 'child.pid'), 'utf8'));
   assert.ok(gone(pid), 'the daemon it left was killed');
+  assert.ok(!existsSync(join(env.root, 'daemon.ended')), 'the run did not wait for the daemon, which holds its output pipe');
   // A child that left the group (detached, setsid) cannot be killed with it, but the run does not wait for it.
   edit(env, 'qa/requirements.md', 'cli: ', 'cli-timeout: 5\ncli: ');
-  write(env, 'qa/cli/AC1.3-detached.sh', `# qa: AC1.3\n${JSON.stringify(process.execPath)} -e "const c = require('child_process').spawn('sleep', ['25'], { detached: true, stdio: 'inherit' }); require('fs').writeFileSync(process.env.QA_ROOT + '/d.pid', String(c.pid)); c.unref()"\necho QA-CHECK\n`);
-  const t1 = Date.now();
+  write(env, 'qa/cli/AC1.3-detached.sh', `# qa: AC1.3\n${JSON.stringify(process.execPath)} -e "const c = require('child_process').spawn('/bin/sh', ['-c', 'sleep 30; touch \\"\\$QA_ROOT/detached.ended\\"'], { detached: true, stdio: 'inherit' }); require('fs').writeFileSync(process.env.QA_ROOT + '/d.pid', String(c.pid)); c.unref()"\necho QA-CHECK\n`);
   const [t] = qa(env, ['bug-test', 'qa/cli/AC1.3-detached.sh']).json.tests;
+  const waited = existsSync(join(env.root, 'detached.ended'));
   try {
-    process.kill(Number(readFileSync(join(env.root, 'd.pid'), 'utf8')), 'SIGKILL');
+    process.kill(-Number(readFileSync(join(env.root, 'd.pid'), 'utf8')), 'SIGKILL');
   } catch {}
   assert.equal(t.status, 'passed', t.error);
-  assert.ok(Date.now() - t1 < 5_000, 'the run did not wait for the detached child');
+  assert.ok(!waited, 'the run did not wait for the detached child');
 });
 
 test('bug-test runs files alone, repeats them, and names a bug test with no QA-CHECK line', () => {

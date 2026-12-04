@@ -63,10 +63,12 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']) process.on(sig, ()
 // #488: a test file whose process never ended (a check it started was left running) once held two runs, and their
 // heavy-check slots, for 40+ minutes. A run still going after the limit (a whole suite takes ~7 min) is stopped as on a
 // SIGTERM, so it fails and frees its slot, and names the test files still running then (node --test's own process aside).
-// ONSCOPE_TEST_RUN_LIMIT_S sets the limit in seconds.
+// ONSCOPE_TEST_RUN_LIMIT_S sets the limit in seconds. #909: the limit counts from the slot (this timer starts once
+// takeSlot above returns), and is 60 min: a healthy suite on a Mac running both slots and a CI job outside them passed
+// 30 min, so the stop is for a file that never ends, not for a slow machine.
 const asked = process.env.ONSCOPE_TEST_RUN_LIMIT_S;
 const fits = Number(asked) >= 1 && Number(asked) <= 2147483; // setTimeout fires at once past 2^31-1 ms
-const limit = fits ? Number(asked) : 30 * 60;
+const limit = fits ? Number(asked) : 60 * 60;
 if (asked !== undefined && !fits) process.stderr.write(`npm test: ONSCOPE_TEST_RUN_LIMIT_S=${JSON.stringify(asked)} ignored (not a number of seconds from 1 to 2147483); the run limit is ${limit} s\n`);
 const running = () => {
   const ps = child && spawnSync('ps', ['-A', '-ww', '-o', 'pgid=,command='], { encoding: 'utf8' });

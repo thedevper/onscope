@@ -83,11 +83,12 @@ for (const [sig, detached] of [['SIGTERM', true], ['SIGINT', false]]) {
     const file = join(dir, 'slow.test.mjs');
     writeFileSync(file, `import { test } from 'node:test';
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 test('slow', async () => {
   const loop = (detached, code = '') => spawn(process.execPath, ['-e', code + 'setInterval(() => {}, 1000)', process.env.HOME], { detached, stdio: 'ignore' });
   const kids = [loop(false).pid, ${detached ? 'loop(true).pid' : 'loop(false, "process.on(\'SIGINT\', () => {});").pid'}];
-  writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ home: process.env.HOME, pids: [process.pid, process.ppid, ...kids] }));
+  writeFileSync(${JSON.stringify(ready + '.part')}, JSON.stringify({ home: process.env.HOME, pids: [process.pid, process.ppid, ...kids] }));
+  renameSync(${JSON.stringify(ready + '.part')}, ${JSON.stringify(ready)});
   await new Promise((r) => setTimeout(r, 120000));
 });
 `);
@@ -99,9 +100,8 @@ test('slow', async () => {
     runner.stderr.on('data', (d) => (out += d));
     const exited = new Promise((r) => runner.on('exit', (code, signal) => r({ code, signal })));
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-    for (let end = Date.now() + 30000; !existsSync(ready) && Date.now() < end; ) await wait(50);
+    while (!existsSync(ready) && runner.exitCode === null) await wait(50); // the file appears whole: written, then renamed
     assert.ok(existsSync(ready), `the slow test never started:\n${out}`);
-    await wait(100); // the file is whole once its writer returned
     const { home, pids } = JSON.parse(readFileSync(ready, 'utf8'));
     runner.kill(sig);
     const { code, signal } = await exited;
@@ -145,10 +145,11 @@ test('a node --test step stopped from outside before its summary is named, and t
   const file = join(dir, 'cut.test.mjs');
   writeFileSync(file, `import { test } from 'node:test';
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 test('slow', async () => {
   const kid = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.env.HOME], { detached: true, stdio: 'ignore' });
-  writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ step: process.ppid, kid: kid.pid }));
+  writeFileSync(${JSON.stringify(ready + '.part')}, JSON.stringify({ step: process.ppid, kid: kid.pid }));
+  renameSync(${JSON.stringify(ready + '.part')}, ${JSON.stringify(ready)});
   await new Promise((r) => setTimeout(r, 120000));
 });
 `);
@@ -159,9 +160,8 @@ test('slow', async () => {
   runner.stderr.on('data', (d) => (out += d));
   const exited = once(runner, 'exit');
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  for (let end = Date.now() + 30000; !existsSync(ready) && Date.now() < end; ) await wait(50);
+  while (!existsSync(ready) && runner.exitCode === null) await wait(50); // the file appears whole: written, then renamed
   assert.ok(existsSync(ready), `the slow test never started:\n${out}`);
-  await wait(100); // the file is whole once its writer returned
   const { step, kid } = JSON.parse(readFileSync(ready, 'utf8'));
   process.kill(step, 'SIGTERM'); // node --test alone
   const [code] = await exited;
@@ -246,7 +246,7 @@ test('a run limit that is not 1..2147483 seconds is ignored, and the run says so
   for (const bad of ['abc', '0', '3000000']) {
     const r = spawnSync(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env: { PATH: process.env.PATH, HOME: join(file, '..'), ONSCOPE_TEST_RUN_LIMIT_S: bad, ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) }, encoding: 'utf8' });
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stderr, new RegExp(`ONSCOPE_TEST_RUN_LIMIT_S="${bad}" ignored \\(not a number of seconds from 1 to 2147483\\); the run limit is 1800 s`));
+    assert.match(r.stderr, new RegExp(`ONSCOPE_TEST_RUN_LIMIT_S="${bad}" ignored \\(not a number of seconds from 1 to 2147483\\); the run limit is 3600 s`));
   }
 });
 
@@ -304,26 +304,42 @@ test('the sweep removes an old root unless its run.pid names a live process, log
     if (pid !== null) writeFileSync(join(dir, name, PID_FILE), pid);
     if (name !== 'onscope-young') utimesSync(join(dir, name), old, old);
   }
-  // A removal that stops part way (a folder it may not empty) still leaves its line, with the error.
-  const stuck = join(dir, 'onscope-stuck', 'ro');
-  mkdirSync(stuck, { recursive: true });
-  writeFileSync(join(stuck, 'f'), '');
-  chmodSync(stuck, 0o500);
-  utimesSync(join(dir, 'onscope-stuck'), old, old);
-  try {
-    sweepStale(dir);
-  } finally {
-    chmodSync(stuck, 0o700);
-  }
+  sweepStale(dir);
   const kept = Object.keys(roots).filter((n) => existsSync(join(dir, n)));
   assert.deepEqual(kept, ['onscope-pid1', 'onscope-self', 'onscope-young']);
   const lines = readFileSync(join(dir, SWEEP_LOG), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepEqual(lines.map((l) => [l.root, l.pid, l.failed && 'its error code']).sort(), [['onscope-empty', ''], ['onscope-minus', '-1'], ['onscope-nopid', null], ['onscope-stuck', null, 'its error code'], ['onscope-zero', '0']].map(([n, p, f]) => [join(dir, n), p, f])); // EACCES or ENOTEMPTY, by system
+  assert.deepEqual(lines.map((l) => [l.root, l.pid, l.failed]).sort(), [['onscope-empty', ''], ['onscope-minus', '-1'], ['onscope-nopid', null], ['onscope-zero', '0']].map(([n, p]) => [join(dir, n), p, undefined]));
   for (const l of lines) {
     assert.equal(l.sweeper, process.pid);
     assert.ok(Math.abs(Date.parse(l.mtime) - old * 1000) < 2000, `the root's own mtime: ${l.mtime}`);
     assert.ok(Math.abs(Date.parse(l.at) - Date.now()) < 60_000 && !Number.isNaN(Date.parse(l.birthtime)), JSON.stringify(l)); // a file system without birth times gives the epoch
   }
+});
+
+// A removal that stops part way (a folder it may not empty) still leaves its line, with the error. #943: root removes a
+// read-only folder's files all the same, so nothing stops the removal there.
+test('a sweep removal that stops part way still logs its line, with the error', { skip: process.getuid?.() === 0 && 'run as root: the folder\'s permission bits do not stop root\'s removal' }, () => {
+  const dir = tempDir();
+  const old = (Date.now() - 7 * 3600e3) / 1000;
+  const stuck = join(dir, 'onscope-stuck', 'ro');
+  mkdirSync(stuck, { recursive: true });
+  writeFileSync(join(stuck, 'f'), '');
+  chmodSync(stuck, 0o500);
+  utimesSync(join(dir, 'onscope-stuck'), old, old);
+  // Leftovers on both sides of it in the folder still go: one failed removal does not end the sweep.
+  for (const n of ['onscope-a', 'onscope-z']) {
+    mkdirSync(join(dir, n));
+    utimesSync(join(dir, n), old, old);
+  }
+  try {
+    sweepStale(dir);
+  } finally {
+    chmodSync(stuck, 0o700);
+  }
+  const lines = readFileSync(join(dir, SWEEP_LOG), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => [l.root, l.pid, Boolean(l.failed)]).sort(), [[join(dir, 'onscope-a'), null, false], [join(dir, 'onscope-stuck'), null, true], [join(dir, 'onscope-z'), null, false]]); // EACCES or ENOTEMPTY, by system
+  assert.ok(!existsSync(join(dir, 'onscope-a')) && !existsSync(join(dir, 'onscope-z')), 'the sweep went on past the failed removal');
+  assert.ok(existsSync(join(stuck, 'f')), 'the removal stopped part way');
 });
 
 // #845: a run whose HOME was swept fails on that alone, with nothing left running and no test failed.

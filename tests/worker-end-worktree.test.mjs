@@ -677,7 +677,10 @@ test('cmux cut off by its timeout opens no Terminal window too: it may still ope
   writeFileSync(join(s.bin, 'mode'), 'hang');
   const res = run(s, ['--trust', s.repo], { ONSCOPE_CMUX_TIMEOUT_MS: '1000' });
   assert.equal(res.code, 0, res.stderr);
-  assert.equal(s.calls()[0][0], 'new-workspace');
+  // #917: the run's own note below says cmux was run and cut off. The fake logs its call once node has started it,
+  // which a loaded machine can push past the 1 s cut: then the log is empty, never another call.
+  const calls = s.calls();
+  assert.ok(calls.length === 0 || (calls.length === 1 && calls[0][0] === 'new-workspace'), JSON.stringify(calls));
   assert.deepEqual(s.osaCalls(), [], 'never a second session');
   assert.match(res.stdout, /could not open a terminal \(cmux did not answer within 1 s and may still open "onscope-trust"; no Terminal window was opened, so it is not opened twice\)/);
 });
