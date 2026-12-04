@@ -590,3 +590,34 @@ test('a refresh stuck past two minutes no longer holds the next one', async ($, 
   expect(await bandText(ui)).toBe(`🎯 ${LONG_DEST} · 🅿 2 · ⏳`)
   await ui.unmount()
 })
+
+// #866: a stuck refresh that answers after a newer one ran changes nothing: not the band, not the save mark. The stuck
+// one read session sess-a (its band); the newer ones read sess-new (no thread, no band). It lands at a time no poll
+// shares (2 min + 1.234 s after its start), and the band is read 1 ms later.
+const BUSY_STUCK_PLUS = 120_000 + 500 // past BUSY_STUCK_MS: the next poll takes over
+test('a stuck refresh that answers late draws nothing and writes no save mark', async ($, on) => {
+  const o: { session?: string; slowMs?: number } = { slowMs: 120_000 + 1_234 }
+  const { clock, statuses } = world(on, base(), o)
+  await $.session.start(START)
+  await clock.settle()
+  o.session = 'sess-new'
+  o.slowMs = 0
+  await clock.advance(BUSY_STUCK_PLUS) // the stuck one is taken over: the newer reads sess-new
+  const marks = statuses.length
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  expect(await bandText(ui)).toBeUndefined()
+  await clock.advance(120_000 + 1_235 - BUSY_STUCK_PLUS) // 1 ms past the stuck one's answer
+  expect(await bandText(ui)).toBeUndefined()
+  expect(statuses.slice(marks).filter(Boolean)).toEqual([])
+  await ui.unmount()
+})
+
+// #778 (#771 review): after a reload no session.start comes, so the first band drawn reads the thread itself: the band
+// is there once that read answers, not only at the poll's first tick 5 s later.
+test('the first band drawn after a reload reads the thread at once, before any poll tick', async ($, on) => {
+  const { clock } = world(on, base())
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  await clock.settle()
+  expect(await bandText(ui)).toBe(`🎯 ${LONG_DEST} · 🅿 2 · ⏳`)
+  await ui.unmount()
+})

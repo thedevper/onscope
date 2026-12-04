@@ -647,6 +647,9 @@ test('ตอบ puts @worker in the master prompt; a typed @worker reply goes in
   // Not the owner's own words (a peer's message): the master gets it as it came, never forwarded.
   await $.prompt.submit({ text: '@worker-2 merge it', wait: false, origin: { kind: 'peer' } })
   expect(passed.at(-1)).toBe('@worker-2 merge it')
+  // #889: no origin at all (the engine stamps every one) is not read as the owner's own either.
+  await $.prompt.submit({ text: '@worker-2 delete the branch', wait: false } as never)
+  expect(passed.at(-1)).toBe('@worker-2 delete the branch')
   expect(woke(w)).toEqual(['merge ได้เลย\nแล้วลบ branch'])
   expect(w.sends).toEqual([])
 })

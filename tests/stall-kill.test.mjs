@@ -6,7 +6,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { endGroups, GRACE_MS, PS_TREE, psRows } from '../scripts/lib/wake.mjs';
+import { endGroups, GRACE_MS, GRACE_STEP_MS, PS_TREE, psRows } from '../scripts/lib/wake.mjs';
 import { tempDir } from './helpers.mjs';
 
 const run = (argv, timeoutMs) => new Promise((done) => execFile(argv[0], argv.slice(1), { timeout: timeoutMs, encoding: 'utf8' }, (err, stdout, stderr) => done({ exitCode: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr })));
@@ -140,4 +140,42 @@ test('a job the shell started in a group of its own outlives the group kill unsi
   for (let i = 0; i < 40 && alive(pid); i++) await pause(50);
   assert.equal(alive(pid), false, 'the shell group ended');
   assert.equal(alive(jobRow.pid), true, 'the job in its own group was not signalled');
+});
+
+// #854: under heavy load one ps read after the SIGTERM timed out (the run's 5 s limit), and endGroups gave up the
+// SIGKILL: the deaf group was left running. A read that fails during the grace, at its end or after the SIGKILL is read
+// again; only reads that keep failing leave the group. `failAt` names which PS_TREE reads after the SIGTERM fail.
+const failing = (failAt) => {
+  let termed = false;
+  let n = 0;
+  return async (argv, timeoutMs) => {
+    if (argv[0] === '/bin/kill' && argv[1] === '-TERM') termed = true;
+    if (termed && argv.join(' ') === PS_TREE.join(' ') && failAt.has(++n)) return { exitCode: 1, stdout: '', stderr: 'timed out' };
+    return run(argv, timeoutMs);
+  };
+};
+const GRACE_READS = GRACE_MS / GRACE_STEP_MS; // the grace's reads after the SIGTERM; the next is the first after the SIGKILL
+for (const [what, failAt] of [['the first read of the grace', new Set([1])], ['the read at the grace\'s end', new Set([GRACE_READS])], ['the first read after the SIGKILL', new Set([GRACE_READS + 1])]]) {
+  test(`a ps read that fails once (${what}) still ends a group that ignores SIGTERM with SIGKILL`, { timeout: 30_000 }, async () => {
+    const pid = await leadDeaf(deafScript(tempDir()));
+    const g = await rowOf(pid);
+    const r = await endGroups(failing(failAt), [g], { pause });
+    assert.deepEqual(r.killed.map((x) => x.pid), [pid]);
+    assert.deepEqual([r.termed, r.refused, r.left], [[], [], []]);
+    for (let i = 0; i < 40 && alive(pid); i++) await pause(50);
+    assert.equal(alive(pid), false);
+  });
+}
+
+test('ps reads that keep failing after the SIGTERM leave the group after two, never SIGKILL it blind', { timeout: 30_000 }, async () => {
+  const pid = await leadDeaf(deafScript(tempDir()));
+  const g = await rowOf(pid);
+  let reads = 0;
+  const failAll = failing({ has: () => true });
+  const counted = (argv, ms) => (argv.join(' ') === PS_TREE.join(' ') && reads++, failAll(argv, ms));
+  const r = await endGroups(counted, [g], { pause });
+  assert.equal(reads, 3, 'the read before the SIGTERM, then two failed reads, and no more'); // under load each may take 5 s
+  assert.deepEqual(r.left.map((x) => x.pid), [pid]);
+  assert.deepEqual(r.killed, []);
+  assert.equal(alive(pid), true);
 });

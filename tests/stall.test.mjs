@@ -94,3 +94,15 @@ test('outputsOf reads lsof\'s file name for fd 1 of each pid', () => {
   assert.equal(outputsOf('').size, 0);
   assert.equal(outputsOf(undefined).size, 0);
 });
+
+// #866: the stall rule's limit has one source, wake.mjs stallLimitMs (the master pane reads it). agent-stall.mjs still
+// keeps its own copy for the broker until it imports this one: both must read every value alike.
+test('stallLimitMs: 1 to 1440 minutes, anything else 15; the broker copy reads each value alike', async () => {
+  const { stallLimitMs } = await import('../scripts/lib/wake.mjs');
+  const { stallLimitMs: brokerCopy } = await import('../scripts/lib/agent-stall.mjs');
+  const cases = [[1, 60_000], [1440, 1440 * 60_000], [7.5, 450_000], [0, 900_000], [1441, 900_000], [-3, 900_000], ['5', 900_000], [null, 900_000], [undefined, 900_000], [NaN, 900_000], [Infinity, 900_000]];
+  for (const [minutes, ms] of cases) {
+    assert.equal(stallLimitMs(minutes), ms, `wake.mjs ${minutes}`);
+    assert.equal(brokerCopy(minutes), ms, `agent-stall.mjs ${minutes}`);
+  }
+});

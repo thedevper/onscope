@@ -41,7 +41,7 @@ import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { closeTab, inOrca, openInOrca, switchToTab } from './lib/orca'
 import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, shellOnly, shellsIn, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn, withoutMaster } from './lib/wake'
-import { PS_TREE, psRows } from '../scripts/lib/wake.mjs'
+import { PS_TREE, psRows, stallLimitMs } from '../scripts/lib/wake.mjs'
 import { hungStep, isHung, outputsOf, refusedLast, treeCpu } from './lib/stall.mjs'
 import type { WakeOutcome } from './lib/wake'
 import { LIMIT_WAKE, limitStop } from './lib/limit'
@@ -83,7 +83,6 @@ const MAX_CARDS = 20
 const WINDOWS: Record<string, string> = { five_hour: ' 5 ชั่วโมง', seven_day: 'รายสัปดาห์' } // read after โควตา
 const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/ // docs/formats.md, workers.json name
 const UNREPORTED_MS = 10 * 60_000 // a done worker the master has not closed this long: its report was lost
-const STALL_MINUTES = 15 // a worker unchanged this long is stalled; broker.json stallMinutes (1 to 1440) overrides
 const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, transcript) are read at most this often per worker
 
 type Card =
@@ -1162,15 +1161,18 @@ function forgetHung($: EngineInterface, worker: string) {
 }
 // #760: run off the tick (not awaited there), one look per worker at a time. A look that lands after its worker was
 // forgotten is cleared by the next tick's forgetHung, as any other worker no longer held.
-const hungBusy = new Set<string>()
+// #866: a look that never settles (a stat that never answers) is taken over once it ran HUNG_STUCK_MS; the old one, should
+// it resume, writes nothing (lookOnce checks it is still the worker's look before it writes).
+const HUNG_STUCK_MS = 5 * 60_000
+const hungBusy = new Map<string, number>() // worker -> when its running look started
 async function lookForHung($: EngineInterface, D: string | undefined, worker: string, pid: number, now: number) {
-  if (!D || hungBusy.has(worker) || now - (hungLooked.get(worker) ?? 0) < HUNG_LOOK_MS) return
+  if (!D || now - (hungBusy.get(worker) ?? -Infinity) < HUNG_STUCK_MS || now - (hungLooked.get(worker) ?? 0) < HUNG_LOOK_MS) return
   hungLooked.set(worker, now)
-  hungBusy.add(worker)
+  hungBusy.set(worker, now)
   try {
     await lookOnce($, D, worker, pid, now)
   } finally {
-    hungBusy.delete(worker)
+    if (hungBusy.get(worker) === now) hungBusy.delete(worker)
   }
 }
 async function lookOnce($: EngineInterface, D: string, worker: string, pid: number, now: number) {
@@ -1178,7 +1180,7 @@ async function lookOnce($: EngineInterface, D: string, worker: string, pid: numb
   if (ps?.exitCode !== 0) return // not read: as it was, looked at again later
   const rows = psRows(ps.stdout)
   const shells = shellsIn(ps.stdout, pid)
-  const limitMs = await stallLimitMs($, D)
+  const limitMs = await readStallLimit($, D)
   const keep = new Set<string>()
   const looks: [string, { cpu: number; out: string }][] = []
   const lsof = shells.length ? await $.process.run(['/usr/sbin/lsof', '-a', '-p', shells.map(x => x.pid).join(','), '-d', '1', '-Fn'], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
@@ -1191,6 +1193,7 @@ async function lookOnce($: EngineInterface, D: string, worker: string, pid: numb
     const st = path ? await $.fs.stat(path).catch(() => undefined) : undefined
     looks.push([k, { cpu: treeCpu(rows, sh.pid), out: st ? `${st.size} ${st.mtimeMs}` : '' }])
   }
+  if (hungBusy.get(worker) !== now) return // taken over by a newer look while this one waited
   const stepped = looks.map(([k, look]) => {
     const step = hungStep(hungLooks.get(k), look, now)
     hungLooks.set(k, step)
@@ -2364,9 +2367,10 @@ const REPLY = /^@([a-z0-9][a-z0-9-]{0,39})\s+([\s\S]+)$/
 async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next<'prompt.submit'>) {
   recheckDesktop()
   const m = REPLY.exec(e.text.trim())
-  // The engine stamps every origin; one left unstamped (the test kit) is read as the owner's own.
+  // The engine stamps every origin (PromptSubmitInput.origin); one missing is no proof of the owner's hand, so it is
+  // passed on as typed, never forwarded as the owner's words (#889: fail closed).
   const origin = (e.origin as { kind?: string } | undefined)?.kind
-  if (!m || e.command || e.isMeta || (origin !== undefined && origin !== 'composer' && origin !== 'bridge')) return next(e)
+  if (!m || e.command || e.isMeta || (origin !== 'composer' && origin !== 'bridge')) return next(e)
   const [, worker = '', text = ''] = m
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
@@ -2711,13 +2715,13 @@ function ring(pct: number, colors: readonly string[]): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="15" fill="none" stroke="${colors[3]}" stroke-opacity="0.35" stroke-width="4"/><circle cx="20" cy="20" r="15" fill="none" stroke="${colors[level(pct)]}" stroke-width="4" stroke-linecap="round" stroke-dasharray="${used.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 20 20)"/><text x="20" y="24" text-anchor="middle" font-size="11" font-family="sans-serif" fill="${colors[level(pct)]}">${Math.round(pct)}</text></svg>`
 }
 
-async function stallLimitMs($: EngineInterface, D: string): Promise<number> {
+async function readStallLimit($: EngineInterface, D: string): Promise<number> {
   const text = await $.fs.read(`${D}/broker.json`).catch(() => undefined)
   let n: unknown
   try {
     n = typeof text === 'string' ? (JSON.parse(text) as { stallMinutes?: unknown }).stallMinutes : undefined
   } catch {}
-  return (typeof n === 'number' && n >= 1 && n <= 1440 ? n : STALL_MINUTES) * 60_000
+  return stallLimitMs(n) // a worker unchanged this long is stalled (wake.mjs: 1 to 1440 minutes, else 15)
 }
 
 // The requests in the queue (file entries only) as `${session} ${worker}`, parsed again only when the
@@ -2749,7 +2753,7 @@ async function pendingOf($: EngineInterface, D: string, stems: Set<string>) {
 // RECHECK_MS, and always afresh before an episode begins.
 async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], threadsComplete: boolean, live: { list: Agent[]; error?: string }, found: Map<string, Agent>, stems: Set<string>, now: number, asking: Set<string>) {
   let limitMs: number | undefined
-  const limit = async () => (limitMs ??= await stallLimitMs($, D))
+  const limit = async () => (limitMs ??= await readStallLimit($, D))
   let journals: Map<string, number> | undefined
   let procs: Promise<ProcTable | undefined> | undefined
   const { keys: pending, complete } = await pendingOf($, D, stems)
@@ -2955,7 +2959,9 @@ async function accountPass($: EngineInterface, now: number) {
   const was = account.uuid
   account.uuid = uuid
   if (was !== undefined) {
-    account.changedAt = now
+    // When the file was written, not when this look noticed it (#866): a look runs once a minute, so `now` can be up to a
+    // minute after the login, and a worker started in between read as still on the old login. Never later than now.
+    account.changedAt = Math.min(st.mtimeMs, now)
     await note($, 'account.changed', { at: new Date(now).toISOString() })
     $.ui.invalidate('ui.render')
   }

@@ -1575,10 +1575,15 @@ test('a quiet poll tick stays cheap in engine calls', async ($, on) => {
   const w = world(counted, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...asking(ASK_PUSH), ...request() })
   await $.session.start(START)
   for (let i = 0; i < 5; i++) await w.clock.advance(1_000)
+  const logged = eventsOf(w).length
   counting = true
   const N = 20
   for (let i = 0; i < N; i++) await w.clock.advance(1_000)
   counting = false
+  // #889: a quiet tick costs one clock.now at its start and one in the log flush; each line it logs costs one more
+  // (lib/events.ts note). Once seen at 44 on the developer Mac, never reproduced (40 in 6 runs at load 120-188): a
+  // logged line fails here first and names itself.
+  expect(eventsOf(w).slice(logged).map(e => e.kind)).toEqual([])
   const total = Object.values(counts).reduce((a, b) => a + b, 0)
   expect(total).toBeLessThanOrEqual(12 * N)
   expect(counts['clock.now'] ?? 0).toBeLessThanOrEqual(2 * N)
@@ -1963,6 +1968,18 @@ test('a master that goes on under another id writes poll.alive with the new id a
   w.self.id = 'sess-master-2'
   await w.clock.advance(2_000)
   expect(eventsOfKind(w, 'poll.alive')).toMatchObject([{ master: 'sess-master' }, { master: 'sess-master-2' }])
+})
+
+// #778 (#771 review): a tick whose session id read gives nothing keeps the last stamp: no poll.alive without a master,
+// which pane-watch would read as another master's line.
+test('a tick that cannot read the session id writes no unstamped poll.alive', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking(ASK_CLIP) })
+  await $.session.start(START)
+  await w.clock.advance(2_000)
+  expect(eventsOfKind(w, 'poll.alive')).toMatchObject([{ master: 'sess-master' }])
+  w.self.id = undefined as never
+  for (let i = 0; i < 3; i++) await w.clock.advance(2_000)
+  expect(eventsOfKind(w, 'poll.alive').map(e => e.master)).toEqual(['sess-master'])
 })
 
 // #697: a held worker's background shell that used no CPU and wrote nothing for the stall limit is named hung on the

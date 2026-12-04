@@ -10,7 +10,8 @@ test('a pane draw is not held by engine calls that do not answer', { timeoutMs: 
   world(on, { ...workers(), ...threads() }, { storeHangs: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  expect((await ui.findAll({})).map(n => n.text).join('\n')).toContain('onscope')
+  // #778: the draw itself, not only some text: the loading line, drawn at once while every read hangs.
+  expect((await ui.findAll({})).map(n => n.text).join('\n')).toContain('onscope: กำลังโหลด master pane…')
   await ui.unmount()
 })
 

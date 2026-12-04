@@ -50,9 +50,11 @@ export declare const withoutMaster: (argv: string[]) => string[]
 export declare function listAgents(run: Run, claude: string): Promise<Listed[] | undefined>
 // shellsLeft: at the press, a background shell may still run after the stop (the kill failed, or ps could not tell).
 export declare function stopAndWake(run: Run, claude: string, session: string, text: string, o?: WakeOptions): Promise<{ outcome: WakeOutcome; detail: string; shellsLeft?: boolean }>
+export declare function stallLimitMs(minutes: unknown): number
 export declare const PS_TREE: string[]
 export declare const cpuSeconds: (t: unknown) => number
 export declare const psRows: (stdout: unknown) => PsRow[]
 export declare const shellsIn: (stdout: string, pid: number) => Shell[]
 export declare const isClaude: (command: unknown) => boolean
 export declare const GRACE_MS: number
+export declare const GRACE_STEP_MS: number

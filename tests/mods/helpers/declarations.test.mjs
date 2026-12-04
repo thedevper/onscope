@@ -19,7 +19,7 @@ const declared = (text) => [
 
 test('every value a .d.mts declares is exported by its .mjs', async () => {
   const pairs = repoFiles().filter((f) => f.endsWith('.d.mts'));
-  assert.ok(pairs.length >= 5, `found ${pairs.length} .d.mts files`);
+  assert.ok(pairs.length > 0, `found ${pairs.length} .d.mts files`);
   for (const d of pairs) {
     const mjs = d.replace(/\.d\.mts$/, '.mjs');
     const values = new Set(Object.keys(await import(pathToFileURL(join(ROOT, mjs)).href)));

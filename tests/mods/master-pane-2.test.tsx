@@ -74,6 +74,31 @@ test('haiku suggests two questions are one decision; joined by the owner, one pi
   await ui.unmount()
 })
 
+// #889: haiku may name a pair from the same worker though the prompt asks for different workers; such a pair is never
+// offered as a merge. The reply names every same-worker pair in the list, whatever order the questions come in.
+test('a merge pair haiku names from one worker is never offered', async ($, on) => {
+  world(on, { ...workers(), ...threads(),
+    [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: thread('thread:refund-flow', 'refund', 'อัปเกรด Postgres เป็น 16 ไหม? [อัปเกรด | ไม่]'), mtimeMs: NOW - 60_000 },
+    [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'checkout', 'ใช้ DB เวอร์ชันใหม่ด้วยไหม? [ใช้ | ไม่ใช้] ;; ย้าย DB วันไหน? [จันทร์ | ศุกร์]'), mtimeMs: NOW - 60_000 },
+  }, { idle: true, cmux: true })
+  const named: string[][] = []
+  on('model.complete', (_, e) => {
+    const rows = [...String(e.prompt).matchAll(/^(\d+)\. \[([^\]]+)\]/gm)].map(m => ({ i: Number(m[1]), worker: m[2]! }))
+    const same = rows.flatMap(a => rows.filter(b => b.i > a.i && b.worker === a.worker).map(b => [a.i, b.i]))
+    named.push(...same.map(p => p.map(i => rows[i]!.worker)))
+    return { value: { isAnswered: true, text: JSON.stringify(same), usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+  })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await texts(ui)
+  const all = (await texts(ui)).replace(/\s+/g, ' ')
+  expect(named).toEqual([['worker-3', 'worker-3']])
+  expect(all).toContain('รอคุณ 3')
+  expect(all).not.toContain('≈ เรื่องเดียวกับ')
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^join-/.test(k ?? ''))).toEqual([])
+  await ui.unmount()
+})
+
 test('a waiting line of [] alone asks nothing: no card, no รอคุณ', async ($, on) => {
   world(on, { ...workers(), ...asking('[]') }, { idle: true, cmux: true })
   await $.session.start(START)
@@ -791,6 +816,27 @@ test('ON SCOPE strip: a path beyond a symlinked dir does not stop the others bei
   expect(asked).toBeGreaterThan(0)
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(w.live.ignoreAsks.length).toBe(asked)
+  await ui.unmount()
+})
+
+// #778 (#771 review): a check-ignore that fails (here exit 2, git's own failure) keeps nothing: the path is asked again at
+// the next read, and once git answers, an ignored tmp/ file leaves the strip.
+test('ON SCOPE strip: a failed check-ignore is asked again, never kept as not ignored', async ($, on) => {
+  const w = world(on, {
+    ...workers([{ name: 'worker-2', kind: 'bg', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]),
+    ...threads(),
+    ...journal('sess-w2', [`10:01 edit    ${CLONE}/handlers/refunds/approve.go`, `10:02 edit    ${CLONE}/tmp/pr.md`]),
+  })
+  let fails = true
+  w.live.checkIgnore = paths => (fails ? { exitCode: 2, stdout: '', stderr: 'fatal: index file corrupt' } : { exitCode: 0, stdout: paths.map(p => `${p}\0`).join(''), stderr: '' })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'onscope-strip' }))[0]?.text ?? '').toMatch(/tmp\/pr\.md/)
+  await ui.unmount()
+  fails = false
+  for (let i = 0; i < 2; i++) await w.clock.advance(5_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'onscope-strip' }))[0]?.text ?? '').not.toMatch(/tmp\/pr\.md/)
   await ui.unmount()
 })
 

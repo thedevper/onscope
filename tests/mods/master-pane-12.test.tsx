@@ -172,6 +172,19 @@ test('ON SCOPE strip: a tmp/ path git no longer ignores shows again after the ke
   await ui.unmount()
 })
 
+// #820 (#866 item 5, the dropQueued exists check): no approvals.jsonl at all (nothing recorded yet) is "not used", never "could not check": the read fails, and the
+// file is looked for before the owner is told it could not be checked.
+test('#820: withdrawing a held press with no approvals.jsonl says neither used nor could not check', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.press({ key: 'unqueue-worker-3' })
+  expect(usedToast(w)).toBe(false)
+  expect(w.toasts.some(t => /ตรวจไม่ได้/.test(t))).toBe(false)
+  await ui.unmount()
+})
+
 // #743: after a usage limit the owner logged in to another account in the master; the background workers kept the old
 // login (a session reads its credential at its start), so each wake hit the same limit. The pane reads the account
 // (oauthAccount.accountUuid in <config>/.claude.json): a worker that stopped at the limit before the account changed
@@ -192,10 +205,15 @@ test('#743: after the account changes, a worker stopped at the limit on the old 
   files[ACCOUNT] = account('acct-2', NOW + 30_000)
   await w.clock.advance(61_000)
   expect(eventsOfKind(w, 'account.changed')).toHaveLength(1)
+  // #866: the account and the change's time (the file's write) are kept for the next load.
+  expect(w.store.get('masterPaneAccount')).toEqual({ uuid: 'acct-2', changedAt: NOW + 30_000 })
   ui = await $.ui.mount(pane('terminal'))
   const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
   expect(row).toContain('บัญชีเปลี่ยนแล้ว')
   expect(row).toContain('claude respawn sess-w3')
+  // #866: only the owner can respawn it, so its row counts in รอคุณ though it asks nothing (worker-2, at the same limit
+  // through the world's one transcript, is the other).
+  expect((await texts(ui)).replace(/\s+/g, ' ')).toContain('รอคุณ 2')
   await ui.unmount()
   await w.clock.advance(reset + 3 * 60_000 - (await w.clock.now()))
   expect(w.sends).toEqual([])
@@ -239,10 +257,13 @@ test('#743: a worker started before the account change that hits the limit after
 
 // Review (Gemini): the account is read each minute, stop or not, so the change's time is known when a stop comes later.
 // A worker whose process started after the change and then hits the limit is on the new login: it is woken, as usual.
-test('#743: an account change seen with no worker at the limit dates it; a worker started after it is not told to respawn', { mockedBudgetMs: 8 * 60_000 }, async ($, on) => {
+// #866: the change is dated by the file's write (NOW + 30 s), not by the look that noticed it a minute later: a worker
+// started in between (NOW + 45 s) is on the new login.
+for (const [when, startedAt] of [['after the look that saw it', NOW + 120_000], ['between the login and the look that saw it', NOW + 45_000]] as const)
+test(`#743: an account change seen with no worker at the limit dates it; a worker started ${when} is not told to respawn`, { mockedBudgetMs: 8 * 60_000 }, async ($, on) => {
   const ACCOUNT = `${CONFIG}/.claude.json`
   const files: Record<string, { text: string; mtimeMs: number }> = { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), [ACCOUNT]: { text: JSON.stringify({ oauthAccount: { accountUuid: 'acct-1' } }), mtimeMs: NOW - 600_000 } }
-  const fresh = { ...IDLE_W3, startedAt: NOW + 120_000 } // started after the /login below
+  const fresh = { ...IDLE_W3, startedAt } // started after the /login below
   const w = world(on, files, { agents: [AGENTS[0], fresh] })
   w.store.set('masterPaneAccount', { uuid: 'acct-1', changedAt: NOW - 86_400_000 })
   await $.session.start(START)

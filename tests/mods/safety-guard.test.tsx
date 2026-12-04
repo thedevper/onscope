@@ -143,6 +143,9 @@ test('Edit and Write of /setup\'s record are denied; an unrelated file goes thro
     expect(text(await $.tool.call({ tool: 'Write', file_path, content: '{}' } as any))).toContain('switch file')
   }
   expect(text(await $.tool.call({ tool: 'NotebookEdit', notebook_path: `${DATA}/setup-state.json`, new_source: 'x' } as any))).toContain('switch file')
+  // #889: a stray file_path beside the notebook_path (either one the switch file) is checked on both.
+  expect(text(await $.tool.call({ tool: 'NotebookEdit', file_path: `${CWD}/notes.ipynb`, notebook_path: `${DATA}/safety.json`, new_source: 'x' } as any))).toContain('switch file')
+  expect(text(await $.tool.call({ tool: 'NotebookEdit', file_path: `${DATA}/workers.json`, notebook_path: `${CWD}/notes.ipynb`, new_source: 'x' } as any))).toContain('switch file')
   const free = [`${CWD}/setup-state.json`, `${DATA}/notes.json`, `${DATA}/old/setup-state.json`, `${DATA}/setup-state.json.bak`]
   for (const file_path of free) {
     expect(text(await $.tool.call({ tool: 'Write', file_path, content: '{}' } as any))).not.toContain('deny')

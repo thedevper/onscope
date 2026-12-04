@@ -130,6 +130,10 @@ export async function stopAndWake(run, claude, session, text, o = {}) {
   const r = await stopThenWake(run, claude, session, text, o, shells)
   return shells.note ? { ...r, detail: [shells.note, r.detail].filter(Boolean).join('; '), ...(shells.left ? { shellsLeft: true } : {}) } : r
 }
+// The stall rule's limit (#866: one source): broker.json's stallMinutes, a number from 1 to 1440, else 15, as ms. The
+// master pane's stalled and hung signs read it here; scripts/lib/agent-stall.mjs keeps a copy of its own until it imports it.
+export const stallLimitMs = (minutes) => (typeof minutes === 'number' && minutes >= 1 && minutes <= 1440 ? minutes : 15) * 60_000
+
 // Every process with its group, cumulative CPU time and start time, in UTC with the C locale as proc.mjs reads a start
 // (so a start read here compares with one read later, and with a sessions file's procStart).
 export const PS_TREE = ['/usr/bin/env', 'TZ=UTC0', 'LC_ALL=C', '/bin/ps', '-axo', 'pid=,ppid=,pgid=,time=,lstart=,command=']
@@ -196,10 +200,12 @@ export const isClaude = (command) => {
 // in a group of its own (job control, `timeout`) still runs: never signalled, only named; `unchecked`: ps failed before
 // any signal.
 export const GRACE_MS = 5_000
-const GRACE_STEP_MS = 250
+export const GRACE_STEP_MS = 250
 export async function endGroups(run, groups, o = {}) {
   const out = { ended: [], termed: [], killed: [], refused: [], left: [], strays: [], unchecked: false }
-  const read = async () => { const r = await run(PS_TREE, 5_000); return r?.exitCode === 0 ? psRows(r.stdout) : undefined }
+  // A failed read (ps past its timeout under load, #854) is tried once more; two in a row give up, as before one did.
+  const once = async () => { const r = await run(PS_TREE, 5_000); return r?.exitCode === 0 ? psRows(r.stdout) : undefined }
+  const read = async () => (await once()) ?? (await once())
   const live = (rows, g) => (rows.some(r => r.pid === g.pid)
     ? rows.some(r => r.pid === g.pid && r.pgid === g.pid && r.start === g.start && r.command === g.command && (o.leader?.(r) ?? true))
     : rows.some(r => r.pgid === g.pid))
