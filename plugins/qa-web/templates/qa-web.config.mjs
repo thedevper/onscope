@@ -1,14 +1,16 @@
-// qa-web config 3. Written by qa-web (`qa.mjs init`) as playwright.qa-web.config.mjs at the repo root, beside the
+// qa-web config 4. Written by qa-web (`qa.mjs init`) as playwright.qa-web.config.mjs at the repo root, beside the
 // repo's own config, so every relative path in that config (testDir, globalSetup, snapshotDir, webServer.cwd …) means
 // what it meant. Importing a playwright.config.ts from this .mjs file works because Playwright's own loader compiles
-// TypeScript; load this file only through Playwright. Safe to commit; do not edit it by hand: sign-in, environment,
-// masks and the clock come from the requirements front matter (formats.md), and qa.mjs refuses a config older than
-// the one it writes. Delete it and run init again to refresh it.
+// TypeScript; load this file only through Playwright. In a package with no "type": "module" that loader compiles the
+// repo's config as CommonJS and the import is { default: config }, so the config object is unwrapped (#930). Safe to
+// commit; do not edit it by hand: sign-in, environment, masks and the clock come from the requirements front matter
+// (formats.md), and qa.mjs refuses a config older than the one it writes. Delete it and run init again to refresh it.
 //
 // qa.mjs runs it in two separate Playwright runs, so a failure in one never skips the other and the bug tests' writes
 // never reach the repo's suite or the screenshots:
 //   main: the repo's own projects as the regression suite, plus qa-web's UI checks (qa/qa-web-ui.spec.mjs) at a
-//         desktop and a mobile size, signed in when the requirements name an auth setup (the UI projects depend on it);
+//         desktop and a mobile size, signed in when the requirements name an auth setup (the UI projects depend on it),
+//         unless the requirements set ui: off;
 //   bugs: the regression tests of the bugs qa-web found (qa-web-bugs), after the main run.
 // Both aim at the address qa-web picked: the pull request's preview deploy (QA_WEB_PREVIEW_URL) or the local server.
 import { defineConfig, devices } from '@playwright/test';
@@ -95,6 +97,7 @@ export default defineConfig({
   use: { ...base.use, baseURL, screenshot: 'only-on-failure', trace: base.use?.trace ?? 'retain-on-failure' },
   projects: qa.phase === 'bugs'
     ? [...(repoAuth ? signIn.values() : auth), bugs]
-    : [...regression, ...auth, ui('qa-web-desktop', 'Desktop Chrome'), ui('qa-web-mobile', 'Pixel 7')],
+    // ui: off (the requirements) leaves out the UI checks and the sign-in that only they need.
+    : [...regression, ...(qa.uiOff ? [] : [...auth, ui('qa-web-desktop', 'Desktop Chrome'), ui('qa-web-mobile', 'Pixel 7')])],
   webServer: server.length ? server : undefined,
 });

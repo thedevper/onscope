@@ -94,9 +94,19 @@ pages: [/, /book, /login]      # pages the UI checks visit (default [/])
 | `ui-tolerance` | `0.01` | The share of a screenshot's pixels that may differ from its baseline before the check fails (0 to 0.1; default 0, any pixel). For pages whose text renders a little differently from run to run; a bigger share would let a real change pass. |
 | `clock` | `2026-01-15T09:00:00` | The browser's clock is fixed at this time, so dates the page prints stay the same. |
 | `values` | `e2e/.seed.json` | A JSON file of values for pages with an id: `pages: ["/customers/{customer.id}"]` reads `customer.id` from it (else from the environment) when the test runs. |
+| `ui` | `off` | `off` turns qa-web's UI checks off: screenshots, accessibility, fit to the screen, script errors, and the performance and security looks, which run in the same spec. The report says each was not run and why. Default `on`. With `off`, leave out `pages`; `mask`, `hide`, `clock` and `ui-tolerance` are then unused. See "Pages that need mocks" below. |
 | `bug-tests` | `own` | Where bugs' regression tests live. `own` (default): `qa/bugs/`, run only by qa-web, never by the repo's suite or its CI. `tagged`: the repo's e2e folder with `@qa-bug` in the title; the repo's CI must `--grep-invert @qa-bug` or it fails on every open bug. `expected-fail`: the repo's e2e folder marked `test.fail()`, so the suite stays green and turns red when a bug is fixed until the mark is removed; the layout of qa-web 1 (`e2e/bug-<n>-*.spec.ts` marked `test.fail()`) is this one, and the repo's own config must pick those files up. An open bug whose test runs in no project is named in the run (`notRun`) and the comment. |
 
 Paths are from the repo root and stay inside it. Lists can also be written as a `key:` line followed by `- item` lines.
+
+**Pages that need mocks.** The UI checks open each page in `pages` as it is, with no `page.route` mocks: whatever the
+browser fetches goes to the real address. A page whose data comes from a service the repo's own suite mocks
+(`page.route`, a local stand-in, a server that refuses outside hosts) would reach the live service, or fail on the
+guard as server errors, and its baseline would hold live data. Choose one:
+- Leave such pages out of `pages`, and keep the UI checks for the pages that need no mocks.
+- When the service's address comes from the environment, point it at a local stand-in with `env:` or `env-file:`.
+- When every page needs mocks, `ui: off`, and keep the pages' screenshots (`toHaveScreenshot`) and accessibility checks
+  in the repo's own e2e specs, after their own route setup: qa-web runs them as the regression suite.
 
 `start` and `test` are commands taken from this file and run with a shell, and `auth` runs a setup file from the repo. Run qa-web only on a branch whose requirements file you trust, never on an untrusted outside pull request.
 

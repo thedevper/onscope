@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadFeatureMap } from './lib/feature-map.mjs';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
-import { addHistory, bugTitle, parseHistory, compose, count, flatten, historyEntry, openBugFailure, platforms, replayed } from './lib/report.mjs';
+import { addHistory, bugTitle, parseHistory, compose, count, flatten, historyEntry, openBugFailure, platforms, replayed, UI_LAYERS } from './lib/report.mjs';
 import { envFor, findPreview, localTarget, optionalLayers, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -42,8 +42,9 @@ const UI_SPEC = join('qa', 'qa-web-ui.spec.mjs');
 const VERSION = { [CONFIG]: /qa-web config (\d+)/, [UI_SPEC]: /qa-web UI spec (\d+)/ };
 // Each file's own version: the UI spec went to 3 with the optional performance and security layers, and to 4 with the
 // page-error check, the wider axe rules, three Lighthouse runs and ui-tolerance, to 5 with settle() failing on a
-// closed page or browser and naming it, and to 6 with hide:; the config to 3 with traces.
-const CURRENT = { [CONFIG]: 3, [UI_SPEC]: 6 };
+// closed page or browser and naming it, and to 6 with hide:; the config to 3 with traces, and to 4 with a CommonJS
+// repo config unwrapped from its { default } (#930).
+const CURRENT = { [CONFIG]: 4, [UI_SPEC]: 6 };
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
 const historyFile = join(out, 'history.jsonl');
 // The runs so far, oldest first; a line that does not read (a hand edit, a cut write) is left out.
@@ -57,6 +58,10 @@ function requirements() {
   // differ. Above a tenth, a real change to a page would pass unseen.
   const tol = data.meta?.['ui-tolerance'];
   if (tol !== undefined && !(/^(0|0?\.\d+)$/.test(String(tol)) && Number(tol) <= 0.1)) problems.push(`ui-tolerance "${tol}" must be a share of the pixels from 0 to 0.1, such as 0.01`);
+  // ui: off turns the UI checks off (#931): for a site whose pages reach a service that only the repo's own suite mocks.
+  const ui = data.meta?.ui;
+  if (ui !== undefined && ui !== 'on' && ui !== 'off') problems.push(`ui ${JSON.stringify(ui)} must be on or off`);
+  if (ui === 'off' && data.meta.pages !== undefined) problems.push('pages are never visited with ui: off: drop one of them');
   // hide: is a list like mask:, but each selector goes into a stylesheet, so it is CSS: it cannot close or open a rule,
   // and Playwright's own selectors (text=, >>, :has-text()), which mask: takes, mean nothing to the browser there. A
   // page such as /customers/{customer.id} has braces of its own, so only the part after the page is read.
@@ -130,7 +135,7 @@ function init() {
     // With a repo config, a missing testDir means Playwright's default, the config's own folder; without one, a guess.
     const e2e = base ? '.' : ['e2e', 'tests/e2e', 'qa/e2e'].find((d) => existsSync(join(root, d))) ?? 'qa/e2e';
     const text = readFileSync(join(PLUGIN, 'templates', 'qa-web.config.mjs'), 'utf8')
-      .replace('/*BASE_IMPORT*/', base ? `import base from ${JSON.stringify(`./${base}`)};` : 'const base = {};')
+      .replace('/*BASE_IMPORT*/', base ? `import repoConfig from ${JSON.stringify(`./${base}`)};\nconst base = repoConfig.default ?? repoConfig;` : 'const base = {};')
       .replace('/*E2E_DIR*/', JSON.stringify(e2e));
     writeFileSync(config, text);
     written.push(config);
@@ -183,6 +188,7 @@ const settings = (meta, layers = {}) => ({
   clock: meta.clock,
   ...(meta['ui-tolerance'] !== undefined && { uiTolerance: Number(meta['ui-tolerance']) }),
   bugTests: meta['bug-tests'] ?? 'own',
+  ...(meta.ui === 'off' && { uiOff: true }),
   serverFile: join(out, 'server.json'),
   layers: Object.fromEntries(Object.entries(layers).map(([k, v]) => [k, v.on])),
 });
@@ -206,6 +212,8 @@ function prepare() {
   if (where.kind === 'local' && !where.start && !repoConfig(root)) fail(1, 'no way to start the dev server: add "start:" to the requirements front matter or a "dev" script to package.json');
   let env;
   try { env = envFor(root, req.meta, process.env); } catch (e) { fail(1, e.message); }
+  const uiOff = req.meta.ui === 'off';
+  const rewrite = Boolean(opt['accept-ui'] || opt.rebaseline);
   env.QA_WEB_PAGES = JSON.stringify(req.meta.pages ?? ['/']);
   if (where.kind === 'preview') env.QA_WEB_PREVIEW_URL = where.url;
   else {
@@ -214,7 +222,10 @@ function prepare() {
   }
   mkdirSync(out, { recursive: true });
   preflight(env);
-  const layers = optionalLayers(root, where.url, { rewrite: Boolean(opt['accept-ui'] || opt.rebaseline) });
+  // The UI spec holds the performance and security looks too, so ui: off turns them off with it.
+  const layers = uiOff
+    ? Object.fromEntries(UI_LAYERS.map((k) => [k, { on: false, why: 'ui: off in the requirements; the repo\'s own suite, with its mocks, covers the pages' }]))
+    : optionalLayers(root, where.url, { rewrite });
   return { req, meta: req.meta, cli, where, env, layers, qa: settings(req.meta, layers) };
 }
 
@@ -300,12 +311,14 @@ const ownBugTests = () => existsSync(join(root, 'qa', 'bugs')) && readdirSync(jo
 function run() {
   if (opt['accept-ui'] && opt.rebaseline) fail(1, '--accept-ui and --rebaseline are two different reasons; pass one');
   const provisional = join(out, 'provisional.json');
+  // ui: off is read first: with no UI checks, neither flag has baselines to rewrite.
+  if ((opt['accept-ui'] || opt.rebaseline) && existsSync(reqFile) && requirements().meta.ui === 'off') fail(1, 'ui: off in the requirements: there are no UI checks, so no screenshot baselines to rewrite');
   if (opt.rebaseline && !existsSync(provisional)) fail(1, 'no provisional baselines here: --rebaseline only replaces baselines written in a run with failing checks or server errors. For an intended change, use --accept-ui after the user confirms it.');
   const ctx = prepare();
   const { where, qa } = ctx;
   // Only the UI screenshots read hide:, and an older toHaveScreenshot ignores stylePath without a word, so the content
   // would be compared after all. A Playwright that cannot be read from the repo root is named as such.
-  if (qa.hide?.length && !playwrightAtLeast(root, 1, 41)) fail(3, 'hide: needs Playwright 1.41 or newer (toHaveScreenshot\'s stylePath), and the @playwright/test found from the repo root is older or could not be read; update it, or use mask: for now.');
+  if (!qa.uiOff && qa.hide?.length && !playwrightAtLeast(root, 1, 41)) fail(3, 'hide: needs Playwright 1.41 or newer (toHaveScreenshot\'s stylePath), and the @playwright/test found from the repo root is older or could not be read; update it, or use mask: for now.');
   // Nothing from an earlier run may pass for this one: its results always, its notes when it was for another PR.
   const before = existsSync(join(out, 'run.json')) ? JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) : null;
   for (const f of ['run.json', 'results.json', 'results-notrace.json', 'bugs.json', 'bugs-alone.json', 'bugs-alone-notrace.json', 'bugs-notrace.json', 'server.json']) rmSync(join(out, f), { force: true });
@@ -362,7 +375,9 @@ function run() {
     ...where, date: today(), platform: process.platform, server, exitCode: main.exitCode, results: main.results,
     ...(bugRun && { bugResults: bugRun.results, bugExitCode: bugRun.exitCode }),
     ...(mainRetrace.again && { noTraceResults: mainRetrace.again.results }), ...(bugRetrace.again && { bugNoTraceResults: bugRetrace.again.results }), traceLost,
-    bugTests: qa.bugTests, layers: ctx.layers, serverErrors, provisional: existsSync(provisional) ? JSON.parse(readFileSync(provisional, 'utf8')) : null, odd, notRun,
+    bugTests: qa.bugTests, layers: ctx.layers, serverErrors,
+    // Baselines left provisional by a run before ui: off stay on disk for when it is on again, unreported while off.
+    provisional: !qa.uiOff && existsSync(provisional) ? JSON.parse(readFileSync(provisional, 'utf8')) : null, odd, notRun,
   };
   writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
   // The trend across runs (report): one line per commit and PR, never for a run that only rewrote baselines.

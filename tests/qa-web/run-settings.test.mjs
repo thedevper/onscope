@@ -174,6 +174,23 @@ test('the generated config: sign-in before the UI checks, bug tests in a run of 
   assert.equal(setupFile(own.p.chromium).length, 1, 'the setup file runs only as qa-web-auth, not again in a repo project');
   assert.equal(setupFile(show({ auth: 'qa/auth.setup.ts', phase: 'bugs' }).p['qa-web-bugs']).length, 1);
   assert.equal(setupFile(main.p.chromium).length, 0, 'a repo sign-in project is left as it is');
+  // ui: off (#931): no UI projects, and not the sign-in only they need; the repo's own projects still run.
+  assert.deepEqual(Object.keys(show({ auth: 'qa/auth.setup.ts', phase: 'main', uiOff: true }).p), ['setup', 'chromium']);
+});
+
+// #930: a repo config compiled as CommonJS (a package with no "type": "module") reaches the generated .mjs config as
+// { default: config }. A .cjs config gives that same shape under plain Node: its projects, testDir and testMatch hold.
+test('the generated config: a CommonJS repo config is unwrapped from its { default }, so its projects and testMatch are used', () => {
+  const dir = tmp();
+  standIn(dir);
+  writeFileSync(join(dir, 'playwright.config.cjs'), `module.exports = { default: ${JSON.stringify({ testDir: 'e2e', testMatch: '**/*.e2e.ts', projects: [{ name: 'chromium' }] })} };\n`);
+  assert.equal(cli(dir, 'init').code, 0);
+  const r = spawnSync(process.execPath, ['show.mjs'], { cwd: dir, env: { PATH: process.env.PATH, HOME: tmp(), QA_WEB_SETTINGS: JSON.stringify({ phase: 'main' }) }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const p = Object.fromEntries(JSON.parse(r.stdout).projects.map((x) => [x.name, x]));
+  assert.deepEqual(Object.keys(p), ['chromium', 'qa-web-desktop', 'qa-web-mobile'], 'the repo project, not a stand-in "regression" one');
+  assert.equal(p.chromium.testDir, join(realpathSync(dir), 'e2e'));
+  assert.equal(JSON.parse(r.stdout).testMatch, '**/*.e2e.ts');
 });
 
 test('the generated config: the sign-in brings its own setup and teardown to the bug run; tagged bugs keep the repo match; a missing auth stops; only the runner writes what answers', () => {
@@ -267,12 +284,24 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
     if (want) assert.match(problems.join('\n'), want, `hide: ${hide}`);
     else assert.deepEqual(problems, [], `hide: ${hide}`);
   }
+  // ui: is on or off (#931); pages: with ui: off would never be visited.
+  for (const [ui, want] of [['off', null], ['on', null], ['false', /ui "false" must be on or off/], ['[off]', /ui \["off"\] must be on or off/]]) {
+    writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace(/^pages: .*\n/m, '').replace('qa-web: 1', `qa-web: 1\nui: ${ui}`));
+    const problems = cli(dir, 'requirements').json.problems ?? [];
+    if (want) assert.match(problems.join('\n'), want, `ui: ${ui}`);
+    else assert.deepEqual(problems, [], `ui: ${ui}`);
+  }
+  writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace('qa-web: 1', 'qa-web: 1\nui: off'));
+  assert.match(cli(dir, 'requirements').json.problems.join('\n'), /pages are never visited with ui: off/);
+  // With ui: off, --rebaseline is refused for that reason, not sent to --accept-ui, which is refused too.
+  writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace(/^pages: .*\n/m, '').replace('qa-web: 1', 'qa-web: 1\nui: off'));
+  for (const flag of ['--rebaseline', '--accept-ui']) assert.match(cli(dir, 'run', flag).json.message, /ui: off in the requirements: there are no UI checks/, flag);
   writeFileSync(join(dir, 'qa', 'requirements.md'), front);
   standIn(dir);
   writeFileSync(join(dir, 'playwright.qa-web.config.mjs'), '// written by an older qa-web\nexport default {};\n');
   const old = cli(dir, 'run');
   assert.equal(old.code, 1);
-  assert.match(old.json.message, /playwright\.qa-web\.config\.mjs was written by an older qa-web \(version 1; this one writes 3\)/);
+  assert.match(old.json.message, /playwright\.qa-web\.config\.mjs was written by an older qa-web \(version 1; this one writes 4\)/);
   // A real project's version 1 config had a sign-in project and a bug project added by hand: the refusal names the
   // front matter keys that replace them and the one command that refreshes the file, keeping the old one to read.
   for (const want of [/qa\.mjs init --refresh/, /auth:/, /storage-state:/, /bug-tests:/]) assert.match(old.json.message, want);
@@ -284,9 +313,13 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   const kept = join(realpathSync(dir), '.qa-web', 'old', 'v1', 'playwright.qa-web.config.mjs');
   assert.deepEqual(refreshed.json.replaced, [{ file: join(realpathSync(dir), 'playwright.qa-web.config.mjs'), old: kept }]);
   assert.equal(readFileSync(kept, 'utf8'), '// written by an older qa-web\nexport default {};\n');
-  assert.match(readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8'), /^\/\/ qa-web config 3\./);
+  assert.match(readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8'), /^\/\/ qa-web config 4\./);
   assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
   assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced, [], 'a current file is left as it is');
+  // A config 3 imports the repo config as it comes, { default } in a CommonJS package (#930): refused and refreshed.
+  writeFileSync(join(dir, 'playwright.qa-web.config.mjs'), '// qa-web config 3. Written by qa-web\n');
+  assert.match(cli(dir, 'run').json.message, /\(version 3; this one writes 4\)/);
+  assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced.map((r) => r.old), [join(realpathSync(dir), '.qa-web', 'old', 'v3', 'playwright.qa-web.config.mjs')]);
   // Each file has its own version: a UI spec from before the page-error check (3), or from before settle() failed on a
   // closed page (4), or from before hide: (5), is refused while the config (3) is current; the refresh keeps it by its
   // own version.

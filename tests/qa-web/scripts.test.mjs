@@ -375,7 +375,7 @@ test('CLI init: the config wrapper beside the repo config (its paths keep their 
   const first = cli(dir, 'init');
   assert.equal(first.json.written.length, 3);
   const config = readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8');
-  assert.match(config, /^import base from "\.\/playwright\.config\.ts";$/m);
+  assert.match(config, /^import repoConfig from "\.\/playwright\.config\.ts";\nconst base = repoConfig\.default \?\? repoConfig;$/m);
   assert.match(config, /base\.testDir \?\? "\."/, "a repo config without testDir means Playwright's default, its own folder");
   assert.doesNotMatch(config, /\/\*[A-Z_]+\*\//, 'every placeholder is filled');
   assert.equal(readFileSync(join(dir, '.gitignore'), 'utf8'), 'node_modules/\n.qa-web/\n');

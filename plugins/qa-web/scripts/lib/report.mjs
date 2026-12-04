@@ -6,6 +6,8 @@ import { mapSection } from './feature-map.mjs';
 import { SEVERITY } from './formats.mjs';
 
 const LAYERS = ['regression', 'screenshot', 'accessibility', 'layout', 'errors', 'performance', 'security', 'bugs'];
+// The layers the UI spec runs: all off with ui: off.
+export const UI_LAYERS = LAYERS.filter((l) => l !== 'regression' && l !== 'bugs');
 const LAYER_NAME = { regression: 'Regression e2e', screenshot: 'UI: screenshots vs last good', accessibility: 'UI: accessibility', layout: 'UI: fits the screen', errors: 'UI: no script errors', performance: 'Performance (Lighthouse)', security: 'Basic security (headers, cookies)', bugs: 'Bug tests (fail until fixed)' };
 // The layers that run only when their tool or target is there (target.mjs optionalLayers). A run.json from before
 // them has no `layers`, and their rows stay out.

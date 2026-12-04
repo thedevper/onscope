@@ -219,6 +219,51 @@ test('dry run: an expected-to-fail test leaves its criterion failing, as a known
   assert.match(body, /### Known bugs \(expected to fail\)\n\n[^#]*- \*\*AC2\.2 the home page shows a banner\*\* \(\S+\) `e2e\/banner\.spec\.ts`: AC2\.2 fails/);
 });
 
+// #930: in a package with no "type": "module", Playwright loads playwright.config.ts as CommonJS, so its import from the
+// generated .mjs config is { default: config }. The repo's testMatch must still hold: a vitest file outside e2e/ that
+// throws on load would else be picked up by the default match, and the repo's own tests not run.
+test('dry run: a CommonJS package gets its own config: its testDir and testMatch, never a vitest file', { skip, timeout: 300_000 }, async () => {
+  const dir = sandbox();
+  const env = { PORT: String(await freePort()) };
+  const pkg = join(dir, 'package.json');
+  const { type, ...cjs } = JSON.parse(readFileSync(pkg, 'utf8'));
+  assert.equal(type, 'module');
+  writeFileSync(pkg, JSON.stringify(cjs));
+  const config = join(dir, 'playwright.config.ts');
+  writeFileSync(config, readFileSync(config, 'utf8').replace("testDir: 'e2e',", "testDir: 'e2e',\n  testMatch: '**/*.spec.ts',"));
+  writeFileSync(join(dir, 'unit.test.ts'), "throw new Error('a vitest file, never a Playwright test');\n");
+  const r = qa(dir, env, 'run');
+  assert.equal(r.code, 0, r.stderr);
+  const tests = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'results.json'), 'utf8')));
+  assert.deepEqual(tests.filter((t) => /unit\.test/.test(t.file ?? '')), [], 'the vitest file is not run');
+  assert.doesNotMatch(r.stderr, /a vitest file, never a Playwright test/);
+  assert.deepEqual(r.json.replayed, { passed: ['AC1.1', 'AC1.2'], failing: [], none: ['AC1.3', 'AC2.1'] }, 'the repo\'s e2e tests ran');
+});
+
+// #931: `ui: off` turns qa-web's UI layer off, for a repo whose pages reach a service only its own suite mocks. The
+// repo's suite still runs; no UI check opens a page, and no screenshot baseline is written.
+test('dry run: ui: off turns the UI checks off, each layer saying why; the repo suite still runs', { skip, timeout: 300_000 }, async () => {
+  const dir = sandbox();
+  const env = { PORT: String(await freePort()) };
+  const req = join(dir, 'qa', 'requirements.md');
+  writeFileSync(req, readFileSync(req, 'utf8').replace(/^pages: .*$/m, 'ui: off'));
+  // Provisional baselines from a run before ui: off are not reported while it is off: --rebaseline is refused then.
+  mkdirSync(join(dir, '.qa-web'), { recursive: true });
+  writeFileSync(join(dir, '.qa-web', 'provisional.json'), JSON.stringify({ date: '2026-12-01', failing: 1, serverErrors: 0 }));
+  const r = qa(dir, env, 'run');
+  assert.equal(r.code, 0, r.stderr);
+  const tests = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'results.json'), 'utf8')));
+  assert.deepEqual(tests.filter((t) => /^qa-web-/.test(t.project)).map((t) => t.title), [], 'no UI check ran');
+  assert.equal(r.json.summary.baseline, 0);
+  assert.ok(!existsSync(join(dir, 'qa', 'qa-web-ui.spec.mjs-snapshots')), 'no baseline written');
+  assert.deepEqual(r.json.replayed, { passed: ['AC1.1', 'AC1.2'], failing: [], none: ['AC1.3', 'AC2.1'] });
+  const body = qa(dir, env, 'report').json.body;
+  assert.match(body, /\| Regression e2e \| 2 pass, 1 fail \|/);
+  for (const row of ['UI: screenshots vs last good', 'UI: accessibility', 'Performance \\(Lighthouse\\)']) assert.match(body, new RegExp(`\\| ${row} \\| not run: ui: off in the requirements`), row);
+  assert.doesNotMatch(body, /provisional/);
+  for (const flag of ['--accept-ui', '--rebaseline']) assert.match(qa(dir, env, 'run', flag).json.message, /ui: off in the requirements: there are no UI checks/, flag);
+});
+
 // The pilot's faults, end to end: signed-in pages, the server's environment through `env:` and the repo's own test
 // command, a page with an id, a mask, a hidden moving line and a fixed clock, a server error that makes the baselines provisional and a
 // --rebaseline that clears them, bug tests in a run of their own, and one that depends on another's data.
