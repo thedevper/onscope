@@ -11,12 +11,15 @@
 export const ORCA_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca';
 // Orca sets TERM_PROGRAM=Orca in every terminal it opens; orca-bridge's clean line keeps it (only ORCA_* and CMUX_* go).
 export const inOrca = (termProgram) => termProgram === 'Orca';
-// A session Orca started itself (an Orca chat, #829): Orca 1.4.284 runs Claude Code there with CLAUDE_CODE_ENTRYPOINT=orca
-// and ORCA_STRUCTURED_SESSION=1, and no TERM_PROGRAM (only its terminal tabs get Orca's), as read in Orca's own source
-// and seen in a chat session's Bash tool. Such a session can still ask Orca's CLI for a tab. ORCA_AGENT_PANE: an Orca
+// A session Orca started itself (an Orca chat, #829): Orca runs Claude Code there with CLAUDE_CODE_ENTRYPOINT=orca and
+// ORCA_STRUCTURED_SESSION set, and no TERM_PROGRAM (only its terminal tabs get Orca's). Read in Orca's own source, not
+// yet in a live chat (1.4.287: agent-launch/startup/claude-chat-entrypoint.js sets the entrypoint for structured chats
+// only; agent-launch/environment/structured-session-marker.js counts any non-empty marker, so this does too, #892).
+// Such a session can still ask Orca's CLI for a tab. ORCA_AGENT_PANE: an Orca
 // agent pane (#853; every one read here also had TERM_PROGRAM=Orca). These marks are inherited, so they count only with
-// no TERM_PROGRAM: a tmux or another terminal started from an Orca chat sets its own and is not Orca.
-export const inOrcaSession = (env) => inOrca(env.TERM_PROGRAM) || (!env.TERM_PROGRAM && (env.CLAUDE_CODE_ENTRYPOINT === 'orca' || env.ORCA_STRUCTURED_SESSION === '1' || Boolean(env.ORCA_AGENT_PANE)));
+// no TERM_PROGRAM: a tmux or another terminal started from an Orca chat sets its own and is not Orca. One that sets
+// none (screen, a plain tty or ssh shell started from a chat) still reads as Orca, as it does for Orca's own CLI.
+export const inOrcaSession = (env) => inOrca(env.TERM_PROGRAM) || (!env.TERM_PROGRAM && (env.CLAUDE_CODE_ENTRYPOINT === 'orca' || Boolean(env.ORCA_STRUCTURED_SESSION) || Boolean(env.ORCA_AGENT_PANE)));
 
 // The same shell text as CLEAN in plugins/orca-bridge/scripts/orca.mjs (tests/orca-tab.test.mjs keeps the two equal):
 // run in an Orca tab, it takes Orca's additions out of the tab's environment (every ORCA_* name, CLAUDE_CODE_PLUGIN_DIRS,

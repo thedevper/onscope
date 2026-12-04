@@ -145,11 +145,11 @@ test("the hook in a master whose pane is lost speaks though another master's pan
   assert.equal(contextOf(go().stdout), NOTICE);
 });
 
-// #753 round 2. B1: in an Orca tab restart.mjs --self resumes the same conversation, and a desktop master has no
+// #753 round 2. B1: in an Orca tab (or an Orca chat, #864: the shared inOrcaSession) restart.mjs --self resumes the same conversation, and a desktop master has no
 // restart, so there the notice asks the owner and names no restart. B2: one notice per master session, and a pane
 // never stamped in this session (its mods never loaded) is told apart from one that went stale: no restart for it.
 test('in an Orca tab or a desktop master the notice asks the owner and never names a restart', () => {
-  for (const env of [{ ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'Orca' }, { ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'Orca', TMUX: '/tmp/elsewhere,1,0' }, {}]) {
+  for (const env of [{ ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'Orca' }, { ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'Orca', TMUX: '/tmp/elsewhere,1,0' }, { ONSCOPE_MASTER: 'set', TERM_PROGRAM: '', CLAUDE_CODE_ENTRYPOINT: 'orca' }, { ONSCOPE_MASTER: 'set', TERM_PROGRAM: '', ORCA_STRUCTURED_SESSION: '1' }, {}]) {
     const h = hook({ env });
     h.stale();
     assert.equal(contextOf(h.go().stdout), OWNER_NOTICE, JSON.stringify(env));

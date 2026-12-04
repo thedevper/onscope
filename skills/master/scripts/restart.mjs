@@ -26,7 +26,7 @@ import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths
 import { which } from '../../../scripts/lib/tools.mjs';
 import { checkName, domainDir, frontmatter, listDomains, sessionSlug } from '../../map/scripts/store.mjs';
 import { installedRoot, TARGETS } from './shim.mjs';
-import { inOrca } from './lib/orca.mjs';
+import { inOrca, inOrcaSession } from './lib/orca.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -570,6 +570,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     process.exit(0);
   }
   const fresh = !o['resume-same'];
+  // An Orca chat or agent pane with no TERM_PROGRAM (#864, the shared inOrcaSession): orca-bridge's restart refuses it
+  // and it has no tab to type into.
+  if (!process.env.TMUX && !process.env.TERM_PROGRAM && inOrcaSession(process.env)) {
+    process.stdout.write(`${MASTER_NAME}: skipped: this master runs in an Orca chat or agent pane, not an Orca tab, and neither orca-bridge nor tmux can restart it there; quit it and ask for the master again (it opens in an Orca tab)\n`);
+    process.exit(1);
+  }
   // An Orca tab (no tmux pane of its own): orca-bridge brings the master back in a new tab on the same conversation.
   if (!process.env.TMUX && inOrca(process.env.TERM_PROGRAM)) {
     const script = orcaScript(configDir());

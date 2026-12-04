@@ -50,7 +50,9 @@
 //   node worker.mjs --master-settings [--open [--tmux]]   write D/master-settings.json and print how to start a
 //                                                master; --open turns this session into it in place (#590: restart.mjs
 //                                                --into-master, in tmux, cmux, Terminal.app or iTerm), else starts it (a
-//                                                new cmux workspace or Terminal window) with the reason; in a desktop
+//                                                new cmux workspace or Terminal window) with the reason; in Orca (a
+//                                                tab, a chat or an agent pane, #829) only a new Orca tab: Orca's
+//                                                refusal opens nothing else, an Orca tab's too (#892); in a desktop
 //                                                session (#591) it records this one as the master, only in bypass;
 //                                                --tmux, and --open alone when cmux has a local-tmux session
 //                                                onscope-master, in cmux's local-tmux, where restart.mjs --self works
@@ -241,7 +243,7 @@ function masterSettings(cwd) {
 function notInstalled() {
   if (!under(ROOT, real(join(CFG, 'plugins')))) return;
   const installed = installedRoot(CFG);
-  if (ROOT !== (installed && real(installed))) throw new Error(`this is onscope from ${ROOT}, not the installed version (${installed ?? 'none found'}). ${installed ? `Run worker.mjs only as: node ${WORKER_CMD}` : 'Install onscope first (claude plugin install onscope@onscope), then run worker.mjs as the master skill says'}`);
+  if (ROOT !== (installed && real(installed))) throw new Error(`this is onscope from ${ROOT}, not the installed version${installed ? ` (${installed})` : ''}. ${installed ? `Run worker.mjs only as: node ${WORKER_CMD}` : 'Install onscope first (claude plugin install onscope@onscope), then run worker.mjs as the master skill says'}`);
 }
 // Settings from before 0.3.1 recorded the tools' full paths (env ONSCOPE_GIT, ONSCOPE_CLAUDE, ONSCOPE_NODE)
 // and named that node in the allow rules. Such a file, otherwise as onscope wrote it, is read as the current
@@ -268,9 +270,10 @@ const callerMode = () => modeFlags(claudeArgv());
 // TERM_PROGRAM tmux, and so would another terminal opened from cmux; cmux refuses both (it takes commands only from
 // processes it started). A refusal from inside is said (owner 2026-11-04: a window opened unannounced).
 const inCmux = () => !!process.env.CMUX_SOCKET_PATH && process.env.__CFBundleIdentifier === 'com.cmuxterm.app' && process.env.TERM_PROGRAM === 'ghostty';
-// In Orca (TERM_PROGRAM Orca, owner 2026-11-25): a new Orca tab under the folder's project in Orca's sidebar, focused,
-// its project added to Orca first when Orca does not know it (lib/orca.mjs). A refusal falls back to the paths below,
-// said in the note; a call cut off by its timeout opens nothing else, as with cmux.
+// In Orca (an Orca tab, chat or agent pane: lib/orca.mjs inOrcaSession; owner 2026-11-25): a new Orca tab under the
+// folder's project in Orca's sidebar, focused, its project added to Orca first when Orca does not know it
+// (lib/orca.mjs). A refusal falls back to the paths below, said in the note, except for the master open (orcaOnly),
+// where it opens nothing else; a call cut off by its timeout opens nothing else, as with cmux.
 // ONSCOPE_ORCA_CLI is a test-only seam (a fake CLI); nothing else sets it.
 function orcaCall(args, wait) {
   const [cmd, ...rest] = orcaArgv(args, { cli: process.env.ONSCOPE_ORCA_CLI || ORCA_CLI, home: home(), user: process.env.USER ?? '' });
@@ -677,13 +680,14 @@ try {
     // The master needs both: said now, not after a master opens that cannot start workers.
     which('git');
     // #829: a session in an app's own claude (Orca's bundled runtime, the desktop app) has none on PATH; that one is
-    // not used, since the master and its workers start claude from PATH in new tabs.
+    // not used, since onscope starts its workers, and a master it opens in a new tab, from PATH (a desktop master is
+    // the session itself, #892).
     try {
       which('claude');
     } catch (err) {
       // Outside a Claude Code session (no CLAUDE_CODE_ENTRYPOINT) there is no session's claude to name: the plain line.
       if (err.message !== missingTool('claude') || !process.env.CLAUDE_CODE_ENTRYPOINT) throw err;
-      throw new Error(`${err.message}: the master and its workers start claude from PATH, and the claude this session runs in${process.env.CLAUDE_CODE_ENTRYPOINT === 'orca' ? " (Orca's bundled one)" : ''} is not on PATH, so it cannot be used. Install Claude Code, or if it is installed in a folder this PATH lacks (the native installer uses ~/.local/bin), put that folder on PATH; then ask for the master again`);
+      throw new Error(`${err.message}: onscope starts its workers, and a master it opens in a new tab, with the claude on PATH, and the claude this session runs in${process.env.CLAUDE_CODE_ENTRYPOINT === 'orca' ? " (Orca's bundled one)" : ''} is not on PATH, so it cannot be used. Install Claude Code, or if it is installed in a folder this PATH lacks (the native installer uses ~/.local/bin), put that folder on PATH; then ask for the master again`);
     }
     checkNode();
     noGlob([CWD, D, ROOT]);

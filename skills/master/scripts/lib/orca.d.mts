@@ -4,7 +4,7 @@ export type OrcaAnswer =
   | { ok: false; code?: string; why: string; cut?: true }
 export declare const ORCA_CLI: string
 export declare const inOrca: (termProgram: string | undefined) => boolean
-export declare const inOrcaSession: (env: Record<string, string | undefined>) => boolean
+export declare const inOrcaSession: (env: Record<string, string | null | undefined>) => boolean
 export declare const CLEAN: string
 export declare const loginQuote: (s: unknown) => string
 export declare const tabLine: (line: string, cfg?: string, close?: boolean, cd?: string) => string

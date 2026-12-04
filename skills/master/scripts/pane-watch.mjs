@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { dataDir, pluginRoot } from '../../../scripts/lib/paths.mjs';
-import { inOrca } from './lib/orca.mjs';
+import { inOrcaSession } from './lib/orca.mjs';
 
 const ALIVE_MIN = 10; // ALIVE_MS in mods/master-pane.tsx: the poll logs poll.alive this often
 export const STALE_MS = (ALIVE_MIN + 5) * 60_000; // and 5 to spare
@@ -85,10 +85,11 @@ const GONE = `onscope: the master pane has logged nothing to pane-events.jsonl f
 // session, and a resume of its big transcript is what lost them, so the master starts a fresh one itself, where
 // restart.mjs --self really starts one (tmux, cmux; elsewhere it skips).
 export const NOTICE = `${GONE} tell the owner in one line, before the rest of your reply, that the pane is gone and you are starting a fresh master; then write your handoff to your thread (master skill) and run \`node "${RESTART}" --self --thread <that thread>\`, a new session with the mods, not a resume. Where that skips: ask the owner in one line to quit this master and open a new master session, not a resume of this one.`;
-// In an Orca tab restart.mjs --self brings the master back on the same conversation (orca-bridge resumes it), and a
+// In an Orca tab restart.mjs --self brings the master back on the same conversation (orca-bridge resumes it), in an
+// Orca chat it cannot restart at all (#864: the shared inOrcaSession reads both), and a
 // desktop master has no restart: there only the owner can start a fresh one. Orca counts with a TMUX set too, since a
 // TMUX inherited from elsewhere (#669) sends restart.mjs down its Orca way.
-export const OWNER_NOTICE = `${GONE} ask the owner in one line, before the rest of your reply, to quit this master and open a new master session, not a resume of this one. Do not run restart.mjs for it: here it would resume this conversation, which is what loses the mods.`;
+export const OWNER_NOTICE = `${GONE} ask the owner in one line, before the rest of your reply, to quit this master and open a new master session, not a resume of this one. Do not run restart.mjs for it: here it cannot start a fresh master (it would resume this conversation, which is what loses the mods, or cannot restart at all).`;
 // Never stamped in this session: its mods did not load at all, and a fresh session would fare the same.
 export const NEVER_NOTICE = `onscope: the master pane has logged nothing in this session, so this master's mods did not load (no pane). Unless the pane is on screen: tell the owner so in one line, before the rest of your reply. Do not restart for it: a new session loads the same mods.`;
 
@@ -96,7 +97,7 @@ export const NEVER_NOTICE = `onscope: the master pane has logged nothing in this
 export function noticeFor(state, env) {
   if (state === 'never') return NEVER_NOTICE;
   if (state !== 'stale') return undefined;
-  return !env.ONSCOPE_MASTER || inOrca(env.TERM_PROGRAM) ? OWNER_NOTICE : NOTICE;
+  return !env.ONSCOPE_MASTER || inOrcaSession(env) ? OWNER_NOTICE : NOTICE;
 }
 
 // One notice per master session (#753): a master told to restart that did not (a skip, a refusal) is not told again

@@ -6,13 +6,18 @@
 // through the engine.
 import type { EngineInterface } from 'claude-code'
 import { absDir } from './paths'
-import { answerOf, closeArgs, gitCommonDirArgs, inOrca as orcaTerm, isOpen, openInOrca as open, orcaArgv, showArgs, switchArgs } from '../../skills/master/scripts/lib/orca.mjs'
+import { answerOf, closeArgs, gitCommonDirArgs, inOrcaSession, isOpen, openInOrca as open, orcaArgv, showArgs, switchArgs } from '../../skills/master/scripts/lib/orca.mjs'
 
 type Engine = Pick<EngineInterface, 'env' | 'process'>
 type Answer = { ok: true; result: Record<string, any> } | { ok: false; code?: string; why: string; cut?: true }
 
+// Any Orca session, by the marks worker.mjs reads too (#864): an Orca tab, chat or agent pane. Each name is spelt out:
+// the engine lists the variables a mod reads from the literal names.
 export async function inOrca($: Pick<EngineInterface, 'env'>): Promise<boolean> {
-  return orcaTerm(await $.env.get('TERM_PROGRAM'))
+  const [TERM_PROGRAM, CLAUDE_CODE_ENTRYPOINT, ORCA_STRUCTURED_SESSION, ORCA_AGENT_PANE] = await Promise.all([
+    $.env.get('TERM_PROGRAM'), $.env.get('CLAUDE_CODE_ENTRYPOINT'), $.env.get('ORCA_STRUCTURED_SESSION'), $.env.get('ORCA_AGENT_PANE'),
+  ])
+  return inOrcaSession({ TERM_PROGRAM, CLAUDE_CODE_ENTRYPOINT, ORCA_STRUCTURED_SESSION, ORCA_AGENT_PANE })
 }
 
 async function orca($: Engine, args: string[], timeoutMs = 15_000): Promise<Answer> {

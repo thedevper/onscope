@@ -237,6 +237,21 @@ test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also w
   assert.ok(readFileSync(join(dir, 'calls'), 'utf8').includes('show-environment'), 'its own tmux is read');
 });
 
+// #864 item 5: restart.mjs reads Orca by the shared inOrcaSession. A master in an Orca chat (no TERM_PROGRAM) is no
+// Orca tab: orca-bridge's restart refuses it, and there is no tab to type into; it is told so, and nothing runs.
+test('restart.mjs --self in an Orca chat skips with one line, never orca-bridge, tmux or a line typed into a tab', () => {
+  const dir = tempDir();
+  const root = join(dir, '.claude', 'plugins', 'cache', 'onscope', 'orca-bridge', '0.2.2');
+  mkdirSync(join(root, 'scripts'), { recursive: true });
+  writeFileSync(join(root, 'scripts', 'orca.mjs'), "process.stdout.write('orca ran\\n');\n");
+  writeFileSync(join(dir, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'orca-bridge@onscope': [{ scope: 'user', installPath: root }] } }));
+  for (const mark of [{ CLAUDE_CODE_ENTRYPOINT: 'orca' }, { ORCA_STRUCTURED_SESSION: '1' }, { ORCA_AGENT_PANE: 'pane-1' }]) {
+    const r = underClaude(['--self', '--resume-same', '--dry-run'], { ...masterEnv({ TMUX: '', TMUX_PANE: '', CMUX_SURFACE_ID: '', TERM_PROGRAM: '', ...mark }), HOME: dir });
+    assert.equal(r.code, 1, r.stdout);
+    assert.equal(r.stdout, 'onscope-master: skipped: this master runs in an Orca chat or agent pane, not an Orca tab, and neither orca-bridge nor tmux can restart it there; quit it and ask for the master again (it opens in an Orca tab)\n', JSON.stringify(mark));
+  }
+});
+
 test('orcaScript finds an installed orca-bridge orca.mjs, user installs first, and nothing else', () => {
   const cfg = tempDir();
   assert.equal(orcaScript(cfg), undefined, 'no record');
