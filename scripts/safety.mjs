@@ -549,8 +549,11 @@ function setUnlocked(args, write, key) {
   // The undo goes back to what was in force. When this scope did not set it and it is already the new value (push
   // auto with no switch), or it is a timed switch of another scope, the undo removes this scope's switch: "back to
   // ask" would be stricter than before, and a copy of the timed switch here would outlive a change to the original.
-  // A switch this scope held comes back as it was, an unlimited auto that --until replaces too (#846 9).
-  const back = !unset && fromScope !== scope && (from === value || fromUntil) ? UNSET : from;
+  // A switch this scope held comes back as it was, an unlimited auto that --until replaces too (#846 9). An override of
+  // another scope's switch with no end is undone by removal too: a copy of it would outlive a later change there (#949 4).
+  // Only the default (or a broken file's ask) is written back as a value.
+  const fallback = fromScope === 'default' || fromScope === BROKEN; // no scope's switch: the value itself goes back
+  const back = !unset && fromScope !== scope && (from === value || fromUntil || !fallback) ? UNSET : from;
   // A timed auto goes back with its end, never as a plain auto that would not end.
   const backUntil = back === from ? fromUntil?.slice(0, 16) : undefined;
   const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${back}${backUntil ? ` until ${backUntil}` : ''} for ${scope}"`;

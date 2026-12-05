@@ -141,7 +141,8 @@ test('the owner flow stores the switch, logs the confirmed request by its id, an
   assert.deepEqual([entry.scope, entry.line, entry.from, entry.to, entry.by], [key, 'push', 'ask', 'auto', 'owner yes']);
   assert.match(entry.request, /^[0-9a-f]{16}$/);
   assert.match(entry.at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
-  assert.ok(res.stdout.includes(`node '${join(ROOT, 'scripts', 'safety.mjs')}' set 'push' 'ask' --scope '${key}' --yes`), res.stdout);
+  // the global ask it overrides is no copy to restore: the undo removes this scope's switch (#949 4)
+  assert.ok(res.stdout.includes(`node '${join(ROOT, 'scripts', 'safety.mjs')}' set 'push' 'unset' --scope '${key}' --yes`), res.stdout);
 });
 
 test('later yes marks never push out the mark that proves a live switch', () => {
@@ -2054,6 +2055,20 @@ test('#846 9: --until over an unlimited auto undoes to that auto; overriding an 
   // The scope's own timed switch still comes back with its end.
   const away = arm(env, ['approvals', 'ask', '--scope', 'global'], 's-846-c');
   assert.match(away.stdout, new RegExp(`Undo after applying: say "set approvals back to auto until ${until} for global"`));
+});
+
+// #949 4: an override of another scope's switch with no end is undone by removal, never by a copy of that switch.
+test('#949 4: overriding an inherited switch with no end undoes by removal; a default still goes back as a value', () => {
+  const { env, repo, key, owner } = sandbox();
+  for (const [line, inherited, value] of [['approvals', 'auto', 'ask'], ['commit', 'ask', 'auto']]) {
+    assert.equal(owner(line, inherited, '--scope', 'global').code, 0);
+    const over = arm(env, [line, value, '--scope', 'repo', '--cwd', repo], `s-949-${line}`);
+    assert.equal(over.code, 0, over.stderr);
+    assert.match(over.stdout, new RegExp(`Undo after applying: say "remove the ${line} switch for ${esc(key)}" \\(node .* set '${line}' 'unset' --scope '${esc(key)}' --yes\\)`));
+    assert.doesNotMatch(over.stdout, new RegExp(`set ${line} back to ${inherited}`));
+  }
+  const dflt = arm(env, ['push', 'off', '--scope', 'repo', '--cwd', repo], 's-949-push');
+  assert.match(dflt.stdout, new RegExp(`Undo after applying: say "set push back to auto for ${esc(key)}"`));
 });
 
 // #867 6, 7: the session-start migration of the Bash(rm *) deny rule, called directly: its guards for a missing record,

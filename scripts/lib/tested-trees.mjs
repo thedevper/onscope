@@ -106,10 +106,15 @@ export function totals() {
 // changes, diff the sha1 of `git diff HEAD` (the mutant itself). A mutant is killed when the check failed on it.
 const probePath = (dir) => common(dir, PROBE);
 export const recordMutant = (dir, rec) => append(probePath(dir), rec);
-// The newest run of each label on this tree.
+// The newest run of each label on this tree. A run that said nothing of the mutant (timed out, stopped, could not
+// start) is a line with `counted: false`: it clears an earlier run of the label, which no longer counts (#915 1).
 export function mutantsOf(dir, tree) {
   const by = new Map();
-  for (const r of lines(probePath(dir))) if (r && r.tree === tree && typeof r.label === 'string' && Number.isInteger(r.exit)) by.set(r.label, r);
+  for (const r of lines(probePath(dir))) {
+    if (!r || r.tree !== tree || typeof r.label !== 'string') continue;
+    if (r.counted === false) by.delete(r.label);
+    else if (Number.isInteger(r.exit)) by.set(r.label, r);
+  }
   return [...by.values()];
 }
 
