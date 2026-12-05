@@ -4,7 +4,8 @@
 // summary (owner 2026-12-01: `⏺ Bash · Start the worker · refused: <reason>`), and so is a ToolGroup (the engine's
 // `Ran 6 shell commands` count line) that holds one: the engine draws that group's errors as a tree with the whole
 // reason under the count line, so the mod draws the group itself, a count line for its other calls and a status line
-// for each that failed. A group with no error is one line already and is left to the engine. The ctrl+o transcript
+// for each that failed. A group with no error is one line already; it is redrawn without the blank row the engine
+// puts above it (so is the tool row, and a peer message or task notification), when it holds only calls. The ctrl+o transcript
 // and --verbose (isExpanded) draw every row in full, and so does an AskUserQuestion or ExitPlanMode call, whose
 // result is the answer itself (ANSWER_TOOLS), in the engine's own colours. A permission dialog is not one of these
 // sites and is never touched. Other surfaces (desktop, vscode, mobile) fold tool rows themselves and are left as
@@ -173,7 +174,7 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     const state = failed(p) ? status(p.output, cut(p)) : undefined
     return (
-      <Box marginTop={1}>
+      <Box>
         <Text dimColor wrap="truncate-end">{header(p.tool, p.input, e.viewport?.columns, p.isRunning, state)}</Text>
       </Box>
     )
@@ -186,20 +187,57 @@ export const register: Register = on => {
     return <Box />
   })
 
+  // A group with no error is one line already (the engine's `Read 2 files, listed 1 directory`) but sits under a blank
+  // row; the mod draws it as a count line without that row, when it holds nothing but calls (isCallsOnly: no recalled
+  // memory or hook timing to lose).
   on('ui.render', { component: 'ToolGroup' }, ($, e, next) => {
     const bad = e.props.calls.filter(failed)
     const answer = e.props.calls.some(c => ANSWER_TOOLS.has(c.tool))
-    if (bad.length === 0 || answer || engineDraws($, e.surface, e.props.isExpanded)) return next(e)
+    if (answer || engineDraws($, e.surface, e.props.isExpanded)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     const columns = e.viewport?.columns
+    if (bad.length === 0) {
+      if (e.props.isCallsOnly !== true || e.props.calls.length === 0) return next(e)
+      return (
+        <Box>
+          <Text dimColor wrap="truncate-end">{countLine(e.props.calls, columns)}</Text>
+        </Box>
+      )
+    }
     const rest = e.props.calls.filter(c => !failed(c))
     return (
-      <Box marginTop={1} flexDirection="column">
+      <Box flexDirection="column">
         {rest.length > 0 && <Text dimColor wrap="truncate-end">{countLine(rest, columns)}</Text>}
         {bad.map(c => (
           <Text key={c.tool_use_id} dimColor wrap="truncate-end">{header(c.tool, c.input, columns, false, status(c.output, cut(c)))}</Text>
         ))}
       </Box>
     )
+  })
+
+  // A message another session sent and a background task's notification: the engine draws one dim line already, under
+  // a blank row; the mod draws the same one line without it. The person's own prompt is never touched.
+  on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
+    const p = e.props
+    const kind = p.origin?.kind
+    if ((kind !== 'task-notification' && !p.from) || engineDraws($, e.surface, p.isExpanded)) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const columns = e.viewport?.columns ?? 80
+    // The duration is part of the width budget, so a long summary is cut before it is.
+    const secs = p.task?.durationMs === undefined ? '' : ` · ${Math.max(1, Math.round(p.task.durationMs / 1000))}s`
+    const lead = kind === 'task-notification' ? '⏺ ' : `› ${p.from?.name ?? 'message'}: `
+    const room = Math.max(1, columns - 2 - [...lead].length - [...secs].length)
+    return (
+      <Box>
+        <Text dimColor wrap="truncate-end">{`${lead}${oneLine(p.text, room)}${secs}`}</Text>
+      </Box>
+    )
+  })
+
+  // The live `(ctrl+b to run in background)` pill under a running call is a second row for no news.
+  on('ui.render', { component: 'ToolProgress' }, ($, e, next) => {
+    if (e.props.kind !== 'background_hint' || engineDraws($, e.surface, false)) return next(e)
+    const { Box } = $.ui.resolve(e)
+    return <Box />
   })
 }

@@ -286,3 +286,74 @@ test('the switch read landing, and /compact-tools, redraw the rows; session.star
   await $.command.run({ command: 'compact-tools', args: 'off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
   expect(redraws).toBe(2)
 })
+
+// Rows carry no blank row above them (owner 2026-12-05: a busy master's terminal is still long).
+test('a tool row, a calls-only group and a failed group draw with no blank row above them', async ($, on) => {
+  engine(on)
+  await settle($)
+  const row = await mount($, 'ToolUse', {})
+  expect((await row.find({ type: 'Box' }))?.props.marginTop).toBeUndefined()
+  await row.unmount()
+  const only = await group($, [call(), call({ tool: 'Read', input: { file_path: '/work/shop-demo-api/a.ts' }, output: 'x' })], { isCallsOnly: true })
+  expect(await texts(only)).toEqual(['⏺ 2 calls · Bash, Read'])
+  expect((await only.find({ type: 'Box' }))?.props.marginTop).toBeUndefined()
+  await only.unmount()
+  const bad = await group($, [call({ isErrored: true, output: REFUSED })])
+  expect((await bad.find({ type: 'Box' }))?.props.marginTop).toBeUndefined()
+  await bad.unmount()
+  // a group with more than calls (memory, hook timing), or an expanded one, keeps the engine's drawing
+  expect(await drawGroup($, [call()], { isCallsOnly: false })).toEqual(['ENGINE ToolGroup'])
+  expect(await drawGroup($, [call()], { isCallsOnly: true, isExpanded: true })).toEqual(['ENGINE ToolGroup'])
+})
+
+const message = ($: any, p: Record<string, unknown>, surface = 'terminal') =>
+  $.ui.mount({ plugin: 'onscope', surface, component: 'UserMessage', requestId: 'm', props: { text: 'hi', origin: { kind: 'composer' }, isExpanded: false, ...p }, viewport: { columns: 60, rows: 30 } })
+const drawMessage = async ($: any, p: Record<string, unknown>, surface?: string) => {
+  const ui = await message($, p, surface)
+  const out = await texts(ui)
+  await ui.unmount()
+  return out
+}
+
+test("another session's message and a task notification are one dim line; the person's prompt, ctrl+o and other surfaces stay as they are", async ($, on) => {
+  engine(on)
+  await settle($)
+  const peer = { text: 'Review the cart PR please\nsecond line\nthird line', origin: { kind: 'peer' }, from: { name: 'cart-worker' } }
+  expect(await drawMessage($, peer)).toEqual(['› cart-worker: Review the cart PR please'])
+  const note = { text: 'Agent "Say hi" finished', origin: { kind: 'task-notification' }, task: { id: 'a1', status: 'completed', durationMs: 6200 } }
+  expect(await drawMessage($, note)).toEqual(['⏺ Agent "Say hi" finished · 6s'])
+  expect(await drawMessage($, { text: 'ok go' })).toEqual(['ENGINE UserMessage'])
+  expect(await drawMessage($, { ...peer, isExpanded: true })).toEqual(['ENGINE UserMessage'])
+  expect(await drawMessage($, peer, 'desktop')).toEqual(['ENGINE UserMessage'])
+  const ui = await message($, peer)
+  expect((await ui.find({ type: 'Text' }))?.props.dimColor).toBe(true)
+  expect((await ui.find({ type: 'Box' }))?.props.marginTop).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the run-in-background pill draws nothing; the switch off keeps it', async ($, on) => {
+  const stored = engine(on)
+  await settle($)
+  const pill = ($$: any) => $$.ui.mount({ plugin: 'onscope', surface: 'terminal', component: 'ToolProgress', requestId: 'p', props: { tool_use_id: 'toolu_1', kind: 'background_hint', hint: '(ctrl+b to run in background)' }, viewport: { columns: 60, rows: 30 } })
+  const hidden = await pill($)
+  expect(await texts(hidden)).toEqual([])
+  await hidden.unmount()
+  await $.command.run({ command: 'compact-tools', args: 'off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
+  expect(stored.get(STORE_KEY)).toBe('off')
+  const kept = await pill($)
+  expect(await texts(kept)).toEqual(['ENGINE ToolProgress'])
+  await kept.unmount()
+})
+
+test('a long notification summary is cut before its duration; a row with no origin and another progress kind stay the engine', async ($, on) => {
+  engine(on)
+  await settle($)
+  const long = { text: `Agent "${'x'.repeat(100)}" finished`, origin: { kind: 'task-notification' }, task: { durationMs: 6200 } }
+  const [line] = await drawMessage($, long)
+  expect(line!.endsWith('… · 6s')).toBe(true)
+  expect([...line!].length).toBeLessThanOrEqual(58)
+  expect(await drawMessage($, { origin: undefined })).toEqual(['ENGINE UserMessage'])
+  const other = await $.ui.mount({ plugin: 'onscope', surface: 'terminal', component: 'ToolProgress', requestId: 'p2', props: { tool_use_id: 'toolu_1', kind: 'other', hint: 'x' }, viewport: { columns: 60, rows: 30 } })
+  expect(await texts(other)).toEqual(['ENGINE ToolProgress'])
+  await other.unmount()
+})
