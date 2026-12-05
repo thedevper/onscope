@@ -402,6 +402,12 @@ const reference = (v) => /^(?:\$\{[^}]*\}|\$[A-Za-z_]\w*|<[^<>]*>|\{\{.*\}\}|%[^
 // #897: a regex source set to a key (scripts that look for tokens hold them), not a secret: a backslash escape, a
 // bracketed class, and no run of 20 letters and digits, which a random token has.
 const regexLike = (v) => /\\[$()[\]{}.^*+?|/dDwWsSb]/.test(v) && /\[[^\]]{1,100}\]/.test(v) && !/[A-Za-z0-9]{20}/.test(v);
+// #980: an obvious made-up value, on any path: a word that marks one (test-key, fake-api-key-123, your-api-key-here,
+// example-secret, changeme123, REDACTED) or one character repeated (xxxxxxxx, ********), with no run of 16 letters and
+// digits holding a digit, which a random token has (test-q8Zr2LmX9vTp4KwB7nYc counts). A provider's prefix still counts.
+// A real secret that looks like a placeholder passes: the owner's secret-scan hook is the net for that, not this one.
+const placeholder = (v) => (/test|fake|example|dummy|placeholder|sample|changeme|change_me|redacted|xxx|^your[-_]/i.test(v)
+  || /^(.)\1*$/.test(v)) && !/(?=[A-Za-z0-9]{0,99}\d)[A-Za-z0-9]{16}/.test(v);
 // #897: a test file of source code, by a folder or a file name: tests, __tests__, spec, fixtures, testdata, __mocks__, or
 // *.test.*, *.spec.*, *_test.*, *-test.*, *_spec.*, *-spec.*, test_*.py. A generic shape passes there; a provider's
 // shape does not. Never a config, CI or deploy file (YAML, JSON, properties, Terraform, shell, env: no code extension),
@@ -450,7 +456,7 @@ export function secretIn(diff, files = []) {
     if (urlPassword(line)) return { file, kind: 'a password in a URL' };
     for (const m of line.matchAll(ASSIGN)) {
       const value = m[3] ?? m[4];
-      if ((!test || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return { file, kind: 'a password or token value' };
+      if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return { file, kind: 'a password or token value' };
     }
   }
   return null;
