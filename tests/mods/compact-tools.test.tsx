@@ -357,3 +357,82 @@ test('a long notification summary is cut before its duration; a row with no orig
   expect(await texts(other)).toEqual(['ENGINE ToolProgress'])
   await other.unmount()
 })
+
+// The engine's own rows pulled up over their blank row (owner 2026-12-05): the engine's text stays whole, under a Box
+// with marginTop -1; anywhere the engine draws as it would, no Box is added.
+const pulled = async ($: any, component: string, props: Record<string, unknown>, surface = 'terminal') => {
+  const ui = await $.ui.mount({ plugin: 'onscope', surface, component, requestId: `t-${component}`, props, viewport: { columns: 60, rows: 30 } })
+  const out = { texts: await texts(ui), marginTop: (await ui.find({ type: 'Box' }))?.props.marginTop }
+  await ui.unmount()
+  return out
+}
+const REPLY = { text: 'The cart total is fixed.', isFirstOfReply: true }
+const TURN = { word: 'Baked', durationMs: 3000, isExpanded: false }
+const PROMPT = { text: 'fix the cart total', origin: { kind: 'composer' }, isExpanded: false }
+const MORE = { calls: [call()], isActive: false, isExpanded: false, isCallsOnly: false }
+
+test("a reply's first block, the turn line and the person's prompt keep the engine's text with no blank row; a group with more than calls keeps its own", async ($, on) => {
+  engine(on)
+  await settle($)
+  expect(await pulled($, 'TurnDuration', TURN)).toEqual({ texts: ['ENGINE TurnDuration'], marginTop: -1 })
+  expect(await pulled($, 'TurnDuration', { ...TURN, waitingFor: { agents: [{ id: 'a1', agentType: 'general-purpose', tool_use_id: 'toolu_1' }], workflows: 0 } })).toEqual({ texts: ['ENGINE TurnDuration'], marginTop: -1 })
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual({ texts: ['ENGINE AssistantMessage'], marginTop: -1 })
+  expect(await pulled($, 'UserMessage', PROMPT)).toEqual({ texts: ['ENGINE UserMessage'], marginTop: -1 })
+  // a message with a sender is that sender's one line, never the person's prompt
+  expect((await pulled($, 'UserMessage', { ...PROMPT, from: { name: 'cart-worker' } })).texts).toEqual(['› cart-worker: fix the cart total'])
+  expect(await pulled($, 'ToolGroup', MORE)).toEqual({ texts: ['ENGINE ToolGroup'], marginTop: undefined })
+})
+
+test('a reply, which says no view, follows the last turn line or tool result: pulled in the plain transcript only', async ($, on) => {
+  engine(on)
+  const pull = { texts: ['ENGINE AssistantMessage'], marginTop: -1 }
+  const plain = { texts: ['ENGINE AssistantMessage'], marginTop: undefined }
+  await settle($)
+  await pulled($, 'ToolResult', result())
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual(pull)
+  const before = redraws
+  // a row whose isExpanded can mean something else (a prompt under a speaker label) leaves the view as it was
+  await pulled($, 'UserMessage', { ...PROMPT, isExpanded: true })
+  expect(redraws).toBe(before)
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual(pull)
+  expect(await pulled($, 'TurnDuration', { ...TURN, isExpanded: true })).toEqual({ texts: ['ENGINE TurnDuration'], marginTop: undefined })
+  expect(redraws).toBe(before + 1)
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual(plain)
+  await pulled($, 'TurnDuration', TURN)
+  expect(redraws).toBe(before + 2)
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual(pull)
+  // a change no reply read in between costs no redraw
+  await pulled($, 'TurnDuration', { ...TURN, isExpanded: true })
+  await pulled($, 'TurnDuration', TURN)
+  expect(redraws).toBe(before + 3)
+})
+
+test('a reply drawn before any row said its view, or with no text, keeps its blank row', async ($, on) => {
+  engine(on)
+  await settle($)
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual({ texts: ['ENGINE AssistantMessage'], marginTop: undefined })
+  await pulled($, 'TurnDuration', TURN)
+  expect(await pulled($, 'AssistantMessage', { ...REPLY, text: ' \n' })).toEqual({ texts: ['ENGINE AssistantMessage'], marginTop: undefined })
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual({ texts: ['ENGINE AssistantMessage'], marginTop: -1 })
+})
+
+test("a reply's later block, ctrl+o, another origin, other surfaces and the switch off add no pull", async ($, on) => {
+  const stored = engine(on)
+  await settle($)
+  const plain = (component: string) => ({ texts: [`ENGINE ${component}`], marginTop: undefined })
+  expect(await pulled($, 'AssistantMessage', { ...REPLY, isFirstOfReply: false })).toEqual(plain('AssistantMessage'))
+  expect(await pulled($, 'TurnDuration', { ...TURN, isExpanded: true })).toEqual(plain('TurnDuration'))
+  expect(await pulled($, 'TurnDuration', { ...TURN, isExpanded: undefined })).toEqual(plain('TurnDuration'))
+  expect(await pulled($, 'UserMessage', { ...PROMPT, isExpanded: true })).toEqual(plain('UserMessage'))
+  expect(await pulled($, 'UserMessage', { ...PROMPT, origin: { kind: 'unclassified' } })).toEqual(plain('UserMessage'))
+  expect(await pulled($, 'ToolGroup', { ...MORE, isExpanded: true })).toEqual(plain('ToolGroup'))
+  expect(await pulled($, 'ToolGroup', { ...MORE, calls: [] })).toEqual(plain('ToolGroup'))
+  for (const surface of ['desktop', 'vscode', 'mobile']) {
+    expect(await pulled($, 'AssistantMessage', REPLY, surface)).toEqual(plain('AssistantMessage'))
+    expect(await pulled($, 'UserMessage', PROMPT, surface)).toEqual(plain('UserMessage'))
+  }
+  await $.command.run({ command: 'compact-tools', args: 'off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
+  expect(stored.get(STORE_KEY)).toBe('off')
+  for (const [component, props] of [['AssistantMessage', REPLY], ['TurnDuration', TURN], ['UserMessage', PROMPT], ['ToolGroup', MORE]] as const)
+    expect(await pulled($, component, props)).toEqual(plain(component))
+})

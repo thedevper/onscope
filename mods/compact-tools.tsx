@@ -9,7 +9,8 @@
 // and --verbose (isExpanded) draw every row in full, and so does an AskUserQuestion or ExitPlanMode call, whose
 // result is the answer itself (ANSWER_TOOLS), in the engine's own colours. A permission dialog is not one of these
 // sites and is never touched. Other surfaces (desktop, vscode, mobile) fold tool rows themselves and are left as
-// they are. Rendering only: what the model reads is unchanged.
+// they are. The person's prompt, a reply's first block and the turn line keep the engine's drawing, pulled up over the
+// blank row above them (tight). Rendering only: what the model reads is unchanged.
 //
 // Probed on Claude Code 2.1.332 (a mod loaded with --plugin-dir in a real session): a ToolResult hook answering an
 // empty Box draws nothing under the row, and with ctrl+o isExpanded is true. On 2.1.333: a ToolGroup hook's own tree
@@ -31,6 +32,22 @@ const COMMAND = 'compact-tools'
 // its next reload.
 let off: boolean | undefined
 let reading = false
+// The terminal's view as the last row that says drew it: false the plain transcript, true ctrl+o or --verbose,
+// undefined until a row says. Measured on 2.1.337: in ctrl+o the engine draws a reply under a header row (its time and
+// model) where the plain view has the blank row, so a reply pulled up there would land on that header.
+let view: boolean | undefined
+let followed = false
+// What a row that says no view uses for isExpanded: `view`, noting that it was read.
+const follow = (): boolean | undefined => ((followed = true), view)
+// Set from the two props the engine defines as ctrl+o or --verbose alone, ToolResult's and TurnDuration's (ToolUse,
+// ToolGroup and UserMessage set theirs for other reasons too). A change redraws only when a row that follows `view` read
+// the old one since the last change, so a toggle costs at most one more pass.
+function see($: EngineInterface, surface: string, isExpanded: boolean | undefined): void {
+  if (surface !== 'terminal' || typeof isExpanded !== 'boolean' || isExpanded === view) return
+  if (followed) $.ui.invalidate('ui.render')
+  followed = false
+  view = isExpanded
+}
 function load($: EngineInterface): void {
   if (off !== undefined || reading) return
   reading = true
@@ -147,6 +164,15 @@ const cut = (c: { isInterrupted: boolean; output?: unknown }) =>
   c.isInterrupted || (!!c.output && typeof c.output === 'object' && (c.output as { interrupted?: unknown }).interrupted === true)
 const failed = (c: { isErrored: boolean; isInterrupted: boolean; isRunning: boolean; output?: unknown }) => !c.isRunning && (c.isErrored || cut(c))
 
+// The engine's own row, pulled up over the blank row the engine puts above it (owner 2026-12-05). Measured on 2.1.337
+// in fullscreen and on the main screen: a Box with marginTop -1 around next(e) drops that blank row and keeps the
+// engine's text whole (a reply's bullet and markdown, `· done 9:56 PM`, `Waiting for 1 background agent to finish`).
+// Only for rows measured to carry that blank row, so the pull never lands on the row above.
+async function tight($: EngineInterface, e: any, next: (e: any) => unknown) {
+  const { Box } = $.ui.resolve(e)
+  return <Box marginTop={-1} flexDirection="column">{await next(e)}</Box>
+}
+
 export const register: Register = on => {
   on('session.start', { isInteractive: true }, async ($, e, next) => {
     const started = await next(e)
@@ -182,6 +208,7 @@ export const register: Register = on => {
 
   // An errored call's result is drawn as its row's status; every result is hidden here, as the row says what it was.
   on('ui.render', { component: 'ToolResult' }, ($, e, next) => {
+    see($, e.surface, e.props.isExpanded)
     if (engineDraws($, e.surface, e.props.isExpanded, e.props.tool)) return next(e)
     const { Box } = $.ui.resolve(e)
     return <Box />
@@ -216,11 +243,13 @@ export const register: Register = on => {
   })
 
   // A message another session sent and a background task's notification: the engine draws one dim line already, under
-  // a blank row; the mod draws the same one line without it. The person's own prompt is never touched.
+  // a blank row; the mod draws the same one line without it. The person's own prompt keeps the engine's drawing, pulled
+  // up over its blank row.
   on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
     const p = e.props
     const kind = p.origin?.kind
-    if ((kind !== 'task-notification' && !p.from) || engineDraws($, e.surface, p.isExpanded)) return next(e)
+    if (engineDraws($, e.surface, p.isExpanded)) return next(e)
+    if (kind !== 'task-notification' && !p.from) return kind === 'composer' ? tight($, e, next) : next(e)
     const { Box, Text } = $.ui.resolve(e)
     const columns = e.viewport?.columns ?? 80
     // The duration is part of the width budget, so a long summary is cut before it is.
@@ -232,6 +261,17 @@ export const register: Register = on => {
         <Text dimColor wrap="truncate-end">{`${lead}${oneLine(p.text, room)}${secs}`}</Text>
       </Box>
     )
+  })
+
+  // A reply's first block and the line that closes a turn: the engine's own drawing, pulled up over its blank row. A
+  // reply's later blocks (isFirstOfReply false) were not measured, so they keep theirs. AssistantMessage has no
+  // isExpanded, so it follows `view`: pulled only once a row has said the plain transcript.
+  on('ui.render', { component: 'AssistantMessage' }, ($, e, next) =>
+    // A block with no text may draw no row, and a pull under it would land on the row above.
+    e.props.isFirstOfReply !== true || !e.props.text.trim() || engineDraws($, e.surface, follow()) ? next(e) : tight($, e, next))
+  on('ui.render', { component: 'TurnDuration' }, ($, e, next) => {
+    see($, e.surface, e.props.isExpanded)
+    return engineDraws($, e.surface, e.props.isExpanded) ? next(e) : tight($, e, next)
   })
 
   // The live `(ctrl+b to run in background)` pill under a running call is a second row for no news.
