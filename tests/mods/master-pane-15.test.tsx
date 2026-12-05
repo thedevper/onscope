@@ -6,13 +6,15 @@ import { NONCE, START, label, pane, request, test, threads, workers, world } fro
 // with a notice), how long it waits, and
 // the two buttons each half the row; the reason, why push asks and the cwd fold behind รายละเอียด. A destructive request
 // keeps the full card, and above 60 columns the card is the one it always was. The press paths are the same.
+// The phone is a pane the engine seats inline (#966); a docked pane of the same width is the desk's.
+const phonePane = (columns: number) => { const p = pane('terminal', columns); return { ...p, props: { ...p.props, placement: 'inline' as const } } }
 const STEM = '1793471160963-31327'
 const LONG = { input: { command: 'git push --dry-run origin HEAD:refs/heads/test/a-long-probe-branch-name 2>&1 | tail -3', description: 'Probe the push' }, pushAsks: 'a push of another branch asks' }
 
 test('phone request card: the whole command wrapped, the two buttons half the row each, details folded', async ($, on) => {
   world(on, { ...workers(), ...threads(), ...request(LONG) })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 46))
+  const ui = await $.ui.mount(phonePane(46))
   const [head] = await ui.findAll({ type: 'Text', text: /^worker-2 Bash \$ git push/ })
   expect(head?.props.wrap).toBe('wrap')
   expect(head?.text).toContain('a-long-probe-branch-name 2>&1 | tail -3') // nothing approved unseen
@@ -31,7 +33,7 @@ test('phone request card: a command past three lines says how much is cut and wh
   const command = `git status --short && ${'echo padding && '.repeat(12)}true${tail}`
   world(on, { ...workers(), ...threads(), ...request({ input: { command, description: 'Probe' } }) })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 46))
+  const ui = await $.ui.mount(phonePane(46))
   const [head] = await ui.findAll({ type: 'Text', text: /^worker-2 Bash \$ git status/ })
   expect(head?.text).toMatch(/… \(ตัดไป \d+ ตัวอักษร ดูทั้งหมดใน รายละเอียด\)$/)
   await ui.press({ key: `details-${STEM}` })
@@ -42,7 +44,7 @@ test('phone request card: a command past three lines says how much is cut and wh
 test('phone request card: i opens the reason, why push asks and the cwd, and closes them again', async ($, on) => {
   world(on, { ...workers(), ...threads(), ...request(LONG) })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 46))
+  const ui = await $.ui.mount(phonePane(46))
   await ui.press({ key: `details-${STEM}` })
   const text = (await label(ui, `card-${STEM}`)) ?? ''
   for (const shown of ['เหตุผล: Probe the push', 'ทำไมถาม push: a push of another branch asks', 'cwd ', 'a-long-probe-branch-name 2>&1 | tail -3']) expect(text).toContain(shown)
@@ -55,7 +57,7 @@ test('phone request card: i opens the reason, why push asks and the cwd, and clo
 test('phone request card: a tap on อนุมัติ writes the same decision as at the desk', async ($, on) => {
   const w = world(on, { ...workers(), ...threads(), ...request(LONG) })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 46))
+  const ui = await $.ui.mount(phonePane(46))
   await ui.press({ key: `allow-${STEM}` })
   expect(Object.keys(w.decisions())).toEqual([`${STEM}.decision`])
   expect(w.decisions()[`${STEM}.decision`]).toMatch(new RegExp(`^allow ${NONCE}`))
@@ -65,7 +67,7 @@ test('phone request card: a tap on อนุมัติ writes the same decisio
 test('phone request card: the buttons come right after the command line and its age, before the fold', async ($, on) => {
   world(on, { ...workers(), ...threads(), ...request(LONG) })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 46))
+  const ui = await $.ui.mount(phonePane(46))
   const keys = (await ui.findAll({})).map(n => n.key)
   expect(keys.indexOf(`allow-${STEM}`)).toBeGreaterThan(-1)
   expect(keys.indexOf(`allow-${STEM}`)).toBeLessThan(keys.indexOf(`details-${STEM}`))
@@ -78,7 +80,7 @@ test('phone request card: i goes to the first card still to answer, not to one a
   const SECOND = '1793471160999-40000'
   world(on, { ...workers(), ...threads(), ...request(LONG), ...request({}, SECOND) })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 46))
+  const ui = await $.ui.mount(phonePane(46))
   const first = (await ui.findAll({ key: `details-${STEM}` }))[0]?.props.hotkey === 'i' ? STEM : SECOND
   const other = first === STEM ? SECOND : STEM
   expect((await ui.findAll({ key: `details-${other}` }))[0]?.props.hotkey).toBeUndefined()
@@ -91,7 +93,7 @@ test('phone request card: i goes to the first card still to answer, not to one a
 test('phone request card: a card whose file name is no request id still has ปิด', async ($, on) => {
   world(on, { ...workers(), ...threads(), ...request(LONG, 'not-a-request-id') })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 46))
+  const ui = await $.ui.mount(phonePane(46))
   expect(await ui.findAll({ key: 'deny-not-a-request-id' })).toHaveLength(0)
   expect(await ui.findAll({ key: 'close-req-not-a-request-id' })).toHaveLength(1)
   await ui.unmount()
@@ -100,7 +102,7 @@ test('phone request card: a card whose file name is no request id still has ป�
 test('phone layout: a destructive request keeps the full card, no keys and no fold', async ($, on) => {
   world(on, { ...workers(), ...threads(), ...request({ input: { command: 'rm -rf build/cache', description: 'Clear the cache' } }) })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 46))
+  const ui = await $.ui.mount(phonePane(46))
   const text = (await label(ui, `card-${STEM}`)) ?? ''
   expect(text).toContain('เหตุผล: Clear the cache')
   expect(text).toContain('อันตราย')
@@ -112,10 +114,21 @@ test('phone layout: a destructive request keeps the full card, no keys and no fo
 test('above 60 columns the request card is unchanged: reason, cwd and เปิด session shown, no fold, buttons not grown', async ($, on) => {
   world(on, { ...workers(), ...threads(), ...request(LONG) })
   await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal', 61))
+  const ui = await $.ui.mount(phonePane(61))
   const text = (await label(ui, `card-${STEM}`)) ?? ''
   for (const shown of ['เหตุผล: Probe the push', 'ทำไมถาม push', 'cwd ']) expect(text).toContain(shown)
   expect(await ui.findAll({ key: 'open-worker-2' })).toHaveLength(1)
+  expect(await ui.findAll({ key: `details-${STEM}` })).toHaveLength(0)
+  expect((await ui.findAll({ key: `allow-${STEM}-chip` }))[0]?.props.flexGrow).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a pane docked beside a desk transcript at 46 columns keeps the full request card', async ($, on) => {
+  world(on, { ...workers(), ...threads(), ...request(LONG) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal', 46))
+  const text = (await label(ui, `card-${STEM}`)) ?? ''
+  expect(text).toContain('เหตุผล: Probe the push')
   expect(await ui.findAll({ key: `details-${STEM}` })).toHaveLength(0)
   expect((await ui.findAll({ key: `allow-${STEM}-chip` }))[0]?.props.flexGrow).toBeUndefined()
   await ui.unmount()
