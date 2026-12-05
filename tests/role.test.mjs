@@ -196,6 +196,23 @@ test('reachedStacks: a glob reaches the deepest stack holding its fixed part and
   assert.deepEqual(reach('apps/*/src/a.ts'), ['', 'apps/web']);
 });
 
+// #945 items 1 and 3.
+test('reachedStacks: a root file glob adds the root stack only when no other stack was reached; an absolute glob outside the repo reaches none', () => {
+  const stacks = ['', 'apps/web', 'services/api'];
+  const reach = (owns, repo) => [...reachedStacks(stacks, owns, repo)].sort();
+  assert.deepEqual(reach('apps/web/src/a.ts tests/a.test.ts'), ['apps/web'], 'a root test file beside a stack file');
+  assert.deepEqual(reach('apps/web/src/a.ts *.config.ts package.json'), ['apps/web'], 'root config files beside a stack file');
+  assert.deepEqual(reach('tests/a.test.ts'), [''], 'alone it reaches the root');
+  assert.deepEqual(reach('apps/web/src/a.ts src/*.ts'), ['', 'apps/web'], 'a folder wildcard is root code, not a root file');
+  assert.deepEqual(reach('apps/web/src/a.ts src/server.ts'), ['', 'apps/web'], 'a literal root path that is code keeps the root stack');
+  assert.deepEqual(reach('apps/web/src/a.ts src/lib/deep/server.ts'), ['', 'apps/web']);
+  assert.deepEqual(reach('apps/web/src/a.ts .eslintrc.json vitest.config.ts spec/a_spec.rb'), ['apps/web'], 'a dotfile, a config file and a spec do not');
+  assert.deepEqual(reach('apps/web/** src/**'), ['', 'apps/web'], 'a root folder glob still reaches the root');
+  assert.deepEqual(reach('/other/place/**', '/w/app'), [], 'outside the repo: no stack');
+  assert.deepEqual(reach('/w/app/apps/web/** /elsewhere/x.ts', '/w/app'), ['apps/web']);
+  assert.deepEqual(reach('/w/application/x.ts', '/w/app'), [], 'a folder that only starts like the repo is outside it');
+});
+
 // #923: workers edited docs with sed -i and heredoc scripts; each asked for permission in the master pane and some
 // expired unanswered.
 test('the worker brief says file edits go through Edit and Write, a shell edit only through a script file in the worktree', () => {

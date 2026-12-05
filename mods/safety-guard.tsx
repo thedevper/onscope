@@ -40,12 +40,17 @@ async function real($: EngineInterface, path: string): Promise<string | undefine
 async function isSafetyFile($: EngineInterface, data: string | undefined, path: string): Promise<string | undefined> {
   const cut = path.lastIndexOf('/')
   const name = path.slice(cut + 1)
-  if (!data || !SAFETY_NAME.test(name)) return undefined
-  const target = `${(await real($, data)) ?? data}/${name}`
+  if (!data) return undefined
+  const own = await real($, path)
+  // The resolved name counts too (#926): a link named notes.json to safety.json is that switch file.
+  const ownName = own?.slice(own.lastIndexOf('/') + 1)
+  // Each name that is a switch file's is tried, so a link named safety.json to workers.json is stopped too.
+  const names = [name, ownName].filter((n): n is string => n !== undefined && SAFETY_NAME.test(n))
+  if (!names.length) return undefined
+  const dir = (await real($, data)) ?? data
   const parent = cut < 0 ? '.' : path.slice(0, cut + 1)
   const placed = ((await real($, parent)) ?? parent).replace(/\/$/, '') + '/' + name
-  const own = await real($, path)
-  return [placed, own].some(p => p?.toLowerCase() === target.toLowerCase()) ? target : undefined
+  return names.map(n => `${dir}/${n}`).find(target => [placed, own].some(p => p?.toLowerCase() === target.toLowerCase()))
 }
 
 // The script word of the one plain form `node <path>/safety.mjs …` (which the native ask rule

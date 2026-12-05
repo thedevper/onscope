@@ -726,7 +726,7 @@ const absDir = (v, root = false) => {
   const d = resolve(v);
   return !root && d === dirname(d) ? undefined : d;
 };
-function homeDir(env = process.env) {
+export function homeDir(env = process.env) {
   const d = absDir(env.HOME, true) ?? absDir(homedir(), true);
   if (d) return d;
   try { return userInfo().homedir; } catch { throw new Error('no usable home folder: set HOME or CLAUDE_CONFIG_DIR to an absolute path'); }

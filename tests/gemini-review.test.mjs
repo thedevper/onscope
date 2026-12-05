@@ -5,9 +5,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSyn
 import { delimiter, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { collapseMoves, configDir, filesIn, findAgy, judge, MAX_DIFF, MAX_PARTS, MODEL, partsOf, runsSummary, shortWhy, skipOf, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
+import { collapseMoves, configDir, homeDir, filesIn, findAgy, judge, MAX_DIFF, MAX_PARTS, MODEL, partsOf, runsSummary, shortWhy, skipOf, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
 import { tempDir } from './helpers.mjs';
-import { configDir as onscopeConfigDir } from '../scripts/lib/paths.mjs';
+import { configDir as onscopeConfigDir, home as onscopeHome } from '../scripts/lib/paths.mjs';
 
 const SCRIPT = resolve('plugins/gemini-review/scripts/gemini-review.mjs');
 const root = tempDir('gemini-review-test-');
@@ -1360,6 +1360,21 @@ test('configDir: the run log\'s config folder is the one onscope reads, for each
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
+  }
+});
+
+// #884 item 4: the plugin's homeDir is a copy of onscope's home(); each way HOME can be set reads alike.
+test('homeDir: the plugin\'s home folder is the one onscope reads, for each way HOME is set', () => {
+  const real = mkdtempSync(join(root, 'home-'));
+  const saved = process.env.HOME;
+  try {
+    for (const h of [real, `${real}/`, `${real}/./x/..`, '', 'relative/home', '/', undefined]) {
+      if (h === undefined) delete process.env.HOME; else process.env.HOME = h;
+      const get = (f) => { try { return f(); } catch { return 'throws'; } };
+      assert.equal(get(() => homeDir({ ...process.env })), get(onscopeHome), JSON.stringify(h));
+    }
+  } finally {
+    if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved;
   }
 });
 

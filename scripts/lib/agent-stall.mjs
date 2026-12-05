@@ -169,7 +169,9 @@ export function sessionStart(configDir, pid, session) {
   }
 }
 
-// broker.json's stallMinutes as ms: a number from 1 to 1440, else 15 (read as mods/master-pane.tsx stallLimitMs reads it).
+// broker.json's stallMinutes as ms: a number from 1 to 1440, else 15. A copy of scripts/lib/wake.mjs stallLimitMs (the
+// master pane reads that one): wake.mjs is a master file and this one is core, which tests/core-imports.test.mjs keeps
+// from importing it, so tests/stall.test.mjs holds the two equal (#866).
 export function stallLimitMs(minutes) {
   return (typeof minutes === 'number' && minutes >= 1 && minutes <= 1440 ? minutes : 15) * 60_000;
 }

@@ -153,6 +153,26 @@ test('Edit and Write of /setup\'s record are denied; an unrelated file goes thro
   expect([...ran]).toEqual(free)
 })
 
+// #926 item 6: the name is read after the path is resolved, so a link with a harmless name to a switch file is stopped.
+test('a link with another name that resolves to a switch file is denied; a link to an unrelated file goes through', async ($, on) => {
+  const ran = world(on, { links: { '/work/notes.json': `${DATA}/safety.json`, '/work/plain.json': '/work/other/plain.json', '/work/old': `${DATA}/workers.json`, '/work/safety.json': `${DATA}/workers.json` } })
+  for (const file_path of ['/work/notes.json', '/work/old', '/work/safety.json']) {
+    expect(text(await $.tool.call({ tool: 'Write', file_path, content: '{}' } as any))).toContain('switch file')
+  }
+  expect(text(await $.tool.call({ tool: 'Write', file_path: '/work/plain.json', content: '{}' } as any))).not.toContain('deny')
+  expect([...ran]).toEqual(['/work/plain.json'])
+})
+
+// #926 item 7: the stat of a path that cannot be resolved (a switch file not made yet, a missing folder) is caught, and
+// the file is judged by its own name and place.
+test('a switch file that does not exist yet (its stat fails) is still denied; an unrelated one goes through', async ($, on) => {
+  const config = '/etc/example-config'
+  const ran = world(on, { env: { ...ENV, CLAUDE_CONFIG_DIR: config } })
+  expect(text(await $.tool.call({ tool: 'Write', file_path: `${config}/onscope/safety.json`, content: '{}' } as any))).toContain('switch file')
+  expect(text(await $.tool.call({ tool: 'Write', file_path: `${config}/onscope/notes.json`, content: '{}' } as any))).not.toContain('deny')
+  expect([...ran]).toEqual([`${config}/onscope/notes.json`])
+})
+
 test('if the switch-file guard throws, a switch file is still denied and any other file goes through', async ($, on) => {
   const env = new Proxy(ENV, { get: (t, k) => { if (k === 'CLAUDE_CONFIG_DIR') throw new Error('env broken'); return t[k as string] } })
   const ran = world(on, { env })
@@ -161,6 +181,17 @@ test('if the switch-file guard throws, a switch file is still denied and any oth
   }
   expect(text(await $.tool.call({ tool: 'Write', file_path: `${CWD}/notes.json`, content: '{}' } as any))).not.toContain('deny')
   expect([...ran]).toEqual([`${CWD}/notes.json`])
+})
+
+// #926 item 6: the hook's catch reads both path fields (a NotebookEdit's notebook_path too), not only file_path.
+test('if the guard throws, a switch file in notebook_path, alone or beside a stray file_path, is still denied', async ($, on) => {
+  const env = new Proxy(ENV, { get: (t, k) => { if (k === 'CLAUDE_CONFIG_DIR') throw new Error('env broken'); return t[k as string] } })
+  const ran = world(on, { env })
+  for (const input of [{ notebook_path: `${DATA}/safety.json` }, { file_path: `${CWD}/notes.ipynb`, notebook_path: `${DATA}/workers.json` }, { file_path: `${DATA}/setup-state.json`, notebook_path: `${CWD}/notes.ipynb` }]) {
+    expect(text(await $.tool.call({ tool: 'NotebookEdit', new_source: 'x', ...input } as any))).toContain('guard failed')
+  }
+  expect(text(await $.tool.call({ tool: 'NotebookEdit', file_path: `${CWD}/notes.ipynb`, notebook_path: `${CWD}/notes.ipynb`, new_source: 'x' } as any))).not.toContain('deny')
+  expect([...ran]).toEqual([`${CWD}/notes.ipynb`])
 })
 
 test('a nested claude -p, --continue or --resume is denied while a switch change waits for the owner', async ($, on) => {

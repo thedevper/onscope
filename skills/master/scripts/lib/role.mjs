@@ -278,21 +278,31 @@ export const namedRoleSkills = (brief) => [...new Set(String(brief).split('\n').
 // (none, prose): the fit reads the whole repo, as before. An absolute glob (`/abs/repo/**`) is read from `repo`.
 // A docs folder is one at the repo root; `apps/docs/` can be a docs site's own stack.
 const DOCS = /^docs?(\/|$)|\.(md|mdx|markdown|rst|adoc)$/i;
+// A root test or config file (#945): a tests folder, a .test/.spec/.config file, a package manifest or lockfile, a dotfile.
+// Root app code (`src/server.ts`) is none of these: it keeps the root stack.
+const ROOT_TEST_OR_CONFIG = /(^|\/)(tests?|spec|__tests__)\/|\.(test|spec|config)\.[^/]*$|(^|\/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|(ts|js)config[^/]*\.json|\.[^/]+)$/i;
 export function reachedStacks(stacks, owns, repo = '') {
   const globs = globsOf(owns).split(' ').filter(Boolean);
   if (!globs.length) return null;
   const within = (p, s) => s === '' || p === s || p.startsWith(`${s}/`);
   const fromRepo = (g) => (repo && (g === repo || g === `${repo}/`) ? '**' : repo && g.startsWith(`${repo}/`) ? g.slice(repo.length + 1) : g.replace(/^\.\//, ''));
   const out = new Set();
-  for (const g of globs.map(fromRepo).filter((x) => !DOCS.test(x))) {
+  // #945: a root file glob (a root test or config file) reaches the root stack only when nothing else was reached.
+  let rootFile = false;
+  // An absolute glob still absolute after fromRepo is outside the repo: it reaches no stack.
+  for (const g of globs.map(fromRepo).filter((x) => !DOCS.test(x) && !(repo && x.startsWith('/')))) {
     const parts = g.split('/');
     const at = parts.findIndex((p) => /[*?]/.test(p));
     const fixed = (at < 0 ? parts : parts.slice(0, at)).join('/');
     const holds = stacks.filter((s) => within(fixed, s)).sort((a, b) => b.length - a.length)[0];
-    if (holds !== undefined) out.add(holds);
+    const descends = g.includes('**') || at < parts.length - 1;
+    const under = fixed === '' ? [] : stacks.filter((s) => s !== '' && within(s, fixed));
+    if (holds === '' && !g.includes('**') && !under.length && (at < 0 || (fixed === '' && at === parts.length - 1)) && ROOT_TEST_OR_CONFIG.test(g)) rootFile = true;
+    else if (holds !== undefined) out.add(holds);
     // Stacks under the fixed part, when the glob can go down into folders (`*.config.ts` names root files only).
-    if (g.includes('**') || at < parts.length - 1) for (const s of stacks) if (within(s, fixed)) out.add(s);
+    if (descends) for (const s of stacks) if (within(s, fixed)) out.add(s);
   }
+  if (rootFile && !out.size && stacks.includes('')) out.add('');
   return out;
 }
 // The brief's role part for a start without --role: each installed role that fits the repo, `{...readRole(), why}`
