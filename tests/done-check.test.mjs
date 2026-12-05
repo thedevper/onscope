@@ -3,10 +3,12 @@
 // as tested.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT, run, tempDir } from './helpers.mjs';
+import { alive } from '../scripts/lib/sessions.mjs';
+import { ROOT, endChild, run, tempDir } from './helpers.mjs';
 
 const SCRIPT = 'scripts/done-check.mjs';
 const git = (dir, ...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
@@ -587,28 +589,25 @@ test('#915: a timed-out or stopped rerun of a killed mutant clears its kill to n
 
 // #915 6: done-check stopped by a signal stops its check too, instead of leaving it running as an orphan.
 test('#915: done-check stopped by SIGTERM or SIGINT leaves no check running', async () => {
-  const { spawn } = await import('node:child_process');
-  const { once } = await import('node:events');
-  for (const sig of ['SIGTERM', 'SIGINT']) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130]]) {
     const s = setup();
     const pidFile = join(s.home, 'pid');
     let pid;
     const k = spawn(process.execPath, [join(ROOT, SCRIPT), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`],
       { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, stdio: 'ignore' });
     try {
-      for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
+      for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
       pid = +readFileSync(pidFile, 'utf8');
+      const ended = once(k, 'exit');
       k.kill(sig);
-      await once(k, 'exit');
-      let alive = true;
-      for (let i = 0; i < 40 && alive; i++) {
-        try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 50)); } catch { alive = false; }
-      }
-      assert.equal(alive, false, `${sig}: the check ${pid} still runs after done-check ended`);
+      assert.deepEqual(await ended, [code, null], `${sig}: done-check ends as a run stopped by ${sig}`);
+      for (let i = 0; i < 40 && alive(pid); i++) await sleep(50);
+      assert.equal(alive(pid), false, `${sig}: the check ${pid} still runs after done-check ended`);
       assert.equal(existsSync(s.ledger()), false, `${sig}: a stopped run was recorded`);
     } finally {
-      if (k.exitCode === null && k.signalCode === null) k.kill('SIGKILL');
-      try { if (pid) process.kill(pid, 'SIGKILL'); } catch {} // a check the old code left running
+      await endChild(k);
+      if (alive(pid)) process.kill(pid, 'SIGKILL'); // a check the old code left running
     }
   }
 });

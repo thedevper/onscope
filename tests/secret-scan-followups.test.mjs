@@ -85,8 +85,10 @@ test("#865 4: a tag's message file is read only at a push that may send that tag
   git(s.repo, 'tag', 'v9');
   asks(s.scan('git tag -f -a -F msg.txt V9 && git push -f origin v9'), 'the tag made as V9, pushed as v9');
   // #949 2: a tag step whose name it cannot read (an option it does not know, more names than git takes) may send its
-  // message file with any push
-  for (const cmd of ['git tag -a -F msg.txt --trailer k:v v1 && git push origin main', 'git tag -a -F msg.txt v1 v2 v3 && git push origin main']) asks(s.scan(cmd), cmd);
+  // message file with any push. A delete push reads no tag, so only the filter's no-name clause reads the file there: it
+  // still asks, as it did before #949 (a probe: without the clause it is quiet).
+  for (const cmd of ['git tag -a -F msg.txt --trailer k:v v1 && git push origin main', 'git tag -a -F msg.txt v1 v2 v3 && git push origin main',
+    'git tag -a -F msg.txt --trailer k:v v1 && git push origin --delete old']) asks(s.scan(cmd), cmd);
   git(s.repo, 'config', 'push.followTags', 'true');
   asks(s.scan('git tag -a -F msg.txt v1 && git push origin main'), 'push.followTags');
 });

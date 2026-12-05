@@ -18,6 +18,7 @@
 // The check's output is passed through as it runs and read for node --test's totals, kept in the record (#821).
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:os';
 import { resolve } from 'node:path';
 import { cleanEnv, git, hidesEdits, isClean, latest, ledgerPath, mutantsOf, record, recordMutant, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
 
@@ -93,13 +94,19 @@ if (o.tested) {
   process.exit(1);
 }
 
+let stoppedBy = null; // the signal that stopped done-check itself (#915 6)
 // The command with its output passed through and read for its totals; resolves to {exit, signal, error, counts}.
 async function runCheck() {
   for (const out of [process.stdout, process.stderr]) out.on('error', () => {}); // a reader that left (| head) does not stop the run or its record
   const child = spawn(cmd[0], cmd.slice(1), { cwd: dir, env: cleanEnv(), stdio: ['inherit', 'pipe', 'pipe'] });
-  // #915 6: done-check stopped by a signal passes it on, so the check does not run on as an orphan; done-check then
-  // ends as the check does (stopped by that signal: nothing recorded).
-  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => child.kill(sig));
+  // #915 6: done-check stopped by a signal passes it on, so the check does not run on as an orphan; once the check
+  // ends (stopped: nothing recorded), done-check exits 128+N as a process stopped by that signal reads.
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.once(sig, () => {
+      stoppedBy = sig;
+      child.kill(sig);
+    });
+  }
   const sums = totals();
   for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
     from.setEncoding('utf8'); // whole characters: a chunk may end inside the ℹ of a totals line
@@ -128,7 +135,7 @@ async function runCheck() {
 // Exit once our own output is out: on macOS a write to a pipe is async, and process.exit would cut the check's tail.
 async function end(code) {
   for (const out of [process.stdout, process.stderr]) await new Promise((r) => out.write('', r));
-  process.exit(code);
+  process.exit(stoppedBy ? 128 + constants.signals[stoppedBy] : code);
 }
 // The mutant: the worktree's diff from HEAD, staged or not, and its hash; null when the files equal HEAD's.
 const untracked = () => git(dir, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none').split('\n').some((l) => l.startsWith('??'));
