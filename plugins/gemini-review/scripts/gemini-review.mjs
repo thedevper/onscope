@@ -402,6 +402,23 @@ const reference = (v) => /^(?:\$\{[^}]*\}|\$[A-Za-z_]\w*|<[^<>]*>|\{\{.*\}\}|%[^
 // #897: a regex source set to a key (scripts that look for tokens hold them), not a secret: a backslash escape, a
 // bracketed class, and no run of 20 letters and digits, which a random token has.
 const regexLike = (v) => /\\[$()[\]{}.^*+?|/dDwWsSb]/.test(v) && /\[[^\]]{1,100}\]/.test(v) && !/[A-Za-z0-9]{20}/.test(v);
+// #980: an obvious made-up value set to a key, on any path, by an allowlist: one character repeated (xxxxxxxx, ********),
+// or ASCII letters, - and _ alone, then at most a number of 4 digits, read as words at - _ and a case change
+// (MyTestKey123: my test key), where every word is from PLACEHOLDER_WORDS or is xxx (x of 3 or more), and one is a
+// marker (MARKER). So test-key, fake-api-key-123, your-api-key-here and exampleClientSecretValue pass; any other word
+// (test-xioaaogyjcljggs, whsec_test_…, Latest-…), a digit inside, a longer number, or any other character (a dot, a
+// symbol, a letter outside ASCII) counts. A provider's prefix still counts. Every value but these words still counts, so
+// what passes is a value made of them, such as my-test-password-1.
+const MARKER = /^(?:tests?|fake|example|dummy|placeholder|sample|changeme|redacted|your|x{3,})$/;
+const PLACEHOLDER_WORDS = new Set(['my', 'here', 'goes', 'api', 'key', 'keys', 'token', 'secret', 'password', 'pass', 'value',
+  'client', 'access', 'auth', 'id']);
+const placeholder = (v) => {
+  if (/^(.)\1*$/.test(v)) return true;
+  const body = v.replace(/[-_]?\d{1,4}$/, '');
+  if (!/^[A-Za-z_-]+$/.test(body)) return false;
+  const words = (body.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+/g) ?? []).map((w) => w.toLowerCase());
+  return words.some((w) => MARKER.test(w)) && words.every((w) => MARKER.test(w) || PLACEHOLDER_WORDS.has(w));
+};
 // #897: a test file of source code, by a folder or a file name: tests, __tests__, spec, fixtures, testdata, __mocks__, or
 // *.test.*, *.spec.*, *_test.*, *-test.*, *_spec.*, *-spec.*, test_*.py. A generic shape passes there; a provider's
 // shape does not. Never a config, CI or deploy file (YAML, JSON, properties, Terraform, shell, env: no code extension),
@@ -450,7 +467,7 @@ export function secretIn(diff, files = []) {
     if (urlPassword(line)) return { file, kind: 'a password in a URL' };
     for (const m of line.matchAll(ASSIGN)) {
       const value = m[3] ?? m[4];
-      if ((!test || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return { file, kind: 'a password or token value' };
+      if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return { file, kind: 'a password or token value' };
     }
   }
   return null;
