@@ -1,0 +1,278 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ROOT, tempDir } from './helpers.mjs';
+import { send } from '../scripts/lib/inbox.mjs';
+import { STALL_SETTLE_MS } from '../scripts/lib/wake.mjs';
+import { BEAT_DAY_MS, beatState, beatStep, changeWatch, plist, repoOf, WATCH_GRACE_MS } from '../skills/master/scripts/lib/change-watch.mjs';
+
+const MIN = 60_000;
+const ok = (v) => ({ exitCode: 0, stdout: JSON.stringify(v), stderr: '' });
+const keys = (pairs) => pairs.map(([k]) => k);
+const ghRun = (id, workflowName, conclusion, status = 'completed') => ({ databaseId: id, status, conclusion, headSha: `${id}abcdef00`, workflowName, url: `https://github.com/acme/app/actions/runs/${id}` });
+// A runner answering gh run list with `runs` and claude agents with `agents`; null fails that call.
+const runner = ({ runs = [], agents = [] } = {}, calls = []) => async (argv) => {
+  calls.push(argv);
+  const v = argv[0] === 'gh' ? runs : agents;
+  return v === null ? { exitCode: 1, stdout: '', stderr: 'HTTP 401: Bad credentials' } : ok(v);
+};
+const one = { repoOf: () => ({ repo: 'acme/app', branch: 'main' }) };
+const clock = (t0 = 1_000_000) => {
+  const c = { t: t0, now: () => c.t };
+  return c;
+};
+
+test('a red default branch is one line keyed by its run; the newest finished run of each workflow decides', async () => {
+  const D = tempDir();
+  const calls = [];
+  const runs = [ghRun(9, 'test', null, 'in_progress'), ghRun(8, 'test', 'failure'), ghRun(7, 'test', 'success'), ghRun(6, 'lint', 'success'), ghRun(5, 'lint', 'failure')];
+  const out = await changeWatch({ D, run: runner({ runs }, calls), claude: null, repos: ['/x'], ...one })();
+  assert.deepEqual(keys(out), ['main-red:acme/app:8']);
+  assert.match(out[0][1], /^acme\/app main CI is red: test failure on 8abcdef0 \(https:\/\/github\.com\/acme\/app\/actions\/runs\/8\): /);
+  // Push runs only (a PR's runs are its worker's), enough of them that each workflow's newest finished one is in.
+  assert.deepEqual(calls[0], ['gh', 'run', 'list', '-R', 'acme/app', '--branch', 'main', '--event', 'push', '--limit', '20', '--json', 'databaseId,status,conclusion,headSha,workflowName,url']);
+  const green = await changeWatch({ D, run: runner({ runs: [ghRun(9, 'test', 'success'), ghRun(8, 'test', 'failure')] }), claude: null, repos: ['/x'], ...one })();
+  assert.deepEqual(green, [], 'a later green run clears it');
+});
+
+test('timed_out and startup_failure are red; a newer cancelled or skipped run does not hide a red one', async () => {
+  const D = tempDir();
+  const runs = [ghRun(9, 'test', 'cancelled'), ghRun(8, 'test', 'failure'), ghRun(7, 'lint', 'skipped'), ghRun(6, 'lint', 'timed_out'), ghRun(5, 'build', 'startup_failure'), ghRun(4, 'docs', 'cancelled')];
+  const out = await changeWatch({ D, run: runner({ runs }), claude: null, repos: ['/x'], ...one })();
+  assert.deepEqual(keys(out), ['main-red:acme/app:8', 'main-red:acme/app:6', 'main-red:acme/app:5']);
+});
+
+test('a failed gh read is said, never read as green; a clone with no GitHub remote is skipped', async () => {
+  const D = tempDir();
+  const out = await changeWatch({ D, run: runner({ runs: null }), claude: null, repos: ['/x'], ...one })();
+  assert.deepEqual(keys(out), ['main-read-failed:acme/app']);
+  assert.match(out[0][1], /HTTP 401: Bad credentials/);
+  const calls = [];
+  assert.deepEqual(await changeWatch({ D, run: runner({}, calls), claude: null, repos: ['/x'], repoOf: () => null })(), []);
+  assert.equal(calls.length, 0);
+});
+
+test('a red branch stays open through a failed gh read, so it is not said again once a read works', async () => {
+  const D = tempDir();
+  const c = clock();
+  const answers = [[ghRun(8, 'test', 'failure')], null, [ghRun(8, 'test', 'failure')]];
+  let n = 0;
+  const run = async (argv) => {
+    const v = answers[n++];
+    return v === null ? { exitCode: 1, stdout: '', stderr: 'HTTP 502' } : runner({ runs: v })(argv);
+  };
+  const lines = changeWatch({ D, run, claude: null, repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
+  assert.deepEqual(keys(await lines()), ['main-red:acme/app:8']);
+  c.t += 5 * MIN;
+  assert.deepEqual(keys(await lines()), ['main-read-failed:acme/app', 'main-red:acme/app:8']);
+  c.t += 5 * MIN;
+  assert.deepEqual(keys(await lines()), ['main-red:acme/app:8']);
+});
+
+test('a clone whose git read failed is said and read again; a clone with no GitHub remote is cached', async () => {
+  const D = tempDir();
+  const c = clock();
+  const answers = [{ error: 'timed out' }, { repo: 'acme/app', branch: 'main' }];
+  let asked = 0;
+  const of = async () => answers[Math.min(asked++, 1)];
+  const lines = changeWatch({ D, run: runner({ runs: [] }), claude: null, repos: ['/tmp/example/app'], everyMs: 5 * MIN, now: c.now, repoOf: of });
+  const out = await lines();
+  assert.deepEqual(keys(out), ['main-read-failed:/tmp/example/app']);
+  assert.match(out[0][1], /timed out/);
+  c.t += 5 * MIN;
+  assert.deepEqual(await lines(), []);
+  c.t += 5 * MIN;
+  await lines();
+  assert.equal(asked, 2, 'the good answer is kept');
+});
+
+test('a dead-worker read that throws is tried again in everyMs', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  const c = clock();
+  let fail = true;
+  const calls = [];
+  const run = async (argv) => {
+    calls.push(argv);
+    if (fail) throw new Error('boom');
+    return ok([died('refund')]);
+  };
+  const lines = changeWatch({ D, run, claude: '/bin/claude', everyMs: 5 * MIN, now: c.now });
+  await assert.rejects(lines(), /boom/);
+  fail = false;
+  c.t += 5 * MIN;
+  await lines();
+  assert.equal(calls.length, 2);
+});
+
+test('reads at most every everyMs and keeps the last lines in between', async () => {
+  const D = tempDir();
+  const calls = [];
+  const c = clock();
+  const lines = changeWatch({ D, run: runner({ runs: [ghRun(8, 'test', 'failure')] }, calls), claude: null, repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
+  assert.equal((await lines()).length, 1);
+  c.t += 4 * MIN;
+  assert.equal((await lines()).length, 1);
+  assert.equal(calls.length, 1);
+  c.t += MIN;
+  await lines();
+  assert.equal(calls.length, 2);
+});
+
+const registry = (D, workers) => writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers }));
+const bg = (name) => ({ name, kind: 'bg', session: `sid-${name}` });
+const listed = (name, extra) => ({ sessionId: `sid-${name}`, kind: 'background', name, state: 'working', status: 'busy', pid: 42, ...extra });
+const died = (name) => listed(name, { pid: null, status: null });
+
+test('a worker that died mid-turn is named after the settle time; a running one and one with unread mail are not', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund'), bg('search'), bg('mail'), { name: 'mine', kind: 'adopted', session: 'sid-mine' }]);
+  send(D, 'mail', { from: 'onscope-master', text: 'go' });
+  const c = clock();
+  const agents = [died('refund'), listed('search'), died('mail'), died('mine')];
+  const lines = changeWatch({ D, run: runner({ agents }), claude: '/bin/claude', everyMs: 5 * MIN, now: c.now });
+  assert.deepEqual(await lines(), [], 'a session starting lists the same shape for ~2 s');
+  c.t += STALL_SETTLE_MS;
+  const out = await lines();
+  assert.deepEqual(keys(out), ['dead:refund:sid-refund']);
+  assert.match(out[0][1], /^refund's session died mid-turn .*worker\.mjs --nudge refund$/);
+});
+
+test('the settle re-read lists the sessions again without reading CI again', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  const c = clock();
+  const calls = [];
+  const lines = changeWatch({ D, run: runner({ runs: [ghRun(8, 'test', 'failure')], agents: [died('refund')] }, calls), claude: '/bin/claude', repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
+  assert.deepEqual(keys(await lines()), ['main-red:acme/app:8']);
+  c.t += STALL_SETTLE_MS;
+  assert.deepEqual(keys(await lines()), ['main-red:acme/app:8', 'dead:refund:sid-refund']);
+  assert.deepEqual(calls.map((a) => a[0]).sort(), ['/bin/claude', '/bin/claude', 'gh'], 'gh once, the listing twice');
+});
+
+test('a worker back to running before the settle time is not named', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  const c = clock();
+  const agents = [died('refund')];
+  const lines = changeWatch({ D, run: runner({ agents }), claude: '/bin/claude', now: c.now });
+  await lines();
+  agents[0] = listed('refund');
+  c.t += STALL_SETTLE_MS;
+  assert.deepEqual(await lines(), []);
+  agents[0] = died('refund');
+  c.t += STALL_SETTLE_MS;
+  assert.deepEqual(await lines(), [], 'its settle time starts again');
+});
+
+test('a failed listing is said; no bg worker runs no listing', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  assert.deepEqual(keys(await changeWatch({ D, run: runner({ agents: null }), claude: '/bin/claude' })()), ['dead-list-failed']);
+  registry(D, []);
+  const calls = [];
+  assert.deepEqual(await changeWatch({ D, run: runner({}, calls), claude: '/bin/claude' })(), []);
+  assert.equal(calls.length, 0);
+});
+
+test('beatState: up, down, and unknown when a read failed', () => {
+  const agents = [{ sessionId: 'm1', pid: 7 }, { sessionId: 'm2', pid: null }];
+  assert.deepEqual(beatState({ agents, session: 'm1', ps: 'node /p/broker.mjs --watch --once\n' }), { master: 'up', watch: 'up' });
+  assert.deepEqual(beatState({ agents, session: 'm2', ps: 'zsh\n' }), { master: 'down', watch: 'down' });
+  assert.deepEqual(beatState({ agents: undefined, session: 'm1', ps: undefined }), { master: 'unknown', watch: 'unknown' });
+  assert.deepEqual(beatState({ agents, session: undefined, ps: '' }), { master: 'unknown', watch: 'down' });
+  // Lines that only name the watch are not it (shapes seen in ps on the developer Mac, paths made up).
+  const shell = "/bin/zsh -c source /tmp/example/snapshot.sh && eval 'node /tmp/example/scripts/broker.mjs --watch --once' < /dev/null\ngrep broker.mjs --watch\npgrep -f broker.mjs --watch\n";
+  assert.equal(beatState({ agents, session: 'm1', ps: shell }).watch, 'down');
+  assert.equal(beatState({ agents, session: 'm1', ps: `${shell}/opt/homebrew/bin/node /tmp/example/scripts/broker.mjs --watch\n` }).watch, 'up');
+  // node with a flag, and a plugin path with a space, are the watch too.
+  assert.equal(beatState({ agents, session: 'm1', ps: 'node --no-warnings /tmp/Example Support/scripts/broker.mjs --watch --once\n' }).watch, 'up');
+});
+
+test('beatStep: silent on the same state, says a change, and a heartbeat once a day', () => {
+  const up = { master: 'up', watch: 'up' };
+  const t = 10 * BEAT_DAY_MS;
+  const a = beatStep(undefined, up, t);
+  assert.deepEqual(a.say, [], 'a first beat all up says nothing');
+  assert.deepEqual(beatStep(a.save, up, t + 5 * MIN).say, []);
+  assert.deepEqual(beatStep(a.save, up, t + BEAT_DAY_MS).say, ['heartbeat: change watch alive; master up, watch up'], 'a day on: the heartbeat');
+  const down = beatStep(a.save, { master: 'down', watch: 'up' }, t + 10 * MIN);
+  assert.deepEqual(down.say, ['the onscope master session is down (was up)']);
+  assert.equal(down.save.beatAt, t + 10 * MIN);
+  assert.deepEqual(beatStep(down.save, { master: 'down', watch: 'up' }, t + 15 * MIN).say, [], 'still down: said once');
+  assert.deepEqual(beatStep(down.save, up, t + 20 * MIN).say, ['the onscope master session is up (was down)']);
+  assert.deepEqual(beatStep(down.save, { master: 'down', watch: 'up' }, t + 10 * MIN + BEAT_DAY_MS).say, ['heartbeat: change watch alive; master down, watch up']);
+  assert.deepEqual(beatStep(undefined, { master: 'unknown', watch: 'up' }, t).say, ['the onscope master session is unknown (it could not be read)']);
+});
+
+test('beatStep: the watch gone between a wake and its re-arm is not down; gone past the grace it is, once', () => {
+  const up = { master: 'up', watch: 'up' };
+  const gone = { master: 'up', watch: 'down' };
+  const t = 10 * BEAT_DAY_MS;
+  let s = beatStep(undefined, up, t).save;
+  const brief = beatStep(s, gone, t + 5 * MIN);
+  assert.deepEqual(brief.say, []);
+  assert.equal(brief.save.watchGoneAt, t + 5 * MIN, 'the grace start is saved though nothing is said');
+  assert.deepEqual(beatStep(brief.save, up, t + 10 * MIN).save.watchGoneAt, undefined, 'back: the grace ends');
+  s = brief.save;
+  s = beatStep(s, gone, t + 5 * MIN + WATCH_GRACE_MS - 1).save;
+  assert.equal(s.state.watch, 'up');
+  const late = beatStep(s, gone, t + 5 * MIN + WATCH_GRACE_MS);
+  assert.deepEqual(late.say, ["the master's broker watch is down (was up)"]);
+  assert.deepEqual(beatStep(late.save, gone, t + 5 * MIN + WATCH_GRACE_MS + 5 * MIN).say, [], 'said once');
+  // A ps read that failed in the grace keeps its start: gone past the grace from the first down beat is down.
+  const blip = beatStep(brief.save, { master: 'up', watch: 'unknown' }, t + 10 * MIN).save;
+  assert.equal(blip.watchGoneAt, t + 5 * MIN);
+  assert.deepEqual(beatStep(blip, gone, t + 5 * MIN + WATCH_GRACE_MS).say, ["the master's broker watch is down (was unknown)"]);
+});
+
+test('repoOf reads the GitHub repo and default branch through the runner; plist runs --beat every 5 minutes', async () => {
+  const git = (url, head) => async (argv) => (argv.includes('get-url') ? url : head);
+  const calls = [];
+  const spy = async (argv) => (calls.push(argv), { exitCode: 0, stdout: argv.includes('get-url') ? 'git@github.com:acme/app.git\n' : 'origin/trunk\n', stderr: '' });
+  assert.deepEqual(await repoOf(spy, '/x'), { repo: 'acme/app', branch: 'trunk' });
+  assert.deepEqual(calls[0].slice(0, 7), ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', '/x']);
+  assert.equal(await repoOf(git({ exitCode: 0, stdout: 'https://gitlab.com/a/b.git\n', stderr: '' }), '/x'), null);
+  assert.equal(await repoOf(git({ exitCode: 2, stdout: '', stderr: "error: No such remote 'origin'\n" }), '/x'), null);
+  // No origin/HEAD: GitHub's default branch, or a failed read, never a guessed main.
+  const noHead = (view) => async (argv) => (argv[0] === 'gh' ? view : argv.includes('get-url') ? { exitCode: 0, stdout: 'https://github.com/acme/app\n', stderr: '' } : { exitCode: 128, stdout: '', stderr: 'not a symbolic ref' });
+  assert.deepEqual(await repoOf(noHead({ exitCode: 0, stdout: 'master\n', stderr: '' }), '/x'), { repo: 'acme/app', branch: 'master' });
+  assert.deepEqual(await repoOf(noHead({ exitCode: 1, stdout: '', stderr: 'HTTP 401: Bad credentials\n' }), '/x'), { error: 'no origin/HEAD and gh repo view failed (HTTP 401: Bad credentials)' });
+  assert.deepEqual(await repoOf(git({ exitCode: 128, stdout: '', stderr: 'fatal: not a git repository\n' }), '/x'), { error: 'fatal: not a git repository' });
+  assert.deepEqual(await repoOf(git(undefined), '/x'), { error: 'git did not run or ran past 10 s' });
+  const p = plist('/usr/bin/node', '/a&b/change-watch.mjs', { PATH: '/tmp/example/bin:/usr/bin', HOME: '/tmp/example' });
+  assert.match(p, /<string>\/a&amp;b\/change-watch\.mjs<\/string>\s*<string>--beat<\/string>/);
+  assert.match(p, /<key>EnvironmentVariables<\/key>\s*<dict>\s*<key>PATH<\/key><string>\/tmp\/example\/bin:\/usr\/bin<\/string>\s*<\/dict>/, 'launchd PATH has no claude');
+  assert.match(p, /<key>StartInterval<\/key><integer>300<\/integer>/);
+});
+
+// The broker's seen file (code-review on PR #1001): a --once that ends before its first change read lands keeps the
+// red key the master already saw, so the next --once does not wake it on that red branch again; a read that landed
+// and found it green drops it.
+test('broker --watch --once keeps a seen red key its change read has not reached, and drops one a read found green', () => {
+  const clone = tempDir();
+  const git = (...a) => execFileSync('git', ['-C', clone, ...a], { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', 'https://github.com/acme/app.git');
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const once = (ghSleep) => {
+    const cfg = tempDir();
+    const data = join(cfg, 'onscope');
+    const bin = join(cfg, 'bin');
+    mkdirSync(data, { recursive: true });
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh\nsleep ${ghSleep}\necho '[]'\n`);
+    chmodSync(join(bin, 'gh'), 0o755);
+    writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [clone] }));
+    writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
+    writeFileSync(join(data, 'watch-seen.json'), JSON.stringify(['main-red:acme/app:8']));
+    const env = { PATH: `${bin}:${process.env.PATH}`, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000ab' };
+    const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'broker.mjs'), '--watch', '--once', '--for', '2'], { env, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(readFileSync(join(data, 'watch-seen.json'), 'utf8'));
+  };
+  assert.deepEqual(once(5),['main-red:acme/app:8'], 'gh still reading at the end: kept');
+  assert.deepEqual(once(0), [], 'gh read green: dropped');
+});

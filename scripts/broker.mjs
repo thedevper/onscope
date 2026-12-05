@@ -782,7 +782,22 @@ async function watch(args) {
   const { stallWatch } = await import('./lib/agent-stall.mjs');
   const { configDir } = await import('./lib/paths.mjs');
   const readStalls = stallWatch({ configDir: configDir(), session: process.env.CLAUDE_CODE_SESSION_ID, pid: process.env.CLAUDE_PID, stallMinutes: cfg.stallMinutes });
-  const allLines = () => [...lines(), ...box, ...pr, ...readStalls()];
+  // Change watch (skills/master/scripts/lib/change-watch.mjs): the registered repos' default-branch CI red and workers
+  // that died mid-turn with nothing to wake them, read every changePollMs (broker.json, 60 s to an hour, default 5 minutes).
+  const { changeWatch } = await import('../skills/master/scripts/lib/change-watch.mjs');
+  const changeLines = changeWatch({ D, run, claude, repos: cfg.repos, everyMs: cfg.changePollMs });
+  let change = [];
+  let changeLanded = false; // a change read finished in this run: until then its saved keys are kept, never pruned
+  let changeReading = null;
+  const readChanges = () => {
+    if (changeReading) return;
+    changeReading = changeLines()
+      .then((l) => ((change = l), (changeLanded = true)))
+      // A failed pass keeps the open keys, so a red branch already said is not said again once a pass reads it.
+      .catch((err) => (change = [...change.filter(([k]) => k !== 'change-watch-failed'), ['change-watch-failed', `the change watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): a red default branch or a dead worker may go unseen`]]))
+      .finally(() => (changeReading = null));
+  };
+  const allLines = () => [...lines(), ...box, ...pr, ...change, ...readStalls()];
   const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
   // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
@@ -801,6 +816,7 @@ async function watch(args) {
   while (Date.now() < end && Date.now() < doneAt) {
     readBoxes();
     readPrs();
+    readChanges();
     for (const [key, line] of allLines()) {
       if (seen.has(key)) continue;
       seen.add(key);
@@ -815,7 +831,9 @@ async function watch(args) {
   // the owner again; only ids a pass saw, so a request queued after the last pass is still new to that --once.
   try {
     const open = openIds();
-    writeJsonAtomic(seenFile, [...seen].filter((id) => open.has(id)));
+    // A --once that ends before its first change read lands keeps the saved red and dead keys it could not read yet.
+    const notRead = changeLanded ? [] : [...late].filter((id) => /^(?:main-red|dead):/.test(id));
+    writeJsonAtomic(seenFile, [...[...seen].filter((id) => open.has(id)), ...notRead]);
   } catch (err) {
     process.stderr.write(`onscope broker: could not save ${seenFile} (${err.message}); the next --once may show these again\n`);
   }
