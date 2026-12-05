@@ -3652,6 +3652,13 @@ export const register: Register = on => {
     const width = e.props.bodyColumns
     paneColumns = width
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
+    // #618: what the phone shows of a command or an approval to read: up to three lines, and a longer one says how much is
+    // cut and where the rest is, never a bare ellipsis (security review: a tail past the edge would be approved unseen).
+    const phoneCut = (s: string) => {
+      const room = 3 * Math.max(20, width - 6)
+      const chars = [...s]
+      return chars.length > room ? `${chars.slice(0, room - 40).join('')} … (ตัดไป ${chars.length - room + 40} ตัวอักษร ดูทั้งหมดใน รายละเอียด)` : s
+    }
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
     // until its answer is seen not to have reached the worker. Answers to questions gone are dropped.
     // Pruned in the poll alone, from a full read: the last read's snapshot hides questions it could not read.
@@ -3691,7 +3698,7 @@ export const register: Register = on => {
     const olds = shown.filter(q => isOld(q, now))
     const gates = shown.filter(q => !q.review && !isOld(q, now))
     const focusable = shown.filter(q => showOld || !isOld(q, now)) // a folded old question is not drawn
-    for (const k of [...phoneAsks]) if (!shown.some(q => itemId(q) === k)) phoneAsks.delete(k) // #618: forget a question gone
+    if (phoneAsks.size) { const ids = new Set(shown.map(itemId)); for (const k of [...phoneAsks]) if (!ids.has(k)) phoneAsks.delete(k) } // #618: forget a question gone
     // What the รอคุณ box shows, and a worker stopped at the usage limit that only a press of ตอบ wakes (#764).
     const prompted = snap.rows.filter(onPrompt)
     for (const w of [...promptSeenAt.keys()]) if (!prompted.some(r => r.name === w)) promptSeenAt.delete(w)
@@ -3829,6 +3836,11 @@ export const register: Register = on => {
       return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1} flexGrow={grow ? 1 : undefined} justifyContent={grow ? 'center' : undefined}>{button}</Box>
     }
 
+    // #618: the phone's รายละเอียด fold of a request card or an [อนุมัติ] question; i goes to the first one still open.
+    const foldChip = (key: string, open: Set<string>, id: string, waits: boolean) => (
+      chip(key, open.has(id) ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!open.delete(id)) open.add(id); $.ui.invalidate('ui.render') }, 'quiet', waits && infoKeyFree ? ((infoKeyFree = false), 'i') : undefined)
+    )
+
     const opened = new Set<string>() // one เปิด session per worker: Button keys must be unique
     const openButton = (worker: string) => {
       if (!WORKER_NAME.test(worker) || opened.has(worker)) return null
@@ -3868,13 +3880,8 @@ export const register: Register = on => {
       // the cwd and the whole command fold behind รายละเอียด (key i on the first card). The press paths are the same.
       if (compact) {
         const more = phoneDetails.has(c.stem)
-        // What is approved must be read: the command wraps over up to three lines, and a longer one says how much is cut
-        // and where the rest is, never a bare ellipsis (security review: a tail past the edge would run unseen).
-        const room = 3 * Math.max(20, width - 6)
-        const chars = [...full]
-        const brief = chars.length > room ? `${chars.slice(0, room - 40).join('')} … (ตัดไป ${chars.length - room + 40} ตัวอักษร ดูทั้งหมดใน รายละเอียด)` : full
-        const infoKey = infoKeyFree && !done && !c.expired ? ((infoKeyFree = false), 'i') : undefined // the first card still to answer
-        const details = chip(`details-${c.stem}`, more ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!phoneDetails.delete(c.stem)) phoneDetails.add(c.stem); $.ui.invalidate('ui.render') }, 'quiet', infoKey)
+        const brief = phoneCut(full)
+        const details = foldChip(`details-${c.stem}`, phoneDetails, c.stem, !done && !c.expired)
         return shut(
           <Box key={`card-${c.stem}`} flexDirection="column">
             <Text bold wrap="wrap">{req.worker} <Text color={P.dim}>{req.tool}{req.tool === 'Bash' ? ' $' : ''}</Text> {brief}</Text>
@@ -3970,12 +3977,10 @@ export const register: Register = on => {
       // ไม่ทำ, เก็บไว้ทีหลัง, อื่นๆ fold behind รายละเอียด (key i on the first item still to answer). Same answer path.
       const compact = phone && q.approval === true
       const more = compact && phoneAsks.has(id)
-      const room = 3 * Math.max(20, width - 6)
-      const chars = [...q.text]
-      const cutText = compact && chars.length > room
-      const brief = cutText && !more ? `${chars.slice(0, room - 40).join('')} … (ตัดไป ${chars.length - room + 40} ตัวอักษร ดูทั้งหมดใน รายละเอียด)` : q.text
-      const folds = answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) // the quiet answers fold on the phone
-      const details = compact && (cutText || folds) && chip(`details-q-${id}`, more ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!phoneAsks.delete(id)) phoneAsks.add(id); $.ui.invalidate('ui.render') }, 'quiet', answerable && infoKeyFree ? ((infoKeyFree = false), 'i') : undefined)
+      const short = compact ? phoneCut(q.text) : q.text
+      const brief = more ? q.text : short
+      const choices = answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) // the quiet answers fold on the phone
+      const details = compact && (short !== q.text || choices) && foldChip(`details-q-${id}`, phoneAsks, id, answerable)
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
         {(unsent.length > 1 || held > 0) && mine.find(x => shown.includes(x)) === q && (
@@ -4039,17 +4044,13 @@ export const register: Register = on => {
           </Box>
         ))}
         {undecided.length > 0 && inChat.length > 0 && <Text color={P.ok} wrap="wrap">  ✓ ตอบแล้วใน chat ของ master: {inChat.map(d => d.x.worker).join(', ')} กดที่นี่ตอบเฉพาะ {undecided.map(d => d.x.worker).join(', ')}</Text>}
-        {answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) && (compact ? (
-          <Box flexDirection={q.options.length <= 2 ? 'row' : 'column'} columnGap={1}>
-            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey(), true))}
+        {choices && (
+          <Box {...(compact ? { flexDirection: q.options.length <= 2 ? 'row' : 'column', columnGap: 1 } as const : { flexDirection: 'column', alignItems: 'flex-start', paddingLeft: 2 } as const)}>
+            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey(), compact))}
           </Box>
-        ) : (
-          <Box flexDirection="column" alignItems="flex-start" paddingLeft={2}>
-            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey()))}
-          </Box>
-        ))}
+        )}
         {details}
-        {answerable && WORKER_NAME.test(q.worker) && (!compact || more || !folds) && (
+        {answerable && WORKER_NAME.test(q.worker) && (!compact || more || !choices) && (
           <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={3}>
             {chip(`ans-${id}-no`, 'ไม่ทำ', pick(NOPE), 'quiet')}
             {chip(`ans-${id}-later`, 'เก็บไว้ทีหลัง', pick(LATER), 'quiet')}
