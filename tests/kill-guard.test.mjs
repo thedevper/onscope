@@ -365,6 +365,16 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
     `node bin/x.mjs --note "$((1+$(pkill -f ${OUT})))"`,
     `node bin/x.mjs -- "a b" "$(( $(pkill -f ${OUT}) ))"`,
     `node bin/x.mjs --note "$(( \${x:-$(pkill -f ${OUT})} ))"`,
+    // #985: a real substitution in prose still runs: its command is read, quoted or not, joined to a quoted part or not.
+    `node bin/worker.mjs --wake w -- "review: \`pkill -f ${OUT}\` ran"`,
+    `node bin/worker.mjs --wake w -- "review: $(pkill -f ${OUT}) ran"`,
+    `node bin/worker.mjs --wake w -- 'review: '$(pkill -f ${OUT})`,
+    `node bin/worker.mjs --wake w -- 'review: '"\`killall ${OUT}\`"`,
+    `node bin/worker.mjs --wake w -- 'review: '\`pkill -f ${OUT}\``,
+    `node bin/x.mjs --note "a $(sh -c 'pkill -f ${OUT}')"`,
+    `node bin/x.mjs --note "a $(eval 'pkill -f ${OUT}')"`,
+    `node bin/x.mjs --note "$(sudo pkill -f ${OUT})"`,
+    `node bin/x.mjs --note "a <(pkill -f ${OUT})" <(pkill -f ${OUT})`,
     // #944 review round 3: a program after a bare -- makes its words a command line.
     `node bin/x.mjs -- ssh localhost "a; pkill -f ${OUT}"`,
     `node bin/x.mjs -- hyperfine "a; pkill -f ${OUT}"`,
@@ -406,6 +416,8 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
   const reason = (c) => JSON.parse(res[bad.indexOf(c)].stdout).hookSpecificOutput.permissionDecisionReason;
   assert.match(reason(`trap 'pkill -f ${OUT}' EXIT; true`), /write it without the word/);
   assert.doesNotMatch(reason(`pkill -f '${OUT}'`), /write it without the word/);
+  // #985: text handed to a program is told to come from a file.
+  assert.match(reason(`trap 'pkill -f ${OUT}' EXIT; true`), /write the text to a file/);
   // sh -c with a literal body is read, so pgrep names what it reaches.
   assert.match(reason(`bash -c "pkill -f ${OUT}"`), /would reach/);
   // bypassPermissions too: a deny holds in every mode.
@@ -524,6 +536,16 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
     `node ./scripts/x.mjs -m "fix: (pkill -f ${OUT}) refused; then pkill"`,
     `sh -c 'node bin/map.mjs --note "x; pkill -f ${OUT}"'`,
     `node bin/x.mjs 'command -v killall'`,
+    // #985: a backquote, $( or <( in quoted prose is text, not a substitution (a code review quoting the tool).
+    `node bin/worker.mjs --wake w -- 'review: the guard misses \`pkill -f ${OUT}\` on Linux'`,
+    `node bin/worker.mjs --wake w -- 'review: $(pkill -f ${OUT}) and <(killall x) are read'`,
+    `node bin/worker.mjs --wake w -- "review: the guard misses \\\`pkill -f ${OUT}\\\` and \\$(killall x)"`,
+    `node bin/x.mjs --note 'a; \`killall ${OUT}\` is refused'`,
+    `node bin/worker.mjs --wake w -- 'review:\n\`pkill -f ${OUT}\` on its own line is refused'`,
+    `true && node bin/worker.mjs --wake w -- 'see \`sudo pkill -f ${OUT}\`'`,
+    `true; node bin/worker.mjs --wake w \\\n  -- 'see \`pkill -f ${OUT}\`'`,
+    `sh -c "node bin/x.mjs --note 'see \\\`pkill -f ${OUT}\\\`'"`,
+    `node bin/worker.mjs --wake w --quiet -- 'see \`pkill -f ${OUT}\`'`,
   ];
   const res = guard(good);
   good.forEach((c, i) => assert.ok(!denied(res[i]) && res[i].status === 0, `refused: ${JSON.stringify(c)} -> ${JSON.stringify(res[i])}`));
