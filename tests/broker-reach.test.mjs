@@ -625,7 +625,7 @@ test('under the owner\'s confirmed push auto, a push line with a redirect, an ec
     `git log -1 -po ${OTHER}/x && ${own}`,
   ]) assert.equal(await ownOutcome(s, c), 'queued', c);
   const asks = ownSetup({ global: { push: 'ask' } });
-  assert.equal(await ownOutcome(asks, `git fetch -q origin && ${own}`), 'queued', 'switch asks');
+  assert.equal(await ownOutcome(asks, `git fetch -q && ${own}`), 'queued', 'switch asks'); // a bare fetch (chained-push: fetch origin runs)
   assert.equal(recs(s).length + recs(asks).length, 0);
   // Look-alikes that stay plain steps: a long option that only shares a first letter, a cut output.
   for (const c of [

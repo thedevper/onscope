@@ -305,6 +305,17 @@ test('#876: git add of named files and git commit -m before the worker\'s own pu
     `git add a.mjs && git commit -q -m "m" && git status --short; git push origin fix/demo`,
     `git add a.mjs && git status --short && git commit -m "x" && git diff --stat HEAD~1 | tail -3 && git push origin fix/demo`,
     `cd ${s.wt}; git add a.mjs && git commit -q -m "x" && git push origin fix/demo`,
+    // chained-push: -a joins -q, and a fetch or a read before the push (measured in the pane's requests 2026-12-04..05).
+    `git commit -qam "Revert the mutant (#938)" && git push origin fix/demo 2>&1 | tail -1`,
+    `git commit -qam "m" && git diff 7d70f1f HEAD --stat | tail -1; git push origin fix/demo 2>&1 | tail -1`,
+    `git commit -am "m" && git push origin fix/demo`,
+    `git commit -aqm "m" && git push origin fix/demo`,
+    `git commit -a -q -m "m" && git push origin fix/demo`,
+    `git commit --all --quiet -m "m" && git push origin fix/demo`,
+    `git fetch -q origin; git log --oneline HEAD..origin/main; git push -u origin fix/demo 2>&1 | tail -3`,
+    `git fetch origin && git push origin fix/demo`,
+    `git commit -qam "m" && git push --force-with-lease origin fix/demo`, // no fetch: the lease can still refuse
+    `cd ${s.wt} && git fetch -q origin && git commit -qam "m" && git push origin fix/demo`,
   ];
   for (const c of lines) assert.deepEqual(await outcome(s, c), { allow: true }, c);
   assert.deepEqual(records(s).map((r) => [r.by, r.proof]), lines.map((c) => ['switch', /lease/.test(c) ? 'own-lease' : 'push-auto']));
@@ -329,7 +340,37 @@ test('#876: any other step before the own push, or add and commit before another
     `git add ../other/a.mjs && ${own}`,
     `git add ${s.wt}/a.mjs && ${own}`,
     `git add .git/config && ${own}`,
-    `git commit -am "x" && ${own}`,
+    `git commit -am "x" && ${own} && git push origin main`,
+    `git commit -a && ${own}`, // no message: an editor would open
+    `git commit -qa -F tmp/msg && ${own}`,
+    `git commit -aS -m "x" && ${own}`, // a letter outside a and q
+    `git commit -an -m "x" && ${own}`,
+    `git commit -ac "x" && ${own}`,
+    `git commit -am "x" --amend && ${own}`,
+    `git commit -a --no-verify -m "x" && ${own}`,
+    `git commit -am "$(date)" && ${own}`,
+    `git commit -am "x" -a=y && ${own}`,
+    `git -C x commit -am "x" && ${own}`,
+    `cd /tmp && git commit -am "x" && ${own}`,
+    `git fetch --upload-pack=x origin; ${own}`,
+    `git fetch -u origin && ${own}`,
+    `git fetch other && ${own}`,
+    // A fetch refreshes the tracking ref a bare lease compares against: the lease could never refuse, a plain force.
+    `git fetch -q origin && git push --force-with-lease origin fix/demo`,
+    `git fetch origin; git push --force-with-lease origin fix/demo`,
+    `git commit -qam "m" && git fetch -q origin && git push origin fix/demo --force-with-lease`,
+    `cd ${s.wt} && git fetch -q origin; ${own}`, // a failed cd would run the fetch elsewhere
+    `git log --oneline -1; ${own}`, // reads alone, no add, commit or fetch
+    `git fetch -q; ${own}`, // a bare fetch takes the branch's upstream remote
+    `git fetch && ${own}`,
+    `git fetch origin main:main && ${own}`, // a fetch that writes a local branch
+    `git fetch origin +a:b && ${own}`,
+    `git fetch --all && ${own}`,
+    `git fetch -q origin || ${own}`,
+    `git fetch -q origin | tail -1; ${own}`,
+    `cd ${s.wt} && git fetch -q; ${own}`, // a failed cd would run the fetch elsewhere
+    `git fetch -q origin; ${own}; sleep 1`,
+    `git fetch -q origin; ${own} && gh run list`,
     `git commit -s -m "x" && ${own}`,
     `git commit --git-dir=x -m "x" && ${own}`,
     `git --git-dir=x commit -m "x" && ${own}`,
@@ -362,7 +403,6 @@ test('#876: any other step before the own push, or add and commit before another
     `git add a.mjs && git commit -m "x" && git log > tmp/x && ${own}`,
     `git add a.mjs && git commit -m "x" && git log "$(rm -rf tmp)" && ${own}`,
     `git add a.mjs && git commit -m "x" && git log | sh && ${own}`,
-    `git status --short && ${own}`, // reads alone before the push: no add or commit to take off
     `cd tmp; git add a.mjs && git commit -m "x" && ${own}`, // a relative cd (CDPATH)
     // After cd … &&, a ; runs what follows in the starting folder when the cd fails.
     `cd ${s.wt} && git log -1; git add a.mjs && git commit -m "m" && git push origin HEAD`,

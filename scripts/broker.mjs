@@ -228,8 +228,8 @@ async function ownPush(input, worker, why = {}) {
 // each is one of these strict shapes joined by && (after at most the line's one `cd <dir> &&` or `cd <dir>;`), else the line as it is
 // (ownPush then judges what is left as before). git add takes only plain relative paths, never an option, `.`, a `..`
 // part or a .git part; git commit takes only -q and one or more -m with a quoted message (double quotes with no $,
-// backtick, backslash or !; or single quotes): no -a, --amend, -F, --no-verify, -c or -C. Plain git reads (READ, with
-// words of plain letters only, an output cut by | tail or | head -N) may sit between them and the push, joined by &&
+// backtick, backslash or !; or single quotes; -a or --all may join -q, chained-push): no --amend, -F, --no-verify, -c or -C. Plain git reads (READ, with
+// words of plain letters only, an output cut by | tail or | head -N) and git fetch [-q] origin may sit between them and the push, joined by &&
 // or ; (the timed-out lines had `git log --oneline -1 &&` there; master review of #908), but after `cd <dir> &&` a read
 // joined by ; is refused (a failed cd would leave what follows in the starting folder). Neither step changes which
 // branch HEAD names or the push config, so ownLease's checks of the push hold, but the commit's hooks run before the
@@ -238,7 +238,12 @@ async function ownPush(input, worker, why = {}) {
 // the push runs too (no second cd after them). The secret scan reads add, commit and push on one line already.
 const MSG = String.raw`(?:"[^"$\x60\\!]*"|'[^']*')`;
 const ADD = /^git add((?: [\w./@+,%-]+)+) && /;
-const COMMIT = new RegExp(String.raw`^git commit(?: -q| --quiet)*(?: -q?m ${MSG}(?: -q| --quiet)*)+ && `);
+// -a and --all (the files git already tracks, inside the worktree) join -q: -qam, -aqm, -am, -a -q -m (chained-push).
+const COMMIT_OPT = String.raw`(?: -[aq]+| --quiet| --all)`;
+const COMMIT = new RegExp(String.raw`^git commit${COMMIT_OPT}*(?: -[aq]*m ${MSG}${COMMIT_OPT}*)+ && `);
+// git fetch of origin (named, never a bare fetch, which takes the branch's upstream remote) writes refs/remotes/origin/*
+// under the default refspec, never the worktree or HEAD; a changed remote.origin.fetch is clone config, trusted as the push's is.
+const FETCH = /^git fetch(?: -q| --quiet)* origin(?: &&|;) /;
 const PRE_READ = /^(git (?:status|log|rev-parse|diff|show)(?: [\w./:@^~%=,+-]+)*)(?: \| (?:tail|head) -(?:n )?\d{1,4})?(?: &&|;) /;
 const CD_AND = new RegExp(String.raw`^cd ${DIR}(?: &&|;) `);
 // The git dir (by real path) is what a push reads, so it alone names the repo: a nested repo, a submodule and a repo
@@ -256,17 +261,20 @@ function commitless(command, cwd, worktree) {
   const cd = CD_AND.exec(command);
   const pre = cd?.[0] ?? '';
   let rest = command.slice(pre.length);
-  let wrote = false;
+  let fetched = false; // a fetch refreshes origin/<b>, which a bare --force-with-lease compares against: after one it is a plain force
+  let stepped = false; // an add, commit or fetch step: reads alone before the push still go to the owner
   for (;;) {
     const a = ADD.exec(rest);
     const c = !a && COMMIT.exec(rest);
-    const r = !a && !c && PRE_READ.exec(rest);
-    if (!(a || c || r)) break;
+    const f = !a && !c && FETCH.exec(rest);
+    const r = !a && !c && !f && PRE_READ.exec(rest);
+    if (!(a || c || f || r)) break;
     if ((a && a[1].trim().split(' ').some(badPath)) || (r && !READ.test(r[1]))) return command;
     // After `cd <dir> &&`, a `;` would run the steps after it in the starting folder when the cd fails, unchecked.
-    if (r && cd && !pre.endsWith('; ') && r[0].endsWith('; ')) return command;
-    wrote ||= Boolean(a || c);
-    rest = rest.slice((a || c || r)[0].length);
+    if ((r || f) && cd && !pre.endsWith('; ') && (r || f)[0].endsWith('; ')) return command;
+    stepped ||= Boolean(a || c || f);
+    fetched ||= Boolean(f);
+    rest = rest.slice((a || c || f || r)[0].length);
   }
   // Each folder the add and commit may run in (the cd's, and the starting one when there is no cd or the cd may fail)
   // is inside the worktree and in its own repo (a clone or submodule made inside is another; a folder outside whose
@@ -274,7 +282,7 @@ function commitless(command, cwd, worktree) {
   // pushedBranch and ownRepoPush read only the push's own. No cd after them.
   const dirs = cd ? [unquote(cd[1]), ...(pre.endsWith('; ') ? [resolve(cwd || '.')] : [])] : [resolve(cwd || '.')];
   const wt = gitDirOf(worktree);
-  if (!wrote || /^cd\b/.test(rest) || !wt || dirs.some((d) => !inside(d, worktree) || gitDirOf(d) !== wt)) return command;
+  if ((fetched && /--force-with-lease(?!=)/.test(rest)) || !stepped || /^cd\b/.test(rest) || !wt || dirs.some((d) => !inside(d, worktree) || gitDirOf(d) !== wt)) return command;
   return pre + rest;
 }
 const READ = new RegExp(String.raw`^(?:git (?:-C \S+ )?(?:status|log|rev-parse|diff|show)${NO_RUN}(?!.* -[^-\s=]*o)(?: .*)?|(?:tail|head) -(?:n )?\d{1,4})$`, 's');
@@ -301,7 +309,7 @@ async function pushHead(command, cwd = '') {
   }
   return undefined;
 }
-const DEFAULT_AUTO = 'push auto here is the default, which runs unasked only a plain or --force-with-lease push of your own branch as its own call (git push origin <your branch>, or HEAD, with at most one cd, then git add <files>, git commit -m "<message>" and plain git read steps joined by && before it, and plain reads after it); this line is not that, so the owner answers it (push it as its own call; for another branch, an explicit push auto for the repo or a push grant lets it run)';
+const DEFAULT_AUTO = 'push auto here is the default, which runs unasked only a plain or --force-with-lease push of your own branch as its own call (git push origin <your branch>, or HEAD, with at most one cd, then git add <files>, git commit [-a] -m "<message>", git fetch origin and plain git read steps joined by && before it, and plain reads after it); this line is not that, so the owner answers it (push it as its own call; for another branch, an explicit push auto for the repo or a push grant lets it run)';
 // #679: a push the switch would let run but ownPush refused (serve ran it first, its reason in `refused.text`) leaves
 // that reason in `why.text`.
 export async function pushRunsBySwitch(input, worker, why = {}, refused = {}) {
