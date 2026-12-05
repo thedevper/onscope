@@ -84,9 +84,11 @@ phone's lock is the guard; onscope adds nothing in front of a shell the phone op
   `--relay` the device gets mode `local-only`. Treat the link and QR code like a password; an unused offer expires
   and `--rotate` replaces it.
 - **List what is paired:** `orca pair devices` (id, name, kind `Mobile` or `Remote Orca`, paired and last seen times).
-- **Unpair one lost phone, in one step:** `orca pair revoke <id>`. It disconnects the device at once and revokes any
-  links made from terminals it opened. Run it as the desktop's user in a shell on the desktop (a paired client cannot
-  manage access). From the master, say "unpair the phone" and Claude runs both commands.
+- **Unpair one lost phone:** `orca pair devices` to find its id, then `orca pair revoke <id>`. It disconnects the
+  device at once and revokes any links made from terminals it opened. Run it as the desktop's user in a shell on the
+  desktop (a paired client cannot manage access). A phone paired through another desktop (delegated, above) is
+  revoked on both desktops: the same two commands on that desktop too, or it keeps a shell there. From the master,
+  say "unpair the phone" and Claude runs them on this host and says what is left for the other desktop.
 - **Drop every pairing:** `orca serve reset-identity`.
 
 On 1.4.273 there was no per-device revoke; 1.4.290 has one.

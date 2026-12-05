@@ -22,7 +22,10 @@ test('phone request card: the whole command wrapped, the two buttons half the ro
   expect((await ui.findAll({ key: `allow-${STEM}` }))[0]?.props.hotkey).toBe('1')
   expect((await ui.findAll({ key: `deny-${STEM}` }))[0]?.props.hotkey).toBe('2')
   const text = (await label(ui, `card-${STEM}`)) ?? ''
-  for (const hidden of ['เหตุผล', 'ทำไมถาม push', 'cwd']) expect(text).not.toContain(hidden)
+  for (const hidden of ['เหตุผล', 'cwd']) expect(text).not.toContain(hidden)
+  // Why push asks is a warning read before อนุมัติ, as at the desk (code review of #986): shown above the buttons.
+  expect(text.indexOf('ทำไมถาม push: a push of another branch asks')).toBeGreaterThan(-1)
+  expect(text.indexOf('ทำไมถาม push')).toBeLessThan(text.indexOf('อนุมัติ'))
   expect(await ui.findAll({ key: 'open-worker-2' })).toHaveLength(0)
   expect((await ui.findAll({ key: `details-${STEM}` }))[0]?.props.hotkey).toBe('i')
   await ui.unmount()
@@ -36,8 +39,11 @@ test('phone request card: a command past three lines says how much is cut and wh
   const ui = await $.ui.mount(phonePane(46))
   const [head] = await ui.findAll({ type: 'Text', text: /^worker-2 Bash \$ git status/ })
   expect(head?.text).toMatch(/… \(ตัดไป \d+ ตัวอักษร ดูทั้งหมดใน รายละเอียด\)$/)
+  expect([...(head?.text ?? '')].length).toBeLessThanOrEqual(3 * (46 - 6)) // the worker, the tool and the notice fit the three lines
   await ui.press({ key: `details-${STEM}` })
-  expect((await label(ui, `card-${STEM}`)) ?? '').toContain(tail)
+  const card = (await label(ui, `card-${STEM}`)) ?? ''
+  expect(card).toContain(tail)
+  expect(card.split('git status --short')).toHaveLength(2) // the command once, not the cut line and the whole one
   await ui.unmount()
 })
 

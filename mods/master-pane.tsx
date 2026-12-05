@@ -3326,6 +3326,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
       await note($, 'question.gone', { worker: workerOf(k), question: textOf(k) })
     }
     for (const k of [...slots.keys()]) if (!asked.has(k)) slots.delete(k)
+    if (phoneAsks.size) { const ids = new Set(qs.map(itemId)); for (const k of [...phoneAsks]) if (!ids.has(k)) phoneAsks.delete(k) } // #618: a question gone
     // A question of a done thread left out (hiddenBy) is logged once per hiding, so a missing one leaves a trace.
     const hid = new Set<string>()
     for (const { q, why } of hidden) {
@@ -3654,10 +3655,14 @@ export const register: Register = on => {
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
     // #618: what the phone shows of a command or an approval to read: up to three lines, and a longer one says how much is
     // cut and where the rest is, never a bare ellipsis (security review: a tail past the edge would be approved unseen).
-    const phoneCut = (s: string) => {
-      const room = 3 * Math.max(20, width - 6)
+    // lead: what stands before it on the same line (the worker, the tool); the notice's own length is kept out of the room.
+    const phoneCut = (s: string, lead = 0) => {
+      const room = 3 * Math.max(20, width - 6) - lead
       const chars = [...s]
-      return chars.length > room ? `${chars.slice(0, room - 40).join('')} … (ตัดไป ${chars.length - room + 40} ตัวอักษร ดูทั้งหมดใน รายละเอียด)` : s
+      if (chars.length <= room) return s
+      const note = (n: number) => ` … (ตัดไป ${n} ตัวอักษร ดูทั้งหมดใน รายละเอียด)`
+      const keep = Math.max(0, room - [...note(chars.length)].length)
+      return `${chars.slice(0, keep).join('')}${note(chars.length - keep)}`
     }
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
     // until its answer is seen not to have reached the worker. Answers to questions gone are dropped.
@@ -3698,7 +3703,6 @@ export const register: Register = on => {
     const olds = shown.filter(q => isOld(q, now))
     const gates = shown.filter(q => !q.review && !isOld(q, now))
     const focusable = shown.filter(q => showOld || !isOld(q, now)) // a folded old question is not drawn
-    if (phoneAsks.size) { const ids = new Set(shown.map(itemId)); for (const k of [...phoneAsks]) if (!ids.has(k)) phoneAsks.delete(k) } // #618: forget a question gone
     // What the รอคุณ box shows, and a worker stopped at the usage limit that only a press of ตอบ wakes (#764).
     const prompted = snap.rows.filter(onPrompt)
     for (const w of [...promptSeenAt.keys()]) if (!prompted.some(r => r.name === w)) promptSeenAt.delete(w)
@@ -3876,16 +3880,18 @@ export const register: Register = on => {
       const shown = full.length > MAX_SUBJECT ? `${full.slice(0, MAX_SUBJECT)} … (ตัดไป ${full.length - MAX_SUBJECT} ตัวอักษร)` : full
       const reason = typeof req.input.description === 'string' ? req.input.description : ''
       // #618 (owner 2026-12-05, phone: "ปุ่มเล็กไป ต้องเลื่อนจอเยอะ"): on the phone a plain request is the worker and
-      // its command (up to three lines), how long it waits, then the two buttons, each half the row; the reason, why push asks,
-      // the cwd and the whole command fold behind รายละเอียด (key i on the first card). The press paths are the same.
+      // its command (up to three lines), how long it waits, why push asks (a warning is read before อนุมัติ, as at the
+      // desk), then the two buttons, each half the row; the reason, the cwd and the whole command fold behind
+      // รายละเอียด (key i on the first card). The press paths are the same.
       if (compact) {
         const more = phoneDetails.has(c.stem)
-        const brief = phoneCut(full)
-        const details = foldChip(`details-${c.stem}`, phoneDetails, c.stem, !done && !c.expired)
+        const tool = `${req.tool}${req.tool === 'Bash' ? ' $' : ''}`
+        const brief = more ? shown : phoneCut(full, [...`${req.worker} ${tool} `].length)
         return shut(
           <Box key={`card-${c.stem}`} flexDirection="column">
-            <Text bold wrap="wrap">{req.worker} <Text color={P.dim}>{req.tool}{req.tool === 'Bash' ? ' $' : ''}</Text> {brief}</Text>
+            <Text bold wrap="wrap">{req.worker} <Text color={P.dim}>{tool}</Text> {brief}</Text>
             <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
+            {req.pushAsks && <Text color={P.warn} wrap="wrap">ทำไมถาม push: {clean(req.pushAsks)}</Text>}
             {done ? (
               <Box flexDirection="row" gap={2}><Text color={P.dim}>{done} รอ worker</Text>{hide}</Box>
             ) : (
@@ -3895,12 +3901,10 @@ export const register: Register = on => {
                 {hide}
               </Box>
             )}
-            {details}
+            {foldChip(`details-${c.stem}`, phoneDetails, c.stem, !done && !c.expired)}
             {more && (
               <Box flexDirection="column">
-                {brief !== full && <Text wrap="wrap">{shown}</Text>}
                 {reason && <Text color={P.dim} wrap="wrap">เหตุผล: {cut(clean(reason))}</Text>}
-                {req.pushAsks && <Text color={P.warn} wrap="wrap">ทำไมถาม push: {clean(req.pushAsks)}</Text>}
                 <Text color={P.dim} wrap="wrap">cwd {clean(req.cwd)}</Text>
                 {!done && openButton(req.worker)}
               </Box>
@@ -3977,10 +3981,9 @@ export const register: Register = on => {
       // ไม่ทำ, เก็บไว้ทีหลัง, อื่นๆ fold behind รายละเอียด (key i on the first item still to answer). Same answer path.
       const compact = phone && q.approval === true
       const more = compact && phoneAsks.has(id)
-      const short = compact ? phoneCut(q.text) : q.text
+      const short = compact ? phoneCut(q.text, [...`${[q.worker, ...twins.map(x => x.worker)].join(', ')} อนุมัติ `].length) : q.text
       const brief = more ? q.text : short
       const choices = answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) // the quiet answers fold on the phone
-      const details = compact && (short !== q.text || choices) && foldChip(`details-q-${id}`, phoneAsks, id, answerable)
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
         {(unsent.length > 1 || held > 0) && mine.find(x => shown.includes(x)) === q && (
@@ -4049,7 +4052,7 @@ export const register: Register = on => {
             {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey(), compact))}
           </Box>
         )}
-        {details}
+        {compact && (short !== q.text || choices) && foldChip(`details-q-${id}`, phoneAsks, id, answerable)}
         {answerable && WORKER_NAME.test(q.worker) && (!compact || more || !choices) && (
           <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={3}>
             {chip(`ans-${id}-no`, 'ไม่ทำ', pick(NOPE), 'quiet')}
@@ -4424,7 +4427,7 @@ export const register: Register = on => {
             <Text>b l m  สลับ บอร์ด / ล่าสุด / รายงาน (รายงานล่าสุดของแต่ละ worker; จอแคบกด o ก่อน) · p  รายการพักไว้</Text>
             <Text>@ชื่อ worker ข้อความ  พิมพ์ใน master แล้วส่งเข้า worker นั้นตรงๆ (ปุ่ม ตอบ ใส่ @ชื่อ ให้)</Text>
             <Text>o  (จอแคบ ≤60 คอลัมน์) เปิด/ซ่อน บอร์ด ล่าสุด รายงาน</Text>
-            <Text>i  (จอแคบ) เปิด/ซ่อน รายละเอียดของคำขอแรกที่ยังรอตอบ: เหตุผล ทำไมถาม push และ cwd</Text>
+            <Text>i  (จอแคบ) เปิด/ซ่อน รายละเอียดของคำขอหรือคำถาม [อนุมัติ] แรกที่ยังรอตอบ: เหตุผล cwd ข้อความเต็ม และ ไม่ทำ/อื่นๆ</Text>
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>r  รายงานปัญหา: เก็บสิ่งที่ pane เห็นและทำล่าสุดลงไฟล์ใน incidents/ ไว้ให้ตามรอยได้</Text>
             <Text>ทิ้ง / ปิด  ซ่อนรายการนั้นจนกว่าต้นทางจะเปลี่ยน · คืนที่ทิ้งไว้  เอากลับมาทั้งหมด</Text>
