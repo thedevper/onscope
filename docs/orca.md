@@ -120,6 +120,11 @@ What that does not give:
 3. On the desktop, check that the card is gone, and that the worker ran its step, as after a press at the desk.
    A press that does nothing, or a card that stays, is a no.
 
+Measured on 2026-12-05 (Orca 1.4.290, the phone paired through the relaying desktop): passed. A test request (a dry-run
+push) drawn as a card at 12:49:08 was allowed with the pane's hotkey pressed in Orca Mobile at 12:49:26, the card went
+away and the worker's step ran, as after a press at the desk. The record does not say which device pressed: the owner
+confirmed it was the phone. Usable, but hard to use on a phone's narrow screen.
+
 Threat model, as #618 sets it: this stops an answer the owner did not give (a replay, another device, a stale nonce),
 since the nonce and expiry checks are the pane's own. It does not stop a stolen unlocked phone, which holds a shell
 anyway.
