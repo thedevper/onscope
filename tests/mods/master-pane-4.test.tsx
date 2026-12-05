@@ -4,6 +4,7 @@ import { clockTime, parseThread } from '../../mods/lib/threads'
 import { flush } from '../../mods/lib/events'
 import { holds, stateOf, stopAndWake } from '../../mods/lib/wake'
 import type { Listed } from '../../mods/lib/wake'
+import type { TestBody } from 'claude-code/testing'
 import realAgents from '../fixtures/real/claude-agents'
 import realEvents from '../fixtures/real/pane-events'
 import realPeer from '../fixtures/real/peer-message'
@@ -1153,6 +1154,96 @@ for (const status of ['done', 'parked']) test(`a worker whose thread is ${status
   for (let i = 0; i < 10; i++) await w.clock.advance(10_000)
   expect(woke(w)).toEqual([])
   expect(w.sends).toEqual([])
+})
+
+// Limit wakes go a few at a time, spaced (lib/limit.ts limitWakesNow; Orca #56795: a resume that woke ~152 sessions at
+// once crashed its host). Three busy workers stopped at the limit, its reset past: two go, the third after the gap.
+// Busy background workers, each stopped at the limit with its reset two minutes past; `woken`: the limit wakes so far.
+async function limitWorld(...[$, on, names, files = {}]: [...Parameters<TestBody>, string[], Files?]) {
+  const tree = (n: string) => `/work/shop-demo-web-workers/${n}`
+  const reg = workers(names.map(n => ({ name: n, kind: 'bg', session: `sess-${n}`, repo: 'shop-demo-web', worktree: tree(n), owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() })))
+  const agents = names.map((n, i) => ({ ...WORKING_W3, pid: 30 + i, id: `a-${n}`, cwd: tree(n), sessionId: `sess-${n}`, name: n }))
+  const w = world(on, { ...reg, ...CLAUDE_BIN, ...threads(), ...files }, { agents })
+  w.live.transcript = `${limitLine(NOW - 300_000, NOW - 120_000)}\n`
+  await $.session.start(START)
+  return { w, woken: () => eventsOfKind(w, 'limit.wake').map(e => e.worker) }
+}
+
+test('workers stopped at the limit are woken two at a time, the next batch 30 s after the last', async ($, on) => {
+  const { w, woken } = await limitWorld($, on, ['worker-3', 'worker-4', 'worker-5'])
+  for (let i = 0; i < 10 && woken().length < 2; i++) await w.clock.advance(1_000)
+  const first = await w.clock.now()
+  expect(woken()).toEqual(['worker-3', 'worker-4'])
+  // Within the gap: none more.
+  await w.clock.advance(first + 25_000 - (await w.clock.now()))
+  expect(woken()).toEqual(['worker-3', 'worker-4'])
+  for (let i = 0; i < 15 && woken().length < 3; i++) await w.clock.advance(1_000)
+  expect(woken()).toEqual(['worker-3', 'worker-4', 'worker-5'])
+  expect(await w.clock.now()).toBeGreaterThanOrEqual(first + 30_000)
+  expect(w.sends.map(s => s.text)).toEqual([LIMIT_WAKE, LIMIT_WAKE, LIMIT_WAKE])
+})
+
+test('broker.json limitWakeAtOnce sets the batch: 1 wakes one worker at a time', async ($, on) => {
+  const { w, woken } = await limitWorld($, on, ['worker-3', 'worker-4'], { [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, limitWakeAtOnce: 1 }), mtimeMs: OLD } })
+  for (let i = 0; i < 10 && !woken().length; i++) await w.clock.advance(1_000)
+  const first = await w.clock.now()
+  await w.clock.advance(first + 25_000 - first)
+  expect(woken()).toEqual(['worker-3'])
+  for (let i = 0; i < 15 && woken().length < 2; i++) await w.clock.advance(1_000)
+  expect(woken()).toEqual(['worker-3', 'worker-4'])
+})
+
+test('a worker stopped at the limit with an [อนุมัติ] question still open is not woken: that answer wakes it', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], WORKING_W3] })
+  w.live.transcript = `${limitLine(NOW - 300_000, NOW - 120_000)}\n`
+  await $.session.start(START)
+  for (let i = 0; i < 10; i++) await w.clock.advance(10_000)
+  expect(w.sends).toEqual([])
+  expect(woke(w)).toEqual([])
+  expect(eventsOfKind(w, 'limit.wake')).toEqual([])
+  // Its row asks the owner, never promises a wake of its own.
+  const ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
+  expect(row).toContain('รอคำตอบ')
+  expect(row).not.toContain('จะปลุกเอง')
+  await ui.unmount()
+})
+
+// Review of #988: a permission card waiting in the queue holds a limit wake as an [อนุมัติ] question does.
+test('a worker stopped at the limit with a permission request waiting in the queue is not woken', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...request({ session: 'sess-w3', worker: 'worker-3' }) }, { agents: [AGENTS[0], WORKING_W3] })
+  w.live.transcript = `${limitLine(NOW - 300_000, NOW - 120_000)}\n`
+  await $.session.start(START)
+  for (let i = 0; i < 10; i++) await w.clock.advance(10_000)
+  expect(eventsOfKind(w, 'limit.wake')).toEqual([])
+  expect(w.sends).toEqual([])
+})
+
+// Review of #988: a threads read that fails may hide an open [อนุมัติ] question, so no limit wake goes on it; the next
+// complete read decides.
+test('no limit wake goes while the thread listing fails: an open [อนุมัติ] it hides still holds the worker', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], WORKING_W3] })
+  w.live.transcript = `${limitLine(NOW - 300_000, NOW - 120_000)}\n`
+  w.live.failPaths.add(`${DATA}/domains/shop-demo/threads`)
+  await $.session.start(START)
+  for (let i = 0; i < 10; i++) await w.clock.advance(10_000)
+  expect(eventsOfKind(w, 'limit.wake')).toEqual([])
+  w.live.failPaths.clear()
+  for (let i = 0; i < 5; i++) await w.clock.advance(10_000)
+  expect(eventsOfKind(w, 'limit.wake')).toEqual([])
+  expect(w.sends).toEqual([])
+})
+
+test('a limit wake held while the thread listing fails goes on the next complete read', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], WORKING_W3] })
+  w.live.transcript = `${limitLine(NOW - 300_000, NOW - 120_000)}\n`
+  w.live.failPaths.add(`${DATA}/domains/shop-demo/threads`)
+  await $.session.start(START)
+  for (let i = 0; i < 10; i++) await w.clock.advance(10_000)
+  expect(eventsOfKind(w, 'limit.wake')).toEqual([])
+  w.live.failPaths.clear()
+  for (let i = 0; i < 10 && !eventsOfKind(w, 'limit.wake').length; i++) await w.clock.advance(1_000)
+  expect(eventsOfKind(w, 'limit.wake').map(e => e.worker)).toEqual(['worker-3'])
 })
 
 test('a limit stop the pane cannot wake (no background worker) asks the owner; a woken one stays so after a reload', async ($, on) => {

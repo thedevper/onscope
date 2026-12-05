@@ -11,6 +11,23 @@ export type LimitStop = { at: number; text: string; resetAt?: number }
 // What the pane sends a worker once its limit has reset. It answers nothing: the owner's answers stay as they were.
 export const LIMIT_WAKE = 'the usage limit has reset: continue from where you stopped; an owner answer you got just before stays as it was'
 
+// Limit wakes go a few at a time, spaced, never all at once: a resume that woke ~152 sessions at once crashed its host
+// (Orca #56795). A batch of up to `atOnce` starts once the one before ended and LIMIT_WAKE_GAP_MS passed since its
+// start. The gap is a guess, kept short: a stop-then-wake takes seconds, and a worker's own pace is its turn.
+export const LIMIT_WAKE_AT_ONCE = 2
+export const LIMIT_WAKE_GAP_MS = 30_000
+// broker.json's limitWakeAtOnce: a whole number from 1 to 10, else LIMIT_WAKE_AT_ONCE.
+export const limitWakeAtOnce = (n: unknown): number => (typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 10 ? n : LIMIT_WAKE_AT_ONCE)
+// A batch still running this long after its start no longer holds the next: one wake that never settles must not keep
+// every other worker asleep.
+export const LIMIT_WAKE_HOLD_MS = 5 * 60_000
+// How many limit wakes may start now: none while the last batch still runs (up to LIMIT_WAKE_HOLD_MS) or within the
+// gap after it started. A clock set back past the last start counts as the gap passed.
+export const limitWakesNow = (running: number, lastBatchAt: number | undefined, now: number, atOnce = LIMIT_WAKE_AT_ONCE): number => {
+  const since = lastBatchAt === undefined || now < lastBatchAt ? Infinity : now - lastBatchAt
+  return since < LIMIT_WAKE_GAP_MS || (running > 0 && since < LIMIT_WAKE_HOLD_MS) ? 0 : atOnce
+}
+
 type Entry = { type?: unknown; isMeta?: unknown; isSidechain?: unknown; timestamp?: unknown; isApiErrorMessage?: unknown; apiError?: unknown; apiErrorParams?: { rate_limit_info?: { resetsAt?: unknown } }; quotaLimits?: { resetsAt?: unknown }; message?: { content?: unknown } }
 
 const textOf = (e: Entry) => {

@@ -46,7 +46,7 @@ import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, s
 import { PS_TREE, psRows, stallLimitMs } from '../scripts/lib/wake.mjs'
 import { hungStep, isHung, outputsOf, refusedLast, treeCpu } from './lib/stall.mjs'
 import type { WakeOutcome } from './lib/wake'
-import { LIMIT_WAKE, limitStop } from './lib/limit'
+import { LIMIT_WAKE, limitStop, limitWakeAtOnce, limitWakesNow } from './lib/limit'
 import type { LimitStop } from './lib/limit'
 import { checkMark, listThreads, listThreadsChecked, sessionSlug, timedWait, waitingLines } from './lib/threads'
 import type { Thread } from './lib/threads'
@@ -3010,7 +3010,7 @@ type LimitWake = 'auto' | 'woken' | 'manual' | 'relogin' | 'none'
 const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined, agent?: Agent): LimitWake =>
   status === 'done' || status === 'parked' ? 'none'
     : w.kind === 'bg' && w.session && account.changedAt !== undefined && typeof agent?.startedAt === 'number' && agent.startedAt < account.changedAt ? 'relogin'
-    : !s.resetAt || w.kind !== 'bg' || !w.session ? 'manual'
+    : !s.resetAt || w.kind !== 'bg' || !w.session || limitApproving.has(w.name) ? 'manual'
     : limitWoken.has(`${w.session}\n${s.resetAt}`) ? 'woken' : 'auto'
 // No stall while a wake is still to come (up to its last retry) or the row asks the owner; once woken, a worker that
 // did not resume stalls as any other (the wake may not have reached it).
@@ -3018,7 +3018,7 @@ const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined, agent?
 const ownerFix = (k: LimitWake | undefined) => k === 'manual' || k === 'relogin'
 const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, now: number, agent?: Agent) => {
   const k = limitWakeOf(w, s, status, agent)
-  return ownerFix(k) || (k === 'auto' && now < s.resetAt! + LIMIT_GRACE_MS + LIMIT_RETRY_MAX_MS)
+  return ownerFix(k) || (k === 'auto' && (limitQueued.has(w.name) || now < s.resetAt! + LIMIT_GRACE_MS + LIMIT_RETRY_MAX_MS))
 }
 // #743: a background session keeps the login it started with; a usage-limit error never makes it read the credential
 // again (measured in #743's transcripts). So after the owner's /login to another account in the master, a worker
@@ -3097,28 +3097,58 @@ async function limitStalls($: EngineInterface, D: string, w: Worker, agent: Agen
   const stop = await limitOf($, D, w, agent, now)
   return Boolean(stop && limitHoldsStall(w, stop, status, now, agent))
 }
-// A worker whose thread is done or parked is not woken (as it raises no stall): the owner closes or picks it up.
-async function limitPass($: EngineInterface, D: string, list: Worker[], found: Map<string, Agent>, threads: Thread[], now: number) {
+// Limit wakes in flight, and when the last batch started (lib/limit.ts limitWakesNow: a few at a time, spaced).
+// limitQueued: due but waiting for a later batch (no stall meanwhile); limitApproving: held for an open [อนุมัติ]
+// question (its row asks the owner). Both as the last limitPass left them.
+const limitWaking = new Set<string>()
+let limitBatchAt: number | undefined
+let limitQueued = new Set<string>()
+let limitApproving = new Set<string>()
+async function readLimitWakeAtOnce($: EngineInterface, D: string): Promise<number> {
+  const text = await $.fs.read(`${D}/broker.json`).catch(() => undefined)
+  let n: unknown
+  try {
+    n = (JSON.parse(text ?? '') as { limitWakeAtOnce?: unknown }).limitWakeAtOnce
+  } catch {}
+  return limitWakeAtOnce(n)
+}
+// A worker whose thread is done or parked is not woken (as it raises no stall): the owner closes or picks it up. One
+// the owner ended left the registry (--end), so it is not in `list`. One with an [อนุมัติ] question still open or a
+// permission request in the queue (`approving`) waits for that answer, which wakes it.
+async function limitPass($: EngineInterface, D: string, list: Worker[], found: Map<string, Agent>, threads: Thread[], now: number, approving: Set<string>) {
   await loadLimitWoken($)
   // Each minute, stop or not: a change seen before any stop keeps its own time, so a worker started after it is not
   // marked (#743). A stat a minute; a parse only when the file moved.
   await accountPass($, now)
+  limitApproving = approving
+  const due: { w: Worker; stop: LimitStop & { resetAt: number }; key: string; tried?: { at: number; misses: number } }[] = []
   for (const w of list) {
     const status = threads.find(t => w.thread && t.id === w.thread)?.status
     if (w.kind !== 'bg' || !w.session || status === 'done' || status === 'parked') continue
     const agent = found.get(w.name)
     const stop = await limitOf($, D, w, agent, now)
     if (!stop) limitTried.delete(w.name)
-    if (!stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS || limitWakeOf(w, stop, status, agent) === 'relogin') continue
+    if (approving.has(w.name) || !stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS || limitWakeOf(w, stop, status, agent) === 'relogin') continue
     const key = `${w.session}\n${stop.resetAt}`
     const tried = limitTried.get(w.name)
     if (limitWoken.has(key) || waking.has(agent?.sessionId ?? w.session) || delivering.has(w.name) || (tried && now < tried.at)) continue
     // A kept answer about to go wakes it with the owner's own words: never a second wake beside it.
     if ([...answered].some(([k, s]) => s.queued && !s.held && workerOf(k) === w.name)) continue
-    // Off the tick, as kept answers go (a stop-then-wake takes seconds, and six workers reset at once), and as one of
-    // them: no kept answer of this worker goes while it runs.
+    due.push({ w, stop: { ...stop, resetAt: stop.resetAt }, key, tried })
+  }
+  // The batch rule first (no read), broker.json only when a batch may start.
+  const slots = due.length && limitWakesNow(limitWaking.size, limitBatchAt, now) ? await readLimitWakeAtOnce($, D) : 0
+  if (slots) limitBatchAt = now
+  limitQueued = new Set(due.slice(slots).map(d => d.w.name))
+  for (const { w, stop, key, tried } of due.slice(0, slots)) {
+    // Off the tick, as kept answers go (a stop-then-wake takes seconds), and as one of them: no kept answer of this
+    // worker goes while it runs.
     delivering.add(w.name)
-    void limitWake($, D, w, stop as LimitStop & { resetAt: number }, key, tried, now).catch(() => undefined).finally(() => delivering.delete(w.name))
+    limitWaking.add(w.name)
+    void limitWake($, D, w, stop, key, tried, now).catch(() => undefined).finally(() => {
+      delivering.delete(w.name)
+      limitWaking.delete(w.name)
+    })
   }
 }
 async function limitWake($: EngineInterface, D: string, w: Worker, stop: LimitStop & { resetAt: number }, key: string, tried: { misses: number } | undefined, now: number) {
@@ -3293,7 +3323,8 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
   const found = typeof reg !== 'string' ? await liveFound($, reg, live, now, top && (top.some(e => e.name === 'last-live.json') ? inD('last-live.json') : null)) : liveAgents(list, live.list)
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5)).filter(waiting)), now, new Set(qs.filter(q => !q.review).map(q => q.worker)))
+  const openStems = new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5)).filter(waiting))
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, openStems, now, new Set(qs.filter(q => !q.review).map(q => q.worker)))
   current()
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
   // a full read (registry, threads, agents), which alone says what is gone.
@@ -3361,7 +3392,14 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     // An old terminal worker's answer, kept by a pane before 0.3.11, is tried too: it is copied once and kept no more.
     if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.entry || f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
   }
-  if (typeof reg !== 'string' && !live.error) await limitPass($, D, reg, found, threads, now)
+  // Workers with an [อนุมัติ] question still open or a permission request in the queue: that answer wakes them, never a
+  // limit wake beside it. Only from complete reads (queue, every request, threads): a read that failed may hide either.
+  if (typeof reg !== 'string' && !live.error && listed && threadsComplete) {
+    const { keys: pending, complete } = await pendingOf($, D, openStems)
+    const held = new Set(qs.filter(q => q.approval && !answered.has(keyOf(q)) && !chatClosed(q) && !dropped(qId(q), qStamp(q))).map(q => q.worker))
+    for (const w of reg) if (pending.has(`${found.get(w.name)?.sessionId ?? w.session} ${w.name}`) || pending.has(`${w.session} ${w.name}`)) held.add(w.name)
+    if (complete) await limitPass($, D, reg, found, threads, now, held)
+  }
   current()
   // A worker counts while one of its gates is open: not answered, or answered and not yet seen. Per question, not per
   // worker (master review of #260, ตัดสินเอง): one answered gate no longer hides its worker's other open gate. A
