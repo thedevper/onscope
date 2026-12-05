@@ -3862,15 +3862,20 @@ export const register: Register = on => {
       const shown = full.length > MAX_SUBJECT ? `${full.slice(0, MAX_SUBJECT)} … (ตัดไป ${full.length - MAX_SUBJECT} ตัวอักษร)` : full
       const reason = typeof req.input.description === 'string' ? req.input.description : ''
       // #618 (owner 2026-12-05, phone: "ปุ่มเล็กไป ต้องเลื่อนจอเยอะ"): on the phone a plain request is the worker and
-      // its command on one line, how long it waits, then the two buttons, each half the row; the reason, why push asks,
+      // its command (up to three lines), how long it waits, then the two buttons, each half the row; the reason, why push asks,
       // the cwd and the whole command fold behind รายละเอียด (key i on the first card). The press paths are the same.
       if (compact) {
         const more = phoneDetails.has(c.stem)
+        // What is approved must be read: the command wraps over up to three lines, and a longer one says how much is cut
+        // and where the rest is, never a bare ellipsis (security review: a tail past the edge would run unseen).
+        const room = 3 * Math.max(20, width - 6)
+        const chars = [...full]
+        const brief = chars.length > room ? `${chars.slice(0, room - 40).join('')} … (ตัดไป ${chars.length - room + 40} ตัวอักษร ดูทั้งหมดใน รายละเอียด)` : full
         const infoKey = infoKeyFree && !done && !c.expired ? ((infoKeyFree = false), 'i') : undefined // the first card still to answer
         const details = chip(`details-${c.stem}`, more ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!phoneDetails.delete(c.stem)) phoneDetails.add(c.stem); $.ui.invalidate('ui.render') }, 'quiet', infoKey)
         return shut(
           <Box key={`card-${c.stem}`} flexDirection="column">
-            <Text bold wrap="truncate-end">{req.worker} <Text color={P.dim}>{req.tool}{req.tool === 'Bash' ? ' $' : ''}</Text> {full.slice(0, MAX_SUBJECT)}</Text>
+            <Text bold wrap="wrap">{req.worker} <Text color={P.dim}>{req.tool}{req.tool === 'Bash' ? ' $' : ''}</Text> {brief}</Text>
             <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
             {done ? (
               <Box flexDirection="row" gap={2}><Text color={P.dim}>{done} รอ worker</Text>{hide}</Box>
@@ -3884,7 +3889,7 @@ export const register: Register = on => {
             {details}
             {more && (
               <Box flexDirection="column">
-                <Text wrap="wrap">{shown}</Text>
+                {brief !== full && <Text wrap="wrap">{shown}</Text>}
                 {reason && <Text color={P.dim} wrap="wrap">เหตุผล: {cut(clean(reason))}</Text>}
                 {req.pushAsks && <Text color={P.warn} wrap="wrap">ทำไมถาม push: {clean(req.pushAsks)}</Text>}
                 <Text color={P.dim} wrap="wrap">cwd {clean(req.cwd)}</Text>
