@@ -132,7 +132,8 @@ up to three lines (a longer one says how many characters are cut and that the re
 approved unseen without a sign), how long it waits, then อนุมัติ and ปฏิเสธ, each half the row, a larger target for a tap. Whether the buttons now
 show without scrolling on a real phone is not yet checked. The reason, why
 push asks, the cwd, the whole command and เปิด session fold behind รายละเอียด (`i` opens the first card's). A
-destructive request keeps the full card and its two presses, with no keys.
+destructive request keeps the full card and its two presses, with no keys. What a phone pairing grants, which hosts it
+talks to and how to unpair it: [`docs/orca.md`](../../docs/orca.md).
 
 **Columns on the phone:** an iPhone in portrait gave the master terminal between 42 and 51 columns (2026-12-05, read
 from where the text wrapped in a screenshot), since Orca mobile resizes the terminal to the phone (its `mobile-fit`

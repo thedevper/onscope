@@ -100,28 +100,29 @@ before going away, and revoke what is not in use.
 
 onscope's one writer of a decision is the master pane's `decide()`, called only from a button's `onPress`
 (`mods/master-pane.tsx`). When the master runs in an Orca terminal, Orca Mobile shows that terminal and sends keys into
-it. A pane button's hotkey sent from the phone is then a press in the pane itself: the same `pressAllow`, the same
+it, taps included. A tap on a pane button from the phone, or its hotkey, is then a press in the pane itself: the same `pressAllow`, the same
 nonce and expiry read again from the request file, the same decision file for the broker (`approvals.jsonl` stays for
 answers given in the master chat, `docs/formats.md`). No second path, no typed message taken as a yes.
 
 What that does not give:
 
-- **Destructive requests stay at the desk.** Their card has no hotkey and needs a second press on `ยืนยันอนุมัติ`.
+- **No shortcut for a destructive request.** Its card keeps the full layout on the phone too, with no hotkey, and
+  needs a second press on `ยืนยันอนุมัติ`. Both presses are taps, so the phone can still allow one.
 - **The record cannot tell the phone from the desk.** A press is a press; Orca's own device list says when the phone
   was last seen.
-- **Not yet measured:** that the pane's hotkeys fire from keys Orca Mobile sends. It needs the owner's phone.
 
-### The phone test (three steps, before anything is built)
+### The phone test (three steps, written before the phone card was built)
 
 1. On the phone, in Orca Mobile, open the desktop's `onscope master` tab and check that the master
    pane shows there, with its numbered hotkeys.
 2. Ask Claude in the master for a harmless test request (a worker asking to run `true` in its own worktree). When its
-   card shows, press the card's อนุมัติ hotkey on the phone's keyboard.
+   card shows, tap the card's อนุมัติ chip on the phone (or press its hotkey).
 3. On the desktop, check that the card is gone, and that the worker ran its step, as after a press at the desk.
    A press that does nothing, or a card that stays, is a no.
 
 Measured on 2026-12-05 (Orca 1.4.290, the phone paired through the relaying desktop): passed. A test request (a dry-run
-push) drawn as a card at 12:49:08 was allowed with the pane's hotkey pressed in Orca Mobile at 12:49:26, the card went
+push) drawn as a card at 12:49:08 was allowed by a tap on the card's อนุมัติ chip in Orca Mobile at 12:49:26 (the
+record has no key field, so it shows a press, not which key), the card went
 away and the worker's step ran, as after a press at the desk. The record does not say which device pressed: the owner
 confirmed it was the phone. Usable, but hard to use on a phone's narrow screen.
 
