@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, its role plugins (qa-web, qa-backend, qa-app, qa-cli, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui, invest), and rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa-web, qa-backend, qa-app, qa-cli, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui, invest, media), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
@@ -62,6 +62,11 @@
       "name": "invest",
       "source": "./plugins/invest",
       "description": "Optional personal investing analysis that never trades: your notes and free public data, numbers from code, facts apart from views, a bear case every time; scored calls (Brier and Brier skill score, a weekly review) and your return after fees, tax and FX against buy-and-hold. Hooks keep private words out of searches and stop broker API hosts."
+    },
+    {
+      "name": "media",
+      "source": "./plugins/media",
+      "description": "Optional: make images and short videos through provider APIs (Google Gemini first) as durable jobs. Every generation is paid, so each batch needs the owner's recorded yes for its estimated USD and stays under a per-worker budget cap; the API key comes from the environment or the macOS Keychain and never reaches output, git or a URL; files land outside git with a manifest you commit."
     },
     {
       "name": "orca-bridge",

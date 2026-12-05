@@ -1,0 +1,14 @@
+{
+  "$comment": "media's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role media; the plugin's scripts never read it.",
+  "role": "media",
+  "brief": { "v": 1, "skills": ["media"], "rules": "onscope-role.md" },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Did every paid batch go through gen.mjs submit with the owner's recorded [อนุมัติ] id for that batch and its estimate, with no other path to the provider (no curl, no SDK call, no second script)?",
+      "Is the API key read only from the environment or the Keychain, and absent from every committed file, log, PR text and URL?",
+      "Are the outputs outside git, with only media/manifest.json (and no binary) committed, and does each manifest item name its prompt, model, cost and sha256?",
+      "Does the PR say what the batch cost (gen.mjs cost) against the estimate the owner approved?"
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "media",
+  "version": "0.1.0",
+  "description": "Make images and short videos through provider APIs (Google Gemini first) as durable jobs behind a money gate: every paid batch needs the owner's recorded yes for its estimated USD and stays under a per-worker budget cap; the API key comes from the environment or the macOS Keychain and never reaches output, git or a URL; files land outside git with a manifest you commit.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "media",
+    "image-generation",
+    "video-generation",
+    "gemini",
+    "budget"
+  ]
+}
