@@ -99,10 +99,12 @@ let stoppedBy = null; // the signal that stopped done-check itself (#915 6)
 async function runCheck() {
   for (const out of [process.stdout, process.stderr]) out.on('error', () => {}); // a reader that left (| head) does not stop the run or its record
   const child = spawn(cmd[0], cmd.slice(1), { cwd: dir, env: cleanEnv(), stdio: ['inherit', 'pipe', 'pipe'] });
-  // #915 6: done-check stopped by a signal passes it on, so the check does not run on as an orphan; once the check
-  // ends (stopped: nothing recorded), done-check exits 128+N as a process stopped by that signal reads.
+  // #915 6: done-check stopped by a signal while the check runs passes it on, so the check does not run on as an
+  // orphan; the run is not recorded, whatever the check then exits with, and done-check exits 128+N as a process
+  // stopped by that signal reads. A signal after the check ended changes nothing: its outcome stands.
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.once(sig, () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
       stoppedBy = sig;
       child.kill(sig);
     });
@@ -163,12 +165,12 @@ if (o.mutant !== undefined) {
   // run says nothing of the mutant, so it counts neither killed nor survived. #915 1: it also clears an earlier run of
   // the label, so a kill recorded before stands no more.
   const silent = res.error ? `could not run ${command} (${res.error.message})` : res.signal ? `${command} stopped by ${res.signal}`
-    : res.exit === 124 || (res.exit > 128 && res.exit < 160) ? `${command} exit ${res.exit}: timed out or stopped by a signal` : '';
+    : stoppedBy ? `done-check stopped by ${stoppedBy} (${command} exit ${res.exit})` : res.exit === 124 || (res.exit > 128 && res.exit < 160) ? `${command} exit ${res.exit}: timed out or stopped by a signal` : '';
   if (silent) {
     let cleared = '';
     try {
       if (mutantsOf(dir, t).some((m) => m.label === o.mutant)) {
-        recordMutant(dir, { tree: t, head: git(dir, 'rev-parse', 'HEAD'), label: o.mutant, diff: d, command, exit: res.exit ?? null, counted: false });
+        recordMutant(dir, { tree: t, head: git(dir, 'rev-parse', 'HEAD'), label: o.mutant, diff: d, command, exit: null, counted: false }); // no integer exit: an older reader skips the line, never reads a kill
         cleared = '; its earlier run on this tree no longer counts';
       }
     } catch (e) {
@@ -199,6 +201,7 @@ const res = await runCheck();
 const { exit } = res;
 if (res.error) console.log(`done-check: could not run ${command} (${res.error.message}); not recorded.`);
 else if (res.signal) console.log(`done-check: ${command} stopped by ${res.signal}; not recorded.`);
+else if (stoppedBy) console.log(`done-check: stopped by ${stoppedBy}; ${command} exit ${exit} not recorded.`);
 else if (!t0) console.log(`done-check: the worktree has uncommitted or untracked files; ${command} exit ${exit} not recorded.`);
 else if (!isClean(dir) || treeOf(dir, 'HEAD') !== t0) console.log(`done-check: the worktree changed during the run; ${command} exit ${exit} not recorded.`);
 else {

@@ -585,16 +585,21 @@ test('#915: a timed-out or stopped rerun of a killed mutant clears its kill to n
   assert.doesNotMatch(s.dc(['--mutant', 'new']).stdout, /no longer counts/);
   assert.equal(readFileSync(probe, 'utf8'), lines);
   assert.match(checks(), /Mutation probe: 1 mutants, 1 killed, 0 survived/);
+  // the clearing lines carry no integer exit, so a reader from before #915 skips them rather than reading a kill
+  const clears = lines.trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.counted === false);
+  assert.equal(clears.length, 2);
+  for (const r of clears) assert.equal(r.exit, null, JSON.stringify(r));
 });
 
 // #915 6: done-check stopped by a signal stops its check too, instead of leaving it running as an orphan.
 test('#915: done-check stopped by SIGTERM or SIGINT leaves no check running', async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130]]) {
+  // the third check catches the SIGTERM done-check passes on and exits 0: a stopped run is still no pass
+  for (const [sig, code, trap] of [['SIGTERM', 143, ''], ['SIGINT', 130, ''], ['SIGTERM', 143, "process.on('SIGTERM', () => process.exit(0));"]]) {
     const s = setup();
     const pidFile = join(s.home, 'pid');
     let pid;
-    const k = spawn(process.execPath, [join(ROOT, SCRIPT), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`],
+    const k = spawn(process.execPath, [join(ROOT, SCRIPT), '--', process.execPath, '-e', `${trap}require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`],
       { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, stdio: 'ignore' });
     try {
       for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
