@@ -9,7 +9,7 @@ It works alone. It needs no other plugin. It shares its two hand-off files (the 
 | Layer | How |
 |---|---|
 | Kept checks | Each hand check that passed for a criterion no test named yet, kept as a [Hurl](https://hurl.dev) file in `qa/api/` (`AC2.1-create-order.hurl`), so the next run replays it and checks by hand only what is new or changed. Hurl is plain HTTP plus asserts, so the suite works the same for a server in Go, Python, PHP, Rust or Node. |
-| Bug tests | One Hurl file per bug found (`qa/api/bugs/`), asserting the right behaviour, so it fails until the bug is fixed. The bug report's `status` decides what a failure means: an open bug still there is `known`, a fixed one that fails again is `regressed`. |
+| Bug tests | One Hurl file per bug found (`qa/api/bugs/`), asserting the right behaviour, so it fails until the bug is fixed. The bug report's `status` decides what a failure means: an open bug still there is `known`, a fixed one that fails again at its check is `regressed` (before its check: `broken`). |
 | Roles | Each cell of the requirements' role table (`P1/user`), allowed and refused alike, is a check of its own. |
 | Breaking changes (optional) | [oasdiff](https://github.com/oasdiff/oasdiff) compares the contract with the default branch's copy, when it is installed. |
 | Contract fuzzing (optional) | [Schemathesis](https://schemathesis.readthedocs.io) sends generated requests from the contract and checks the answers, when it is installed; each real failure becomes a bug with its own Hurl test. |

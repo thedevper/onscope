@@ -417,7 +417,7 @@ function report() {
   const t = trend(history());
   if (t) lines.push('', `Trend: ${t}`);
   const bad = r.checks.filter((c) => c.status !== 'passed');
-  if (bad.length) lines.push('', '### Failing checks', ...bad.map((c) => `- \`${c.file}\` (${c.ids.join(', ') || 'no criterion'}): ${c.error.split('\n')[0]}${c.failedAt === 'before' ? ', before its QA-CHECK line (its own setup broke)' : ''}`));
+  if (bad.length) lines.push('', '### Failing checks', ...bad.map((c) => `- \`${c.file}\` (${c.ids.join(', ') || 'no criterion'}): ${c.error.split('\n')[0]}${c.failedAt === 'before' ? ', before any QA-CHECK line was printed (its setup broke, or it prints no marker)' : ''}`));
   const open = r.bugTests.filter((b) => b.outcome !== 'passed');
   if (open.length) {
     lines.push('', '### Bugs', '| Bug | Severity | Criteria | Now |', '|---|---|---|---|');

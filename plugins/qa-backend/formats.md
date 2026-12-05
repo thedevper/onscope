@@ -107,7 +107,8 @@ jsonpath "$.qty" == 2
   | open | passes | resolved | looks fixed: the developer sets `status: fixed` |
   | open | fails before its check | broken | failed (fix the test) |
   | fixed | passes | passed | passed |
-  | fixed | fails | regressed | failed |
+  | fixed | fails at its check | regressed | failed |
+  | fixed | fails before its check, or cannot run | broken | failed (fix the test: its setup broke, so it shows nothing about the bug) |
   | wontfix | | not run | |
 
   The done-check reads `failed 0` in the summary: a broken check, a broken bug test or a bug that came back.

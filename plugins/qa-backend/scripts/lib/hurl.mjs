@@ -40,15 +40,16 @@ export const readReport = (json, requestsOf) => (Array.isArray(json) ? json.map(
 //   open + passes                  -> resolved: looks fixed; a judge or the developer confirms, then status: fixed
 //   open + fails before its check  -> broken: the test's own setup broke; fix the test, it shows nothing now
 //   fixed + passes                 -> passed
-//   fixed + fails                  -> regressed: the bug came back, a failure
+//   fixed + fails at its check     -> regressed: the bug came back, a failure
+//   fixed + fails before its check -> broken: its setup broke, so it shows nothing about the bug
 //   wontfix                        -> not run (its test is gone, or left out)
 export function bugOutcome(result, bug) {
   const status = bug?.meta?.status;
   if (!result) return 'not run';
-  if (status === 'fixed') return result.status === 'passed' ? 'passed' : 'regressed';
   if (status === 'wontfix') return 'not run';
-  if (result.status === 'passed') return 'resolved';
-  return result.failedAt === 'check' ? 'known' : 'broken';
+  if (result.status === 'passed') return status === 'fixed' ? 'passed' : 'resolved';
+  if (result.failedAt !== 'check') return 'broken';
+  return status === 'fixed' ? 'regressed' : 'known';
 }
 
 // The run's summary. failed: the kept checks that failed plus the bugs that came back and the bug tests that broke,

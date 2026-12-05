@@ -127,7 +127,7 @@ test('a fixed bug whose test fails before QA-CHECK is broken, not regressed; a k
   const body = qa(['report']).body;
   assert.doesNotMatch(body, /came back/);
   assert.match(body, /\| BUG-1 .*\| its test broke before the check \|/);
-  assert.match(body, /- `qa\/cli\/AC1\.3-setup\.sh` \(AC1\.3\): exit 3, before its QA-CHECK line \(its own setup broke\)/);
+  assert.match(body, /- `qa\/cli\/AC1\.3-setup\.sh` \(AC1\.3\): exit 3, before any QA-CHECK line was printed \(its setup broke, or it prints no marker\)/);
 });
 
 // Mutation probe (#778): the run's own sessions folder is emptied at its start. A folder left under this pid (a pid

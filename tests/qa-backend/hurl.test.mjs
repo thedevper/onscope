@@ -58,7 +58,8 @@ test("bugOutcome: the report's status is the expected-to-fail mark", () => {
   assert.equal(bugOutcome({ status: 'failed', failedAt: 'run' }, bug('open')), 'broken');
   assert.equal(bugOutcome(passed, bug('fixed')), 'passed');
   assert.equal(bugOutcome(atCheck, bug('fixed')), 'regressed');
-  assert.equal(bugOutcome(before, bug('fixed')), 'regressed');
+  assert.equal(bugOutcome(before, bug('fixed')), 'broken');
+  assert.equal(bugOutcome({ status: 'failed', failedAt: 'run' }, bug('fixed')), 'broken');
   assert.equal(bugOutcome(atCheck, bug('wontfix')), 'not run');
   assert.equal(bugOutcome(undefined, bug('open')), 'not run');
 });

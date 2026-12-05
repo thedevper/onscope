@@ -103,6 +103,10 @@ test('a bug test that fails before its QA-CHECK line is broken, not known; a kep
   assert.equal(kept.failedAt, 'check');
   assert.match(kept.error, /^exit 1\n[\s\S]*buy coffee/);
   assert.equal(r.json.failing.find((f) => f.bug === 'BUG-1').failedAt, 'before');
+  // "before" means no QA-CHECK line was printed yet, so the report says that, not that the setup surely broke.
+  edit(env, 'qa/cli/AC1.1-add-list.mjs', "console.log('QA-CHECK');", '');
+  assert.equal(qa(env, ['run']).json.failing.find((f) => f.file === 'qa/cli/AC1.1-add-list.mjs').failedAt, 'before');
+  assert.match(qa(env, ['report']).json.body, /AC1\.1-add-list\.mjs`[^\n]*before any QA-CHECK line was printed \(its setup broke, or it prints no marker\)/);
 });
 
 test('each scenario runs in a sandbox: its own HOME, config dir, git identity and repo, a scrubbed environment, removed after', () => {

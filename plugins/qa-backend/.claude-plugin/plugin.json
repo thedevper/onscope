@@ -1,6 +1,6 @@
 {
   "name": "qa-backend",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "QA for a server or API's pull request: a Hurl regression suite that grows with each bug, contract checks (oasdiff, Schemathesis) when installed, and exploratory API QA for authorization, mass assignment and state bugs, judged against the requirements, never the code. Findings go to the PR as a comment.",
   "author": {
     "name": "thedevper"
