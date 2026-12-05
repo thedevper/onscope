@@ -216,6 +216,11 @@ let shownAgents = ''
 const lastMessages = new Map<string, string>() // worker -> its last message, while อ่านล่าสุด is open
 let paneColumns: number | undefined // the pane body's width as last drawn, in the r incident snapshot (#966)
 let phoneMore = false // the phone layout's one fold: board, latest, reports and the rest, opened by o
+const phoneDetails = new Set<string>() // #618: request cards whose reason, push why and cwd the phone layout shows, opened by i
+const phoneAsks = new Set<string>() // #618: [อนุมัติ] questions (itemId) whose whole text and ไม่ทำ/เก็บไว้ทีหลัง/อื่นๆ the phone shows
+// #618: per [อนุมัติ] question (itemId), the key the last draw drew that sends nothing: อื่นๆ, or รายละเอียด on the phone
+// where อื่นๆ folds. moveFocus lands there, never on a key the draw left out (a refused focus keeps the ring's place).
+const quietKey = new Map<string, string>()
 let showParked = false // the พักไว้ list, opened from its counter
 const openFeed = new Set<string>() // ข้อความ rows opened in full, by `${worker}\n${at}`
 const openReports = new Set<string>() // workers whose report is opened in the รายงาน tab
@@ -1637,7 +1642,10 @@ async function moveFocus($: EngineInterface, q: Question, shown: Question[], rin
   const at = Math.max(0, mine.indexOf(q))
   const next = [...mine.slice(at),...mine.slice(0, at), ...shown.filter(x => !sameSet(x, q))].find(x => WORKER_NAME.test(x.worker) && pending(x))
   if (!next) return
-  const key = next.approval || !next.options.length ? `ans-${itemId(next)}-other` : `ans-${itemId(next)}-0`
+  // An approval: the key its last draw drew that sends nothing (on the phone อื่นๆ folds behind รายละเอียด, #618); none
+  // drawn, no move, since a refused focus would stay by ring place, maybe on a choice.
+  const key = next.approval ? quietKey.get(itemId(next)) : !next.options.length ? `ans-${itemId(next)}-other` : `ans-${itemId(next)}-0`
+  if (!key) return note($, 'focus.next', { worker: next.worker, skipped: 'no quiet key drawn' })
   const r: { deny?: unknown } | undefined = await $.ui.focus({ requestId: PANE, key }).catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
   await note($, 'focus.next', { worker: next.worker, key, ...(r?.deny ? { deny: r.deny } : {}) })
 }
@@ -3279,6 +3287,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     for (const k of [...decided.keys()]) if (!stems.has(k)) decided.delete(k)
     for (const k of [...armed.keys()]) if (!stems.has(k.slice(0, k.indexOf(' ')))) armed.delete(k)
     for (const k of [...toastedRequests]) if (!stems.has(k)) toastedRequests.delete(k)
+    for (const k of [...phoneDetails]) if (!stems.has(k)) phoneDetails.delete(k)
     const queue = `${D}/queue/`
     for (const k of [...parsedAt.keys()]) if (k.startsWith(queue) && !stems.has(k.slice(queue.length, -5))) parsedAt.delete(k)
   }
@@ -3354,6 +3363,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
       await note($, 'question.gone', { worker: workerOf(k), question: textOf(k) })
     }
     for (const k of [...slots.keys()]) if (!asked.has(k)) slots.delete(k)
+    if (phoneAsks.size || quietKey.size) { const ids = new Set(qs.map(itemId)); for (const s of [phoneAsks, quietKey]) for (const k of [...s.keys()]) if (!ids.has(k)) s.delete(k) } // #618: a question gone
     // A question of a done thread left out (hiddenBy) is logged once per hiding, so a missing one leaves a trace.
     const hid = new Set<string>()
     for (const { q, why } of hidden) {
@@ -3687,6 +3697,17 @@ export const register: Register = on => {
     const width = e.props.bodyColumns
     paneColumns = width
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
+    // #618: what the phone shows of a command or an approval to read: up to three lines, and a longer one says how much is
+    // cut and where the rest is, never a bare ellipsis (security review: a tail past the edge would be approved unseen).
+    // lead: what stands before it on the same line (the worker, the tool); the notice's own length is kept out of the room.
+    const phoneCut = (s: string, lead = 0) => {
+      const room = 3 * Math.max(20, width - 6) - lead
+      const chars = [...s]
+      if (chars.length <= room) return s
+      const note = (n: number) => ` … (ตัดไป ${n} ตัวอักษร ดูทั้งหมดใน รายละเอียด)`
+      const keep = Math.max(0, room - [...note(chars.length)].length)
+      return `${chars.slice(0, keep).join('')}${note(chars.length - keep)}`
+    }
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
     // until its answer is seen not to have reached the worker. Answers to questions gone are dropped.
     // Pruned in the poll alone, from a full read: the last read's snapshot hides questions it could not read.
@@ -3753,6 +3774,7 @@ export const register: Register = on => {
     // Keys 1-8 go to the buttons of the รอคุณ box in order, as drawn.
     let keyCount = 0
     const nextKey = () => (keyCount < 8 ? String(++keyCount) : undefined)
+    let infoKeyFree = true // #618: i opens the first phone request card's details
 
     const wide = width >= 90
     // #966: Orca mobile gives the pane 60 columns or fewer: one column, the รอคุณ box first, a one-line quota and counters,
@@ -3852,14 +3874,20 @@ export const register: Register = on => {
     // draws `[ label ]`, so the frame is a Box around a plain Button, which draws its key as `1: `.
     // A quiet one (อื่นๆ, เปิด session) is plain text with no frame.
     type Tone = 'primary' | 'normal' | 'quiet'
-    const chip = (key: string, text: string, press: () => void, tone: Tone = 'normal', hotkey?: string) => {
+    const chip = (key: string, text: string, press: () => void, tone: Tone = 'normal', hotkey?: string, grow?: boolean) => {
       open?.actions.push(text)
       const fill = tone === 'primary'
       // A quiet one reads as a link (owner 2026-11-03: dim text did not look pressable): accent, underlined.
       const button = <Button key={key} plain hotkey={hotkey} label={text} onPress={press}><Text wrap="wrap" bold={fill} underline={tone === 'quiet'} color={fill ? P.backdrop : tone === 'quiet' ? P.accent : P.text}>{text}</Text></Button>
       if (tone === 'quiet') return <Box key={`${key}-chip`}>{button}</Box>
-      return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1}>{button}</Box>
+      // #618: on the phone a request's two buttons share the row, each half of it, so a thumb finds them.
+      return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1} flexGrow={grow ? 1 : undefined} justifyContent={grow ? 'center' : undefined}>{button}</Box>
     }
+
+    // #618: the phone's รายละเอียด fold of a request card or an [อนุมัติ] question; i goes to the first one still open.
+    const foldChip = (key: string, open: Set<string>, id: string, waits: boolean) => (
+      chip(key, open.has(id) ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!open.delete(id)) open.add(id); $.ui.invalidate('ui.render') }, 'quiet', waits && infoKeyFree ? ((infoKeyFree = false), 'i') : undefined)
+    )
 
     const opened = new Set<string>() // one เปิด session per worker: Button keys must be unique
     const openButton = (worker: string) => {
@@ -3874,8 +3902,10 @@ export const register: Register = on => {
       item(`req-${c.stem}`, 'error' in c ? 'request-error' : done ? 'request-decided' : c.expired ? 'request-expired' : danger ? 'request-destructive' : 'request', 'error' in c ? c.error : `${c.req.worker} ${c.req.tool} ${clean(subject(c.req))}`)
       const allowKey = 'req' in c && !c.danger && !c.expired && !done ? nextKey() : undefined // อนุมัติ first, then ปฏิเสธ
       const denyKey = STEM.test(c.stem) && !done && 'req' in c && !c.danger ? nextKey() : undefined // a destructive card has no keys
+      // #618: the phone draws a plain request short, its buttons first; a destructive one keeps the full card.
+      const compact = phone && 'req' in c && !c.danger
       const deny = STEM.test(c.stem) && !done && (
-        chip(`deny-${c.stem}`, 'ปฏิเสธ', onPress($, () => decide($, c.stem, 'deny'), c.stem, true), 'normal', denyKey)
+        chip(`deny-${c.stem}`, 'ปฏิเสธ', onPress($, () => decide($, c.stem, 'deny'), c.stem, true), 'normal', denyKey, compact)
       )
       // A card with no ปฏิเสธ (decided, or a file name that is no request id) gets ปิด: hidden until the broker clears it.
       const hide = !deny && chip(`close-req-${c.stem}`, 'ปิด', onPress($, () => dismiss($, [[`req\n${c.stem}`, 0]], 'request')), 'quiet')
@@ -3893,6 +3923,39 @@ export const register: Register = on => {
       const full = clean(subject(req))
       const shown = full.length > MAX_SUBJECT ? `${full.slice(0, MAX_SUBJECT)} … (ตัดไป ${full.length - MAX_SUBJECT} ตัวอักษร)` : full
       const reason = typeof req.input.description === 'string' ? req.input.description : ''
+      // #618 (owner 2026-12-05, phone: "ปุ่มเล็กไป ต้องเลื่อนจอเยอะ"): on the phone a plain request is the worker and
+      // its command (up to three lines), how long it waits, why push asks (a warning is read before อนุมัติ, as at the
+      // desk), then the two buttons, each half the row; the reason, the cwd and the whole command fold behind
+      // รายละเอียด (key i on the first card). The press paths are the same.
+      if (compact) {
+        const more = phoneDetails.has(c.stem)
+        const tool = `${req.tool}${req.tool === 'Bash' ? ' $' : ''}`
+        const brief = more ? shown : phoneCut(full, [...`${req.worker} ${tool} `].length)
+        return shut(
+          <Box key={`card-${c.stem}`} flexDirection="column">
+            <Text bold wrap="wrap">{req.worker} <Text color={P.dim}>{tool}</Text> {brief}</Text>
+            <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
+            {req.pushAsks && <Text color={P.warn} wrap="wrap">ทำไมถาม push: {clean(req.pushAsks)}</Text>}
+            {done ? (
+              <Box flexDirection="row" gap={2}><Text color={P.dim}>{done} รอ worker</Text>{hide}</Box>
+            ) : (
+              <Box flexDirection="row" gap={1}>
+                {!c.expired && chip(`allow-${c.stem}`, 'อนุมัติ', onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, false, Boolean(allowKey)), c.stem), 'primary', allowKey, true)}
+                {deny}
+                {hide}
+              </Box>
+            )}
+            {foldChip(`details-${c.stem}`, phoneDetails, c.stem, !done && !c.expired)}
+            {more && (
+              <Box flexDirection="column">
+                {reason && <Text color={P.dim} wrap="wrap">เหตุผล: {cut(clean(reason))}</Text>}
+                <Text color={P.dim} wrap="wrap">cwd {clean(req.cwd)}</Text>
+                {!done && openButton(req.worker)}
+              </Box>
+            )}
+          </Box>
+        )
+      }
       // A destructive request gets no key (it takes two presses). A keyed อนุมัติ ignores a press within
       // CONFIRM_MS of the last decision, so a key pressed twice as one card leaves does not land on the next.
       return shut(
@@ -3957,6 +4020,17 @@ export const register: Register = on => {
       // Why a reopen is offered goes with the item's draw (item.drawn, and the incident's drawn list).
       item(`q-${id}`, `question:${state}`, `${q.worker}: ${q.text}`, reopenable ? `reopen offered: session ${q.session} not in ${missedPolls(q.session!)} good claude agents --json listings in a row (${GONE_POLLS} needed), no process runs it, and no worker holds the thread` : undefined)
       const drop = chip(`close-q-${id}`, 'ทิ้ง', onPress($, () => dropQuestion($, q, twins, `question:${state}`, live, asked, e.surface).then(focusNext($, q, focusable))), 'quiet')
+      // #618: on the phone an [อนุมัติ] question is its text (up to three lines, a longer one cut with a notice), then its
+      // choices grown like the request card's buttons (two share the row, more take a row each); the whole text and
+      // ไม่ทำ, เก็บไว้ทีหลัง, อื่นๆ fold behind รายละเอียด (key i on the first item still to answer). Same answer path.
+      const compact = phone && q.approval === true
+      const more = compact && phoneAsks.has(id)
+      const short = compact ? phoneCut(q.text, [...`${[q.worker, ...twins.map(x => x.worker)].join(', ')} อนุมัติ `].length) : q.text
+      const brief = more ? q.text : short
+      const choices = answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) // the quiet answers fold on the phone
+      const quiet = answerable && WORKER_NAME.test(q.worker) && (!compact || more || !choices) // ไม่ทำ … อื่นๆ drawn
+      const folds = compact && (short !== q.text || choices) // รายละเอียด drawn
+      if (q.approval) { const k = quiet ? `ans-${id}-other` : folds ? `details-q-${id}` : undefined; if (k) quietKey.set(id, k); else quietKey.delete(id) }
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
         {(unsent.length > 1 || held > 0) && mine.find(x => shown.includes(x)) === q && (
@@ -3974,7 +4048,7 @@ export const register: Register = on => {
         {q.loose === 'closed' && qStamp(q) > 0 && <Text color={P.dim}>ถามไว้ {ago(now - qStamp(q))}</Text>}
         {q.stale && <Text color={P.warn} wrap="wrap">อาจไม่ต้องตอบแล้ว: {q.stale} ตรวจแล้วกด ทิ้ง ได้</Text>}
         {reopenable && <Box paddingLeft={2}>{chip(`reopen-${id}`, 'เปิดกลับมา', onPress($, () => reopen($, D, q.session!, e.surface)), 'normal', nextKey())}</Box>}
-        <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
+        <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{brief}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
             {hung && <Text color={P.warn} wrap="wrap">⚠ hung: ไม่มี CPU และไม่มี output ใหม่มา {Math.max(1, Math.floor((now - hung) / 60_000))} นาที แนะนำ หยุด shell แล้วส่ง</Text>}
@@ -4020,12 +4094,13 @@ export const register: Register = on => {
           </Box>
         ))}
         {undecided.length > 0 && inChat.length > 0 && <Text color={P.ok} wrap="wrap">  ✓ ตอบแล้วใน chat ของ master: {inChat.map(d => d.x.worker).join(', ')} กดที่นี่ตอบเฉพาะ {undecided.map(d => d.x.worker).join(', ')}</Text>}
-        {answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
-          <Box flexDirection="column" alignItems="flex-start" paddingLeft={2}>
-            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey()))}
+        {choices && (
+          <Box key={`choices-${id}`} {...(compact ? { flexDirection: q.options.length <= 2 ? 'row' : 'column', columnGap: 1 } as const : { flexDirection: 'column', alignItems: 'flex-start', paddingLeft: 2 } as const)}>
+            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey(), compact))}
           </Box>
         )}
-        {answerable && WORKER_NAME.test(q.worker) && (
+        {folds && foldChip(`details-q-${id}`, phoneAsks, id, answerable)}
+        {quiet && (
           <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={3}>
             {chip(`ans-${id}-no`, 'ไม่ทำ', pick(NOPE), 'quiet')}
             {chip(`ans-${id}-later`, 'เก็บไว้ทีหลัง', pick(LATER), 'quiet')}
@@ -4094,7 +4169,7 @@ export const register: Register = on => {
     // A hairline between items, so each one reads on its own.
     const ruled = (drawn: RenderChildren[]) => drawn.flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])
     const waitBox = waiting ? (
-      <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
+      <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={phone ? 0 : 1}>
         <Box flexDirection="row" justifyContent="space-between" flexWrap={phone ? 'wrap' : undefined}>
           <Text bold color={P.accent}>▲ รอคุณ {waiting}</Text>
           <Box flexDirection="row" gap={2}>
@@ -4361,7 +4436,7 @@ export const register: Register = on => {
     const scopeWarn = problemsInScope.map(s => <Text key={`phone-scope-${s.name}`} wrap="wrap" color={s.owns ? P.warn : P.dim}>{s.owns ? `⚠ ${s.name} นอก owns ${s.inside}/${s.edited}: ${s.outside.slice(0, 2).join(', ')}${s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}` : `${s.name} ไม่มี owns`}</Text>)
     const rows = e.props.scroll?.bodyRows
     const tree = (
-      <Box flexDirection="column" gap={1} minHeight={rows && rows > 20 ? rows - 1 : undefined}>
+      <Box flexDirection="column" gap={phone ? 0 : 1} minHeight={rows && rows > 20 ? rows - 1 : undefined}>
         <Box flexDirection="row" justifyContent="space-between">
           <Text bold color={P.accent}>onscope <Text color={P.dim}>// master</Text></Text>
           <Text color={P.dim}>{clock(now)}</Text>
@@ -4399,6 +4474,7 @@ export const register: Register = on => {
             <Text>b l m  สลับ บอร์ด / ล่าสุด / รายงาน (รายงานล่าสุดของแต่ละ worker; จอแคบกด o ก่อน) · p  รายการพักไว้</Text>
             <Text>@ชื่อ worker ข้อความ  พิมพ์ใน master แล้วส่งเข้า worker นั้นตรงๆ (ปุ่ม ตอบ ใส่ @ชื่อ ให้)</Text>
             <Text>o  (จอแคบ ≤60 คอลัมน์) เปิด/ซ่อน บอร์ด ล่าสุด รายงาน</Text>
+            <Text>i  (จอแคบ) เปิด/ซ่อน รายละเอียดของคำขอหรือคำถาม [อนุมัติ] แรกที่ยังรอตอบ: เหตุผล cwd ข้อความเต็ม และ ไม่ทำ/อื่นๆ</Text>
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>r  รายงานปัญหา: เก็บสิ่งที่ pane เห็นและทำล่าสุดลงไฟล์ใน incidents/ ไว้ให้ตามรอยได้</Text>
             <Text>ทิ้ง / ปิด  ซ่อนรายการนั้นจนกว่าต้นทางจะเปลี่ยน · คืนที่ทิ้งไว้  เอากลับมาทั้งหมด</Text>
