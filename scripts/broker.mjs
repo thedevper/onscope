@@ -4,7 +4,9 @@
 // whatever the push switch says, owner 2026-11-27), in bypassPermissions a push line whose every push the push switch
 // lets run at its folder (#561, pushRunsBySwitch), and on the master's recorded go the fast-forward <branch>:main push
 // (#573, goPush), a push to a branch the owner granted the worker (#737, grantPush), and, while the owner's approvals switch is auto, a request scripts/gate.mjs reads as one of its listed
-// routine shapes inside the worker's worktree (#766, approvalsAuto; an allowlist, anything else waits; a push is never one).
+// routine shapes inside the worker's worktree (#766, approvalsAuto; an allowlist, anything else waits; a push is never one),
+// and the worker's re-run of a call denied unanswered that the owner then allowed on the pane's re-offer row, that
+// exact call, once, within 30 minutes (#823, reoffered).
 // - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
 // - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
 //   The nonce is a layer against stale or guessed decisions, not a security boundary.
@@ -524,11 +526,12 @@ async function grantPush(input, worker, D, why = {}) {
 async function recordAllow(input, worker, D, fields) {
   const lib = await import('../skills/master/scripts/lib/approve.mjs');
   const { withLock } = await import('./lib/lock.mjs');
-  withLock(join(D, lib.APPROVALS_FILE), () => lib.record(D, {
-    at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
-    decision: 'allow', via: 'broker', session: input.session_id, ...fields,
-  }));
+  withLock(join(D, lib.APPROVALS_FILE), () => lib.record(D, allowLine(lib, input, worker, fields)));
 }
+const allowLine = (lib, input, worker, fields) => ({
+  at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
+  decision: 'allow', via: 'broker', session: input.session_id, ...fields,
+});
 
 // #766: true when the approvals switch is auto (confirmed by the owner, not ended) at the worker's folder, the request
 // hits no gate, and its allow was recorded. Any failure reads as false: the request waits for the owner.
@@ -551,8 +554,48 @@ async function approvalsAuto(input, worker, D) {
   }
 }
 
+// A worker's start (workers.json started), epoch ms; NaN when missing or malformed, which offers and closes nothing.
+const startedMs = (worker) => (/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(worker.started ?? '') ? Date.parse(worker.started) : NaN);
+// #823: true when the owner's re-offer allow for this worker's exact call (tool, input and folder) was used now, its
+// allow recorded (by owner, proof re-offer) before it was marked used. Only a miss since this worker started: a name
+// is used again after --end. Any failure reads as false: the call goes on to the switches and the queue.
+async function reoffered(input, worker, D) {
+  try {
+    const since = startedMs(worker);
+    if (!Number.isFinite(since)) return false;
+    const { reofferAllow } = await import('./missed.mjs');
+    const lib = await import('../skills/master/scripts/lib/approve.mjs');
+    const { withLock } = await import('./lib/lock.mjs');
+    const record = (hit) => withLock(join(D, lib.APPROVALS_FILE), () => lib.record(D, allowLine(lib, input, worker, { by: 'owner', proof: 're-offer', carried: hit.id })));
+    return Boolean(reofferAllow(D, worker.name, { tool: input.tool_name, input: input.tool_input, cwd: input.cwd }, since, record));
+  } catch (err) {
+    process.stderr.write(`onscope broker: the re-offer allow did not apply (${String(err?.message ?? err).split('\n')[0]})\n`);
+    return false;
+  }
+}
+
+// #823: the worker asked a call again whose re-offer row is open: the row closes (missed.mjs markReasked), as whatever
+// answers this call (a switch, a live card) answers it. A failure only leaves the row; the call goes on as usual.
+async function reasked(input, worker, D) {
+  try {
+    const since = startedMs(worker);
+    if (!Number.isFinite(since)) return;
+    const { markReasked } = await import('./missed.mjs');
+    const { requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
+    const call = { tool: input.tool_name, input: input.tool_input, cwd: input.cwd };
+    markReasked(D, worker.name, call, requestLine(call), since);
+  } catch (err) {
+    process.stderr.write(`onscope broker: the re-offer row was not closed (${String(err?.message ?? err).split('\n')[0]})\n`);
+  }
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
+  await reasked(input, worker, D);
+  // #823: the owner pressed อนุมัติ on this exact call's re-offer row in the pane after its wait ran out: it runs once.
+  // Before the switches, so a re-run a switch would allow too still uses the owner's allow, never leaving it unused to
+  // show its row again after the call ran (PR #982 code-review).
+  if (await reoffered(input, worker, D)) answer('allow');
   const why = {};
   // Owner 2026-11-27: a worker's own push of its own branch, plain or with a lease (ownPush), runs whatever the push
   // switch says; the switch still rules every other push line (pushRunsBySwitch) and the owner's own sessions.
@@ -610,7 +653,7 @@ async function serve(input, worker, D) {
     worker: worker.name, created: isoLocal(now), expires: isoLocal(expires), ...(why.text && { pushAsks: why.text }), ...(why.text && why.by && { asksBy: why.by }),
   };
   const { asksLead, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
-  const { recordMissed } = await import('./missed.mjs');
+  const { missedCall, recordMissed } = await import('./missed.mjs');
   writeJsonAtomic(requestPath, request);
 
   for (;;) {
@@ -624,7 +667,7 @@ async function serve(input, worker, D) {
     if (Date.now() >= expires) {
       // #823: the owner sees it on the next prompt in the master chat; a write that fails never holds up the deny.
       try {
-        recordMissed(D, { at: new Date().toISOString(), worker: worker.name, id, what: requestLine(request), why: `no answer within ${timeoutSeconds} s` });
+        recordMissed(D, { at: new Date().toISOString(), worker: worker.name, id, what: requestLine(request), why: `no answer within ${timeoutSeconds} s`, ...missedCall(request) });
       } catch (err) {
         process.stderr.write(`onscope broker: the missed call was not recorded (${err.message})\n`);
       }

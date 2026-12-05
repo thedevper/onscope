@@ -585,3 +585,18 @@ test('#766: an error on the approvals auto path queues the request', async () =>
   mkdirSync(join(s.data, 'approvals.jsonl'));
   assert.equal(await chainOutcome(s, 'npm test'), 'queued');
 });
+
+// #823, PR #982 code-review: the owner's re-offer allow is used by the re-run even when a switch would allow that call
+// itself, so the allow is never left unused to show its row again 30 minutes after the call ran.
+test('#823: a re-run the approvals switch would allow uses the owner\'s re-offer allow first', async () => {
+  const s = approvalsSetup('auto');
+  const { callKey, recordMissed } = await import('../scripts/missed.mjs');
+  const command = 'npm test 2>&1 | tail -5';
+  const key = callKey('Bash', { command }, s.wt);
+  recordMissed(s.data, { at: new Date(Date.now() - 60_000).toISOString(), worker: 'worker-1', id: 'miss-1', what: `Bash: ${command}`, why: 'no answer within 600 s', key, tool: 'Bash', input: { command }, cwd: s.wt });
+  writeFileSync(join(s.data, 'missed-answers.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), id: 'miss-1', worker: 'worker-1', key, decision: 'allow', by: 'owner', via: 'pane' })}\n`);
+  assert.equal(await chainOutcome(s, command), 'allow');
+  const answers = readFileSync(join(s.data, 'missed-answers.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(answers.slice(1).map((l) => [l.id, l.used]), [['miss-1', true]]);
+  assert.deepEqual(records(s).map((r) => [r.by, r.proof, r.carried]), [['owner', 're-offer', 'miss-1']]);
+});

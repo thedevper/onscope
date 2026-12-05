@@ -40,7 +40,12 @@ test('policy lint: the broker has no plain file-write call; stdout goes through 
   assert.equal((src.match(/recordMissed\(/g) ?? []).length, 1);
   const missed = readFileSync(join(ROOT, 'scripts', 'missed.mjs'), 'utf8');
   assert.equal((missed.match(/appendFileSync\(/g) ?? []).length, 1);
-  assert.match(missed, /const file = join\(D, MISSED_FILE\);[\s\S]{0,80}appendFileSync\(file,/);
+  assert.match(missed, /function recordLine\(file, rec\) \{[\s\S]{0,120}appendFileSync\(file,/);
+  // #823 item 4: and a fourth, the used mark of a re-offer allow, in the answers file, under its lock.
+  // And a fifth, the reasked mark that closes a row the worker asked again, in the answers file, under its lock.
+  assert.deepEqual([...missed.matchAll(/recordLine\((join\(D, MISSED_FILE\)|[^,]+),/g)].map((m) => m[1]), ['join(D, MISSED_FILE)', 'file', 'file', 'file']);
+  assert.match(missed, /const file = join\(D, ANSWERS_FILE\);[\s\S]{0,400}withLock\(file, \(\) => \{[\s\S]{0,300}recordLine\(file, \{[^}]*used: true \}\)/);
+  assert.match(missed, /const file = join\(D, ANSWERS_FILE\);[\s\S]{0,600}withLock\(file, \(\) => \{[\s\S]{0,300}recordLine\(file, \{[^}]*decision: 'reasked', by: 'broker' \}\)/);
 });
 
 test('policy lint: the master skill writes an approval in one place only, after the owner\'s proof', () => {

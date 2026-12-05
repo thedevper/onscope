@@ -37,6 +37,8 @@ import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import { scopeGlobs } from '../skills/master/scripts/lib/globs.mjs'
 import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from '../skills/master/scripts/lib/approvals.mjs'
+import { answersById, ANSWERS_FILE, linesOf, MISSED_FILE, openMissed, REOFFER_MS, TAIL, wholeCall } from '../scripts/lib/missed-rows.mjs'
+import type { AnswerLine, MissedLine, OpenMissed } from '../scripts/lib/missed-rows.mjs'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { closeTab, inOrca, openInOrca, switchToTab } from './lib/orca'
@@ -751,7 +753,48 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[], g
   return { questions, loose: found, hidden }
 }
 
-type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number; decisions: string[] }
+type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number; decisions: string[]; missed: Missed[] }
+// #823 item 4: a call denied while the owner was away, offered again; `req` and `danger` as a live card reads them.
+// `askOnly`: the ledger line holds no full input (over 8000 characters) or no key, so the owner never sees the whole
+// call here: the row shows its summary line and its press only wakes the worker to ask it again live, never an allow.
+type Missed = OpenMissed & { danger?: string; req?: Request; askOnly?: boolean }
+const missedPressed = new Set<string>() // ids answered in this pane, hidden until the next read shows the answer
+const armedMissed = new Map<string, number>() // re-offer rows pressed once (destructive) -> when; the queue's prune never reads it
+// An arm lasts as long as a live card's can (the broker's wait): a row has no expiry of its own, so a confirm pressed
+// later arms it again instead of allowing on a stale arm (PR #982 code-review).
+const MISSED_ARM_MS = 600_000
+const armedFresh = (id: string, now: number) => now - (armedMissed.get(id) ?? -Infinity) < MISSED_ARM_MS
+// The open re-offer rows of the workers still wanting them (in workers.json, thread neither done nor parked), each read
+// as its live card would be. Each file is read and parsed again only when D's listing shows it changed: neither is
+// ever cut short, and the poll runs every second.
+async function readMissed($: EngineInterface, D: string, list: Worker[], threads: Thread[]): Promise<Missed[]> {
+  // A listing that failed reads both files as before, uncached: rows never vanish for a failed listing.
+  const listed = await $.fs.list(D).catch(() => undefined)
+  const read = async <T,>(f: string): Promise<T[]> => {
+    const path = `${D}/${f}`
+    const e = listed?.find(x => x.name === f)
+    const known = unchanged(path, e)
+    if (known) return known.value as T[]
+    const text = e || !listed ? await $.fs.read(path).catch(() => undefined) : ''
+    if (typeof text !== 'string') return []
+    const lines = linesOf(text.slice(-TAIL)) as unknown as T[]
+    keepParsed(path, e, lines)
+    return lines
+  }
+  const [missed, answered] = await Promise.all([read<MissedLine>(MISSED_FILE), read<AnswerLine>(ANSWERS_FILE)])
+  // Name -> start: a name reused after --end never gets the earlier worker's misses (a missing start offers none).
+  const startOf = (w: Worker) => (/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(w.started ?? '') ? Date.parse(w.started!) : NaN)
+  const wanting = new Map(list.filter(w => WORKER_NAME.test(w.name) && !['done', 'parked'].includes(threads.find(t => w.thread && t.id === w.thread)?.status ?? '')).map(w => [w.name, startOf(w)]))
+  for (const id of [...missedPressed]) if (answered.some(a => a.id === id)) missedPressed.delete(id)
+  const open = openMissed(missed, answered, wanting, await $.clock.now())
+  for (const id of [...armedMissed.keys()]) if (!open.some(m => m.id === id)) armedMissed.delete(id)
+  return open.map(m => {
+    if (!wholeCall(m)) return { ...m, askOnly: true }
+    const req: Request = { stem: m.id, id: m.id, nonce: '', tool: m.tool, input: m.input, cwd: String(m.cwd ?? ''), session: String(m.session ?? ''), worker: m.worker, createdMs: Date.parse(m.at), expiresMs: 0 }
+    const clone = list.find(w => w.name === m.worker)?.worktree
+    return { ...m, req, danger: destructive(req, clone, jobTmp(configDir(D), req.session)) }
+  })
+}
 
 // #545: the owner's open decisions the master keeps (lib/decisions.ts). A missing file is none; one that is there but
 // cannot be read is a problem line, never an empty list.
@@ -806,6 +849,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
   const [cards, live, threads, ownerDecisions] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D)])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
+  const missedRead = readMissed($, D, list, threads).catch(() => [] as Missed[]) // read beside the rest of the poll
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list, await goneLoose($, threads))
   loose = nextLoose
   await markGone($, questions)
@@ -867,7 +911,8 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     return scopeOf(w.name, scopeGlobs(w), clone, await notIgnored($, clone, edits))
   }))
   const problems = [typeof reg === 'string' ? reg : '', live.error ?? '', typeof ownerDecisions === 'string' ? ownerDecisions : ''].filter(Boolean)
-  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length, decisions: typeof ownerDecisions === 'string' ? [] : ownerDecisions }
+  const missed = await missedRead
+  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length, decisions: typeof ownerDecisions === 'string' ? [] : ownerDecisions, missed }
 }
 
 // Minutes a worker's thread has been done without the master marking the report received (worker.mjs
@@ -1012,6 +1057,54 @@ async function pressAllow($: EngineInterface, stem: string, nonce: string, expir
     }
   }
   await decide($, stem, `allow ${nonce}`)
+}
+
+// #823 item 4: the owner's press on a re-offer row. The answer is appended to D/missed-answers.jsonl first (the broker
+// allows the worker's re-run of that exact call on it, once, docs/formats.md Timeout), then the worker is told in the
+// owner's words, as a question's answer goes. A message that reaches no one withdraws the answer, so the row shows
+// again. A destructive call, as a live card, takes a second press (ยืนยันอนุมัติ). An askOnly row records `ask`, no
+// allow: the worker's re-run asks live, with the whole call on its card.
+async function answerMissed($: EngineInterface, m: Missed, allow: boolean, drawnArmed: boolean, keyed: boolean) {
+  const now = await $.clock.now()
+  // As pressAllow: a key pressed twice as the row above leaves never lands on this one.
+  if (keyed && now - lastDecidedAt < CONFIRM_MS) return toast($, 'onscope: กดเร็วเกินไปหลังคำขอก่อนหน้า กดอีกครั้ง')
+  if (allow && m.danger) {
+    const at = armedMissed.get(m.id)
+    if (at === undefined || !armedFresh(m.id, now)) return void armedMissed.set(m.id, now)
+    if (!drawnArmed || now - at < CONFIRM_MS) return toast($, 'onscope: ยังไม่ได้อนุมัติ รอครึ่งวินาทีแล้วกด ยืนยันอนุมัติ อีกครั้ง')
+  }
+  const D = await masterData($)
+  if (!D || missedPressed.has(m.id)) return
+  // As a live card reads its request again at the press: a row answered or closed since it was drawn (the worker asked
+  // the call again and a live card or a switch answered it, reasked) takes no answer; an allow then would run it twice.
+  const fresh = await $.fs.read(`${D}/${ANSWERS_FILE}`).catch(() => '')
+  if (typeof fresh === 'string' && answersById(linesOf(fresh.slice(-TAIL))).get(m.id)?.decision === 'reasked') {
+    missedPressed.add(m.id)
+    $.ui.invalidate('ui.render')
+    return toast($, `onscope: ${m.worker} ตอบหรือขอใหม่ไปแล้ว คำขอนี้จึงไม่ได้ตอบซ้ำ`)
+  }
+  const decision = !allow ? 'deny' : m.askOnly ? 'ask' : 'allow'
+  const line = (id: string, d: string) => `${JSON.stringify({ at: new Date(now).toISOString(), id, worker: m.worker, ...(m.key ? { key: m.key } : {}), decision: d, by: 'owner', via: 'pane' })}\n`
+  const file = `${D}/${ANSWERS_FILE}`
+  await writePrivate($, file, [line(m.id, decision), ...m.older.map(id => line(id, 'merged'))].join(''), true)
+  missedPressed.add(m.id)
+  armedMissed.delete(m.id)
+  lastDecidedAt = now
+  await note($, 'missed.answered', { id: m.id, worker: m.worker, decision, what: m.what ?? null })
+  $.ui.invalidate('ui.render')
+  const call = `${m.id} (${m.what ?? m.tool ?? 'call'})`
+  const said = !allow
+    ? `The owner denied your call ${call}, which timed out while the owner was away. Do not run it; record it in your thread and carry on.`
+    : !m.askOnly
+      ? `The owner allowed your call ${call}, which timed out while the owner was away. Run exactly that call again now, unchanged, within ${REOFFER_MS / 60_000} minutes: it runs once without asking.`
+      : `The owner wants your call ${call}, which timed out while the owner was away, asked again. Run that call again now if you still need it: it asks once more in the pane, with the whole call on its card, and the owner answers it.`
+  const { where, agent } = await findWorker($, m.worker)
+  const sent = await sendAnswer($, m.worker, [`missed\n${m.id}`], said, where, targetAt($, where), agent, { missed: m.id }, undefined, false)
+  if (sent.outcome === 'sent' || ('peer' in sent && sent.peer)) return toast($, `onscope: ${!allow ? 'ปฏิเสธ' : m.askOnly ? 'ให้ถามใหม่สำหรับ' : 'อนุมัติ'}คำขอที่หมดเวลาของ ${m.worker} แล้ว และบอก ${m.worker} แล้ว`)
+  await writePrivate($, file, [m.id, ...m.older].map(id => line(id, 'withdrawn')).join(''), true).catch(() => undefined)
+  missedPressed.delete(m.id)
+  $.ui.invalidate('ui.render')
+  toast($, `onscope: ส่งถึง ${m.worker} ไม่ได้ (${sent.outcome}) จึงยังไม่ได้ตอบ แถวนี้ยังอยู่ กดอีกครั้งเมื่อ worker กลับมา`)
 }
 
 // Puts one line in the prompt box (an answer the pane could not send, "อื่นๆ", or the n key's new-worker
@@ -3421,7 +3514,7 @@ async function keepReport($: EngineInterface, reg: Worker[], w: Worker, text: st
 // A read running past TICK_STUCK_MS by the poll's clock is stuck: the next draw starts another, and the stuck one, should
 // it resume, is dropped (as tick does).
 type Prepared = { D: string | undefined; now: number; snap: Snapshot; theme: Theme }
-const EMPTY_SNAPSHOT: Snapshot = { cards: [], questions: [], rows: [], scopes: [], problems: [], working: 0, decisions: [] }
+const EMPTY_SNAPSHOT: Snapshot = { cards: [], questions: [], rows: [], scopes: [], problems: [], working: 0, decisions: [], missed: [] }
 let prepared: Prepared | undefined
 let preparing = false
 let preparingAt = 0
@@ -3599,7 +3692,8 @@ export const register: Register = on => {
     const prompted = snap.rows.filter(onPrompt)
     for (const w of [...promptSeenAt.keys()]) if (!prompted.some(r => r.name === w)) promptSeenAt.delete(w)
     for (const r of prompted) if (!promptSeenAt.has(r.name)) promptSeenAt.set(r.name, now)
-    const waiting = cards.length + gates.length + snap.rows.filter(r => !r.pending && !r.asking && lane(r) === 'รอคุณ').length
+    const missedRows = snap.missed.filter(m => !missedPressed.has(m.id)) // a press since the last read hides its row at once
+    const waiting = cards.length + gates.length + missedRows.length + snap.rows.filter(r => !r.pending && !r.asking && lane(r) === 'รอคุณ').length
     // #545: with open decisions below, nothing waiting here is only no request or question, not nothing at all.
     const empty = <Text color={P.dim}>{snap.decisions.length > 0 ? 'ไม่มีคำขอหรือคำถามรอคุณ' : 'ไม่มีอะไรรอคุณ ✨'} {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
@@ -3931,7 +4025,34 @@ export const register: Register = on => {
         </Box>
       )
     }
-    const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...gates.map(q => ({ at: qStamp(q), draw: () => question(q) })), ...prompted.map(r => ({ at: promptSeen(r.name), draw: () => promptItem(r) }))].sort((a, b) => a.at - b.at)
+    // #823 item 4: a call denied while the owner was away, offered again: one press answers it (a destructive one two).
+    const missedItem = (m: Missed) => {
+      // As a live card: the whole call up to MAX_SUBJECT with its cut said, and its folder; without the input, the line.
+      const full = clean(m.req ? subject(m.req) : (m.what ?? m.tool ?? ''))
+      const what = full.length > MAX_SUBJECT ? `${full.slice(0, MAX_SUBJECT)} … (ตัดไป ${full.length - MAX_SUBJECT} ตัวอักษร)` : full
+      item(`missed-${m.id}`, m.danger ? 'missed-destructive' : 'missed', `${m.worker} ${what}`, m.danger)
+      const isArmed = armedFresh(m.id, now)
+      const allowKey = m.danger ? undefined : nextKey()
+      const denyKey = m.danger ? undefined : nextKey()
+      return shut(
+        <Box key={`missed-${m.id}`} flexDirection="column">
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text bold wrap="wrap">{m.worker} <Text color={P.dim}>{m.req?.tool ?? ''}{m.req?.tool === 'Bash' ? ' $' : ''}</Text> {what}</Text>
+            <Text color={P.dim}>หมดเวลาไป {age(now - Date.parse(m.at))} ที่แล้ว</Text>
+          </Box>
+          {m.req && typeof m.req.input.description === 'string' && <Text color={P.dim}>  เหตุผล: {cut(clean(m.req.input.description))}</Text>}
+          {m.req && <Text color={P.dim} wrap="wrap">  cwd {clean(m.req.cwd)}</Text>}
+          <Text color={P.dim} wrap="wrap">  ไม่มีใครตอบตอนคุณไม่อยู่ จึงถูกปฏิเสธ{m.older.length ? ` (ขอซ้ำ ${m.older.length + 1} ครั้ง)` : ''} · {m.askOnly ? `บันทึกไม่มีคำขอเต็ม จึงอนุมัติจากที่นี่ไม่ได้: ให้ถามใหม่ แล้ว ${m.worker} จะขอใหม่พร้อมคำขอเต็ม` : `อนุมัติแล้ว ${m.worker} จะรันคำสั่งเดิมนี้อีกครั้งครั้งเดียว`}</Text>
+          {m.danger && <Text color={P.bad}>  ⚠ อันตราย: {m.danger}</Text>}
+          <Box flexDirection="row" gap={2} justifyContent="flex-end">
+            {chip(`missed-allow-${m.id}`, m.askOnly ? 'ให้ถามใหม่' : !m.danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…', onPress($, () => answerMissed($, m, true, isArmed, Boolean(allowKey)), `missed ${m.id}`), m.danger ? 'normal' : 'primary', allowKey)}
+            {chip(`missed-deny-${m.id}`, 'ปฏิเสธ', onPress($, () => answerMissed($, m, false, false, Boolean(denyKey)), `missed ${m.id}`), 'normal', denyKey)}
+            {openButton(m.worker)}
+          </Box>
+        </Box>
+      )
+    }
+    const queue = [...missedRows.map(m => ({ at: Date.parse(m.at), draw: () => missedItem(m) })), ...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })),...gates.map(q => ({ at: qStamp(q), draw: () => question(q) })), ...prompted.map(r => ({ at: promptSeen(r.name), draw: () => promptItem(r) }))].sort((a, b) => a.at - b.at)
     // A hairline between items, so each one reads on its own.
     const ruled = (drawn: RenderChildren[]) => drawn.flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])
     const waitBox = waiting ? (
