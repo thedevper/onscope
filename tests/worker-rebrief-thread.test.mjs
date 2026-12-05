@@ -80,6 +80,8 @@ test('a worker that reported done and stopped: --who names --wake, and --wake gi
   const who = run(s, ['--who', 'refund']);
   assert.equal(who.code, 1);
   assert.match(who.stderr, new RegExp(`worker refund has no live session \\(session ${w.session} is not running: wake it with --wake refund -- "<message>"\\)`));
+  // #969: a go line goes out only on a go recorded for the worker (here as --go writes it).
+  writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', id: 'go-1', kind: 'go', head: 'a'.repeat(40), deploys: 'no', by: 'master' })}\n`, { flag: 'a' });
   const go = run(s, ['--wake', 'refund', '--', 'go: merge PR #7 by the squash-and-fast-forward rule']);
   assert.equal(go.code, 0, go.stderr);
   assert.deepEqual(resumes(s).map((a) => a[1]), [w.session], 'its own session, no second worker');
