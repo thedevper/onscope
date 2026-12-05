@@ -7,6 +7,7 @@
 // The words the safety-guard mod (scripts/delete-match.mjs) and the scan read come from shellWords, covered below. Not here: a --no-verify matcher, which this
 // repo does not have.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import fc from 'fast-check';
 import { branchOk } from '../skills/git/branch.mjs';
@@ -106,6 +107,17 @@ test('property: a git push or commit is seen in every place of a multi-line or j
     }),
     { examples: [[[['git', 'commit', '-m', 'msg'], ['git', 'push']], ['', '\n', '', '']]] },
   );
+});
+
+test('the scan budget is one hook run, not the age of a process that only imports gitActions (#992)', () => {
+  // Under load the property above ran past the 20 s import-time deadline and git() threw OutOfTime. Here the budget is
+  // 100 ms and the process waits 400 ms first: a library call must still read the line.
+  const code = `import { gitActions } from ${JSON.stringify(new URL('../scripts/secret-scan.mjs', import.meta.url).href)};
+    await new Promise((r) => setTimeout(r, 400));
+    console.log(JSON.stringify(gitActions('git push origin main && git commit -m x', process.argv[1]).map((a) => a.kind)));`;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', code, process.cwd()], { env: { ...process.env, ONSCOPE_SCAN_BUDGET_MS: '100' }, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), '["push","commit"]');
 });
 
 test('property: a command named only inside prose is not that command', () => {

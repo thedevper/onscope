@@ -70,7 +70,10 @@ const MAX = 32 * 1024 * 1024;
 const FILE_MAX = 1024 * 1024;
 // The whole scan stays well inside the hook's 30 s timeout; each git call gets what is left.
 const BUDGET = Number(process.env.ONSCOPE_SCAN_BUDGET_MS) || 20000;
-const deadline = Date.now() + BUDGET;
+// The budget is one line's reading, not the age of the process: the hook starts it in the entry block below, a library
+// caller of gitActions at each call. An import-time clock ran out under load in a process that reads many lines (#992).
+let deadline = Infinity;
+let inHook = false;
 class OutOfTime extends Error {}
 
 // Credential hits of this run (secret-scan = ask), kept outside main so a later OutOfTime or error
@@ -603,6 +606,7 @@ function readsOnly(body) {
 // The git steps in a shell line: commit, push, or "any" (a hidden step, see scanAny), with the repo
 // context each runs in.
 export function gitActions(command, cwd) {
+  if (!inHook) deadline = Date.now() + BUDGET;
   moveKeys.clear(); // one line's reading: a folder may become a repo of its own between two
   setsUp = SETS_UP.test(command);
   const actions = [];
@@ -1693,6 +1697,8 @@ function main(input) {
 // The hook runs this file; a test imports gitActions and findInDiff without it reading stdin. Both
 // sides are real paths (lib/paths.mjs real), so a symlinked plugin folder still runs the scan.
 if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  inHook = true;
+  deadline = Date.now() + BUDGET;
   let mode;
   try {
     // Hook input that is not one whole JSON object (cut short, not JSON) cannot say what runs: it is not scanned, so it
