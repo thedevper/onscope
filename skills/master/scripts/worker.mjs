@@ -97,7 +97,7 @@ import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirt
 import { branchOk } from '../../git/branch.mjs';
 import { missingTool, STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
-import { grantsOf, openAsks } from '../../../scripts/lib/push-grant.mjs';
+import { grantsOf, openAsks, startedOk } from '../../../scripts/lib/push-grant.mjs';
 import { installedRoot, writeShims } from './shim.mjs';
 import { intoMasterFailure, masterProcess } from './restart.mjs';
 import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
@@ -855,12 +855,27 @@ const nudgeText = (name, id) => (id
   : `Your onscope master "${MASTER_NAME}" asks you to read your inbox first, with ${inboxLine(name)}, and act on what it holds; then, if your PR is open and your report to the master is not sent yet, send it now with ${reportLine(name)}. (nudge ${new Date().toISOString().slice(11, 19)} UTC)`);
 // #743: Claude Code drops a peer message identical to the sender's previous one, so a nudge with no message id carries
 // its time: two nudges are never the same words.
+// #969: why a go line for worker w would carry no go, else null: no go recorded since it started, or its latest one
+// spent by a merge the broker let through (as broker.mjs unspentGo reads them).
+function goLineRefused(w) {
+  const since = startedOk(w) ? Date.parse(w.started) : NaN;
+  if (!Number.isFinite(since)) return `its started in workers.json is not an ISO time, so no go can be dated after it`;
+  const recs = transcriptEntries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === w.name);
+  const go = recs.findLast((r) => r.kind === GO && Date.parse(r.at) >= since);
+  if (!go || typeof go.id !== 'string') return 'no go is recorded for it since it started';
+  if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return `its go ${go.id} was spent on an earlier merge push`;
+  return null;
+}
 async function wakeWorker(name, words, { record = true } = {}) {
   const said = words.join(' ').trim();
   if (record && (!said || words.length > 1)) throw new Error('--wake takes the worker\'s name and one quoted message: --wake <name> "<message>"');
   const reg = readRegistry().workers ?? [];
   const w = reg.find((x) => x.name === name);
   if (!w) throw new Error(`no worker named ${name}`);
+  if (record && /^\s*go:/i.test(said)) {
+    const why = goLineRefused(w);
+    if (why) throw new Error(`no go line sent to ${name}: ${why}. Run --go ${name} <reviewed head> --deploys … first, on its own line (never piped), and send the go line only once it prints "go recorded" (#969)`);
+  }
   let m;
   if (record) {
     try {
@@ -1236,7 +1251,7 @@ function go(name, [rev, ...more]) {
   const branch = b.status === 0 ? b.stdout.trim() : '';
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).${geminiSaid}${skippedRoles(w)}\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main, or one gh pr merge <n> --match-head-commit ${head}, passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).${geminiSaid}${skippedRoles(w)}\n`);
   process.exit(0);
 }
 // #919: a warning, never a refusal: the role skills the worker's brief named (namedRoleSkills) with no row in
@@ -2308,7 +2323,9 @@ const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${q
 // scan never asks, and the owner's settings may hold no Bash(git push *) rule (push is auto by default, and mirror()
 // drops it once a narrower push switch is set, #404). The broker allows at once a push the switch lets run
 // (broker.mjs pushRunsBySwitch); the rest wait for the owner's press.
-const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)'];
+// #995: a GitHub-side merge raises one too, so it runs only on the master's go (broker.mjs goMerge) or the owner's press.
+// Live workers get these rules when a worker start rewrites their settings file and they are started or woken again.
+const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)'];
 const WORKER_SETTINGS = {
   ...(masterBypass ? {} : { crossSessionInbound: 'accept' }),
   permissions: { ask: PUSH_ASKS },
