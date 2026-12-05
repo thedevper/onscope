@@ -217,6 +217,7 @@ const lastMessages = new Map<string, string>() // worker -> its last message, wh
 let paneColumns: number | undefined // the pane body's width as last drawn, in the r incident snapshot (#966)
 let phoneMore = false // the phone layout's one fold: board, latest, reports and the rest, opened by o
 const phoneDetails = new Set<string>() // #618: request cards whose reason, push why and cwd the phone layout shows, opened by i
+const phoneAsks = new Set<string>() // #618: [อนุมัติ] questions (itemId) whose whole text and ไม่ทำ/เก็บไว้ทีหลัง/อื่นๆ the phone shows
 let showParked = false // the พักไว้ list, opened from its counter
 const openFeed = new Set<string>() // ข้อความ rows opened in full, by `${worker}\n${at}`
 const openReports = new Set<string>() // workers whose report is opened in the รายงาน tab
@@ -3690,6 +3691,7 @@ export const register: Register = on => {
     const olds = shown.filter(q => isOld(q, now))
     const gates = shown.filter(q => !q.review && !isOld(q, now))
     const focusable = shown.filter(q => showOld || !isOld(q, now)) // a folded old question is not drawn
+    for (const k of [...phoneAsks]) if (!shown.some(q => itemId(q) === k)) phoneAsks.delete(k) // #618: forget a question gone
     // What the รอคุณ box shows, and a worker stopped at the usage limit that only a press of ตอบ wakes (#764).
     const prompted = snap.rows.filter(onPrompt)
     for (const w of [...promptSeenAt.keys()]) if (!prompted.some(r => r.name === w)) promptSeenAt.delete(w)
@@ -3963,6 +3965,17 @@ export const register: Register = on => {
       // Why a reopen is offered goes with the item's draw (item.drawn, and the incident's drawn list).
       item(`q-${id}`, `question:${state}`, `${q.worker}: ${q.text}`, reopenable ? `reopen offered: session ${q.session} not in ${missedPolls(q.session!)} good claude agents --json listings in a row (${GONE_POLLS} needed), no process runs it, and no worker holds the thread` : undefined)
       const drop = chip(`close-q-${id}`, 'ทิ้ง', onPress($, () => dropQuestion($, q, twins, `question:${state}`, live, asked, e.surface).then(focusNext($, q, focusable))), 'quiet')
+      // #618: on the phone an [อนุมัติ] question is its text (up to three lines, a longer one cut with a notice), then its
+      // choices grown like the request card's buttons (two share the row, more take a row each); the whole text and
+      // ไม่ทำ, เก็บไว้ทีหลัง, อื่นๆ fold behind รายละเอียด (key i on the first item still to answer). Same answer path.
+      const compact = phone && q.approval === true
+      const more = compact && phoneAsks.has(id)
+      const room = 3 * Math.max(20, width - 6)
+      const chars = [...q.text]
+      const cutText = compact && chars.length > room
+      const brief = cutText && !more ? `${chars.slice(0, room - 40).join('')} … (ตัดไป ${chars.length - room + 40} ตัวอักษร ดูทั้งหมดใน รายละเอียด)` : q.text
+      const folds = answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) // the quiet answers fold on the phone
+      const details = compact && (cutText || folds) && chip(`details-q-${id}`, more ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!phoneAsks.delete(id)) phoneAsks.add(id); $.ui.invalidate('ui.render') }, 'quiet', answerable && infoKeyFree ? ((infoKeyFree = false), 'i') : undefined)
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
         {(unsent.length > 1 || held > 0) && mine.find(x => shown.includes(x)) === q && (
@@ -3980,7 +3993,7 @@ export const register: Register = on => {
         {q.loose === 'closed' && qStamp(q) > 0 && <Text color={P.dim}>ถามไว้ {ago(now - qStamp(q))}</Text>}
         {q.stale && <Text color={P.warn} wrap="wrap">อาจไม่ต้องตอบแล้ว: {q.stale} ตรวจแล้วกด ทิ้ง ได้</Text>}
         {reopenable && <Box paddingLeft={2}>{chip(`reopen-${id}`, 'เปิดกลับมา', onPress($, () => reopen($, D, q.session!, e.surface)), 'normal', nextKey())}</Box>}
-        <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
+        <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{brief}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
             {hung && <Text color={P.warn} wrap="wrap">⚠ hung: ไม่มี CPU และไม่มี output ใหม่มา {Math.max(1, Math.floor((now - hung) / 60_000))} นาที แนะนำ หยุด shell แล้วส่ง</Text>}
@@ -4026,12 +4039,17 @@ export const register: Register = on => {
           </Box>
         ))}
         {undecided.length > 0 && inChat.length > 0 && <Text color={P.ok} wrap="wrap">  ✓ ตอบแล้วใน chat ของ master: {inChat.map(d => d.x.worker).join(', ')} กดที่นี่ตอบเฉพาะ {undecided.map(d => d.x.worker).join(', ')}</Text>}
-        {answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
+        {answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) && (compact ? (
+          <Box flexDirection={q.options.length <= 2 ? 'row' : 'column'} columnGap={1}>
+            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey(), true))}
+          </Box>
+        ) : (
           <Box flexDirection="column" alignItems="flex-start" paddingLeft={2}>
             {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey()))}
           </Box>
-        )}
-        {answerable && WORKER_NAME.test(q.worker) && (
+        ))}
+        {details}
+        {answerable && WORKER_NAME.test(q.worker) && (!compact || more || !folds) && (
           <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={3}>
             {chip(`ans-${id}-no`, 'ไม่ทำ', pick(NOPE), 'quiet')}
             {chip(`ans-${id}-later`, 'เก็บไว้ทีหลัง', pick(LATER), 'quiet')}

@@ -1,5 +1,5 @@
 import { expect } from 'claude-code/testing'
-import { NONCE, START, label, pane, request, test, threads, workers, world } from './helpers/master-pane-world'
+import { NONCE, START, asking, label, pane, request, test, threads, woke, workers, world } from './helpers/master-pane-world'
 
 // #618: a request card on the phone (owner 2026-12-05, tapping the chip in Orca Mobile at about 46 columns: "ปุ่มเล็กไป
 // ต้องเลื่อนจอเยอะ"). At 60 columns or fewer a plain request is the worker and its command (up to three lines, a longer one cut
@@ -131,5 +131,68 @@ test('a pane docked beside a desk transcript at 46 columns keeps the full reques
   expect(text).toContain('เหตุผล: Probe the push')
   expect(await ui.findAll({ key: `details-${STEM}` })).toHaveLength(0)
   expect((await ui.findAll({ key: `allow-${STEM}-chip` }))[0]?.props.flexGrow).toBeUndefined()
+  await ui.unmount()
+})
+
+// #618, master review round 1: an [อนุมัติ] question on the phone gets the request card's short layout. Its text up to three
+// lines (a longer one cut with a notice), its choices grown like the request card's buttons, the whole text and the quiet
+// answers (ไม่ทำ, เก็บไว้ทีหลัง, อื่นๆ) folded behind รายละเอียด. A docked desk pane keeps the full item.
+const ASK = '[อนุมัติ] push main to origin? [push | wait]'
+const QID = 'worker-3'
+
+test('phone [อนุมัติ] question: the two choices half the row each, the quiet answers folded behind i', async ($, on) => {
+  world(on, { ...workers(), ...asking(ASK) }, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  for (const k of [`ans-${QID}-0-chip`, `ans-${QID}-1-chip`]) expect((await ui.findAll({ key: k }))[0]?.props.flexGrow).toBe(1)
+  expect((await ui.findAll({ key: `ans-${QID}-0` }))[0]?.props.hotkey).toBe('1')
+  expect((await ui.findAll({ key: `details-q-${QID}` }))[0]?.props.hotkey).toBe('i')
+  expect(await ui.findAll({ key: `ans-${QID}-no` })).toHaveLength(0)
+  expect(await ui.findAll({ key: `ans-${QID}-other` })).toHaveLength(0)
+  await ui.press({ key: `details-q-${QID}` })
+  expect(await ui.findAll({ key: `ans-${QID}-no` })).toHaveLength(1)
+  expect(await ui.findAll({ key: `ans-${QID}-other` })).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('phone [อนุมัติ] question: a text past three lines says how much is cut, and รายละเอียด shows all of it', async ($, on) => {
+  const tail = 'and then delete the release branch example-tail'
+  const text = `[อนุมัติ] ${'push the reviewed commits to origin, '.repeat(6)}${tail}? [push | wait]`
+  world(on, { ...workers(), ...asking(text) }, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  const item = async () => (await label(ui, `item-q-${QID}`)) ?? ''
+  expect(await item()).toMatch(/… \(ตัดไป \d+ ตัวอักษร ดูทั้งหมดใน รายละเอียด\)/)
+  expect(await item()).not.toContain(tail)
+  await ui.press({ key: `details-q-${QID}` })
+  expect(await item()).toContain(tail)
+  await ui.unmount()
+})
+
+test('phone [อนุมัติ] question: a tap on a choice sends that choice, as at the desk', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking(ASK) }, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  await ui.press({ key: `ans-${QID}-1` })
+  expect(woke(w)).toEqual(['wait'])
+  await ui.unmount()
+})
+
+test('a pane docked at 46 columns keeps the full [อนุมัติ] question: choices not grown, the quiet answers shown, no fold', async ($, on) => {
+  world(on, { ...workers(), ...asking(ASK) }, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal', 46))
+  expect((await ui.findAll({ key: `ans-${QID}-0-chip` }))[0]?.props.flexGrow).toBeUndefined()
+  expect(await ui.findAll({ key: `ans-${QID}-no` })).toHaveLength(1)
+  expect(await ui.findAll({ key: `details-q-${QID}` })).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('phone: a plain question (no [อนุมัติ]) keeps its full item', async ($, on) => {
+  world(on, { ...workers(), ...asking('keep the old route? [keep | drop]') }, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  expect(await ui.findAll({ key: `ans-${QID}-no` })).toHaveLength(1)
+  expect(await ui.findAll({ key: `details-q-${QID}` })).toHaveLength(0)
   await ui.unmount()
 })
