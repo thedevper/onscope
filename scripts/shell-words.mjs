@@ -75,11 +75,11 @@ export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|pypy[\d.]*|perl|r
 // An interpreter's code words among its args (the words after the program): the word after -c, -e, -E, -r, -p,
 // --eval, --print, --command (a bundle such as perl's -le too) or eval, one attached to it (-e'…', -le'…', --eval=…),
 // and every word after deno eval but its options (deno eval -q --ext js '…'). Shared by the kill guard and the interpreter-delete check.
-const CODE = /^(-[a-zA-Z]*[ceEprRB]|--(eval|print|command|import|loader)|eval)$/ // php -r, -R, -B; node --import data:…
-const CODE_ATTACHED = /^(-[a-zA-Z]*[ceEprRB].|--(eval|print|command|import|loader)=)/ // -e'…', perl -le'…', node -p"…"
+export const CODE = /^(-[a-zA-Z]*[ceEprRB]|--(eval|print|command|import|loader)|eval)$/ // php -r, -R, -B; node --import data:…
+export const CODE_ATTACHED = /^(-[a-zA-Z]*[ceEprRB].|--(eval|print|command|import|loader)=)/ // -e'…', perl -le'…', node -p"…"
 // Options end at the script file (a word with a / or a script extension, not after an option) or --: what follows is the script's own data
 // (python3 tools/report.py -e "…", PR #925 review). python -m timeit runs its words as code.
-const SCRIPT = /[/\\]|\.(py|pyw|js|mjs|cjs|ts|mts|cts|jsx|tsx|rb|pl|pm|php|[Rr]|lua|scpt|applescript)$/
+export const SCRIPT = /[/\\]|\.(py|pyw|js|mjs|cjs|ts|mts|cts|jsx|tsx|rb|pl|pm|php|[Rr]|lua|scpt|applescript)$/
 export function codeWords(name, args) {
   const deno = name === 'deno' && args[0]?.t === 'eval' // every word after eval but an option: --ext js takes a value
   const out = []

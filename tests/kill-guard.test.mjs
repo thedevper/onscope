@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
 import { killCommands, outside, pgrepArgs } from '../scripts/kill-guard.mjs';
+import { dataDir } from '../scripts/lib/paths.mjs';
 
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
 const entry = hooks.PreToolUse.flatMap((g) => g.hooks).find((h) => h.args?.some((a) => a.endsWith('/kill-guard.mjs')));
@@ -278,6 +279,74 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
     `find . -maxdepth 0 -exec sh -c 'pkill -f ${OUT}' \\;`,
     `ls | xargs sed -n '1e pkill -f ${OUT}'`,
     `awk '/x/ { system("pkill -f ${OUT}") }' /dev/null`,
+    // #939: a script's data word that starts with the tool, and any other program's words as before.
+    `node bin/run.mjs "pkill -f ${OUT}"`,
+    `node bin/run.mjs 'sudo pkill -f ${OUT}'`,
+    `node bin/run.mjs --cmd='!pkill -f ${OUT}'`,
+    `node bin/run.mjs '(pkill -f ${OUT})'`,
+    `node bin/run.mjs '{ pkill -f ${OUT}; }'`,
+    `python3 manage.py shell -c "import os; os.system('pkill -f ${OUT}')"`,
+    `node node_modules/.bin/concurrently "true; pkill -f ${OUT}"`,
+    // #944 review round 1: only a repo script's prose is narrowed; runners, code options and NAME= are read as before.
+    `node node_modules/.bin/run-p "a; pkill -f ${OUT}"`,
+    `node node_modules/.bin/cross-env A=1 "a; pkill -f ${OUT}"`,
+    `node --require dotenv/config node_modules/.bin/concurrently "a; pkill -f ${OUT}"`,
+    `node --env-file ./.env node_modules/.bin/concurrently "a; pkill -f ${OUT}"`,
+    `php ./artisan tinker --execute="exec('pkill -f ${OUT}')"`,
+    `ruby bin/rails runner "system('pkill -f ${OUT}')"`,
+    `node bin/x.mjs -- bash -c -- "a; pkill -f ${OUT}"`,
+    `node bin/x.mjs --message "see -c" "a; pkill -f ${OUT}"`,
+    `node bin/x.mjs CMD="pkill -f ${OUT}"`,
+    `python3 tools/run.py cmd='pkill -f ${OUT}'`,
+    `node bin/x.mjs --note "pkill -f ${OUT}"`,
+    `node bin/x.mjs -- CMD="pkill -f ${OUT}"`,
+    `python3 -m mymod bin/x.py --note "a; pkill -f ${OUT}"`,
+    `node tools/x.mjs --note "a; pkill -f ${OUT}"`,
+    `node node_modules/.bin/x.js --note "a; pkill -f ${OUT}"`,
+    // #944 review round 4: only node's or python3's first word is the script, never after a cd or named for a runner;
+    // a word holding a substitution is no prose.
+    `bun x concurrently bin/dev -- "npm run a; pkill -f ${OUT}"`,
+    `deno run -A npm:concurrently scripts/api.sh -- "a; pkill -f ${OUT}"`,
+    `node --no-deprecation node_modules/.bin/concurrently scripts/api.sh -- "a; pkill -f ${OUT}"`,
+    `node --no-warnings tools/x.mjs scripts/in.txt --note "a; pkill -f ${OUT}"`,
+    `node --max-old-space-size 4096 bin/x.mjs --note "a; pkill -f ${OUT}"`,
+    `cd /tmp/example && node bin/run-all.js -- "npm run build && pkill -f ${OUT}"`,
+    `(cd /tmp/example/node_modules/concurrently && node bin/concurrently.js -- "sleep 1; pkill -f ${OUT}")`,
+    `node bin/concurrently -- "a b; pkill -f ${OUT}"`,
+    `node bin/x.mjs --note "$(( $(pkill -f ${OUT}) ))"`,
+    `node bin/x.mjs --note "$((1+$(pkill -f ${OUT})))"`,
+    `node bin/x.mjs -- "a b" "$(( $(pkill -f ${OUT}) ))"`,
+    `node bin/x.mjs --note "$(( \${x:-$(pkill -f ${OUT})} ))"`,
+    // #944 review round 3: a program after a bare -- makes its words a command line.
+    `node bin/x.mjs -- ssh localhost "a; pkill -f ${OUT}"`,
+    `node bin/x.mjs -- hyperfine "a; pkill -f ${OUT}"`,
+    `node bin/x.mjs -- make CMD="a; pkill -f ${OUT}"`,
+    `node bin/x.mjs -- sudo "a; pkill -f ${OUT}"`,
+    `node bin/x.mjs -- env A=1 "a; pkill -f ${OUT}"`,
+    `node bin/x.mjs -- timeout 5 "a; pkill -f ${OUT}"`,
+    `node bin/x.mjs -- awk 'BEGIN{system("a; pkill -f ${OUT}")}'`,
+    `node --require ./bin/setup.js node_modules/x/cli.js --note "a; pkill -f ${OUT}"`,
+    `node /opt/npm/bin/npx-cli.js -c "true; pkill -f ${OUT}"`,
+    `python3 tools/run.py --cmd '!pkill -f ${OUT}'`,
+    `python3 -c 'import sys' 'a; pkill -f ${OUT}'`,
+    `mytool "pkill -f ${OUT}"`,
+    `mytool '!pkill -f ${OUT}'`,
+    `hyperfine "sleep 1; pkill -f ${OUT}"`,
+    `npm exec -- "a; pkill -f ${OUT}"`,
+    `bun x hyperfine "a; pkill -f ${OUT}"`,
+    `make run CMD="a; pkill -f ${OUT}"`,
+    `vim '+!pkill -f ${OUT}'`,
+    `mytool --script "x; pkill -f ${OUT}"`,
+    `mytool -ec "x; pkill -f ${OUT}"`,
+    `mytool --exec="true; pkill -f ${OUT}"`,
+    `mytool --cmd 'make && pkill -f ${OUT}'`,
+    `mytool -c 'x; killall ${OUT}'`,
+    `npx -c "true; pkill -f ${OUT}" jest`,
+    `mytool "$(pkill -f ${OUT})"`,
+    `sh -c 'mytool "pkill -f ${OUT}"'`,
+    // #939 security review: a local remote's text is a shell line here, read whole.
+    `ssh localhost 'cd /tmp && pkill -f ${OUT}'`,
+    `ssh -t 127.0.0.1 "sleep 1; killall ${OUT}"`,
   ];
   const res = guard(bad);
   bad.forEach((c, i) => {
@@ -398,6 +467,15 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
     // The master's start of a worker whose destination names the tool in a single-quoted argument (2026-12-02).
     `node bin/worker.mjs --start w --dest 'the kill guard refuses pkill -f in a quoted note'`,
     `python3 tools/report.py --title "why pkill -f User is refused"`,
+    // #939: a script file's data word naming the tool after a shell sign or a run-word in its text is the script's text.
+    `node bin/tool.mjs --note -- "a test checks that pkill -f ${OUT} is refused"`,
+    `node bin/worker.mjs --wake w -- "step 2 (pkill -f ${OUT}) is refused; sudo pkill too"`,
+    `node bin/worker.mjs --wake w -- 'a; KillAll ${OUT} | x is refused, and then pkill -f ${OUT} & !pkill'`,
+    `python3 scripts/report.py --title "set env=pkill -f ${OUT}\nnext line: pkill -f ${OUT}"`,
+    `node ${dataDir()}/bin/worker.mjs --wake w -- "a; pkill -f ${OUT} (refused); sudo pkill"`,
+    `node ./scripts/x.mjs -m "fix: (pkill -f ${OUT}) refused; then pkill"`,
+    `sh -c 'node bin/map.mjs --note "x; pkill -f ${OUT}"'`,
+    `node bin/x.mjs 'command -v killall'`,
   ];
   const res = guard(good);
   good.forEach((c, i) => assert.ok(!denied(res[i]) && res[i].status === 0, `refused: ${JSON.stringify(c)} -> ${JSON.stringify(res[i])}`));

@@ -23,10 +23,10 @@
 // pattern is refused: kill its PID.
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { basename } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { readStdin } from './lib/io.mjs';
-import { real } from './lib/paths.mjs';
-import { codeWords, INTERP, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
+import { dataDir, home, pluginRoot, real, under } from './lib/paths.mjs';
+import { CODE, CODE_ATTACHED, codeWords, INTERP, SCRIPT, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
 // on its case-blind disk.
@@ -261,12 +261,36 @@ const local = (a) => a.some((x) => /^(?:[^@\s]*@)?(localhost|127\.0\.0\.1|::1|\[
 // tool after a command boundary or a word that runs the rest (concurrently 'pkill -f x', tmux send-keys 'a; pkill',
 // --exec=pkill, !pkill). The tool named inside text (claude -p "explain pkill", --note "… let pkill -f x through") or
 // in a file name (scripts/killall.js, pkill.log) is not (#826).
-const RUNS_TOOL = /(?:^|[;&|(){}`\n!=]|(?:^|\s)-[a-zA-Z]+?(?=pkill|killall)|\b(?:then|do|else|exec|sudo|env|nohup|time|command|xargs|nice|spawn|shell|system|timeout \S+))\s*(?:[^\s;&|()]*\/)?(?:pkill|killall)(?=$|[\s;&|)`])/i;
-const runsTool = (s = '') => RUNS_TOOL.test(s.replace(/[\\'"]/g, ''));
+const RUN_WORD = String.raw`(?:then|do|else|exec|sudo|env|nohup|time|command|xargs|nice|spawn|shell|system|timeout \S+)`;
+const TOOL = String.raw`(?:[^\s;&|()]*\/)?(?:pkill|killall)(?=$|[\s;&|)\`])`;
+const RUNS_TOOL = new RegExp(String.raw`(?:^|[;&|(){}\`\n!=]|(?:^|\s)-[a-zA-Z]+?(?=pkill|killall)|\b${RUN_WORD})\s*${TOOL}`, 'i');
+// #939: prose handed to one of the repo's own scripts is text (node bin/worker.mjs --wake w -- "step 2 (pkill -f x) is
+// refused; sudo pkill too"). Only such a word is read with startsTool, which refuses it when the tool starts it (alone
+// or by path, after a NAME= or --name=, any of ! ( { and a backquote, an attached short option or run-words); every
+// other word as before, with runsTool. Prose: the value of a named prose option or a word after a bare --, given to a
+// script an interpreter runs from bin/ or scripts/ of the repo, onscope's plugin root or its data folder's bin/ (never
+// node_modules, .yarn or a .bin), with no code option, shell, runner or interpreter named before it.
+const STARTS_TOOL = new RegExp(String.raw`^(?:-{0,2}[\w-]+=)?[\s!({\`]*(?:-[a-zA-Z]+?(?=pkill|killall))?(?:${RUN_WORD}\s*)*${TOOL}`, 'i');
+const PROSE = 'note|message|destination|dest|why|title|body|decision|next|waiting|done|park|blocker|reason|summary|description|comment|subject|text';
+const PROSE_OPT = new RegExp(`^(-m|--(${PROSE}))$`);
+const PROSE_ATTACHED = new RegExp(`^--(${PROSE})=`);
+const unquote = (s = '') => s.replace(/[\\'"]/g, '');
+const runsTool = (s) => RUNS_TOOL.test(unquote(s));
+const startsTool = (s) => STARTS_TOOL.test(unquote(s));
+function ownScript(p) {
+  if (/(^|\/)(node_modules|\.yarn|\.bin|\.\.)(\/|$)/.test(p)) return false;
+  if (/^(\.\/)?(bin|scripts)\/./.test(p)) return true;
+  const abs = p.replace(/^~(?=\/)/, home());
+  return isAbsolute(abs) && (under(abs, pluginRoot()) || under(abs, join(dataDir(), 'bin')));
+}
+// Scripts named for a runner of command lines (bin/concurrently.js, node_modules/.bin/run-p): never prose.
+const RUNNER_SCRIPT = /^(concurrently|npm-run-all\d?|run-p|run-s|cross-env(-shell)?|start-server-and-test|nodemon|pm2|tsx|ts-node|foreman|ansible)$/;
+// A word that runs what follows it: a code option, a shell, a runner or an interpreter (-- bash -c "…", -- tmux …).
+const runsNext = (x) => CODE.test(x) || CODE_ATTACHED.test(x) || x === 'eval' || isShell(basename(x)) || RUNS_TEXT.test(basename(x)) || INTERP.test(basename(x)) || /^(npx|bunx|pnpx|npm|pnpm|yarn|xargs)$/.test(basename(x));
 // The command's words as written (quotes and substitutions included, comments not); a test run's are text. A program
 // this guard reads in its unsafe form (git, rg, man, gh, sed, awk, sort, find) and an interpreter's code refuse any
 // mention; another program only a word that runs the tool (runsTool), and a remote runner none.
-function says(c, name) {
+function says(c, name, before = '') {
   const at = c.w.findIndex((x) => basename(x.t).toLowerCase() === name);
   if (testRun(name, c.w.slice(at + 1).map((x) => x.t))) return false;
   const args = c.w.slice(at + 1).map((x) => x.t);
@@ -281,7 +305,21 @@ function says(c, name) {
   const via = /^(npx|bunx|pnpx)$/.test(name) ? sub[0] : /^(pnpm|yarn)$/.test(name) && /^(dlx|exec)$/.test(sub[0] ?? '') ? sub[1] : name;
   if (RUNS_TEXT.test(via)) return words.some((x) => mentions(x));
   if (INTERP.test(name) && codeWords(name, a).some((x) => mentions(x.src ?? x.t))) return true;
-  return a.map((x) => x.t).concat(c.out.map((x) => x.src ?? x.t)).some(runsTool);
+  const argWords = a.map((x) => x.t);
+  // The script: node's or python3's first word, with no option, subcommand or cd before it (review round 4: bun x …,
+  // node --no-warnings …, cd elsewhere && node bin/…), not named for a runner (bin/concurrently.js).
+  const file = /^(node|nodejs|python3(\.\d+)?)$/.test(name) && SCRIPT.test(argWords[0] ?? '') && !argWords[0].startsWith('-') ? 0 : -1;
+  const own = file === 0 && !/(^|[\s;&|(])(cd|pushd)\s/.test(before) && ownScript(argWords[0]) && !runsNext(basename(argWords[0]).replace(/\.[^.]*$/, '')) && !RUNNER_SCRIPT.test(basename(argWords[0]).replace(/\.[^.]*$/, ''));
+  const prose = (x, i) => {
+    if (!own || i <= file || argWords.slice(file + 1, i).some(runsNext)) return false;
+    // A word whose text runs a command anywhere ($( … ), a backquote, <( or >(, also inside $(( ))) is no prose.
+    if (a[i].sub || a[i].dyn || /\$\(|`|[<>]\(/.test(a[i].src ?? x)) return false;
+    // After a bare --, the words are prose only when the first is quoted text (it holds a space): a bare word there is a
+    // program, whose words are a command line (-- ssh localhost "a; pkill …", -- make CMD="…", review round 3).
+    const dd = argWords.indexOf('--', file + 1);
+    return PROSE_OPT.test(argWords[i - 1]) || PROSE_ATTACHED.test(x) || (dd >= 0 && dd < i && /\s/.test(argWords[dd + 1]));
+  };
+  return argWords.some((x, i) => (prose(x, i) ? startsTool(x) : runsTool(x))) || c.out.map((x) => x.src ?? x.t).some(runsTool);
 }
 function xargsSafe(w) {
   const a = w.slice(1);
@@ -374,7 +412,7 @@ export function killCommands(line, named = mentions(line)) {
     }
     // Any other program fed input on such a line, or naming the word, may run it (trap, a function, find -exec, coproc,
     // su -c, at); a plain reader does not.
-    else if (!reads(name, w) && ((fed && named) || says(c, name))) out.push(unreadable(raw));
+    else if (!reads(name, w) && ((fed && named) || says(c, name, before))) out.push(unreadable(raw));
   }
   return out;
 }
