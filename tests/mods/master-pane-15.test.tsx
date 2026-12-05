@@ -151,6 +151,7 @@ test('phone [อนุมัติ] question: the two choices half the row each,
   await $.session.start(START)
   const ui = await $.ui.mount(phonePane(46))
   for (const k of [`ans-${QID}-0-chip`, `ans-${QID}-1-chip`]) expect((await ui.findAll({ key: k }))[0]?.props.flexGrow).toBe(1)
+  expect((await ui.findAll({ key: `choices-${QID}` }))[0]?.props.flexDirection).toBe('row')
   expect((await ui.findAll({ key: `ans-${QID}-0` }))[0]?.props.hotkey).toBe('1')
   expect((await ui.findAll({ key: `details-q-${QID}` }))[0]?.props.hotkey).toBe('i')
   expect(await ui.findAll({ key: `ans-${QID}-no` })).toHaveLength(0)
@@ -170,8 +171,23 @@ test('phone [อนุมัติ] question: a text past three lines says how m
   const item = async () => (await label(ui, `item-q-${QID}`)) ?? ''
   expect(await item()).toMatch(/… \(ตัดไป \d+ ตัวอักษร ดูทั้งหมดใน รายละเอียด\)/)
   expect(await item()).not.toContain(tail)
+  const [head] = await ui.findAll({ type: 'Text', text: /^worker-3 อนุมัติ / })
+  const cut = (head?.text ?? '').match(/^worker-3 อนุมัติ (.*) … \(ตัดไป (\d+) ตัวอักษร/)
+  expect([...(head?.text ?? '')].length).toBeLessThanOrEqual(3 * (46 - 6)) // the names and the notice fit the three lines
   await ui.press({ key: `details-q-${QID}` })
   expect(await item()).toContain(tail)
+  const [whole] = await ui.findAll({ type: 'Text', text: /^worker-3 อนุมัติ / })
+  const full = [...(whole?.text ?? '')].length - [...'worker-3 อนุมัติ '].length
+  expect([...(cut?.[1] ?? '')].length + Number(cut?.[2])).toBe(full) // what is shown and what the notice counts make the whole
+  await ui.unmount()
+})
+
+test('phone [อนุมัติ] question: three choices take a row each, two share one', async ($, on) => {
+  world(on, { ...workers(), ...asking('[อนุมัติ] deploy the example app? [now | tonight | wait]') }, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  expect((await ui.findAll({ key: `choices-${QID}` }))[0]?.props.flexDirection).toBe('column')
+  expect((await ui.findAll({ key: `ans-${QID}-2-chip` }))[0]?.props.flexGrow).toBe(1)
   await ui.unmount()
 })
 

@@ -4048,7 +4048,7 @@ export const register: Register = on => {
         ))}
         {undecided.length > 0 && inChat.length > 0 && <Text color={P.ok} wrap="wrap">  ✓ ตอบแล้วใน chat ของ master: {inChat.map(d => d.x.worker).join(', ')} กดที่นี่ตอบเฉพาะ {undecided.map(d => d.x.worker).join(', ')}</Text>}
         {choices && (
-          <Box {...(compact ? { flexDirection: q.options.length <= 2 ? 'row' : 'column', columnGap: 1 } as const : { flexDirection: 'column', alignItems: 'flex-start', paddingLeft: 2 } as const)}>
+          <Box key={`choices-${id}`} {...(compact ? { flexDirection: q.options.length <= 2 ? 'row' : 'column', columnGap: 1 } as const : { flexDirection: 'column', alignItems: 'flex-start', paddingLeft: 2 } as const)}>
             {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey(), compact))}
           </Box>
         )}
