@@ -334,8 +334,9 @@ function says(c, name, before = '') {
   const prose = (x, i) => {
     if (!own || i <= file || argWords.slice(file + 1, i).some(runsNext)) return false;
     // A word whose text runs a command anywhere ($( … ), a backquote, <( or >(, also inside $(( ))) is no prose: shell-words
-    // marks it sub or dyn and reads the command inside on its own. The same signs in quoted text run nothing (#985: a
-    // review quoting `pkill -f x` in single quotes), so the word's source is not searched for them.
+    // marks it sub (its command is read on its own) or dyn ($(( )) keeps its text in the word, read below with runsTool).
+    // The same signs in quoted text run nothing (#985: a review quoting `pkill -f x` in single quotes), so the word's
+    // source is not searched for them.
     if (a[i].sub || a[i].dyn) return false;
     // After a bare --, the words are prose only when the first is quoted text (it holds a space): a bare word there is a
     // program, whose words are a command line (-- ssh localhost "a; pkill …", -- make CMD="…", review round 3).
@@ -535,7 +536,7 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   const why = check(command);
   if (why) {
     const fix = why.startsWith(UNREAD)
-      ? 'This line names pkill or killall in a form the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable), or, for text handed to a program (a message, a note), write the text to a file and pass the file (< file, or "$(cat file)"); if it kills, record the PID of what you start ($!) and kill <pid>.'
+      ? 'This line names pkill or killall in a form the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable); if the word is only text a program reads (a message, a note), not code it or a shell runs, write that text to a file and pass "$(cat file)"; if it kills, record the PID of what you start ($!) and kill <pid>.'
       : 'Record the PID of what you start ($!) and kill <pid>.';
     const reason = `onscope: kill only the PIDs you started. ${why}. ${fix}`;
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
