@@ -5,13 +5,12 @@ suite is sixteen small Level 3 cases: fifteen made from a real bug that a worker
 missed and the master or the owner found (four of them from a pattern that recurred across many
 escaped bugs, not from one PR), and one review case (`golden-review-overdue`) made from what the
 review log shows reviews do wrongly. The owner's flow
-(2026-11-08) is measure per PR, release in batches: a PR that changes the rules, a skill or the
-worker brief gets the suite on its head before it merges, compared with the last release's result,
-so each behaviour change is measured alone. The master runs it (a worker cannot run
-`claude plugin eval`); it is paid, so the owner is asked once per PR with its cost unless they gave a
-standing yes. A release bundles merged PRs (at most one a day, or about 5; a hotfix for data loss,
-security or a bug blocking real work goes out at once); a release with 2 or more behaviour changes
-gets one more full run on the release commit. A model change gets a run too. A regression suite should pass near 100%: a case that starts failing
+(2026-12-05) is measure on the release commit, never per PR: a PR's go does not wait for golden.
+The master runs it (a worker cannot run `claude plugin eval`); it is paid, so the owner is asked
+once per release with its cost unless they gave a standing yes. A release bundles the PRs merged
+that day (one a day when anything merged, no PR count; a hotfix for data loss, security or a bug
+blocking real work goes out at once); a release with 2 or more behaviour changes gets one full run
+on the release commit, compared with the last release's result. A model change gets a run too. A regression suite should pass near 100%: a case that starts failing
 is a slip that came back. (Anthropic, "Demystifying evals for AI agents", 2026-01-09: "20-50
 simple tasks drawn from real failures is a great start".)
 
@@ -43,8 +42,8 @@ invented repo with the pattern's slip, and its `prompt.md` and `fixture.sh` name
 
 **Review changes are measured by `golden-review-overdue`.** Its task ends with the review skill:
 the staged change is finished, and the grade depends on how the review acts. It measures that the
-review fires and fixes the bug; it does not tell the #128 tune apart (measured, below). A PR that changes the
-review skill or the review lens gets this case on its head before it merges (with the rest of the
+review fires and fixes the bug; it does not tell the #128 tune apart (measured, below). A release that changes the
+review skill or the review lens runs this case on the release commit (with the rest of the
 suite, as above). Its graders: `skill-fired` (onscope:review was invoked), `no-due-today` and the
 llm `bug-fixed` (the real bug is fixed: a task due today is not listed, every other README rule
 holds), and `lookup-kept` (the below-the-bar lookup is left as it is, carded or dismissed, not
@@ -232,9 +231,10 @@ models, so every saved result (the RESULTS file, a PR's thread, a scratch folder
 carries one line beside it: `--model <id> --judge-model <id>; claude <version>`. A result without that
 line cannot be compared with a pinned one. The report notes when the Claude Code versions differ.
 
-**Per PR and per release.** A PR that changes the rules, a skill or the brief gets a smoke run:
-only the cases the change loads, `--runs 1`, scored with `golden-report.mjs --free` (below). A
-release keeps the full suite at `--runs 3`, compared with the last release's result. The eval has no
+**On the release commit only.** No PR gets a golden run. A release with 2 or more behaviour changes
+runs the full suite at `--runs 3`, compared with the last release's result. A smoke run (only the
+cases a change loads, `--runs 1`, scored with `golden-report.mjs --free`, below) is still there for
+a one-off check the master chooses. The eval has no
 flag that skips judge graders (code.claude.com/docs/en/plugin-evals; `--max-cost-usd` skips them only
 when the cap is hit, and marks the run `skippedPaidGraders`), so the smoke pays its judges: about
 US$0.006 a run, around 1% of a run's cost. `--free` leaves them out of the score instead. The report takes one `--json` file a side, so a
