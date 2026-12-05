@@ -105,6 +105,7 @@ const PALETTES = {
   default: { accent: '#FFB547', ok: '#9BE07A', warn: '#FFC857', bad: '#FF8A5C', dim: '#8A8A93', done: '#D9B8FF', idle: '#5A5A63', text: '#E8E6E3', line: '#3A2C17', hot: '#5A4626', track: '#2A2A31', backdrop: '#0F0D0A', hotBg: '#17120B', svg: ['#9BE07A', '#FFC857', '#FF8A5C', '#8A8A93'], names: ['#FFB547', '#9BE07A', '#7CC8FF', '#D9B8FF', '#FF8A5C', '#5FD4C4', '#F2E38B', '#FF9FC8'] },
   amber: { accent: '#FFB000', ok: '#FFB000', warn: '#FF8C00', bad: '#FF5F1F', dim: '#9C6B00', done: '#FFD27F', idle: '#7A5400', text: '#FFD27F', line: '#4A3300', hot: '#7A5400', track: '#2A1E00', backdrop: '#1A1200', hotBg: '#221800', svg: ['#FFB000', '#FF8C00', '#FF5F1F', '#7A5400'], names: ['#FFB000', '#FFD27F', '#FF8C00', '#FFC94D', '#FF5F1F', '#E6A000', '#FFE3A8', '#CC7A00'] },
 } as const
+const PHONE_COLUMNS = 60 // a pane body this narrow or less draws the phone layout (#966)
 const DOCK_SHARE = 0.4 // the pane's share of the terminal when docked (owner's design: ~40%, right side)
 const DOCK_FRAME = 2 // the dock's frame and separator, in columns
 
@@ -211,6 +212,8 @@ let poll: Timer | undefined
 let shownQueue = ''
 let shownAgents = ''
 const lastMessages = new Map<string, string>() // worker -> its last message, while อ่านล่าสุด is open
+let paneColumns: number | undefined // the pane body's width as last drawn, in the r incident snapshot (#966)
+let phoneMore = false // the phone layout's one fold: board, latest, reports and the rest, opened by o
 let showParked = false // the พักไว้ list, opened from its counter
 const openFeed = new Set<string>() // ข้อความ rows opened in full, by `${worker}\n${at}`
 const openReports = new Set<string>() // workers whose report is opened in the รายงาน tab
@@ -2600,7 +2603,7 @@ async function reportProblem($: EngineInterface, D: string, surface: RenderSurfa
     agents: listing.exitCode === 0 ? json(listing.stdout) : { error: (listing.stderr || `exit ${listing.exitCode}`).trim().slice(0, 500) },
     threads: threads.map(t => ({ id: t.id, domain: t.domain, status: t.status, session: t.session, waiting_at: t.waitingAt ? new Date(t.waitingAt).toISOString() : null, waiting_set: t.waitingSet || null, waiting_stamps: t.waitingStamps.map((ms, i) => (ms && t.waitingStamped[i] ? new Date(ms).toISOString() : null)), waiting_on_owner: t.waitingOnOwner })),
     drawn: cutAll(redactAll(drawn)),
-    pane: cutAll(redactAll({ answered: [...answered], drafts: [...drafts], dismissed: [...dismissed], stalls: [...stalls], loose: [...loose] })),
+    pane: cutAll(redactAll({ columns: paneColumns, answered: [...answered], drafts: [...drafts], dismissed: [...dismissed], stalls: [...stalls], loose: [...loose] })),
   }
   const path = `${D}/incidents/${name}.json`
   await writePrivate($, path, JSON.stringify(redactAll(incident), null, 1))
@@ -3551,6 +3554,7 @@ export const register: Register = on => {
     lastSurface = e.surface
     const desktop = e.surface === 'desktop' && Svg !== undefined
     const width = e.props.bodyColumns
+    paneColumns = width
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
     // until its answer is seen not to have reached the worker. Answers to questions gone are dropped.
@@ -3619,6 +3623,11 @@ export const register: Register = on => {
     const nextKey = () => (keyCount < 8 ? String(++keyCount) : undefined)
 
     const wide = width >= 90
+    // #966: Orca mobile gives the pane 60 columns or fewer: one column, the รอคุณ box first, a one-line quota and counters,
+    // everything else folded behind o. Drawing only: the buttons and their press paths are the same.
+    // The engine seats a pane inline only when the terminal is too narrow to dock (under 110 columns): a phone, or a small
+    // window. A pane docked beside a desk transcript is 40% of the terminal and may be 60 columns or fewer: that stays the desk's.
+    const phone = e.props.placement === 'inline' && width <= PHONE_COLUMNS
     // The inner width of a cockpit box: three in a row when wide, two side by side when docked.
     const boxInner = Math.max(10, Math.floor((width - (wide ? 4 : 2)) / (wide ? 4 : 2)) - 4)
     // #779: in the wide row the counters keep their own width (flexShrink 0) and ON SCOPE starts from none (width 0,
@@ -3927,7 +3936,7 @@ export const register: Register = on => {
     const ruled = (drawn: RenderChildren[]) => drawn.flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])
     const waitBox = waiting ? (
       <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
-        <Box flexDirection="row" justifyContent="space-between">
+        <Box flexDirection="row" justifyContent="space-between" flexWrap={phone ? 'wrap' : undefined}>
           <Text bold color={P.accent}>▲ รอคุณ {waiting}</Text>
           <Box flexDirection="row" gap={2}>
             {restore}
@@ -4173,6 +4182,24 @@ export const register: Register = on => {
       drawnSig.delete(id)
       void note($, 'item.undrawn', { id }).catch(() => undefined)
     }
+    const open_ = !phone || phoneMore // the board, latest and reports tabs and the boxes after the decisions
+    // #966: the phone's one-line quota and counters, and the one key that opens the rest.
+    const pct = (kind: string, name: string) => { const r = quota.find(q => q.kind === kind); return `${name} ${r ? `${Math.round(r.percentUsed)}%` : '–'}` }
+    const summary = (
+      <Text key="summary" wrap="wrap" color={P.dim}>{pct('five_hour', '5h')} · {pct('seven_day', '7d')} · รอคุณ <Text bold color={P.accent}>{waiting}</Text> · ทำงาน {count('ทำงาน')} · ว่าง {count('ว่าง')} · เสร็จ {count('เสร็จ')}</Text>
+    )
+    // What waits behind o is counted on its label, so a folded review item or message is not lost; พักไว้ keeps its p key.
+    // A limit-stopped worker has no card or question: only the board's ตอบ wakes it, yet รอคุณ counts it (#764).
+    const onBoard = snap.rows.filter(r => !r.pending && !r.asking && !onPrompt(r) && lane(r) === 'รอคุณ').length
+    const hidden = [onBoard ? `รอคุณในบอร์ด ${onBoard}` : '', reviews.length ? `รีวิว ${reviews.length}` : '', fresh ? `ข้อความใหม่ ${fresh}` : '', olds.length ? `คำถามเก่า ${olds.length}` : ''].filter(Boolean).join(' · ')
+    const foldKey = (
+      <Box key="phone-keys" flexDirection="row" flexWrap="wrap" columnGap={2}>
+        <Button key="phone-more" plain hotkey="o" onPress={() => { phoneMore = !phoneMore; $.ui.invalidate('ui.render') }}><Text color={P.accent} underline>{phoneMore ? 'o  ซ่อนบอร์ด ล่าสุด รายงาน ▴' : `o  บอร์ด ล่าสุด รายงาน${hidden ? ` · ${hidden}` : ''} ▾`}</Text></Button>
+        {(parked > 0 || showParked) && <Button key="parked" plain hotkey="p" onPress={() => { showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.accent} underline>{showParked ? 'p  พักไว้ ▴' : `p  พักไว้ ${parked} ▾`}</Text></Button>}
+      </Box>
+    )
+    // ON SCOPE's warnings are the only place a worker outside its owns shows: the phone keeps them as lines.
+    const scopeWarn = problemsInScope.map(s => <Text key={`phone-scope-${s.name}`} wrap="wrap" color={s.owns ? P.warn : P.dim}>{s.owns ? `⚠ ${s.name} นอก owns ${s.inside}/${s.edited}: ${s.outside.slice(0, 2).join(', ')}${s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}` : `${s.name} ไม่มี owns`}</Text>)
     const rows = e.props.scroll?.bodyRows
     const tree = (
       <Box flexDirection="column" gap={1} minHeight={rows && rows > 20 ? rows - 1 : undefined}>
@@ -4180,15 +4207,18 @@ export const register: Register = on => {
           <Text bold color={P.accent}>onscope <Text color={P.dim}>// master</Text></Text>
           <Text color={P.dim}>{clock(now)}</Text>
         </Box>
-        {cockpit}
-        {parkedBox}
+        {phone ? summary : cockpit}
+        {!phone && parkedBox}
         {waitBox}
         {decisionsBox}
-        {oldBox}
-        {reviewBox}
-        {feedBox}
+        {phone && scopeWarn}
+        {phone && foldKey}
+        {phone && parkedBox}
+        {open_ && oldBox}
+        {open_ && reviewBox}
+        {open_ && feedBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
-        <Box flexDirection="column">
+        {open_ && <Box flexDirection="column">
           <Box flexDirection="row" gap={2}>
             {tab('b', 'บอร์ด')}
             {tab('l', 'ล่าสุด')}
@@ -4197,9 +4227,9 @@ export const register: Register = on => {
           </Box>
           <Text color={P.line}>{'─'.repeat(Math.max(1, width))}</Text>
           {snap.rows.length ? body : <Text color={P.dim}>ยังไม่มี worker: สั่งงานใน master แล้ว worker จะขึ้นที่นี่</Text>}
-        </Box>
+        </Box>}
         <Box flexGrow={1} />
-        <Box flexDirection="row" gap={2}>
+        <Box flexDirection="row" gap={2} flexWrap={phone ? 'wrap' : undefined}>
           <Button key="new-worker" plain hotkey="n" onPress={onPress($, () => answer($, 'เริ่ม worker ใหม่: '))}>worker ใหม่</Button>
           <Button key="help" plain hotkey="h" onPress={() => { help = !help; $.ui.invalidate('ui.render') }}>ช่วย</Button>
           <Button key="report" plain hotkey="r" onPress={onPress($, () => reportProblem($, D, e.surface))}>รายงานปัญหา</Button>
@@ -4207,8 +4237,9 @@ export const register: Register = on => {
         {help && (
           <Box key="help-box" flexDirection="column" borderStyle="round" borderColor={P.dim} paddingX={1}>
             <Text>1-8  ตอบปุ่มในกล่องรอคุณตามลำดับ (คำขออันตรายไม่มีเลข ต้องกดอนุมัติสองครั้ง)</Text>
-            <Text>b l m  สลับ บอร์ด / ล่าสุด / รายงาน (รายงานล่าสุดของแต่ละ worker) · p  รายการพักไว้</Text>
+            <Text>b l m  สลับ บอร์ด / ล่าสุด / รายงาน (รายงานล่าสุดของแต่ละ worker; จอแคบกด o ก่อน) · p  รายการพักไว้</Text>
             <Text>@ชื่อ worker ข้อความ  พิมพ์ใน master แล้วส่งเข้า worker นั้นตรงๆ (ปุ่ม ตอบ ใส่ @ชื่อ ให้)</Text>
+            <Text>o  (จอแคบ ≤60 คอลัมน์) เปิด/ซ่อน บอร์ด ล่าสุด รายงาน</Text>
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>r  รายงานปัญหา: เก็บสิ่งที่ pane เห็นและทำล่าสุดลงไฟล์ใน incidents/ ไว้ให้ตามรอยได้</Text>
             <Text>ทิ้ง / ปิด  ซ่อนรายการนั้นจนกว่าต้นทางจะเปลี่ยน · คืนที่ทิ้งไว้  เอากลับมาทั้งหมด</Text>

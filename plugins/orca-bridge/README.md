@@ -118,6 +118,21 @@ Installing it runs code in Orca, so Orca asks once. Say "install the onscope pan
 `orca plugin install <this plugin>/panel`, which writes nothing and prints what the plugin would be granted. After you
 say yes to that list, it installs with the fingerprint Orca printed.
 
+## The master pane on a phone (Orca mobile)
+
+When the pane is seated inline (a terminal under 110 columns, where the engine does not dock it) and its body is 60
+columns or fewer, the master pane draws one column: the รอคุณ box first (keys 1-8 as
+usual), a one-line quota and counters, and the board, latest and reports tabs, old questions, review
+items and worker messages folded behind the `o` key (its label counts what waits there). The parked list keeps its `p`
+key, and ON SCOPE warnings stay as lines. Buttons and presses are the same as on a wide pane; only the
+drawing changes. A pane docked beside a desk transcript, and any pane over 60 columns, keeps the docked or wide layout.
+
+**Columns on the phone: not measured.** The tests pin the layout at 40 and 60 columns, but the real width Orca mobile
+gives the pane was not read. To measure it, open the master in Orca on the phone, press `r` (รายงานปัญหา) in the pane
+and read `pane.columns` (the pane body's width as last drawn) in the snapshot at `<config>/onscope/incidents/<time>.json`. If it is above 60,
+the phone gets the docked layout, not this one. Its `pane.columns` alone does not say inline or docked: a docked desk
+pane can be 60 or fewer too.
+
 ## What to switch off
 
 - **Orca's `orchestration` skill.** Orca installs it in `~/.agents/skills`, beside `orca-cli` and `orca-computer-use`.
