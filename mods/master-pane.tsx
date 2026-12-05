@@ -3250,6 +3250,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     for (const k of [...decided.keys()]) if (!stems.has(k)) decided.delete(k)
     for (const k of [...armed.keys()]) if (!stems.has(k.slice(0, k.indexOf(' ')))) armed.delete(k)
     for (const k of [...toastedRequests]) if (!stems.has(k)) toastedRequests.delete(k)
+    for (const k of [...phoneDetails]) if (!stems.has(k)) phoneDetails.delete(k)
     const queue = `${D}/queue/`
     for (const k of [...parsedAt.keys()]) if (k.startsWith(queue) && !stems.has(k.slice(queue.length, -5))) parsedAt.delete(k)
   }
@@ -3823,7 +3824,7 @@ export const register: Register = on => {
       const button = <Button key={key} plain hotkey={hotkey} label={text} onPress={press}><Text wrap="wrap" bold={fill} underline={tone === 'quiet'} color={fill ? P.backdrop : tone === 'quiet' ? P.accent : P.text}>{text}</Text></Button>
       if (tone === 'quiet') return <Box key={`${key}-chip`}>{button}</Box>
       // #618: on the phone a request's two buttons share the row, each half of it, so a thumb finds them.
-      return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1} {...(grow ? { flexGrow: 1, justifyContent: 'center' as const } : {})}>{button}</Box>
+      return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1} flexGrow={grow ? 1 : undefined} justifyContent={grow ? 'center' : undefined}>{button}</Box>
     }
 
     const opened = new Set<string>() // one เปิด session per worker: Button keys must be unique
@@ -3865,11 +3866,11 @@ export const register: Register = on => {
       // the cwd and the whole command fold behind รายละเอียด (key i on the first card). The press paths are the same.
       if (compact) {
         const more = phoneDetails.has(c.stem)
-        const infoKey = infoKeyFree ? ((infoKeyFree = false), 'i') : undefined
+        const infoKey = infoKeyFree && !done && !c.expired ? ((infoKeyFree = false), 'i') : undefined // the first card still to answer
         const details = chip(`details-${c.stem}`, more ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!phoneDetails.delete(c.stem)) phoneDetails.add(c.stem); $.ui.invalidate('ui.render') }, 'quiet', infoKey)
         return shut(
           <Box key={`card-${c.stem}`} flexDirection="column">
-            <Text bold wrap="truncate-end">{req.worker} <Text color={P.dim}>{req.tool}{req.tool === 'Bash' ? ' $' : ''}</Text> {full}</Text>
+            <Text bold wrap="truncate-end">{req.worker} <Text color={P.dim}>{req.tool}{req.tool === 'Bash' ? ' $' : ''}</Text> {full.slice(0, MAX_SUBJECT)}</Text>
             <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
             {done ? (
               <Box flexDirection="row" gap={2}><Text color={P.dim}>{done} รอ worker</Text>{hide}</Box>
@@ -3877,14 +3878,19 @@ export const register: Register = on => {
               <Box flexDirection="row" gap={1}>
                 {!c.expired && chip(`allow-${c.stem}`, 'อนุมัติ', onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, false, Boolean(allowKey)), c.stem), 'primary', allowKey, true)}
                 {deny}
+                {hide}
               </Box>
             )}
             {details}
-            {more && <Text wrap="wrap">{shown}</Text>}
-            {more && reason && <Text color={P.dim} wrap="wrap">เหตุผล: {cut(clean(reason))}</Text>}
-            {more && req.pushAsks && <Text color={P.warn} wrap="wrap">ทำไมถาม push: {clean(req.pushAsks)}</Text>}
-            {more && <Text color={P.dim} wrap="wrap">cwd {clean(req.cwd)}</Text>}
-            {more && !done && openButton(req.worker)}
+            {more && (
+              <Box flexDirection="column">
+                <Text wrap="wrap">{shown}</Text>
+                {reason && <Text color={P.dim} wrap="wrap">เหตุผล: {cut(clean(reason))}</Text>}
+                {req.pushAsks && <Text color={P.warn} wrap="wrap">ทำไมถาม push: {clean(req.pushAsks)}</Text>}
+                <Text color={P.dim} wrap="wrap">cwd {clean(req.cwd)}</Text>
+                {!done && openButton(req.worker)}
+              </Box>
+            )}
           </Box>
         )
       }
@@ -4394,7 +4400,7 @@ export const register: Register = on => {
             <Text>b l m  สลับ บอร์ด / ล่าสุด / รายงาน (รายงานล่าสุดของแต่ละ worker; จอแคบกด o ก่อน) · p  รายการพักไว้</Text>
             <Text>@ชื่อ worker ข้อความ  พิมพ์ใน master แล้วส่งเข้า worker นั้นตรงๆ (ปุ่ม ตอบ ใส่ @ชื่อ ให้)</Text>
             <Text>o  (จอแคบ ≤60 คอลัมน์) เปิด/ซ่อน บอร์ด ล่าสุด รายงาน</Text>
-            <Text>i  (จอแคบ) เปิด/ซ่อน รายละเอียดของคำขอแรก: เหตุผล ทำไมถาม push และ cwd</Text>
+            <Text>i  (จอแคบ) เปิด/ซ่อน รายละเอียดของคำขอแรกที่ยังรอตอบ: เหตุผล ทำไมถาม push และ cwd</Text>
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>r  รายงานปัญหา: เก็บสิ่งที่ pane เห็นและทำล่าสุดลงไฟล์ใน incidents/ ไว้ให้ตามรอยได้</Text>
             <Text>ทิ้ง / ปิด  ซ่อนรายการนั้นจนกว่าต้นทางจะเปลี่ยน · คืนที่ทิ้งไว้  เอากลับมาทั้งหมด</Text>

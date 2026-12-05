@@ -127,8 +127,9 @@ items and worker messages folded behind the `o` key (its label counts what waits
 key, and ON SCOPE warnings stay as lines. Buttons and presses are the same as on a wide pane; only the
 drawing changes. A pane docked beside a desk transcript, and any pane over 60 columns, keeps the docked or wide layout.
 
-A plain request card on a phone is short, so its buttons show without scrolling: the worker and its command on one cut
-line, how long it waits, then อนุมัติ and ปฏิเสธ, each half the row, as large a target as a tap needs. The reason, why
+A plain request card on a phone is short, its buttons right under the command: the worker and its command on one cut
+line, how long it waits, then อนุมัติ and ปฏิเสธ, each half the row, a larger target for a tap. Whether the buttons now
+show without scrolling on a real phone is not yet checked. The reason, why
 push asks, the cwd, the whole command and เปิด session fold behind รายละเอียด (`i` opens the first card's). A
 destructive request keeps the full card and its two presses, with no keys.
 
