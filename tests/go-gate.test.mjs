@@ -83,14 +83,23 @@ test('#995: a GitHub-side merge with no go, a go at another head, no pinned head
     [[goRec()], 'gh pr merge', /^the merge names no head/],
     [[goRec()], `gh pr merge 7 --match-head-commit ${HEAD.slice(0, 12)}`, /^the merge names no head/],
     [[goRec()], `gh pr merge 7 --match-head-commit ${HEAD} --match-head-commit ${OTHER}`, /^the merge names no head/],
-    [[goRec()], 'gh api -X PUT repos/acme/demo-api/pulls/7/merge', /^the merge names no head: run it with -f sha=/],
+    [[goRec()], 'gh api -X PUT repos/acme/demo-api/pulls/7/merge', /^the merge names no head: run it with -X PUT … -f sha=/],
     [[goRec()], `gh api -X PUT repos/acme/demo-api/pulls/7/merge -f title=sha=${HEAD}`, /^the merge names no head/],
     [[goRec()], `gh pr merge 7 --admin --match-head-commit ${HEAD}`, /--admin skips the repo's rules/],
     [[goRec()], `gh pr merge 7 --admin=true --match-head-commit ${HEAD}`, /--admin skips the repo's rules/],
     [[goRec()], `gh api -X PUT repos/acme/demo-api/pulls/7/merge -f sha=${HEAD} --input body.json`, /--input sends a body/],
-    [[goRec()], `gh api -X DELETE repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /method other than PUT/],
-    [[goRec()], `gh api -XDELETE repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /method other than PUT/],
-    [[goRec()], `gh api --method=PATCH repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /method other than PUT/],
+    [[goRec()], `gh api -X DELETE repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /only with -X PUT, named once/],
+    [[goRec()], `gh api --method=PATCH repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /only with -X PUT, named once/],
+    [[goRec()], `gh api -X PUT -X GET repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /only with -X PUT, named once/],
+    // code-review of #1005: with no method gh POSTs, which the endpoint refuses, and the go would be lost.
+    [[goRec()], `gh api repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /only with -X PUT, named once/],
+    [[goRec()], `gh api -XDELETE repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /short option and its value in one word/],
+    // A second sha in an attached form gh reads (it would stand over the pinned one).
+    [[goRec()], `gh api -X PUT repos/acme/demo-api/pulls/7/merge -f sha=${HEAD} -Fsha=${OTHER}`, /short option and its value in one word/],
+    [[goRec()], `gh api -X PUT repos/acme/demo-api/pulls/7/merge -f sha=${HEAD} -F sha=${OTHER}`, /^the merge names no head/],
+    // The pin flag as another flag's value (the subject): the PR is the branch named by the sha, its head unpinned.
+    [[goRec()], `gh pr merge -t --match-head-commit ${HEAD}`, /^the merge names no head/],
+    [[goRec()], `gh pr merge 7 --disable-auto --match-head-commit ${HEAD}`, /--disable-auto is no merge/],
   ];
   for (const [approvals, command, why] of cases) {
     const s = setup(approvals);
@@ -117,7 +126,7 @@ test('#995: a worker\'s settings ask for every GitHub-side merge form, so the br
   const res = start(s, 'refund', ['--dry-run']);
   assert.equal(res.code, 0, res.stderr);
   const ask = JSON.parse(res.stdout).settings.permissions.ask;
-  for (const rule of ['Bash(git push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)']) assert.ok(ask.includes(rule), rule);
+  for (const rule of ['Bash(git push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh pr * merge)', 'Bash(gh pr * merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)']) assert.ok(ask.includes(rule), rule);
 });
 
 test('#969: --wake refuses a go line while no unspent go is recorded for that worker', () => {

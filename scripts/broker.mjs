@@ -455,25 +455,38 @@ const GH_MERGE = /^gh (?:pr merge|api)(?: [\w./:#=@-]+)*$/;
 async function goMerge(input, worker, D, why = {}) {
   if (input.tool_name !== 'Bash') return false;
   const command = String(input.tool_input?.command ?? '').trim();
+  if (!GH_MERGE.test(command)) return false;
   const words = command.split(' ');
   const api = words[1] === 'api';
-  if (!GH_MERGE.test(command)) return false;
-  // gh api's endpoint is its one positional word: every option of gh api that takes a value is skipped with its value,
-  // so a merge path given as another option's value (-q pulls/1/merge) is no endpoint (lens review of #1005).
-  const VALUED = /^(?:-X|--method|-f|-F|--field|--raw-field|-H|--header|-q|--jq|-t|--template|--hostname|-p|--preview|--cache|--input)$/;
-  const positional = api ? words.slice(2).filter((w, i, a) => !w.startsWith('-') && !VALUED.test(a[i - 1] ?? '')) : [];
+  // Read as gh reads it: each option that takes a value (gh api's, gh pr merge's) with its value, written
+  // `--name value` or `--name=value`, so a merge path or the pin flag given as another option's value is neither
+  // (lens and code-review of #1005). A short option with its value attached (-Fsha=…, -XDELETE) is not read here.
+  const VALUED = api ? /^(?:-X|--method|-f|-F|--field|--raw-field|-H|--header|-q|--jq|-t|--template|--hostname|-p|--preview|--cache|--input)$/ : /^(?:-t|--subject|-b|--body|-F|--body-file|-A|--author-email|-R|--repo|--match-head-commit)$/;
+  const opts = [];
+  const positional = [];
+  let unread = false;
+  for (let i = api ? 2 : 3; i < words.length; i++) {
+    const w = words[i];
+    if (/^--[\w-]+=/.test(w)) opts.push([w.slice(0, w.indexOf('=')), w.slice(w.indexOf('=') + 1)]);
+    else if (/^-[^-]./.test(w)) unread = true;
+    else if (w.startsWith('-')) opts.push([w, VALUED.test(w) ? words[++i] : undefined]);
+    else positional.push(w);
+  }
   if (api && !(positional.length === 1 && /^(?:\/?repos\/[\w.-]+\/[\w.-]+\/)?pulls\/\d+\/merge$/.test(positional[0]))) return false;
   const no = (text) => ((why.text = text), (why.by = 'go'), false);
-  if (words.some((w) => /^--admin(?:=|$)/.test(w))) return no('a merge with --admin skips the repo\'s rules: it waits for the owner');
-  // The merge endpoint takes PUT alone; any other method, or one written in a form not read here, waits.
-  if (api && words.some((w, i) => /^(?:-X.|--method=)/.test(w) || (/^(?:-X|--method)$/.test(words[i - 1] ?? '') && w !== 'PUT'))) return no('a merge call with a method other than PUT waits for the owner');
+  if (unread) return no('a merge with a short option and its value in one word (as -Fsha=… or -XPUT) is not read here: write the option and its value apart, or it waits for the owner');
+  const named = (re) => opts.filter(([n]) => re.test(n));
+  if (named(/^--admin$/).length) return no('a merge with --admin skips the repo\'s rules: it waits for the owner');
+  if (named(/^--disable-auto$/).length) return no('--disable-auto is no merge, so it spends no go: it waits for the owner');
+  // The merge endpoint takes PUT alone, named once: gh sends POST without -X, which the endpoint refuses (a 404), and
+  // a go spent on that call would be lost.
+  const method = named(/^(?:-X|--method)$/);
+  if (api && !(method.length === 1 && method[0][1] === 'PUT')) return no('a merge call goes through only with -X PUT, named once: add it, or it waits for the owner');
   // --input sends a file as the body, whose own sha would stand over the pinned field.
-  if (api && words.some((w) => /^--input(?:=|$)/.test(w))) return no('a merge with --input sends a body the broker cannot read: pin the head with -f sha=<the reviewed head> alone');
-  // The pinned sha: --match-head-commit <sha> or =<sha>; on the endpoint, a -f/-F/--field/--raw-field sha=<sha>.
-  const pinned = words.flatMap((w, i) => (api
-    ? (/^(?:-f|-F|--field|--raw-field)$/.test(words[i - 1]) && /^sha=/.test(w) ? [w.slice(4)] : /^--(?:raw-)?field=sha=/.test(w) ? [w.replace(/^--(?:raw-)?field=sha=/, '')] : [])
-    : (words[i - 1] === '--match-head-commit' ? [w] : /^--match-head-commit=/.test(w) ? [w.slice(20)] : [])));
-  if (pinned.length !== 1 || !/^[0-9a-f]{40}$/.test(pinned[0])) return no(`the merge names no head: run it with ${api ? '-f sha=<the reviewed head, 40 hex>' : '--match-head-commit <the reviewed head, 40 hex>'}, the head the master's go names, or it waits for the owner`);
+  if (named(/^--input$/).length) return no('a merge with --input sends a body the broker cannot read: pin the head with -f sha=<the reviewed head> alone');
+  // The pinned sha: --match-head-commit <sha>; on the endpoint, the one field named sha (-f, -F, --field, --raw-field).
+  const pinned = api ? named(/^(?:-f|-F|--field|--raw-field)$/).map(([, v]) => v ?? '').filter((v) => /^sha=/.test(v)).map((v) => v.slice(4)) : named(/^--match-head-commit$/).map(([, v]) => v ?? '');
+  if (pinned.length !== 1 || !/^[0-9a-f]{40}$/.test(pinned[0])) return no(`the merge names no head: run it with ${api ? '-X PUT … -f sha=<the reviewed head, 40 hex>' : '--match-head-commit <the reviewed head, 40 hex>'}, the head the master's go names, or it waits for the owner`);
   try {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');

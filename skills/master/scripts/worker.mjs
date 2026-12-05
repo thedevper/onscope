@@ -2310,7 +2310,7 @@ const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${q
 // (broker.mjs pushRunsBySwitch); the rest wait for the owner's press.
 // #995: a GitHub-side merge raises one too, so it runs only on the master's go (broker.mjs goMerge) or the owner's press.
 // Live workers get these rules when a worker start rewrites their settings file and they are started or woken again.
-const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)'];
+const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh pr * merge)', 'Bash(gh pr * merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)'];
 const WORKER_SETTINGS = {
   ...(masterBypass ? {} : { crossSessionInbound: 'accept' }),
   permissions: { ask: PUSH_ASKS },
