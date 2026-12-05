@@ -4,11 +4,12 @@
 // session) and a plain helper stand outside it.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { copyFileSync, linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
-import { killCommands, outside, pgrepArgs } from '../scripts/kill-guard.mjs';
+import { isClaudeExe, killCommands, outside, pgrepArgs, processTable } from '../scripts/kill-guard.mjs';
 import { dataDir } from '../scripts/lib/paths.mjs';
 
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
@@ -23,6 +24,11 @@ const dir = tempDir();
 // and the next test's kill of the session's own helper was then rightly refused as reaching outside the session; and a
 // helper on a 120 s timer could die of age in a slow file, before the check that it is still alive.
 const keep = "process.stdin.on('end', () => process.exit()).resume()";
+// #938: on Linux, Node (26) renames its main thread, and with it the process name pkill and killall read, to
+// node-MainThread; Claude Code's own claude keeps the name claude there (measured on ubuntu-latest). A fake process takes
+// back the name it stands for with process.title, which on Linux sets that name and replaces its command line. macOS
+// names a process by its executable, so it is left as it is there.
+const titled = (name) => (process.platform === 'linux' ? `process.title = ${JSON.stringify(name)}; ` : '');
 const link = (name) => {
   mkdirSync(join(dir, name), { recursive: true });
   const p = join(dir, name, name.split('/').at(-1));
@@ -32,8 +38,9 @@ const link = (name) => {
 let outsider, peer;
 
 before(() => {
-  outsider = spawn(link(OUT), ['-e', keep, OUT], { stdio: ['pipe', 'ignore', 'ignore'] });
-  peer = spawn(link('peer/claude'), ['-e', keep, PEER], { stdio: ['pipe', 'ignore', 'ignore'] });
+  outsider = spawn(link(OUT), ['-e', titled(OUT) + keep, OUT], { stdio: ['pipe', 'ignore', 'ignore'] });
+  // claude, then its tag, so a pkill -f of the tag still finds it.
+  peer = spawn(link('peer/claude'), ['-e', titled(`claude ${PEER}`) + keep, PEER], { stdio: ['pipe', 'ignore', 'ignore'] });
   link(IN);
 });
 after(async () => {
@@ -55,7 +62,7 @@ function harness() {
   const file = join(dir, 'harness.mjs');
   writeFileSync(
     file,
-    `import { spawn, spawnSync } from 'node:child_process';
+    `${titled('claude')}import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 const [h, inBin, inTag, cmds, mode, root, callMs] = JSON.parse(process.argv[2]);
 const child = spawn(inBin, ['-e', ${JSON.stringify(keep)}, inTag], { stdio: ['pipe', 'ignore', 'ignore'] });
@@ -92,6 +99,47 @@ test('hooks.json runs the kill guard on Bash, failing closed', () => {
   assert.ok(entry, 'a PreToolUse entry runs scripts/kill-guard.mjs');
   assert.equal(entry.onFailure, 'block');
   assert.equal(hooks.PreToolUse.find((g) => g.hooks.includes(entry)).matcher, 'Bash');
+});
+
+test('a claude started by its versions path is a claude process, though Linux names it by its version (#938)', async (t) => {
+  // Linux reads a process's executable through symlinks, so there it is a real file at that path (named 9.9.9, which Node
+  // then renames node-MainThread). macOS names a process by the path it was started by, so a symlink does there; a
+  // hard link of node aborts at start on macOS in most runs (measured: 31 of 50, SIGABRT).
+  const exe = join(dir, 'share/claude/versions/9.9.9');
+  mkdirSync(join(exe, '..'), { recursive: true });
+  if (process.platform !== 'linux') symlinkSync(process.execPath, exe);
+  else {
+    try {
+      linkSync(process.execPath, exe);
+    } catch {
+      copyFileSync(process.execPath, exe); // another disk
+    }
+  }
+  // Read only once it runs its own code: until then ps may show it as it was or as it ends.
+  const p = spawn(exe, ['-e', `console.log('up'); ${keep}`], { stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => endChild(p));
+  const ended = once(p, 'exit').then(([code, signal]) => assert.fail(`the fake claude ended at start: ${code ?? signal}`));
+  await Promise.race([once(p.stdout, 'data'), ended]);
+  ended.catch(() => {}); // its end in t.after is no failure
+  assert.match(outside(processTable(), p.pid, 0), /is a claude process/);
+});
+
+test("on Linux a claude's executable marks it as claude, and its kernel name stays the one kill-all matches (#938)", () => {
+  // As Linux shows it: the outsider's kernel name is not its executable's file name.
+  for (const exe of ['/home/u/.local/share/claude/versions/9.9.9', '/home/u/.local/share/claude/versions/9.9.9 (deleted)', '/p/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe']) {
+    const plain = processTable().get(outsider.pid);
+    const t = processTable({ platform: 'linux', exeOf: (pid) => (pid === outsider.pid ? exe : '/usr/bin/node') });
+    assert.equal(t.get(outsider.pid).comm, plain.comm, `${exe}: the name a kill-all matches is kept`);
+    assert.equal(t.get(outsider.pid).exe, exe);
+    assert.match(outside(t, outsider.pid, 0), /is a claude process/, exe);
+  }
+  // Not a claude's: no exe kept, so no claude.
+  const t = processTable({ platform: 'linux', exeOf: () => '/usr/bin/node' });
+  assert.equal(t.get(outsider.pid).exe, undefined);
+  assert.doesNotMatch(outside(t, outsider.pid, 0), /is a claude process/);
+  for (const exe of ['/x/claude/versions/9.9.9/bin', '/x/claude-code/bin/claude.exe.bak', '/x/claude.exe', '']) assert.equal(isClaudeExe(exe), false, exe);
+  // macOS reads no executable.
+  assert.equal(processTable({ platform: 'darwin', exeOf: () => assert.fail('read on macOS') }).get(outsider.pid).exe, undefined);
 });
 
 test('the hook reads a command written with JSON \\u escapes (\\u0070kill)', () => {

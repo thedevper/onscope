@@ -41,7 +41,9 @@ test('an ordinary skill command runs: no output', () => {
 });
 
 test("the kill guard's and the here-document guard's deny refuse a skill command, named by the skill", () => {
-  for (const [command, why] of [['pkill -f node', /kill only the PIDs/], ['KILL' + 'ALL node', /kill only the PIDs/], ['cat > a.txt <<EOF\nx\nEOF\ny\nEOF', /here-document|EOF/]]) {
+  // -Z, a signal killall does not know, is refused on macOS and Linux alike: on Linux a kill-all of node reaches nothing,
+  // since Node (26) names its processes node-MainThread there (#938).
+  for (const [command, why] of [['pkill -f node', /kill only the PIDs/], ['KILL' + 'ALL -Z node', /kill only the PIDs/], ['cat > a.txt <<EOF\nx\nEOF\ny\nEOF', /here-document|EOF/]]) {
     const res = load(command);
     assert.equal(res.status, 0, res.stderr);
     assert.equal(res.decision, 'deny', command);

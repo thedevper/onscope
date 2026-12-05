@@ -558,7 +558,10 @@ test('restart.mjs --self in a cmux surface ends the master and types its line th
   chmodSync(join(dir, 'cmux'), 0o755);
   const env = { ...masterEnv(CMUX_MASTER), HOME: dir, PATH: `${dir}:${CLAUDE_DIR}:/usr/bin:/bin` };
   // As in a cmux surface, a shell runs the master's claude: sh, kept by the command after it, starts bash, which becomes it.
-  const shell = join(dir, 'shell.sh');
+  // Named sh: Linux names a script's process by the script's file (macOS by its interpreter), and a shell's name is sh
+  // (#938). In a folder of its own, off the PATH below, so no sh looked up there runs it.
+  mkdirSync(join(dir, 'shell'));
+  const shell = join(dir, 'shell', 'sh');
   writeFileSync(shell, '#!/bin/sh\n/bin/bash -c \'exec -a claude /bin/sh -c "$0" sh "$@"\' "$BODY" "$@"\nexit $?\n');
   chmodSync(shell, 0o755);
   const inShell = (args, extra = {}, { idle = false } = {}) => {

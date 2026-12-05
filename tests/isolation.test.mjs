@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
 import { endChild, ROOT, run, tempDir } from './helpers.mjs';
-import { PID_FILE, SWEEP_LOG, sweepStale } from './lib/isolation.mjs';
+import { leftovers, PID_FILE, SWEEP_LOG, sweepStale } from './lib/isolation.mjs';
 
 // One test file run the way npm run test:node runs one: node --import preload --test <file>, from a caller that looks
 // like a master (its own HOME, config dir and ONSCOPE_*). The file reports the env it saw and may write a data folder.
@@ -110,9 +110,8 @@ test('slow', async () => {
     assert.doesNotMatch(out, /stopped from outside/, 'the runner stopped it itself, and says so');
     for (let end = Date.now() + 3000; pids.some(alive) && Date.now() < end; ) await wait(50);
     const left = pids.filter(alive);
-    const ps = spawnSync('ps', ['-A', '-ww', '-E', '-o', 'pid=,command='], { encoding: 'utf8' });
-    assert.equal(ps.status, 0, ps.stderr);
-    const named = ps.stdout.split('\n').filter((l) => l.includes(home));
+    // Command line or environment, read the way the runner's own leftover check reads them (ps -E is BSD-only, #938).
+    const named = leftovers([home]);
     for (const pid of left) {
       try {
         process.kill(pid, 'SIGKILL');

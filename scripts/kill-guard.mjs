@@ -13,15 +13,19 @@
 // process substitution that is not a known-safe reader (cat, grep, sort, find without -exec, sed without e, awk without
 // system or getline, …), xargs running anything but a plain program, and a leading assignment that names the word
 // (PAGER='pkill …' man ls).
-// Threat model: a session's own careless pkill or killall by pattern, written in one Bash call. It is not a sandbox.
+// Threat model: a session's own careless pkill or killall by pattern, written in one Bash call, on macOS and Linux
+// (procps pkill, psmisc killall; tests/kill-guard.test.mjs runs on both, #938). It is not a sandbox. A process is
+// known by the name its kernel keeps, as pkill and killall know it: on Linux one that renames itself (Node names its
+// main thread node-MainThread) goes by that name; Claude Code's own claude keeps claude there.
 // Not covered: kill <pid> (kill $(pgrep …) included), a kill inside a script file or another language, a script written
 // and run on the same line (cat > s.sh <<EOF … EOF; sh s.sh) or across two calls, an alias or a function defined in an
-// earlier call, a variable or config file set in an earlier call (export PAGER=…, git config core.pager …), Linux pkill
-// and killall, which no test runs here, and a deliberate bypass: $'pk\x69ll', pk$(true)ill, pk\<newline>ill,
+// earlier call, a variable or config file set in an earlier call (export PAGER=…, git config core.pager …), a kill
+// through a program the guard cannot read, and a deliberate bypass: $'pk\x69ll', pk$(true)ill, pk\<newline>ill,
 // <<"E\"OF" and <<'' delimiters, bash <<< ''$(…), awk -f<file> attached, bash --rcfile x -c ….
 // A job started with & in an earlier Bash call is reparented to init once that call's shell exits, so a pkill of it by
 // pattern is refused: kill its PID.
 import { spawnSync } from 'node:child_process';
+import { readlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, isAbsolute, join } from 'node:path';
 import { readStdin } from './lib/io.mjs';
@@ -29,18 +33,35 @@ import { dataDir, home, pluginRoot, real, under } from './lib/paths.mjs';
 import { CODE, CODE_ATTACHED, codeWords, INTERP, SCRIPT, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
-// on its case-blind disk.
+// on its case-blind disk. On Linux such a spelling is no command, and is read as the lower-case one all the same.
 const mentions = (s = '') => /pkill|killall/i.test(s.replace(/[\\'"]/g, ''));
 const isClaude = (comm) => /(^|\/)claude( |$)/i.test(comm) || /\/claude\/versions\//.test(comm);
+// Linux keeps 15 characters of a name and no path, so a claude started by its versions path is named 2.1.x there: its
+// executable (readable for the user's own processes) is read too, a native install's versions/<v> or npm's claude.exe,
+// " (deleted)" after it once an update has replaced the file (#938). It only marks the process as a claude: kill-all
+// matches the kernel's name (comm), as killall does.
+export const isClaudeExe = (exe) => /\/claude\/versions\/[^/]+$|\/claude-code\/bin\/claude\.exe$/.test(exe.replace(/ \(deleted\)$/, ''));
+function exeLink(pid) {
+  try {
+    return readlinkSync(`/proc/${pid}/exe`);
+  } catch {
+    return ''; // gone, or another user's
+  }
+}
+const isClaudeProc = (p) => isClaude(p.comm) || Boolean(p.exe);
 
-// Every process: pid -> { ppid, comm }. ps -A -o works on macOS and Linux (procps).
-export function processTable() {
+// Every process: pid -> { ppid, comm, exe }, exe only for a claude Linux names otherwise. ps -A -o works on macOS and
+// Linux (procps). platform and exeOf are for tests.
+export function processTable({ platform = process.platform, exeOf = exeLink } = {}) {
   const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,comm='], { encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`ps failed: ${r.error?.message ?? r.stderr}`);
   const t = new Map();
   for (const l of r.stdout.split('\n')) {
     const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l);
-    if (m) t.set(+m[1], { ppid: +m[2], comm: m[3].trim() });
+    if (!m) continue;
+    const comm = m[3].trim();
+    const exe = platform === 'linux' && !isClaude(comm) ? exeOf(+m[1]) : '';
+    t.set(+m[1], { ppid: +m[2], comm, ...(exe && isClaudeExe(exe) && { exe }) });
   }
   return t;
 }
@@ -52,7 +73,7 @@ function* ancestors(t, pid) {
 
 // The nearest claude process above pid, or 0.
 export function sessionRoot(t, pid) {
-  for (const p of ancestors(t, pid)) if (isClaude(t.get(p)?.comm ?? '')) return p;
+  for (const p of ancestors(t, pid)) if (isClaudeProc(t.get(p) ?? { comm: '' })) return p;
   return 0;
 }
 
@@ -61,7 +82,7 @@ export function sessionRoot(t, pid) {
 export function outside(t, pid, root) {
   const p = t.get(pid);
   if (!p) return ''; // gone since the match
-  if (isClaude(p.comm)) return `${pid} is a claude process (${p.comm})`;
+  if (isClaudeProc(p)) return `${pid} is a claude process (${p.exe ?? p.comm})`;
   if (root && sessionRoot(t, pid) === root) return '';
   return `${pid} (${p.comm}) is outside this session's process tree`;
 }

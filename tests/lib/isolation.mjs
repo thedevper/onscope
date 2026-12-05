@@ -134,7 +134,7 @@ export function isolate() {
 // line or environment: { pid, command }. This process and the lister itself are left out. Linux reads /proc; any other
 // system asks ps, whose -E (macOS, BSD) appends each process's environment to its command. Throws when the list
 // cannot be read: a failed read is no "none left" (never an empty list for it).
-function leftovers(names) {
+export function leftovers(names) {
   const hit = (text) => names.some((n) => text.includes(n));
   const found = [];
   if (process.platform === 'linux') {

@@ -1,8 +1,8 @@
 name: test
 
 # Runs on the runner the repo variable CI_RUNS_ON names, as JSON; unset, it is GitHub-hosted
-# macos-latest: the suite assumes macOS (on ubuntu-latest 5 tests fail: BSD ps options, ps comm
-# names), a hosted runner keeps the self-hosted machine's name out of public logs, and hosted
+# macos-latest: the suite passes on macOS and Linux (#938) and PR runs stay on macOS so CI time
+# does not double (Linux: run it by hand, workflow_dispatch below), a hosted runner keeps the self-hosted machine's name out of public logs, and hosted
 # minutes are free once the repo is public. While it is private, a macOS minute counts as 10 of
 # the account's free monthly minutes. When those run out (jobs sit queued, never failing, as on
 # 2026-11-16), the master moves CI to the self-hosted runner on the owner's Mac:   gh variable set CI_RUNS_ON -R thedevper/onscope --body '["self-hosted","onscope"]'
@@ -32,6 +32,20 @@ on:
   push:
     branches: [main]
     paths-ignore: ['.onscope/**/*.md', 'docs/**/*.md']
+  # A run by hand on any branch, on the OS picked here (#938): ubuntu-latest checks Linux without
+  # moving every PR run off macOS. files narrows it to some test files (npm test -- <files>).
+  #   gh workflow run test.yml --ref <branch> -f os=ubuntu-latest [-f files='tests/a.test.mjs tests/b.test.mjs']
+  workflow_dispatch:
+    inputs:
+      os:
+        description: runner (default is the one PR runs use, CI_RUNS_ON or macos-latest)
+        type: choice
+        options: [default, macos-latest, ubuntu-latest]
+        default: default
+      files:
+        description: test files to run alone (space-separated); empty runs the whole suite
+        type: string
+        default: ''
 
 # A newer push to a PR cancels that PR's older run still in progress. The group is per PR
 # number (unique across forks, unlike the head branch name); a push has no PR number, so it
@@ -54,8 +68,8 @@ jobs:
   test:
     # A fork PR is skipped, not run: with CI_RUNS_ON set its code would run on the owner's Mac. This is
     # a backstop; the boundary is the repo's Actions settings (approval for outside contributors' runs).
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"macos-latest"') }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ inputs.os != 'default' && inputs.os || fromJSON(vars.CI_RUNS_ON || '"macos-latest"') }}
     # 60 (owner, 2026-12-04): a GitHub-hosted runner runs the suite slower (its tests took 22.5 min on
     # ubuntu-latest), and hosted minutes are free once the repo is public. On the owner's Mac a run
     # takes 7-9 min alone and 13-16 under other worker suites (#695: 15 cancelled passing suites).
@@ -118,7 +132,11 @@ jobs:
       # Node tests, then mod tests, under their own throwaway HOME; fails if any test wrote the onscope data folder.
       - name: node and mod tests
         if: steps.tested.outputs.hit != 'true'
-        run: npm test
+        env:
+          FILES: ${{ inputs.files }}
+        # FILES unquoted on purpose: split into words, which the shell also globs, and each reaches the runner as an
+        # argument (a -word as a node --test option). Only someone who can write the repo can start a dispatch.
+        run: npm test -- $FILES
       - name: validate
         if: steps.tested.outputs.hit != 'true'
         run: claude plugin validate .
