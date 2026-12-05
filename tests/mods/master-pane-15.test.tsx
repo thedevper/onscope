@@ -1,5 +1,5 @@
 import { expect } from 'claude-code/testing'
-import { NONCE, START, asking, label, pane, request, test, threads, woke, workers, world } from './helpers/master-pane-world'
+import { NONCE, START, asking, asks, eventsOf, label, pane, request, test, threads, woke, workers, world } from './helpers/master-pane-world'
 
 // #618: a request card on the phone (owner 2026-12-05, tapping the chip in Orca Mobile at about 46 columns: "ปุ่มเล็กไป
 // ต้องเลื่อนจอเยอะ"). At 60 columns or fewer a plain request is the worker and its command (up to three lines, a longer one cut
@@ -218,3 +218,36 @@ test('phone: a plain question (no [อนุมัติ]) keeps its full item',
   expect(await ui.findAll({ key: `details-q-${QID}` })).toHaveLength(0)
   await ui.unmount()
 })
+
+// Master review round 2 of #986: after an answer the focus goes to the next [อนุมัติ] question's key that sends nothing.
+// On the phone อื่นๆ folds behind รายละเอียด, so the focus goes there: a focus asked for an undrawn key is refused and
+// stays by ring place, maybe on a choice, where a habitual Enter would answer it. The key is the last draw's.
+const PUSH_ASK = '[อนุมัติ] push branch ขึ้น origin? [push | ไม่ push]'
+const focused = (w: ReturnType<typeof world>) => eventsOf(w).filter(e => e.kind === 'focus.next').map(e => e.key)
+
+test('phone: after an answer the focus goes to the next [อนุมัติ] question\'s รายละเอียด, a key that is drawn and sends nothing', async ($, on) => {
+  const w = world(on, { ...workers(), ...asks({ refund: [PUSH_ASK, 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { idle: true, cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  expect(await ui.findAll({ key: 'ans-worker-2-other' })).toHaveLength(0)
+  await ui.press({ key: 'ans-worker-3-0' })
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual(['details-q-worker-2'])
+  expect(await ui.findAll({ key: 'details-q-worker-2' })).toHaveLength(1)
+  await ui.unmount()
+})
+
+const redrawn = (first: 'desk' | 'phone', key: string) => test(`the focus key is the last draw's: drawn on the ${first} first, then the other, it goes to ${key}`, async ($, on) => {
+  const w = world(on, { ...workers(), ...asks({ refund: [PUSH_ASK, 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { idle: true, cmux: true })
+  await $.session.start(START)
+  const [a, b] = first === 'desk' ? [pane('terminal'), phonePane(46)] : [phonePane(46), pane('terminal')]
+  await (await $.ui.mount(a)).unmount()
+  const ui = await $.ui.mount(b)
+  await ui.press({ key: 'ans-worker-3-0' })
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual([key])
+  expect(await ui.findAll({ key })).toHaveLength(1)
+  await ui.unmount()
+})
+redrawn('desk', 'details-q-worker-2')
+redrawn('phone', 'ans-worker-2-other')

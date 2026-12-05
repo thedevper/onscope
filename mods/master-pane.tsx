@@ -218,6 +218,9 @@ let paneColumns: number | undefined // the pane body's width as last drawn, in t
 let phoneMore = false // the phone layout's one fold: board, latest, reports and the rest, opened by o
 const phoneDetails = new Set<string>() // #618: request cards whose reason, push why and cwd the phone layout shows, opened by i
 const phoneAsks = new Set<string>() // #618: [อนุมัติ] questions (itemId) whose whole text and ไม่ทำ/เก็บไว้ทีหลัง/อื่นๆ the phone shows
+// #618: per [อนุมัติ] question (itemId), the key the last draw drew that sends nothing: อื่นๆ, or รายละเอียด on the phone
+// where อื่นๆ folds. moveFocus lands there, never on a key the draw left out (a refused focus keeps the ring's place).
+const quietKey = new Map<string, string>()
 let showParked = false // the พักไว้ list, opened from its counter
 const openFeed = new Set<string>() // ข้อความ rows opened in full, by `${worker}\n${at}`
 const openReports = new Set<string>() // workers whose report is opened in the รายงาน tab
@@ -1639,7 +1642,10 @@ async function moveFocus($: EngineInterface, q: Question, shown: Question[], rin
   const at = Math.max(0, mine.indexOf(q))
   const next = [...mine.slice(at),...mine.slice(0, at), ...shown.filter(x => !sameSet(x, q))].find(x => WORKER_NAME.test(x.worker) && pending(x))
   if (!next) return
-  const key = next.approval || !next.options.length ? `ans-${itemId(next)}-other` : `ans-${itemId(next)}-0`
+  // An approval: the key its last draw drew that sends nothing (on the phone อื่นๆ folds behind รายละเอียด, #618); none
+  // drawn, no move, since a refused focus would stay by ring place, maybe on a choice.
+  const key = next.approval ? quietKey.get(itemId(next)) : !next.options.length ? `ans-${itemId(next)}-other` : `ans-${itemId(next)}-0`
+  if (!key) return note($, 'focus.next', { worker: next.worker, skipped: 'no quiet key drawn' })
   const r: { deny?: unknown } | undefined = await $.ui.focus({ requestId: PANE, key }).catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
   await note($, 'focus.next', { worker: next.worker, key, ...(r?.deny ? { deny: r.deny } : {}) })
 }
@@ -3326,7 +3332,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
       await note($, 'question.gone', { worker: workerOf(k), question: textOf(k) })
     }
     for (const k of [...slots.keys()]) if (!asked.has(k)) slots.delete(k)
-    if (phoneAsks.size) { const ids = new Set(qs.map(itemId)); for (const k of [...phoneAsks]) if (!ids.has(k)) phoneAsks.delete(k) } // #618: a question gone
+    if (phoneAsks.size || quietKey.size) { const ids = new Set(qs.map(itemId)); for (const s of [phoneAsks, quietKey]) for (const k of [...s.keys()]) if (!ids.has(k)) s.delete(k) } // #618: a question gone
     // A question of a done thread left out (hiddenBy) is logged once per hiding, so a missing one leaves a trace.
     const hid = new Set<string>()
     for (const { q, why } of hidden) {
@@ -3984,6 +3990,9 @@ export const register: Register = on => {
       const short = compact ? phoneCut(q.text, [...`${[q.worker, ...twins.map(x => x.worker)].join(', ')} อนุมัติ `].length) : q.text
       const brief = more ? q.text : short
       const choices = answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) // the quiet answers fold on the phone
+      const quiet = answerable && WORKER_NAME.test(q.worker) && (!compact || more || !choices) // ไม่ทำ … อื่นๆ drawn
+      const folds = compact && (short !== q.text || choices) // รายละเอียด drawn
+      if (q.approval) { const k = quiet ? `ans-${id}-other` : folds ? `details-q-${id}` : undefined; if (k) quietKey.set(id, k); else quietKey.delete(id) }
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
         {(unsent.length > 1 || held > 0) && mine.find(x => shown.includes(x)) === q && (
@@ -4052,8 +4061,8 @@ export const register: Register = on => {
             {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey(), compact))}
           </Box>
         )}
-        {compact && (short !== q.text || choices) && foldChip(`details-q-${id}`, phoneAsks, id, answerable)}
-        {answerable && WORKER_NAME.test(q.worker) && (!compact || more || !choices) && (
+        {folds && foldChip(`details-q-${id}`, phoneAsks, id, answerable)}
+        {quiet && (
           <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={3}>
             {chip(`ans-${id}-no`, 'ไม่ทำ', pick(NOPE), 'quiet')}
             {chip(`ans-${id}-later`, 'เก็บไว้ทีหลัง', pick(LATER), 'quiet')}
