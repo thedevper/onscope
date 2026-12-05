@@ -41,6 +41,10 @@ export declare const userMessageIn: (run: Run, cfg: string | null | undefined, t
 export declare const stateOf: (a: Listed | undefined) => string
 export declare const wakeText: (text: string) => string
 export declare const ended: (a: Listed) => boolean
+// A background entry listed working with no pid and no status: died mid-turn, or only starting (#924).
+export declare const stalled: (a: Listed) => boolean
+// How long such an entry must stay so before stopAndWake reads it dead.
+export declare const STALL_SETTLE_MS: number
 export declare const holds: (a: Listed) => boolean
 export declare const mayBeShell: (a: Listed | undefined) => a is Listed & { pid: number }
 export declare const shellOnly: (a: Listed | undefined, sessionStatus: unknown) => boolean

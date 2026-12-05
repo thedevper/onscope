@@ -77,6 +77,9 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC5.5 When a worker has 3 questions in one set, a press on the first holds its answer, the header reads `ตอบแล้ว 1/3`, and the worker gets one message `คำตอบทุกข้อ (3): …` only after all 3 are picked.
 - AC5.6 A worker with no change to its thread, branch, journal or transcript for 15 minutes, and no open question, shows `⚠ ค้าง 15 นาที` (or more) on its row.
 - AC5.7 Every item in the pane has a way out: a request shows `ปฏิเสธ` or `ปิด`, a question shows `ทิ้ง`.
+- AC5.8 A background worker whose session died mid-turn (listed by `claude agents --json` as `state: working` with no pid and no status) is woken by `worker.mjs --wake`, with no `claude stop`, once a second listing after the settle still shows no process (#924).
+- AC5.9 Such a worker with an unread message is named in the inbox watch's line `<name>'s session ended with N unread message(s) … worker.mjs --nudge <name>` (#924).
+- AC5.10 A session only starting, listed the same way for its first ~2 s, is never woken beside its own process: once a pid shows for it, in the listing or in its sessions file, `--wake` holds it as busy (#924).
 
 ## R6 End a worker
 > "start, brief, wake, end a worker" (the owner, via the master's brief, 2026-11-30)
@@ -115,6 +118,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC8.6 When the PR head changes after a go, the master reviews the new head and records a new go naming it (`go recorded for <worker> at <head>`) before the worker merges.
 - AC8.7 In a repo whose merge to main deploys, the master's merge question says in words that merging deploys to live, and no go is sent without the owner's yes or `FULL CONTROL <project>`.
 - AC8.8 A destination that says "PR, not merged" gets no go: its PR is still open after the master's review.
+- AC8.9 After a go, a worker's `git push origin <branch>:main` of a branch that is not its own (not the one checked out in its worktree, or not the one it was started on) is refused, and the reason names that branch (#942).
 
 ## R9 Restart and resume, keeping the pane
 > "restart and resume keeping the pane" (the owner, via the master's brief, 2026-11-30)
@@ -143,6 +147,8 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC10.9 `FULL CONTROL <project>` in the owner's own message sets production `auto` for `domain:<project>` only; production in another domain still reads `ask`.
 - AC10.10 A force push is refused whatever the push switch reads.
 - AC10.11 After /setup, a plain `rm <file>` is refused by its `Bash(rm *)` deny rule, and `trash <file>` leaves the file in the Trash (#702).
+- AC10.12 A worker's `git push --force-with-lease=<its own branch>:<object id> origin <its own branch>` runs without asking; the same push with a lease naming another ref, an empty value or a ref as the value goes to the owner, and an earlier merge order does not carry it either (#914, #962).
+- AC10.13 A worker's push of its own branch, a merge push or a granted push whose output is cut by `| head -N` goes to the owner, and the reason says to cut it with `| tail -N` instead (#914, #962).
 
 ## R11 Map memory and work threads
 > "map/threads" (the owner, via the master's brief, 2026-11-30)

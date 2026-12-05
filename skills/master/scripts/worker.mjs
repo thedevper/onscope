@@ -5,7 +5,8 @@
 //                                       --shares: files other workers add their own entries to as well
 //                                       --role: a role plugin's skills, rules, done-check and review questions
 //                                       (its onscope-role.json, lib/role.mjs) go into the brief
-//                                       --model: the worker's model (sonnet only for mechanical work), kept in its entry
+//                                       --model: the worker's model, kept in its entry (#956: sonnet by default; none,
+//                                       the master's own, only for the riskiest rows, SKILL.md Start workers)
 //   node worker.mjs --adopt <session id or name> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type …] [--owns <files>] [--check <command>] [--out-of-scope <text>]
 //                   [--master <session id>] [--dry-run]
@@ -25,6 +26,7 @@
 //   node worker.mjs --checks            in a worker's worktree: print the PR body's Checks block for its HEAD (head, tree,
 //                                       each recorded check's exit and test totals, mutants killed and survived) from
 //                                       the done-check's saved runs; the worker pastes it as printed (#821)
+//   node worker.mjs --context <session> print `context <tokens>`, the session's last call's prompt (cost.mjs, #964)
 //   node worker.mjs --deps              in a new worktree: clone node_modules from the main clone (APFS copy-on-write)
 //                                       when the lockfiles match, else say why; run the install after either way
 //   node worker.mjs --end <name> --stopped   one whose start never bound a session, its jobs stopped by hand: a ps
@@ -161,6 +163,7 @@ const MAP_CMD = join(SHIMS, 'map.mjs');
 const approvedLine = (name) => `node ${WORKER_CMD} --approved ${name}`;
 const PENDING_LINE = `node ${WORKER_CMD} --pending`;
 const CHECKS_LINE = `node ${WORKER_CMD} --checks`; // brief.md's {{checks}} (#821)
+const CONTEXT_LINE = `node ${WORKER_CMD} --context "\${CLAUDE_CODE_SESSION_ID}"`; // brief.md's {{context}} (#964)
 // What Claude Code's worktree guard refuses a worktree-isolated worker, probed in one (#544, #547; Claude Code 2.1.330):
 // git aimed at the main clone (git -C <main>, cd <main> && git), a heredoc line with a quote inside {…}, and a
 // command line holding the word bind once it has a redirect, a pipe, &&, ; or $(…) (read as the shell builtin). Each brief
@@ -408,7 +411,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'context'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -435,6 +438,18 @@ if (o.checks) {
     process.stdout.write(`${checksBlock(CWD)}\n`);
   } catch (err) {
     fail(`--checks reads the git worktree it runs in: ${String(err.stderr || err.message).trim().split('\n')[0]}`);
+  }
+  process.exit(0);
+}
+// #964: --context <session> prints the session's context now (cost.mjs contextOf), for the brief's "Keep your context
+// small" ({{context}}) and the master's restart step, through this copy's fixed path.
+if (o.context !== undefined) {
+  alone('context', '--context takes only the session id');
+  try {
+    const { contextLine, contextOf } = await import('./cost.mjs');
+    process.stdout.write(`${contextLine(contextOf(o.context.trim()))}\n`);
+  } catch (err) {
+    fail(String(err.message));
   }
   process.exit(0);
 }
@@ -1916,7 +1931,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -2439,7 +2454,7 @@ function rebriefHow(w, file) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };

@@ -7,13 +7,15 @@
 // --since <date>: a date alone is local midnight.
 //
 //   node cost.mjs [--since <date>] [--json]      --since defaults to 7 days ago
+//   node cost.mjs --context <session> [--cwd <dir>]
+//                                                the session's context now: `context <tokens>` (#964)
 //
 // Which sessions: the master's (master-session.json, and every transcript in the master's own project folder,
 // ONSCOPE_CWD in master-settings.json, so past masters count too), the workers in the registry, and any
 // transcript whose first prompt is a worker brief from this data dir: an ended worker leaves the registry,
 // but its transcript still opens with "Read your onscope worker brief at <D>/briefs/<name>.md and start."
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { readJson } from '../../../scripts/lib/io.mjs';
@@ -67,7 +69,7 @@ export function usageOf(text, since = 0) {
   const t = empty();
   let i = 0;
   for (const { u, model, in: inside, compact } of calls.values()) {
-    const call = { input: u.input_tokens || 0, cacheWrite: u.cache_creation_input_tokens || 0, cacheRead: u.cache_read_input_tokens || 0, output: u.output_tokens || 0 };
+    const call = callOf(u);
     if (!inside) {
       i += 1;
       continue;
@@ -81,8 +83,39 @@ export function usageOf(text, since = 0) {
   return t;
 }
 
+const callOf = (u) => ({ input: u.input_tokens || 0, cacheWrite: u.cache_creation_input_tokens || 0, cacheRead: u.cache_read_input_tokens || 0, output: u.output_tokens || 0 });
 const promptOf = (t) => t.input + t.cacheWrite + t.cacheRead;
 export const hitRate = (t) => (promptOf(t) ? t.cacheRead / promptOf(t) : 0);
+
+// #964: the context a session carries now: its last call's prompt (input + cache write + cache read), from the last
+// CONTEXT_TAIL bytes of its transcript, or null when that holds no usage line. The master's restart step and the
+// worker brief's "Keep your context small" read it here (worker.mjs --context), in place of a pasted one-liner.
+// The transcript is <config>/projects/<cwd slug>/<session>.jsonl (wake.mjs transcriptFile) when `cwd` is given, else
+// the newest file of that id in any project folder (a session's cwd may have moved since it started).
+const CONTEXT_TAIL = 400_000;
+export function contextOf(session, { cwd, config = configDir() } = {}) {
+  if (!ID.test(session ?? '')) throw new Error(`--context takes a session id, not ${JSON.stringify(String(session ?? '').slice(0, 60))}`);
+  const file = cwd ? transcriptFile(config, session, resolve(cwd)) : list(join(config, 'projects')).map((d) => join(config, 'projects', d, `${session}.jsonl`)).filter((f) => existsSync(f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+  if (!file || !existsSync(file)) throw new Error(`no transcript of session ${session} under ${join(config, 'projects')}${cwd ? ` for ${cwd}` : ''}`);
+  const fd = openSync(file, 'r');
+  let text;
+  try {
+    const { size } = fstatSync(fd);
+    const buf = Buffer.alloc(Math.min(size, CONTEXT_TAIL));
+    text = buf.subarray(0, readSync(fd, buf, 0, buf.length, size - buf.length)).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+  for (const l of text.split('\n').reverse()) {
+    if (!l.includes('"usage"')) continue;
+    try {
+      const m = JSON.parse(l).message;
+      if (m?.usage && m.model !== '<synthetic>') return promptOf(callOf(m.usage));
+    } catch {} // the first line is cut by the tail, the last may be mid-write
+  }
+  return null;
+}
+export const contextLine = (n) => (n === null ? 'context unknown: no usage line read' : `context ${n}`);
 
 function add(a, b) {
   for (const k of SUMS) a[k] += b[k];
@@ -195,7 +228,13 @@ export function render(rows, since, skipped = []) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
-    const { values: o } = parseArgs({ options: { since: { type: 'string' }, json: { type: 'boolean' } } });
+    const { values: o } = parseArgs({ options: { since: { type: 'string' }, json: { type: 'boolean' }, context: { type: 'string' }, cwd: { type: 'string' } } });
+    if (o.cwd !== undefined && o.context === undefined) throw new Error('--cwd goes with --context <session>');
+    if (o.context !== undefined) {
+      if (o.since !== undefined || o.json) throw new Error('--context takes only --cwd');
+      process.stdout.write(`${contextLine(contextOf(o.context, { cwd: o.cwd }))}\n`);
+      process.exit(0);
+    }
     const since = o.since === undefined ? Date.now() - 7 * 86400e3 : parseDate(o.since, 'since').getTime();
     const { rows, skipped } = collect({ since });
     process.stdout.write(`${o.json ? JSON.stringify({ since: new Date(since).toISOString(), rows, totals: totals(rows), skipped }, null, 2) : render(rows, since, skipped)}\n`);

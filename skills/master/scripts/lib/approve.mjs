@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { entries, isNo, isResult, isYes, plainAnswer, textOf, typedByOwner } from '../../../../scripts/safety-confirm.mjs';
 
 import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from './approvals.mjs';
+import { LEASE_FLAG, leaseNames } from '../../../../scripts/lib/lease.mjs';
 
 export { entries, APPROVALS_FILE, RELAY_MS, WAKE_FAILED };
 const WINDOW_MS = 15 * 60 * 1000; // as long as a safety switch's yes stays good
@@ -407,16 +408,18 @@ export function orderProof(all, name, now = Date.now(), { pr, since } = {}) {
 }
 
 // The pushes a merge makes, and no other: one plain `git push` to origin of a branch or `<branch>:<branch>`, with at
-// most --force-with-lease and -u; no other flag (--force, --mirror, --delete), no `+` refspec, no shell operator.
-// A ref never starts with "-" (an option after the remote), a tag (refs/tags/, v1.2) is a release, and a forced push
-// is only of the PR branch to itself, never to main.
+// most one --force-with-lease (the broker's form, scripts/lib/lease.mjs, #962) and -u; no other flag (--force,
+// --mirror, --delete), no `+` refspec, no shell operator. A ref never starts with "-" (an option after the remote), a
+// tag (refs/tags/, v1.2) is a release, and a forced push is only of the PR branch to itself, never to main, with a
+// lease that names that branch.
+const MERGE_PUSH = new RegExp(String.raw`^git push(?: (?:-u|--set-upstream))*(?: (?<lease>${LEASE_FLAG})(?: (?:-u|--set-upstream))*)? origin (?<src>(?!-)[\w./-]+)(?::(?<dst>(?!-)[\w./-]+))?$`);
 export function mergePush(req) {
   if (req?.tool !== 'Bash') return false;
-  const m = /^git push((?: (?:--force-with-lease(?:=[\w./-]+(?::[0-9a-f]{7,40})?)?|-u|--set-upstream))*) origin ((?!-)[\w./-]+)(?::((?!-)[\w./-]+))?$/.exec(oneLine(req.input?.command ?? ''));
+  const m = MERGE_PUSH.exec(oneLine(req.input?.command ?? ''));
   if (!m) return false;
-  const [, flags, src, dst = src] = m;
+  const { lease, lr, src, dst = src } = m.groups;
   if ([src, dst].some((r) => /^refs\/tags\/|^v?\d+(?:\.\d+)+$/.test(r))) return false;
-  return !flags.includes('--force-with-lease') || (dst === src && !/^(?:main|master|HEAD)$/.test(dst));
+  return !lease || (dst === src && !/^(?:main|master|HEAD)$/.test(dst) && leaseNames(lr, dst));
 }
 const oneLine = (s) => String(s).replace(/\s+/g, ' ').trim();
 // #356: the owner's press in the master pane, as the worker's own transcript has it. The pane wakes a background worker

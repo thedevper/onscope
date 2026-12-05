@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { briefName, collect, hitRate, render, totals, usageOf } from '../skills/master/scripts/cost.mjs';
+import { briefName, collect, contextLine, contextOf, hitRate, render, totals, usageOf } from '../skills/master/scripts/cost.mjs';
 import { transcriptFile } from '../scripts/lib/wake.mjs';
 import { run, tempDir } from './helpers.mjs';
 
@@ -118,4 +118,38 @@ test('cost.mjs CLI: --json prints rows and totals; a bad --since or a missing tr
   const missing = run('skills/master/scripts/cost.mjs', { env: { HOME: none, CLAUDE_CONFIG_DIR: none } });
   assert.equal(missing.code, 1);
   assert.match(missing.stderr, /no transcripts folder/);
+});
+
+// #964: the context reader the master's restart step and the brief's "Keep your context small" call, in place of a
+// pasted tail | node one-liner: the last real call's prompt (input + cache write + cache read).
+test('contextOf: the last non-synthetic call of a session, found by id or by its cwd; none reads unknown', () => {
+  const config = tempDir();
+  const cwd = '/Users/owner/work/example-app';
+  const id = '0a1b2c3d-0000-4000-8000-000000000964';
+  const file = transcriptFile(config, id, cwd);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, jsonl([call('m1', '2026-12-05T10:00:00Z', [1, 2000, 90000, 5]), call('m2', '2026-12-05T10:01:00Z', [3, 1000, 120000, 7]), call('s', '2026-12-05T10:02:00Z', [0, 0, 0, 0], '<synthetic>')]) + '{"type":"assistant","message":{"usage":');
+  assert.equal(contextOf(id, { config }), 121003);
+  assert.equal(contextOf(id, { config, cwd }), 121003);
+  assert.equal(contextLine(contextOf(id, { config })), 'context 121003');
+  // A stale copy of the same id in a folder that lists first: with no cwd, the newest file is the session now.
+  const stale = transcriptFile(config, id, '/Users/a-old/example');
+  mkdirSync(dirname(stale), { recursive: true });
+  writeFileSync(stale, jsonl([call('m0', '2026-12-04T10:00:00Z', [1, 1000, 4000, 5])]));
+  utimesSync(stale, new Date('2026-12-04T10:00:00Z'), new Date('2026-12-04T10:00:00Z'));
+  assert.equal(contextOf(id, { config }), 121003);
+  utimesSync(file, new Date('2026-12-03T10:00:00Z'), new Date('2026-12-03T10:00:00Z'));
+  assert.equal(contextOf(id, { config }), 5001);
+  rmSync(dirname(stale), { recursive: true });
+  writeFileSync(file, jsonl([prompt('hello')]));
+  assert.equal(contextLine(contextOf(id, { config })), 'context unknown: no usage line read');
+  assert.throws(() => contextOf(id, { config, cwd: '/Users/owner/work/other' }), /no transcript of session/);
+  assert.throws(() => contextOf('../x', { config }), /takes a session id/);
+  // Only the tail is read: a usage line before the last 400,000 bytes is not the context now.
+  writeFileSync(file, jsonl([call('old', '2026-12-05T09:00:00Z', [1, 1, 1, 1]), { type: 'user', message: { role: 'user', content: 'x'.repeat(400_100) } }]));
+  assert.equal(contextOf(id, { config }), null);
+  const cli = run('skills/master/scripts/cost.mjs', { args: ['--context', id], env: { HOME: config, CLAUDE_CONFIG_DIR: config } });
+  assert.equal(cli.code, 0, cli.stderr);
+  assert.equal(cli.stdout, 'context unknown: no usage line read\n');
+  assert.match(run('skills/master/scripts/cost.mjs', { args: ['--cwd', cwd], env: { HOME: config, CLAUDE_CONFIG_DIR: config } }).stderr, /--cwd goes with --context/);
 });

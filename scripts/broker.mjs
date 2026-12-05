@@ -22,6 +22,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
+import { LEASE_FLAG, leaseNames } from './lib/lease.mjs';
 import { dataDir, settingsPath } from './lib/paths.mjs';
 import { quote } from './lib/quote.mjs';
 import { isoLocal } from './lib/time.mjs';
@@ -123,7 +124,11 @@ const CD = new RegExp(String.raw`^cd ${DIR}( &&|;) (.*)$`);
 // #738: the own branch also as git names it by hand: HEAD, HEAD:<b>, HEAD:refs/heads/<b> or <b>:refs/heads/<b> (pushOf
 // reads which branch; HEAD must be that branch, ownLease).
 const OWN = String.raw`origin (?:(?<b>(?!-|HEAD(?![\w./-]))[\w./-]+)(?::(?:refs\/heads\/)?\k<b>)?|(?<head>HEAD)(?::(?:refs\/heads\/)?(?<to>(?!-)[\w./-]+))?)`;
-const PUSH = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-u|--set-upstream|-q|--quiet))* ${OWN}(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
+// #962: the output cut every push pattern takes (PUSH, LEASE, MERGE, GRANT), and the `| head -N` cut none takes, which
+// ownPush reads in its place for each to say why (HEAD_CUT).
+const CUT = String.raw`(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`;
+const HEAD_PIPE = / \| head -(?:n )?\d{1,4}$/;
+const PUSH = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-u|--set-upstream|-q|--quiet))* ${OWN}${CUT}`);
 const unquote = (w) => (/^["']/.test(w) ? w.slice(1, -1) : w);
 // Folder `at` is the worktree or inside it, by real paths: bash's cd and git -C follow a link, so
 // <worktree>/link-to-another-repo is not inside it.
@@ -157,7 +162,7 @@ export function pushOf(command, cwd = '', re = PUSH) {
   // HEAD with no destination pushes the branch checked out at `dir` to its own name.
   const branch = m.groups.b ?? m.groups.to ?? (m.groups.head && headBranch(dir));
   // #914: an explicit lease (LEASE's `lr`, no other pattern has it) must name the branch pushed, never another ref.
-  if (m.groups.lr !== undefined && m.groups.lr.replace(/^refs\/heads\//, '') !== branch) return undefined;
+  if (!leaseNames(m.groups.lr, branch)) return undefined;
   return branch ? { branch, cwd: dir, start } : undefined;
 }
 // #561: a worker's settings ask before every git push (worker.mjs PUSH_ASKS), since in bypassPermissions the secret
@@ -201,7 +206,7 @@ async function ownPush(input, worker, why = {}) {
   // local origin/<b> did not. The own push, the merge push and the granted push cut by head say so, so the worker runs
   // it again with tail (which the go or grant then judges); another branch's push cut by head carries the own-branch
   // checks' reason, as with tail.
-  const cut = / \| head -(?:n )?\d{1,4}$/.exec(raw);
+  const cut = HEAD_PIPE.exec(raw);
   const tailed = cut && `${raw.slice(0, cut.index)} | tail -1`;
   if (cut && (own({ ...input, tool_input: { ...input.tool_input, command: tailed } }) || pushOf(tailed, String(input.cwd ?? ''), MERGE) || pushOf(tailed, String(input.cwd ?? ''), GRANT))) {
     [why.text, why.other] = [HEAD_CUT, false];
@@ -346,7 +351,7 @@ const unansweredBy = (secs, asks, by, lead) => (!asks || !by ? unanswered(secs, 
 // A worker's `git push --force-with-lease origin <its branch>`: the same shapes as PUSH, no +, no :<other>. #914: also
 // with the lease written out, `--force-with-lease=<its branch>:<object id>` (or refs/heads/<its branch>), the ref named
 // (`lr`) checked by pushOf to be the branch pushed, the value 7 to 64 hex digits (SHA-1 or SHA-256); an empty value (must not exist) or a ref as the value still asks.
-const LEASE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-u|--set-upstream|-q|--quiet))* --force-with-lease(?:=(?<lr>[\w./-]+):[0-9a-fA-F]{7,64})?(?: (?:-u|--set-upstream|-q|--quiet))* ${OWN}(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
+const LEASE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-u|--set-upstream|-q|--quiet))* ${LEASE_FLAG}(?: (?:-u|--set-upstream|-q|--quiet))* ${OWN}${CUT}`);
 // #756: the fix for a clone with no origin/HEAD (cloned with --no-checkout of a bare, --single-branch of another branch).
 // The fix works in a clone made with --single-branch of another branch too, where set-head alone fails (no
 // origin/<default> to point at): the default is added to the fetched branches first (master review of #851).
@@ -415,7 +420,7 @@ function ownLease(input, worker, re, merge = false, why = {}) {
 // when the worker's latest go has carried no merge push yet and the push is a fast-forward of the clone's origin/main
 // (what stops a stale main being overwritten). Owner 2026-11-27: no nonce, no hour, no tree match against the
 // reviewed head.
-const MERGE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin (?<b>(?!-)[\w./-]+):main(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
+const MERGE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin (?<b>(?!-)[\w./-]+):main${CUT}`);
 async function goPush(input, worker, D, why = {}) {
   const no = (text) => ((why.text = text), (why.by = 'go'), false);
   // #942: the reason ownLease refused the branch (not the one checked out, not the one started on, the clone's config)
@@ -461,7 +466,7 @@ async function goPush(input, worker, D, why = {}) {
 // the worker's own repo, where <branch> is exactly a name in a live grant of this worker (its name and started), never
 // main, master, HEAD, the clone's default branch or a tag there, and push.followTags is not true. A bare
 // `git push origin <branch>` asks: with push.default upstream it may go elsewhere.
-const GRANT = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin HEAD:(?<b>(?![-+:])[\w./-]+)(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
+const GRANT = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin HEAD:(?<b>(?![-+:])[\w./-]+)${CUT}`);
 async function grantPush(input, worker, D, why = {}) {
   if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions' || !worker.worktree) return false;
   try {
