@@ -33,6 +33,8 @@ D/
   push-grants.jsonl        the owner's push grants for a worker (scripts/push-grant.mjs; Push grants below); 0600
   missed.jsonl             each worker request the broker denied unanswered (scripts/missed.mjs; Timeout below); 0600
   missed-seen.json         `{offset}`: how far the master's catch-up has shown missed.jsonl
+  morning-report.md        the morning report (skills/master/scripts/morning-report.mjs): merged and open PRs, red CI on the default branch, stuck workers, requests denied on timeout, worktrees left behind, new learn proposals, since the last report; a failed read is a `FAIL:` row; 0600
+  morning-report.json      `{lastAt}`: when the last morning report was written; the next one starts there (the last day when missing); not moved when the merged, denied or learn read failed. The report's worktree judge runs `git fetch origin` per registered repo, as `worker.mjs --sweep` does
   missed-answers.jsonl     the owner's presses on the pane's re-offer rows, and the broker's use of each allow (Timeout below); 0600
   scope-events.jsonl       one line per `worker.mjs --scope` that changed a worker's `owns` or `shares` after its start (Worker registry below); 0600
   pane-deliveries.jsonl    each answer the master pane delivered into a session as a prompt (safety-confirm reads it); 0600

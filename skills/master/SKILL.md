@@ -89,6 +89,7 @@ To add a repo: bind it in the map or add it to `"repos"` in `broker.json`, then 
 - An unmerged worker is not ended unless abandoned or the owner asks.
 - After merges or on disk questions: `<worker command> --sweep` (`--dry-run` first if asked). It also removes the build output (`node_modules`, `build/`, `.dart_tool/`, `target/` …) of an idle worktree it keeps, as `--end` does for the worktree it keeps.
 - After an onscope update that changes the brief: `<worker command> --rebrief all`, and send each printed line.
+- **Morning report:** `<config>/onscope/morning-report.md` (`skills/master/scripts/morning-report.mjs`, 07:30 by `scripts/morning-report.plist` once the owner installs it) lists what got stuck since the last one. Read it at the first status of the day and act on each row; a `FAIL` row is a read that failed, never "none".
 
 ## Keep calls few
 Every call re-reads the whole context (#956: over 6,000 one-read Bash calls in four days). Batch short reads into one Bash call (`git -C <repo> status --short; gh pr checks <n> -R <owner/repo>; worker.mjs --inbox master`), and wait with one long watch (the broker watch, `gh run watch <run id> --exit-status`, a background run and its notice), never repeated short polls or `sleep` loops.

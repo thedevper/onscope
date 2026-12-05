@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  onscope's morning report (skills/master/scripts/morning-report.mjs): 07:30 every day, after the 07:00 learn run, or at the next wake
+  when the Mac slept through it. It runs the installed onscope's copy (from Claude Code's install record, a user install
+  first) and writes ~/.claude/onscope/morning-report.md and its mark, nothing else. Shipped, never installed by onscope:
+  the owner installs it with
+    sed "s|__HOME__|$HOME|g" scripts/morning-report.plist > ~/Library/LaunchAgents/com.onscope.morning-report.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.onscope.morning-report.plist
+  and removes it with launchctl bootout gui/$(id -u)/com.onscope.morning-report, then trashes the copy.
+  Its errors go to ~/Library/Logs/onscope-morning-report.log.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.onscope.morning-report</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>root="$(node -e 'const p=require(process.argv[1]).plugins;const e=Object.entries(p).flatMap(([k,l])=>k.startsWith("onscope@")?l:[]).sort((a,b)=>(b.scope==="user")-(a.scope==="user"))[0];if(!e)process.exit(1);console.log(e.installPath)' __HOME__/.claude/plugins/installed_plugins.json)" || { echo "morning-report: FAIL onscope is not installed"; exit 1; }; exec node "$root/skills/master/scripts/morning-report.mjs"</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/onscope-morning-report.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/onscope-morning-report.log</string>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>

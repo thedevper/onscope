@@ -1,0 +1,270 @@
+// The morning report (skills/master/scripts/morning-report.mjs): each source's rows, and a failed read shown as FAIL, never "none".
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { deniedOnTimeout, github, learnCount, leftBehind, main, prState, redRuns, render, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
+import { tempDir } from './helpers.mjs';
+
+const NOW = Date.parse('2026-12-06T00:30:00Z');
+const SINCE = Date.parse('2026-12-05T00:30:00Z');
+const lines = (rows) => rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+const report = (from, at) => ({ id: `m-${from}-${at}`, at, from, text: 'done' }); // an inbox message as inbox.mjs writes it
+
+function data({ threads = {}, events = [], reports = [] } = {}) {
+  const D = tempDir();
+  mkdirSync(join(D, 'domains', 'onscope', 'threads'), { recursive: true });
+  mkdirSync(join(D, 'inbox'), { recursive: true });
+  for (const [name, fm] of Object.entries(threads)) writeFileSync(join(D, 'domains', 'onscope', 'threads', `${name}.md`), `---\nid: thread:${name}\n${Object.entries(fm).map(([k, v]) => `${k}: ${v}`).join('\n')}\n---\n# ${name}\n`);
+  writeFileSync(join(D, 'pane-events.jsonl'), lines(events));
+  writeFileSync(join(D, 'inbox', '.master.jsonl'), lines(reports));
+  return D;
+}
+
+test('a stall drawn by the pane stays until it is undrawn, the worker reports after it, or the pane starts again', () => {
+  const drawn = (name, at) => ({ at, kind: 'item.drawn', id: `stall-${name}`, item: 'stalled' });
+  const events = [drawn('a', '2026-12-05T10:00:00Z'), drawn('b', '2026-12-05T10:00:00Z'), drawn('c', '2026-12-05T10:00:00Z'), { at: '2026-12-05T10:05:00Z', kind: 'item.undrawn', id: 'stall-c' }];
+  const reports = [report('a', '2026-12-05T09:00:00Z'), report('b', '2026-12-05T11:00:00Z')];
+  assert.deepEqual([...stalls(events, reports).keys()], ['a']);
+  assert.deepEqual([...stalls([...events, { at: '2026-12-05T12:00:00Z', kind: 'pane.open' }], []).keys()], []);
+  assert.deepEqual([...stalls([...events, { at: '2026-12-05T12:00:00Z', kind: 'poll.start' }, drawn('d', '2026-12-05T12:01:00Z')], []).keys()], ['d']);
+});
+
+test('workers: approvals and questions counted apart, stalled, blocked, done but not ended, idle; a busy, fresh or reported one is not listed', () => {
+  const ws = ['ask', 'stuck', 'over', 'idle', 'busy', 'fresh', 'blocked', 'nodate', 'came-back', 'lost'].map((name) => ({ name, kind: 'bg', session: `s-${name}` }));
+  ws.push({ name: 'fix-login', kind: 'bg', session: 's-fix', thread: 'thread:login-bug' }); // a thread named apart from its worker
+  const t = (status, updated = '2026-12-05T10:00', waiting = 'null') => ({ status, updated, waiting_on_owner: waiting });
+  const D = data({
+    threads: {
+      ask: t('waiting', undefined, '[อนุมัติ] push? [yes | no] ;; [รีวิว] name? [a (แนะนำ) | b] ;; [รีวิว] x? [a | b]'),
+      stuck: t('in-progress', '2026-12-06T00:20'),
+      over: t('done'),
+      idle: t('in-progress'),
+      busy: t('in-progress'),
+      fresh: t('in-progress', '2026-12-06T00:00'),
+      blocked: t('in-progress'),
+      nodate: t('in-progress', ''),
+      'came-back': t('in-progress', '2026-12-06T00:20'),
+      'login-bug': t('waiting', undefined, '[อนุมัติ] deploy? [yes | no]'),
+      'fix-login': t('done'), // a thread of the worker's name that is not its thread
+    },
+    events: [{ at: '2026-12-05T23:00:00Z', kind: 'item.drawn', id: 'stall-stuck' }, { at: '2026-12-05T23:00:00Z', kind: 'item.drawn', id: 'stall-came-back' }],
+    reports: [report('came-back', '2026-12-05T23:30:00Z')],
+  });
+  // A file of that name in a domain read first, whose id is another thread's: passed over.
+  mkdirSync(join(D, 'domains', 'aaa', 'threads'), { recursive: true });
+  writeFileSync(join(D, 'domains', 'aaa', 'threads', 'login-bug.md'), '---\nid: thread:other\nstatus: done\n---\n');
+  // Shapes seen in claude agents --json on 2026-12-05: interactive {status}, background {state} with or without status;
+  // readLive lists a background session's own file first (kind bg, no state).
+  const agents = [
+    { sessionId: 's-blocked', kind: 'bg', status: 'busy' },
+    { sessionId: 's-idle', kind: 'background', status: 'idle', state: 'done' },
+    { sessionId: 's-busy', kind: 'background', state: 'working' },
+    { sessionId: 's-fresh', kind: 'background', status: 'idle' },
+    { sessionId: 's-blocked', kind: 'background', status: 'waiting', state: 'blocked' },
+    { sessionId: 's-nodate', kind: 'background', status: 'idle' },
+  ];
+  const r = workerRows(D, { reg: ws, agents, now: Date.parse('2026-12-06T00:30') });
+  assert.deepEqual(r.rows, ['ask: รออนุมัติ 1, รอคำตอบ 2', 'stuck: ค้าง (pane เห็นล่าสุด 23:00 UTC)', 'over: เสร็จแล้ว ยังไม่ปิด worker', 'idle: ว่าง (thread ไม่ขยับ 15 ชม.)', 'blocked: รอการอนุญาต (session blocked)', 'lost: FAIL: อ่าน thread ไม่ได้', 'fix-login: รออนุมัติ 1']);
+  assert.deepEqual(r.notes, []);
+});
+
+test('workers: a session list that failed says idle was not judged, and lists no one as idle', () => {
+  const D = data({ threads: { idle: { status: 'in-progress', updated: '2026-12-05T01:00' } } });
+  const r = workerRows(D, { reg: [{ name: 'idle', session: 's' }], agents: { error: 'claude agents --json could not be read (not signed in)' }, now: NOW });
+  assert.deepEqual(r.rows, []);
+  assert.deepEqual(r.notes, ['idle not judged (claude agents --json could not be read (not signed in))']);
+  assert.match(render({ ...empty(), workers: r }, { since: SINCE, now: NOW }), /FAIL: idle not judged/);
+});
+
+test('denied on timeout: only those since the mark; no ledger is none, an unreadable one is FAIL', () => {
+  const D = data();
+  writeFileSync(join(D, 'missed.jsonl'), lines([{ at: '2026-12-04T00:00:00Z', worker: 'old', id: '1', what: 'Bash: x', why: 'no answer within 600 s' }, { at: '2026-12-05T20:00:00Z', worker: 'w', id: '2', what: 'Bash: git push', why: 'no answer within 600 s' }]) + 'not json\n');
+  assert.deepEqual(deniedOnTimeout(D, SINCE), { rows: ['w: Bash: git push (no answer within 600 s)'] });
+  assert.deepEqual(deniedOnTimeout(data(), SINCE), { rows: [] });
+  chmodSync(join(D, 'missed.jsonl'), 0o000);
+  assert.match(deniedOnTimeout(D, SINCE).fail ?? '', /^missed\.jsonl: /);
+});
+
+test('PR state: draft, red, running, behind, conflict, changes requested, else waiting for review', () => {
+  assert.equal(prState({ isDraft: true, statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE' }], mergeStateStatus: 'BEHIND' }), 'draft, CI แดง, ตามหลัง main');
+  assert.equal(prState({ statusCheckRollup: [{ status: 'IN_PROGRESS' }, { status: 'COMPLETED', conclusion: 'SUCCESS' }], mergeStateStatus: 'DIRTY', reviewDecision: 'CHANGES_REQUESTED' }), 'CI กำลังรัน, conflict, ถูกขอแก้');
+  assert.equal(prState({ statusCheckRollup: [{ state: 'ERROR' }] }), 'CI แดง');
+  assert.equal(prState({ statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }], mergeStateStatus: 'CLEAN' }), 'รอรีวิว/merge');
+});
+
+test('red CI on main: the latest finished run of each workflow, red only', () => {
+  const runs = [
+    { workflowName: 'ci', status: 'in_progress', conclusion: '' },
+    { workflowName: 'ci', status: 'completed', conclusion: 'failure', url: 'u1' },
+    { workflowName: 'ci', status: 'completed', conclusion: 'success' },
+    { workflowName: 'lint', status: 'completed', conclusion: 'success' },
+    { workflowName: 'lint', status: 'completed', conclusion: 'failure' },
+    { workflowName: 'deploy', status: 'completed', conclusion: 'cancelled' }, // replaced by a newer run: the one before decides
+    { workflowName: 'deploy', status: 'completed', conclusion: 'success' },
+  ];
+  assert.deepEqual(redRuns(runs), ['ci: failure u1']);
+});
+
+test('github: merged since the mark only; a repo whose read fails is a FAIL beside the other repo\'s rows', () => {
+  const calls = [];
+  const gh = (args) => {
+    calls.push(args.join(' '));
+    if (args.includes('o/bad')) throw Object.assign(new Error('x'), { stderr: 'HTTP 404: Not Found\nmore' });
+    if (args[1] === 'list' && args.includes('merged')) return [{ number: 2, title: 'new', mergedAt: '2026-12-05T12:00:00Z' }, { number: 1, title: 'old', mergedAt: '2026-12-05T00:00:00Z' }];
+    if (args[0] === 'pr') return [{ number: 3, title: 'open', isDraft: true, statusCheckRollup: [] }];
+    return [];
+  };
+  const r = github(['/r/good', '/r/bad', '/r/local'], SINCE, { gh, slug: (d) => ({ '/r/good': 'o/good', '/r/bad': 'o/bad' })[d] ?? '', base: () => 'main' });
+  assert.deepEqual(r.merged, { rows: ['o/good #2 new'], fail: 'o/bad: HTTP 404: Not Found' });
+  assert.deepEqual(r.open.rows, ['o/good #3 open: draft']);
+  assert.deepEqual(r.red, { rows: [], fail: 'o/bad: HTTP 404: Not Found' });
+  assert.ok(calls.some((c) => c.includes('merged:>=2026-12-05')));
+  assert.ok(calls.every((c) => /^(pr list|run list) /.test(c)), 'read calls only');
+});
+
+test('worktrees: a failed session read is a FAIL; a registered worker\'s or a live session\'s worktree is not left behind', () => {
+  assert.deepEqual(leftBehind({ repos: [], live: { error: 'claude agents --json could not be read' }, workers: [], run: () => assert.fail('no sweep') }), { fail: 'claude agents --json could not be read' });
+  let opts;
+  const run = (repos, o) => {
+    opts = o;
+    return [
+      { repo: '/r/app', path: '/r/app/.claude/worktrees/w1', branch: 'feat/w1', may: false, keep: 'worker w1 is registered for it' },
+      { repo: '/r/app', path: '/r/app/.claude/worktrees/live', branch: 'fix/live', may: false, keep: 'session x works in it' },
+      { repo: '/r/app', path: '/r/app/.claude/worktrees/done', branch: 'fix/done', may: true },
+      { repo: '/r/app', path: '/r/app/.claude/worktrees/old', branch: 'fix/old', may: false, keep: 'it holds 2 ignored files (.env, tmp/) that no install gives back; 1 commit holds changes main lacks' },
+      { repo: '/r/gone', error: 'cannot list its worktrees (not a git repo)' },
+    ];
+  };
+  const r = leftBehind({ repos: ['/r/app'], live: [{ cwd: '/r/app/.claude/worktrees/live' }], workers: [{ name: 'w1', worktree: '/r/app/.claude/worktrees/w1' }], run });
+  assert.equal(opts.dryRun, true, 'never removes');
+  assert.deepEqual(r, { rows: ['app/done (fix/done): รวมแล้ว สะอาด ลบได้ด้วย worker.mjs --sweep', 'app/old (fix/old): it holds 2 ignored files'], fail: '/r/gone: cannot list its worktrees (not a git repo)' });
+});
+
+test('worktrees: a registered worktree named through a link is still the worker\'s', () => {
+  const top = tempDir();
+  mkdirSync(join(top, 'wt'));
+  symlinkSync(top, join(top, 'link'));
+  const run = () => [{ repo: top, path: join(top, 'wt'), branch: 'feat/w', may: true }];
+  assert.deepEqual(leftBehind({ repos: [top], live: [], workers: [{ name: 'w', worktree: join(top, 'link', 'wt') }], run }), { rows: [] });
+});
+
+test('learn: no file is said apart; items count only in sections whose window ends after the mark', () => {
+  const dir = tempDir();
+  assert.deepEqual(learnCount(join(dir, 'learn.md'), SINCE), { rows: [] });
+  const sec = (day, until, n) => `## ${day}\n\n<!-- learn ${day} since=x until=${until} -->\n${Array.from({ length: n }, (_, i) => `${i + 1}. **L-${day.replaceAll('-', '')}-${i + 1}** · thing\n   - change: y`).join('\n')}\n`;
+  writeFileSync(join(dir, 'learn.md'), `# onscope learn\n\n${sec('2026-12-06', '2026-12-06T00:00:00+07:00', 2)}${sec('2026-12-05', '2026-12-05T00:00:00+07:00', 3)}`);
+  assert.deepEqual(learnCount(join(dir, 'learn.md'), SINCE), { rows: ['2 ข้อเสนอใหม่ (บอก master ว่า "yes L-…" ต่อข้อ)'] });
+  assert.match(render({ ...empty(), learn: { rows: [] } }, { since: SINCE, now: NOW }), /## learn\n- ไม่มี learn\.md บนเครื่องนี้/);
+  assert.match(render({ ...empty(), learn: learnCount(join(dir, 'learn.md'), NOW) }, { since: SINCE, now: NOW }), /## learn\n- 0 ข้อเสนอใหม่/, 'no count on the heading');
+});
+
+test('main: writes the report and moves the mark; a failed merged read keeps it; --since and --out leave it; a damaged mark is the last day; an unreadable workers.json fails workers and worktrees', (t) => {
+  const config = tempDir();
+  const D = join(config, 'onscope');
+  mkdirSync(D, { recursive: true });
+  const was = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = config;
+  t.after(() => (was === undefined ? delete process.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR = was)));
+  t.mock.method(process.stdout, 'write', () => true);
+  const calls = [];
+  const ok = (args) => (calls.push(args), []);
+  const deps = (gh, now) => ({ now, repos: ['/r/app'], live: [], gh, slug: () => 'o/app' });
+  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
+  const mark = () => JSON.parse(readFileSync(join(D, 'morning-report.json'), 'utf8')).lastAt;
+  const report = () => readFileSync(join(D, 'morning-report.md'), 'utf8');
+
+  writeFileSync(join(D, 'morning-report.json'), '{');
+  main([], deps(ok, NOW));
+  assert.equal(mark(), new Date(NOW).toISOString());
+  assert.equal(statSync(join(D, 'morning-report.md')).mode & 0o777, 0o600);
+  assert.ok(calls.some((a) => a.includes(`merged:>=${new Date(NOW - 24 * 3600_000).toISOString().slice(0, 10)}`)), 'a damaged mark reads the last day');
+
+  const later = NOW + 3600_000;
+  main([], deps((args) => { if (args.includes('merged')) throw new Error('HTTP 401'); return []; }, later));
+  assert.equal(mark(), new Date(NOW).toISOString(), 'kept: the merged rows of this window were not read');
+  assert.match(report(), /FAIL: o\/app: HTTP 401[\s\S]*รายงานถัดไปเริ่มจากเวลาเดิมอีกครั้ง/);
+
+  main(['--since', '2026-12-01T00:00:00Z'], deps(ok, later));
+  assert.equal(mark(), new Date(NOW).toISOString(), '--since leaves the mark');
+  main(['--out', join(config, 'preview.md')], deps(ok, later));
+  assert.equal(mark(), new Date(NOW).toISOString(), '--out leaves the mark');
+  assert.match(readFileSync(join(config, 'preview.md'), 'utf8'), /^# รายงานเช้า /);
+  assert.throws(() => main(['--since', 'yesterday'], deps(ok, later)), /is not a time/);
+
+  writeFileSync(join(D, 'workers.json'), '{');
+  main(['--out', join(config, 'bad.md')], deps(ok, later));
+  assert.match(readFileSync(join(config, 'bad.md'), 'utf8'), /## worker ที่ติด[^\n]*\n- FAIL: workers\.json: [\s\S]*## worktree ที่ค้างไว้\n- FAIL: workers\.json: /);
+});
+
+test('main: a mark after now is a FAIL line, the last day is read and the mark stays', (t) => {
+  const config = tempDir();
+  const D = join(config, 'onscope');
+  mkdirSync(D, { recursive: true });
+  const was = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = config;
+  t.after(() => (was === undefined ? delete process.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR = was)));
+  t.mock.method(process.stdout, 'write', () => true);
+  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
+  const future = new Date(NOW + 3 * 24 * 3600_000).toISOString();
+  writeFileSync(join(D, 'morning-report.json'), JSON.stringify({ lastAt: future }));
+  const calls = [];
+  main([], { now: NOW, repos: ['/r/app'], live: [], gh: (args) => (calls.push(args), []), slug: () => 'o/app' });
+  assert.equal(JSON.parse(readFileSync(join(D, 'morning-report.json'), 'utf8')).lastAt, future, 'the mark stays');
+  const text = readFileSync(join(D, 'morning-report.md'), 'utf8');
+  assert.match(text, /- FAIL: เวลาในบันทึกครั้งก่อนอยู่ในอนาคต/);
+  assert.match(text, /รายงานถัดไปเริ่มจากเวลาเดิมอีกครั้ง/);
+  assert.ok(calls.some((a) => a.includes(`merged:>=${new Date(NOW - 24 * 3600_000).toISOString().slice(0, 10)}`)), 'the last day is read');
+});
+
+test('main: broker.json missing, empty or not JSON fails the GitHub and worktree sections, keeps the mark and writes the rest', (t) => {
+  const config = tempDir();
+  const D = join(config, 'onscope');
+  mkdirSync(D, { recursive: true });
+  const was = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = config;
+  t.after(() => (was === undefined ? delete process.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR = was)));
+  t.mock.method(process.stdout, 'write', () => true);
+  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
+  const markAt = new Date(NOW - 3600_000).toISOString();
+  const gh = () => assert.fail('no repo, no gh call');
+  for (const [why, broker, fail] of [
+    ['missing', undefined, /ไม่มี repo ที่ลงทะเบียนไว้/],
+    ['empty', '{"repos":[]}', /ไม่มี repo ที่ลงทะเบียนไว้/],
+    ['not JSON', '{', /broker\.json: .*not valid JSON/],
+  ]) {
+    writeFileSync(join(D, 'morning-report.json'), JSON.stringify({ lastAt: markAt }));
+    if (broker !== undefined) writeFileSync(join(D, 'broker.json'), broker);
+    main([], { now: NOW, live: [], gh });
+    const text = readFileSync(join(D, 'morning-report.md'), 'utf8');
+    for (const h of ['PR ที่ merge แล้ว', 'PR ที่เปิดอยู่', 'CI แดงบน main', 'worktree ที่ค้างไว้']) {
+      assert.match(text, new RegExp(`## ${h}\\n- FAIL: ${fail.source}`), `${why}: ${h}`);
+    }
+    assert.match(text, /## worker ที่ติด[^\n]*\n- ไม่มี worker ติด/, `${why}: the rest is still written`);
+    assert.equal(JSON.parse(readFileSync(join(D, 'morning-report.json'), 'utf8')).lastAt, markAt, `${why}: the mark stays`);
+  }
+});
+
+test('github: a repo whose origin cannot be read is a FAIL row naming it; an origin off GitHub is skipped', () => {
+  const slug = (dir) => {
+    if (dir === '/r/broken') throw new Error("fatal: No such remote 'origin'");
+    return dir === '/r/gitlab' ? '' : 'o/app';
+  };
+  const out = github(['/r/broken', '/r/gitlab', '/r/app'], SINCE, { gh: () => [], slug, base: () => 'main' });
+  for (const k of ['merged', 'open', 'red']) {
+    assert.match(out[k].fail, /^\/r\/broken: origin อ่านไม่ได้ \(fatal: No such remote 'origin'\)$/, k);
+    assert.deepEqual(out[k].rows, []);
+  }
+});
+
+function empty() {
+  const none = { rows: [] };
+  return { merged: none, open: none, red: none, workers: none, denied: none, worktrees: none, learn: none };
+}
+
+test('render: an empty section says none, a failed one says FAIL and never none', () => {
+  const text = render({ ...empty(), red: { rows: [], fail: 'o/app: HTTP 401' }, merged: { rows: ['o/app #1 x'] } }, { since: SINCE, now: NOW });
+  assert.match(text, /## PR ที่ merge แล้ว \(1\)\n- o\/app #1 x\n/);
+  assert.match(text, /## CI แดงบน main\n- FAIL: o\/app: HTTP 401\n## /);
+  assert.match(text, /## PR ที่เปิดอยู่\n- ไม่มี\n/);
+});
