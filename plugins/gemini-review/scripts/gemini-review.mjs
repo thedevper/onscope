@@ -402,6 +402,26 @@ const reference = (v) => /^(?:\$\{[^}]*\}|\$[A-Za-z_]\w*|<[^<>]*>|\{\{.*\}\}|%[^
 // #897: a regex source set to a key (scripts that look for tokens hold them), not a secret: a backslash escape, a
 // bracketed class, and no run of 20 letters and digits, which a random token has.
 const regexLike = (v) => /\\[$()[\]{}.^*+?|/dDwWsSb]/.test(v) && /\[[^\]]{1,100}\]/.test(v) && !/[A-Za-z0-9]{20}/.test(v);
+// #980: an obvious made-up value set to a key, on any path: one character repeated (xxxxxxxx, ********), or a value that
+// reads as words. Split at each character other than a letter or digit, then into words at a case change and digits
+// (MyTestKey123: My Test Key 123), one word must be a marker (test, fake, example, dummy, placeholder, sample, changeme,
+// redacted, your, xxx), a number may only end a part and holds at most 4 digits, no word has 16 letters, and the words
+// average 3 letters or more. So test-key, fake-api-key-123, your-api-key-here and exampleClientSecretValue pass, and a
+// random value beside a marker counts: digits inside a part (test.8f3Kq2Lm), short random parts (sample_Zq8_Lm2_Xv9),
+// a long letter run (test-qzrlmxvtpkwbnychgf); a marker inside a word (Latest, attestation) is none. A provider's prefix
+// still counts. A real secret that reads as words with a marker passes: the owner's secret-scan hook is that net.
+const MARKER = /^(?:tests?|fake|example|dummy|placeholder|sample|changeme|redacted|your|x{3,})$/i;
+const placeholder = (v) => {
+  if (/^(.)\1*$/.test(v)) return true;
+  const words = [];
+  for (const part of v.split(/[^A-Za-z0-9]+/)) {
+    const w = part.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+/g) ?? [];
+    if (w.some((x, i) => /\d/.test(x) && (i < w.length - 1 || x.length > 4))) return false;
+    words.push(...w.filter((x) => !/\d/.test(x)));
+  }
+  return words.some((w) => MARKER.test(w)) && words.every((w) => w.length < 16)
+    && words.reduce((n, w) => n + w.length, 0) >= 3 * words.length;
+};
 // #897: a test file of source code, by a folder or a file name: tests, __tests__, spec, fixtures, testdata, __mocks__, or
 // *.test.*, *.spec.*, *_test.*, *-test.*, *_spec.*, *-spec.*, test_*.py. A generic shape passes there; a provider's
 // shape does not. Never a config, CI or deploy file (YAML, JSON, properties, Terraform, shell, env: no code extension),
@@ -450,7 +470,7 @@ export function secretIn(diff, files = []) {
     if (urlPassword(line)) return { file, kind: 'a password in a URL' };
     for (const m of line.matchAll(ASSIGN)) {
       const value = m[3] ?? m[4];
-      if ((!test || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return { file, kind: 'a password or token value' };
+      if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return { file, kind: 'a password or token value' };
     }
   }
   return null;

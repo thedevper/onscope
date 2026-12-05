@@ -87,7 +87,14 @@ Before anything is sent, every line of the diff is scanned for what looks like a
   has, such as a digit or a `-`, so code such as `token = readToken(cfg)` passes. Only a value that is wholly a
   `${…}`, `$VAR`, `<…>`, `{{…}}` or `%…%` reference is skipped: one that merely starts with `$`, such as a bcrypt
   hash, counts. A value that is a regex source (a backslash escape such as `\$` or `\w`, a bracketed class, and no run of
-  20 letters and digits, which a random token has) is no value.
+  20 letters and digits, which a random token has) is no value. Nor, for a key set to a value on any path, is an obvious
+  placeholder (#980): one character repeated (`********`), or a value that reads as words, split at other characters
+  and at case changes, with one word `test`, `fake`, `example`, `dummy`, `placeholder`, `sample`, `changeme`,
+  `redacted`, `your` or `xxx`, a number only at the end of a part and of at most 4 digits, no word of 16 letters, and
+  words of 3 letters or more on average. So `apiKey: 'test-key'` and `'your-api-key-here'` pass, and a random value
+  beside a marker word (`test.8f3K…`, `sample_Zq8_Lm2_…`) or a marker inside a word (`Latest-…`) counts. A provider's
+  prefix counts though the value says test (`sk_test_…`); the other shapes above (a bearer token, the npm
+  `_authToken` key, the AWS secret key line) do not read placeholders.
 
   In a test file of source code (a file with a code extension such as `.js`, `.ts`, `.py`, `.go` or `.rb`, in a folder
   named `test`, `tests`, `__tests__`, `spec`, `specs`, `fixtures`, `__fixtures__`, `testdata`, `test-data` or `__mocks__`,
@@ -110,7 +117,8 @@ Before anything is sent, every line of the diff is scanned for what looks like a
 The scan knows only these shapes: it is a net, not a guarantee. It stops a real secret of a known shape from going to
 Google; nothing stops one with no known shape, so what goes out is still the user's own review. Known misses, so a
 review of such a diff is sent: a password in a URL for a placeholder host (`localhost`, `example.com`); any value of a
-generic shape with no provider prefix in a test file of source code; a quoted value that reads as a regex source;
+generic shape with no provider prefix in a test file of source code; a real secret that reads as a placeholder
+(`MyTestPass1`); a quoted value that reads as a regex source;
 an all-letter unquoted value (`DB_PASSWORD=changemeplease`); an unquoted value holding `#`, `(` or another stop
 character; a quoted value with a space, holding the other quote, in backticks or shorter than 8 characters; Go's `:=`,
 Ruby's `=>` and a typed TypeScript field (`apiKey: string = "…"`); a fallback literal after `||`, `or` or a getenv

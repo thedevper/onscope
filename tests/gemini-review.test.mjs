@@ -1531,3 +1531,47 @@ test('npm token: every value after the key is refused but the safe forms, howeve
   ];
   for (const line of passed) assert.equal(at(line), null, line);
 });
+
+test('#980: an obvious placeholder set to a key naming a secret passes on any path; a real-looking value is still refused', () => {
+  const at = (line, file = 'src/client.mjs') => secretIn(`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`)?.kind ?? null;
+  // placeholders: a word that marks a made-up value, one repeated character, a variable name, a short value
+  const passed = [
+    `client({ apiKey: 'test-key' })`, `apiKey: 'fake-api-key-123'`, `API_TOKEN="your-api-key-here"`, `apiKey: 'xxxxxxxxxxxx'`,
+    `"password": "********"`, `client_secret = 'example-secret'`, `SECRET_KEY=dummy_value_1`, `db_password: placeholder1`,
+    `token = 'changeme123'`, `apiKey: 'sample-token-0'`, `password: "REDACTED-2"`, `apiKey: 'MyTestKey123'`,
+    `client_secret: clientSecret`, `{ ELEVENLABS_API_KEY: 'e' }`, `apiKey: 'exampleClientSecretValue'`,
+    `secret_path: '/var/secrets/example/token'`, `TOKEN=Test_Token_42`,
+  ];
+  for (const file of ['src/client.mjs', 'README.md', 'config/app.yml', '.github/workflows/ci.yml']) {
+    for (const line of passed) assert.equal(at(line, file), null, `${file}: ${line}`);
+  }
+  // real-looking: a random run beside a placeholder word, a value with no such word, a provider's prefix or shape
+  const rnd = 'q8Zr2LmX9vTp4KwB7nYc';
+  const refused = [
+    [`apiKey: '${rnd}'`, 'a password or token value'],
+    [`apiKey: 'test-${rnd}'`, 'a password or token value'],
+    [`apiKey: 'xxx${'AbCd'.repeat(5)}'`, 'a password or token value'], // short case-changing words: random still
+    [`apiKey: 'fake/${rnd.slice(0, 10)}+${rnd.slice(10)}'`, 'a password or token value'], // base64 split by + and /
+    // a random value split by separators beside a marker word, and a marker inside a word (code-review of #980)
+    [`client_secret: 'test.8f3K${'q2Lm'}.Z9vTp4Kw.B7nYc1Qr'`, 'a password or token value'],
+    [`api_key = "sample_Zq8_Lm2_Xv9_${'Tp4'}_Kw7_Bn3_Yc1_Rt6"`, 'a password or token value'],
+    [`client_secret = "test-550e8400-e29b-${'41d4'}-a716-446655440000"`, 'a password or token value'],
+    [`DB_PASSWORD=Latest-Xk9m${'Q2vL8T'}`, 'a password or token value'],
+    [`password = "aZ3_kP9-xxx_${'q7Lm'}-Wt2"`, 'a password or token value'],
+    [`apiKey: 'test-${'qzrlmxvtpkwbnychgf'}'`, 'a password or token value'], // a long letter run, no case change
+    [`token = "attestation-${'h4ck3d'}"`, 'a password or token value'],
+    [`client_secret = "${'example'}_${rnd}"`, 'a password or token value'],
+    [`${'pass'}word = "${'hunter2'.repeat(2)}"`, 'a password or token value'],
+    [`token: '${'s3'}cr3t-v4lue'`, 'a password or token value'],
+    [`apiKey: '${'sk'}_test_${'a1'.repeat(12)}'`, 'a password or token value'], // a provider prefix, though it says test
+    [`apiKey: '${'sk'}-test-${'b2'.repeat(12)}'`, 'an sk- API key'],
+    [`token = '${'gh'}p_${'A1'.repeat(18)}'`, 'a GitHub token'],
+    [`key = '${'AK'}IA${'C3'.repeat(8)}'`, 'an AWS access key'],
+    [`token = '${'xo'}xb-test-${'1234'.repeat(4)}'`, 'a Slack token'],
+  ];
+  for (const file of ['src/client.mjs', 'README.md']) {
+    for (const [line, kind] of refused) assert.equal(at(line, file), kind, `${file}: ${line}`);
+  }
+  // a secret file is refused by its name, whatever it holds
+  assert.equal(secretIn('', ['.env'])?.kind, 'a .env file');
+});
