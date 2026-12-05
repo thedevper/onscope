@@ -64,6 +64,9 @@ D/
   version-check.json       every `vX.Y.Z` release tag on onscope's marketplace remote, `{url, at, tags | null}` (`null`: the call failed); one small file, replaced by scripts/session-start.mjs at most once a day per marketplace url
   setup-state.json         what /setup added to settings.json
                            `setup --yes` holds `<config>/settings.json.lock` from its read to its last write; `safety.mjs set` and `compose --select` take the same lock (`<file>.lock` of the settings file they write) around their settings write, nested inside the `safety.json` lock and never the other way round, so two first runs never undo each other's record or backup.
+  media/spend.jsonl       the media role's spend ledger (plugins/media/scripts/gen.mjs): one JSON line per change of a paid job, `{id: "<worker>:<job>", worker, job, approvalId, estUsd, actualUsd, sent, state, at}`; the last line of an id is the job; mode 0600
+  media/budget.json       the owner's cap per worker, `{"defaultUsd": 5, "workers": {"<worker>": <USD>}}` (default $5 when absent); a file that is not a JSON object, or a cap that `Number()` does not read as a finite number of 0 or more (a string such as "2.5" is read as that number), stops every paid call (fail closed)
+  media/locks/<worker>.lock  holds the pid of the one paid submit running for that worker; a lock whose process is gone is taken over; removed when the submit ends
   scan/<domain>.json       code importer state per repo: {<repo top>: {commit, nodes: [id...], links: ["from|type|to"...], proposed: [id...]}}
                            `commit` is the last HEAD scanned. A scan that kept a gone node unwritten saves the previous commit instead, so the next scan at the same HEAD retries. `nodes` also holds a gone node whose file could not be written. `proposed` holds the ids already proposed to the inbox as gone: a node is proposed once while it stays gone, whatever the owner answered, and leaves the list when a scan sees it again or the node is retired (marked stale).
   scan/<domain>.json also: a state file that cannot be read or is not a JSON object skips the scan (one `skip:` line in the log) and is never rewritten.
@@ -78,6 +81,7 @@ D/
 - `safety.pending.json` drops unconsumed entries after 60 s (armed previews, set tokens) or 15 minutes (a proposed request).
 - `scan/scan.log` gets one line per scan, skip or error and is never rotated; delete it by hand when it is long.
 - `scan/<domain>.json` holds one entry per repo still bound and present (others are pruned).
+- `media/spend.jsonl` is append-only and never trimmed; every paid submit reads it whole (a few hundred bytes per job, so it stays small for the money a cap allows). Do not edit or cut it by hand: the cap and the no-resend rule count from it, and a line that cannot be read stops paid calls. `media/locks/` holds at most one small file per worker; `media/budget.json` is one small file the owner edits.
 - Journals are append-only, one file per session per day, and are never trimmed.
 - `skill-usage.jsonl` gets one line per skill run and one per settled signal (about 200 bytes each), never trimmed.
 - `pane-events.jsonl` turns over to `pane-events.1.jsonl` before it passes 2.5 MB (the two hold 5 MB at most), and lines older than 7 days are dropped from both files once an hour (a file left empty is removed); files in `incidents/` last written more than 30 days ago are removed with that prune (the pane's first flush, then once an hour).
