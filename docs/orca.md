@@ -16,7 +16,7 @@ over Tailscale) is in issue #618. Each line says how it is known:
 | Path | Hosts | Encryption | How known |
 | --- | --- | --- | --- |
 | Phone to desktop, direct (LAN or tailnet) | the desktop's Orca runtime on port 6768 | Orca's own end-to-end layer inside `ws://`; WireGuard too on a tailnet | measured (listener, device record `lastSourceClass: tailnet`); layer from code |
-| Phone to desktop, through Orca Relay | `relay.onorca.dev` | the same end-to-end layer; the relay passes sealed frames | from code |
+| Phone to desktop, through Orca Relay | `relay.onorca.dev` | the same end-to-end layer; the relay passes sealed frames | from code; in use for the phone checked, on the desktop it paired with (see below) |
 | Push notifications to the phone | `push.onorca.dev`, then Apple's push service | HTTPS to Orca's gateway; **title and body are plaintext to the gateway** | from code |
 | Sign-in for relay and push | `login.onorca.dev` | HTTPS | from code |
 
@@ -36,9 +36,18 @@ notification's words. A notification about an agent can name the tool or the com
 only after it registers. The phone paired here had no push registration (measured: no `pushRegistration` in its device
 record).
 
-**The relay is unused here (measured).** Relay and push need this host's Orca signed in to an Orca account;
-`orca auth status` says `signed-out`. A phone paired without `--relay` gets connection mode `local-only`; the phone
-paired here has mode `automatic`, which would use the relay if the host ever signed in.
+**A phone paired through another desktop (measured here, the far leg from code).** Relay and push need the Orca the
+phone pairs with to be signed in to an Orca account. The phone here paired with a second desktop, which is signed in;
+that desktop passes the phone on to this host as a delegated phone ("a paired desktop relays each of its phones to this
+host", `delegated-mobile-device-contract.js`). So the path is phone → Orca Relay (`relay.onorca.dev`, sealed end to
+end) → the second desktop → its own runtime link over the tailnet → this host. This host is signed out
+(`orca auth status`) and holds no relay connection: its only outside peers on port 6768 were the second desktop's
+tailnet address, and the phone's "last seen" moved with that desktop's. The phone→relay leg was not measured here;
+it shows on the second desktop (`lsof -nP -iTCP -a -c Orca` there). A phone paired without `--relay` gets mode
+`local-only`; this one has `automatic`, so it uses the relay when it is away from the LAN.
+
+To unpair such a phone fully, revoke it on both desktops: on this host its delegated row (`orca pair revoke <id>`),
+and on the desktop it paired with, its own row there. That pairing also grants the same shell on that desktop.
 
 ## The desktop's listener (measured)
 
@@ -83,7 +92,7 @@ phone's lock is the guard; onscope adds nothing in front of a shell the phone op
 On 1.4.273 there was no per-device revoke; 1.4.290 has one.
 
 **What was paired on the day (measured, `orca pair devices` and Orca's `orca-devices.json`):** one phone, kind
-`Mobile`, paired through another desktop (delegated, so it cannot manage pairings), connecting from the tailnet, mode
+`Mobile`, paired through another desktop (delegated, so it cannot manage pairings), reaching this host through that desktop's tailnet link, mode
 `automatic`, no push registration; and two desktop access links (`Remote Orca`), one of them never used. Read this list
 before going away, and revoke what is not in use.
 
@@ -104,7 +113,7 @@ What that does not give:
 
 ### The phone test (three steps, before anything is built)
 
-1. On the phone, in Orca Mobile over the tailnet, open the desktop's `onscope master` tab and check that the master
+1. On the phone, in Orca Mobile, open the desktop's `onscope master` tab and check that the master
    pane shows there, with its numbered hotkeys.
 2. Ask Claude in the master for a harmless test request (a worker asking to run `true` in its own worktree). When its
    card shows, press the card's อนุมัติ hotkey on the phone's keyboard.
