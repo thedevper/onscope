@@ -351,7 +351,9 @@ function run() {
   });
   if (odd.length) {
     const alone = playwright(ctx, { phase: 'bugs', name: 'bugs-alone', args: [...new Set(odd.map((o) => fileArg(o.test)))] });
-    traceLost.push(...retrace(ctx, alone, { phase: 'bugs', name: 'bugs-alone-notrace', which: rerunFor.bugs }).traceLost);
+    // A test whose trace was lost in the full bug run and again alone is one lost trace: the first entry stands.
+    const listed = (a) => traceLost.some((l) => l.phase === a.phase && l.file === a.file && l.title === a.title && l.project === a.project);
+    traceLost.push(...retrace(ctx, alone, { phase: 'bugs', name: 'bugs-alone-notrace', which: rerunFor.bugs }).traceLost.filter((a) => !listed(a)));
     for (const o of odd) o.alone = how(alone.tests.find((x) => x.file === o.test));
   }
 

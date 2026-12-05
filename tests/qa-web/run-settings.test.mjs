@@ -535,7 +535,7 @@ test('#880: a bug test path with ( ) or + still matches itself in the rerun with
   assert.deepEqual(ran['bugs-alone.json'], ['BUG-2 b'], 'the run alone found the file with ( ) and + in its path');
   assert.deepEqual(ran['bugs-alone-notrace.json'], ['BUG-2 b'], 'a trace lost in the run alone is run again with no trace too');
   assert.equal(out.run.odd[0].alone, 'passes');
-  assert.deepEqual(out.run.traceLost.map((t) => [t.title, t.status]), [['BUG-1 a', 'passed'], ['BUG-2 b', 'passed'], ['BUG-2 b', 'passed']]);
+  assert.deepEqual(out.run.traceLost.map((t) => [t.title, t.status]), [['BUG-1 a', 'passed'], ['BUG-2 b', 'passed']], 'BUG-2 lost its trace in the full run and alone: one entry (#961)');
   // The filter is the whole path, from a folder boundary to its end: look-alikes whose name only starts or ends the
   // same are not picked.
   const look = [`${lost}x`, `x${lost}`].map((file, i) => ({ file, title: `BUG-${8 + i} other`, project: 'qa-web-bugs', phase: 'bugs', traced: 'pass', untraced: 'pass' }));
