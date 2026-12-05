@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { run, tempDir } from './helpers.mjs';
+import { ROOT, run, tempDir } from './helpers.mjs';
 
 const SCRIPT = 'scripts/done-check.mjs';
 const git = (dir, ...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
@@ -223,7 +223,8 @@ test('a hidden change still counts as dirty: untracked files hidden by config, a
 
 test('a stopped check is not recorded', () => {
   const s = setup();
-  const r = run(SCRIPT, { args: ['--', process.execPath, '-e', "process.kill(process.pid, 'SIGTERM')"], env: { HOME: s.home }, cwd: s.repo });
+  // #915 5: the check waits for its own signal to end it; ending first would be a plain exit 0
+  const r = run(SCRIPT, { args: ['--', process.execPath, '-e', "process.kill(process.pid, 'SIGTERM'); setTimeout(() => {}, 60000)"], env: { HOME: s.home }, cwd: s.repo });
   assert.equal(r.code, 1);
   assert.match(r.stdout, /stopped by SIGTERM; not recorded/);
   assert.equal(existsSync(s.ledger()), false);
@@ -525,13 +526,17 @@ test('#821: a reader that leaves early (| head) does not stop the run or its rec
 // #898: the --mutant branches #877's mutation probe left without a test of their own.
 test('#898: a mutant whose check is stopped by a signal, times out or cannot start counts neither killed nor survived', () => {
   const s = setup();
-  // the check: exits as src.mjs's x says (a signal for 2, timeout(1)'s 124 for 3, 128+SIGKILL for 4, a plain 1 for 5, 128 and 160 for 7 and 8)
+  // the check: exits as src.mjs's x says (a signal for 2, timeout(1)'s 124 for 3, 128+SIGKILL for 4, a plain 1 for 5,
+  // 128 and 160 for 7 and 8, 128+SIGTERM for 9, 128+SIGINT for 10). #915 5: after its own SIGTERM it waits for the
+  // signal to end it, never exiting first (the signal may land after process.kill returns); a minute on, exit 0
+  // would show as a survivor.
   const chk = join(s.home, 'chk.cjs');
-  writeFileSync(chk, "#!/usr/bin/env node\nconst x = +require('fs').readFileSync('src.mjs','utf8').match(/\\d+/)[0];\nif (x === 2) process.kill(process.pid, 'SIGTERM');\nprocess.exit({ 3: 124, 4: 137, 5: 1, 7: 128, 8: 160 }[x] ?? 0);\n", { mode: 0o755 });
+  writeFileSync(chk, "#!/usr/bin/env node\nconst x = +require('fs').readFileSync('src.mjs','utf8').match(/\\d+/)[0];\nif (x === 2) { process.kill(process.pid, 'SIGTERM'); setTimeout(() => process.exit(0), 60000); }\nelse process.exit({ 3: 124, 4: 137, 5: 1, 7: 128, 8: 160, 9: 143, 10: 130 }[x] ?? 0);\n", { mode: 0o755 });
   const dc = (args) => run(SCRIPT, { args: [...args, '--', chk], env: { HOME: s.home }, cwd: s.repo });
   assert.equal(dc([]).code, 0, 'the baseline');
   const probe = join(s.repo, '.git', 'onscope-mutation-probe');
-  for (const [x, why] of [[2, /stopped by SIGTERM; mutant not recorded/], [3, /exit 124: timed out or stopped by a signal; mutant not recorded/], [4, /exit 137: timed out or stopped by a signal; mutant not recorded/]]) {
+  for (const [x, why] of [[2, /stopped by SIGTERM; mutant not recorded/], [3, /exit 124: timed out or stopped by a signal; mutant not recorded/], [4, /exit 137: timed out or stopped by a signal; mutant not recorded/],
+    [9, /exit 143: timed out or stopped by a signal; mutant not recorded/], [10, /exit 130: timed out or stopped by a signal; mutant not recorded/]]) {
     write(s.repo, 'src.mjs', `export const x = ${x};\n`);
     const r = dc(['--mutant', `x is ${x}`]);
     assert.notEqual(r.code, 0);
@@ -552,6 +557,60 @@ test('#898: a mutant whose check is stopped by a signal, times out or cannot sta
   assert.equal(gone.code, 1);
   assert.match(gone.stdout, /could not run .*; mutant not recorded/);
   assert.deepEqual(readFileSync(probe, 'utf8').trim().split('\n').map((l) => JSON.parse(l).label), ['x is 5', 'x is 7', 'x is 8']);
+});
+
+// #915 1: a rerun of a label that says nothing of the mutant clears the earlier kill, so the label counts no more.
+test('#915: a timed-out or stopped rerun of a killed mutant clears its kill to not counted', () => {
+  const s = setup();
+  assert.equal(s.dc().code, 0, 'the baseline');
+  const probe = join(s.repo, '.git', 'onscope-mutation-probe');
+  const checks = () => run('skills/master/scripts/worker.mjs', { args: ['--checks'], env: { HOME: s.home }, cwd: s.repo }).stdout;
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  for (const exit of ['124', '143']) {
+    writeFileSync(join(s.home, 'exit'), '1');
+    assert.match(s.dc(['--mutant', 'x is 2']).stdout, /mutant "x is 2" killed/);
+    assert.match(checks(), /Mutation probe: 1 mutants, 1 killed, 0 survived/);
+    writeFileSync(join(s.home, 'exit'), exit);
+    const r = s.dc(['--mutant', 'x is 2']);
+    assert.match(r.stdout, new RegExp(`exit ${exit}: timed out or stopped by a signal; mutant not recorded; its earlier run on this tree no longer counts`));
+    assert.doesNotMatch(checks(), /Mutation probe/, `exit ${exit} left the old kill standing`);
+  }
+  // a label with no earlier run writes nothing, and another label's kill stands
+  writeFileSync(join(s.home, 'exit'), '1');
+  assert.match(s.dc(['--mutant', 'other']).stdout, /mutant "other" killed/);
+  writeFileSync(join(s.home, 'exit'), '124');
+  const lines = readFileSync(probe, 'utf8');
+  assert.doesNotMatch(s.dc(['--mutant', 'new']).stdout, /no longer counts/);
+  assert.equal(readFileSync(probe, 'utf8'), lines);
+  assert.match(checks(), /Mutation probe: 1 mutants, 1 killed, 0 survived/);
+});
+
+// #915 6: done-check stopped by a signal stops its check too, instead of leaving it running as an orphan.
+test('#915: done-check stopped by SIGTERM or SIGINT leaves no check running', async () => {
+  const { spawn } = await import('node:child_process');
+  const { once } = await import('node:events');
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    const s = setup();
+    const pidFile = join(s.home, 'pid');
+    let pid;
+    const k = spawn(process.execPath, [join(ROOT, SCRIPT), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`],
+      { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, stdio: 'ignore' });
+    try {
+      for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
+      pid = +readFileSync(pidFile, 'utf8');
+      k.kill(sig);
+      await once(k, 'exit');
+      let alive = true;
+      for (let i = 0; i < 40 && alive; i++) {
+        try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 50)); } catch { alive = false; }
+      }
+      assert.equal(alive, false, `${sig}: the check ${pid} still runs after done-check ended`);
+      assert.equal(existsSync(s.ledger()), false, `${sig}: a stopped run was recorded`);
+    } finally {
+      if (k.exitCode === null && k.signalCode === null) k.kill('SIGKILL');
+      try { if (pid) process.kill(pid, 'SIGKILL'); } catch {} // a check the old code left running
+    }
+  }
 });
 
 test('#898: --mutant refuses an empty or blank label', () => {

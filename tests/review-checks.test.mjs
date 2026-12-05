@@ -69,7 +69,10 @@ test('a CRLF body reads as the same block; a later section is no part of it', ()
   assert.match(verdict(crlf('### Checks\nHead `abc1234` (tree `1111111`).\n\n- No check recorded on this tree: run it.\n'), HEAD), /no check ran on it/);
   const later = body('abc1234') + '\n## Notes\n- `npm test` exit 1 on an older head.\n';
   for (const b of [later, crlf(later)]) assert.equal(verdict(b, HEAD), 'checks: the Checks block names the PR head abc1234', 'a red run under the next heading is not the block\'s');
-  const none = '### Checks\nHead `abc1234` (tree `1111111`).\n\n- No check recorded on this tree: run it.\n\n### Typed\n- `npm test` exit 0: 1881 pass.\n';
-  assert.match(verdict(none, HEAD), /no check ran on it/, 'a typed run under the next heading does not fill an empty block');
+  // #915 4: a block that lists no run is not filled by a typed run under the next heading (each fails without the cut)
+  for (const nl of ['\n', '\r\n']) {
+    const none = `### Checks${nl}Head \`abc1234\` (tree \`1111111\`).${nl}${nl}### Typed${nl}- \`npm test\` exit 0: 1881 pass.${nl}`;
+    assert.match(verdict(none, HEAD), /lists no check run/, 'a typed run under the next heading does not fill an empty block');
+  }
   assert.match(verdict('### Checks\nHead `abc1234` (tree `1111111`).\n\n- `npm test` exit 0.\n#hashtag, no heading\n- `lint` exit 1.\n', HEAD), /exited non-zero/, 'a # with no space opens no heading');
 });

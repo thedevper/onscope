@@ -65,6 +65,9 @@ test('#865 4: an option that only turns on what the read runs by default reads a
   for (const cmd of [`GIT_EXTERNAL_DIFF=${P} git diff --ext-diff`, `git -c diff.external=${P} diff --ext-diff`, `git -c diff.x.textconv=${P} log -p --textconv -1`,
     `export GIT_EXTERNAL_DIFF=${P}; git diff --ext-diff`, `git config diff.external ${P} && git diff --ext-diff`,
     `echo '* diff=x' > .gitattributes && git config diff.x.textconv ${P} && git log -p --textconv -1`]) asks(s.scan(cmd), cmd);
+  // #949 1: each way an earlier step may set the program, alone on its line (a config or env set in an earlier call):
+  // an export of a variable set before, a GIT_ variable assigned in the shell, an attributes file the line writes.
+  for (const cmd of ['export GIT_EXTERNAL_DIFF; git diff --ext-diff', `GIT_EXTERNAL_DIFF=${P}; git diff --ext-diff`, "echo '* diff=x' >> .gitattributes; git diff --textconv"]) asks(s.scan(cmd), cmd);
 });
 
 test("#865 4: a tag's message file is read only at a push that may send that tag", () => {
@@ -81,6 +84,9 @@ test("#865 4: a tag's message file is read only at a push that may send that tag
   asks(s.scan('git tag -f -a -F msg.txt v0 && git push -f origin refs/tags/V0'), 'refs/tags/V0 for the tag v0');
   git(s.repo, 'tag', 'v9');
   asks(s.scan('git tag -f -a -F msg.txt V9 && git push -f origin v9'), 'the tag made as V9, pushed as v9');
+  // #949 2: a tag step whose name it cannot read (an option it does not know, more names than git takes) may send its
+  // message file with any push
+  for (const cmd of ['git tag -a -F msg.txt --trailer k:v v1 && git push origin main', 'git tag -a -F msg.txt v1 v2 v3 && git push origin main']) asks(s.scan(cmd), cmd);
   git(s.repo, 'config', 'push.followTags', 'true');
   asks(s.scan('git tag -a -F msg.txt v1 && git push origin main'), 'push.followTags');
 });
