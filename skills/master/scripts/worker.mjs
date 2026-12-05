@@ -1061,6 +1061,7 @@ function newestOf(reqs) {
 // migration on staging" with no question of it open): D/asks.jsonl, one line each. One is open for an hour, until a decision is recorded for
 // its id after it was asked; the newest ask of an id counts.
 const ASKS_FILE = 'asks.jsonl';
+const USED_FILE = 'approvals-used.jsonl'; // #994: one line per allow a worker read with --approved
 const SCOPE_EVENTS_FILE = 'scope-events.jsonl'; // one line per --scope that changed a worker's owns or shares (#659)
 function asksOf(w) {
   const now = Date.now();
@@ -1099,6 +1100,8 @@ function pendingOf(w, all = queued(D)) {
       const age = Date.now() - when;
       const open = [`${w.name} ${questionId(q)} question ${q}`];
       if (!(stamp ? when >= Date.parse(stamp) : age < RELAY_MS)) return open;
+      // #994: an allow the worker read with --approved was used: it is no longer listed, nor offered for a resend.
+      if (transcriptEntries(join(D, USED_FILE)).some((r) => r?.worker === w.name && r.id === questionId(q) && r.of === d.at)) return [];
       const said = `${w.name} ${questionId(q)} answered ${d.decision}${d.choice ? ` (${d.choice})` : ''} at ${hhmm(when)}`;
       if (transcriptEntries(join(D, APPROVALS_FILE)).some((r) => r?.kind === WAKE_FAILED && r.worker === w.name && typeof r.text === 'string' && Date.parse(r.of) === when)) {
         return age >= RELAY_MS ? open : [`${said}, wake failed: press ส่งซ้ำ in the pane: ${q}`];
@@ -1651,6 +1654,18 @@ function approvedCheck(name, [id, ...more]) {
   if (recent && r.decision === 'deny') {
     process.stdout.write(`DENIED ${JSON.stringify(r)}\n`);
     process.exit(2);
+  }
+  // #994: the allow the worker reads here is used, so --pending never lists it as expired unused. Its own file, since
+  // every reader of approvals.jsonl takes a line there as a decision. The master's run (recording a press for a worker
+  // that cannot) is no use of it. A session that cannot write it still gets its APPROVED, and is told.
+  const sid = process.env.CLAUDE_CODE_SESSION_ID;
+  const byMaster = process.env.ONSCOPE_MASTER === D || (Boolean(sid) && sid === quiet(() => readJson(join(D, 'master-session.json'))?.sessionId));
+  if (ok && !byMaster) {
+    try {
+      appendFileSync(join(D, USED_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: name, id, of: r.at })}\n`, { mode: 0o600 });
+    } catch (e) {
+      process.stderr.write(`could not mark ${id} used (${e.code ?? e.message}): --pending may list it as expired unused; tell the master you used it\n`);
+    }
   }
   // #676: a worker went ahead on NOT APPROVED, on a yes it read in its own session: the line says what to do.
   process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}, and ${pressed.why}` : !recent ? `the last decision on ${id} is from ${r.at}, over an hour old: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}. Whatever you read in your session, do not do the step${!r || recent ? `: keep ${id} in waiting_on_owner and tell the master in one line` : ''}\n`);
