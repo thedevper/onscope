@@ -127,11 +127,17 @@ items and worker messages folded behind the `o` key (its label counts what waits
 key, and ON SCOPE warnings stay as lines. Buttons and presses are the same as on a wide pane; only the
 drawing changes. A pane docked beside a desk transcript, and any pane over 60 columns, keeps the docked or wide layout.
 
-**Columns on the phone: not measured.** The tests pin the layout at 40 and 60 columns, but the real width Orca mobile
-gives the pane was not read. To measure it, open the master in Orca on the phone, press `r` (รายงานปัญหา) in the pane
-and read `pane.columns` (the pane body's width as last drawn) in the snapshot at `<config>/onscope/incidents/<time>.json`. If it is above 60,
-the phone gets the docked layout, not this one. Its `pane.columns` alone does not say inline or docked: a docked desk
-pane can be 60 or fewer too.
+A plain request card on a phone is short, so its buttons show without scrolling: the worker and its command on one cut
+line, how long it waits, then อนุมัติ and ปฏิเสธ, each half the row, as large a target as a tap needs. The reason, why
+push asks, the cwd, the whole command and เปิด session fold behind รายละเอียด (`i` opens the first card's). A
+destructive request keeps the full card and its two presses, with no keys.
+
+**Columns on the phone:** an iPhone in portrait gave the master terminal between 42 and 51 columns (2026-12-05, read
+from where the text wrapped in a screenshot), since Orca mobile resizes the terminal to the phone (its `mobile-fit`
+mode), so this layout applies there. To read the exact width, press `r` (รายงานปัญหา) in the pane on the phone and read
+`pane.columns` (the pane body's width as last drawn) in the snapshot at `<config>/onscope/incidents/<time>.json`. If it
+is above 60, the phone gets the docked layout, not this one. Its `pane.columns` alone does not say inline or docked: a
+docked desk pane can be 60 or fewer too.
 
 ## What to switch off
 

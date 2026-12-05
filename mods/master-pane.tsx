@@ -216,6 +216,7 @@ let shownAgents = ''
 const lastMessages = new Map<string, string>() // worker -> its last message, while อ่านล่าสุด is open
 let paneColumns: number | undefined // the pane body's width as last drawn, in the r incident snapshot (#966)
 let phoneMore = false // the phone layout's one fold: board, latest, reports and the rest, opened by o
+const phoneDetails = new Set<string>() // #618: request cards whose reason, push why and cwd the phone layout shows, opened by i
 let showParked = false // the พักไว้ list, opened from its counter
 const openFeed = new Set<string>() // ข้อความ rows opened in full, by `${worker}\n${at}`
 const openReports = new Set<string>() // workers whose report is opened in the รายงาน tab
@@ -3715,6 +3716,7 @@ export const register: Register = on => {
     // Keys 1-8 go to the buttons of the รอคุณ box in order, as drawn.
     let keyCount = 0
     const nextKey = () => (keyCount < 8 ? String(++keyCount) : undefined)
+    let infoKeyFree = true // #618: i opens the first phone request card's details
 
     const wide = width >= 90
     // #966: Orca mobile gives the pane 60 columns or fewer: one column, the รอคุณ box first, a one-line quota and counters,
@@ -3814,13 +3816,14 @@ export const register: Register = on => {
     // draws `[ label ]`, so the frame is a Box around a plain Button, which draws its key as `1: `.
     // A quiet one (อื่นๆ, เปิด session) is plain text with no frame.
     type Tone = 'primary' | 'normal' | 'quiet'
-    const chip = (key: string, text: string, press: () => void, tone: Tone = 'normal', hotkey?: string) => {
+    const chip = (key: string, text: string, press: () => void, tone: Tone = 'normal', hotkey?: string, grow?: boolean) => {
       open?.actions.push(text)
       const fill = tone === 'primary'
       // A quiet one reads as a link (owner 2026-11-03: dim text did not look pressable): accent, underlined.
       const button = <Button key={key} plain hotkey={hotkey} label={text} onPress={press}><Text wrap="wrap" bold={fill} underline={tone === 'quiet'} color={fill ? P.backdrop : tone === 'quiet' ? P.accent : P.text}>{text}</Text></Button>
       if (tone === 'quiet') return <Box key={`${key}-chip`}>{button}</Box>
-      return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1}>{button}</Box>
+      // #618: on the phone a request's two buttons share the row, each half of it, so a thumb finds them.
+      return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1} {...(grow ? { flexGrow: 1, justifyContent: 'center' as const } : {})}>{button}</Box>
     }
 
     const opened = new Set<string>() // one เปิด session per worker: Button keys must be unique
@@ -3836,8 +3839,10 @@ export const register: Register = on => {
       item(`req-${c.stem}`, 'error' in c ? 'request-error' : done ? 'request-decided' : c.expired ? 'request-expired' : danger ? 'request-destructive' : 'request', 'error' in c ? c.error : `${c.req.worker} ${c.req.tool} ${clean(subject(c.req))}`)
       const allowKey = 'req' in c && !c.danger && !c.expired && !done ? nextKey() : undefined // อนุมัติ first, then ปฏิเสธ
       const denyKey = STEM.test(c.stem) && !done && 'req' in c && !c.danger ? nextKey() : undefined // a destructive card has no keys
+      // #618: the phone draws a plain request short, its buttons first; a destructive one keeps the full card.
+      const compact = phone && 'req' in c && !c.danger
       const deny = STEM.test(c.stem) && !done && (
-        chip(`deny-${c.stem}`, 'ปฏิเสธ', onPress($, () => decide($, c.stem, 'deny'), c.stem, true), 'normal', denyKey)
+        chip(`deny-${c.stem}`, 'ปฏิเสธ', onPress($, () => decide($, c.stem, 'deny'), c.stem, true), 'normal', denyKey, compact)
       )
       // A card with no ปฏิเสธ (decided, or a file name that is no request id) gets ปิด: hidden until the broker clears it.
       const hide = !deny && chip(`close-req-${c.stem}`, 'ปิด', onPress($, () => dismiss($, [[`req\n${c.stem}`, 0]], 'request')), 'quiet')
@@ -3855,6 +3860,34 @@ export const register: Register = on => {
       const full = clean(subject(req))
       const shown = full.length > MAX_SUBJECT ? `${full.slice(0, MAX_SUBJECT)} … (ตัดไป ${full.length - MAX_SUBJECT} ตัวอักษร)` : full
       const reason = typeof req.input.description === 'string' ? req.input.description : ''
+      // #618 (owner 2026-12-05, phone: "ปุ่มเล็กไป ต้องเลื่อนจอเยอะ"): on the phone a plain request is the worker and
+      // its command on one line, how long it waits, then the two buttons, each half the row; the reason, why push asks,
+      // the cwd and the whole command fold behind รายละเอียด (key i on the first card). The press paths are the same.
+      if (compact) {
+        const more = phoneDetails.has(c.stem)
+        const infoKey = infoKeyFree ? ((infoKeyFree = false), 'i') : undefined
+        const details = chip(`details-${c.stem}`, more ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!phoneDetails.delete(c.stem)) phoneDetails.add(c.stem); $.ui.invalidate('ui.render') }, 'quiet', infoKey)
+        return shut(
+          <Box key={`card-${c.stem}`} flexDirection="column">
+            <Text bold wrap="truncate-end">{req.worker} <Text color={P.dim}>{req.tool}{req.tool === 'Bash' ? ' $' : ''}</Text> {full}</Text>
+            <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
+            {done ? (
+              <Box flexDirection="row" gap={2}><Text color={P.dim}>{done} รอ worker</Text>{hide}</Box>
+            ) : (
+              <Box flexDirection="row" gap={1}>
+                {!c.expired && chip(`allow-${c.stem}`, 'อนุมัติ', onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, false, Boolean(allowKey)), c.stem), 'primary', allowKey, true)}
+                {deny}
+              </Box>
+            )}
+            {details}
+            {more && <Text wrap="wrap">{shown}</Text>}
+            {more && reason && <Text color={P.dim} wrap="wrap">เหตุผล: {cut(clean(reason))}</Text>}
+            {more && req.pushAsks && <Text color={P.warn} wrap="wrap">ทำไมถาม push: {clean(req.pushAsks)}</Text>}
+            {more && <Text color={P.dim} wrap="wrap">cwd {clean(req.cwd)}</Text>}
+            {more && !done && openButton(req.worker)}
+          </Box>
+        )
+      }
       // A destructive request gets no key (it takes two presses). A keyed อนุมัติ ignores a press within
       // CONFIRM_MS of the last decision, so a key pressed twice as one card leaves does not land on the next.
       return shut(
@@ -4056,7 +4089,7 @@ export const register: Register = on => {
     // A hairline between items, so each one reads on its own.
     const ruled = (drawn: RenderChildren[]) => drawn.flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])
     const waitBox = waiting ? (
-      <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
+      <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={phone ? 0 : 1}>
         <Box flexDirection="row" justifyContent="space-between" flexWrap={phone ? 'wrap' : undefined}>
           <Text bold color={P.accent}>▲ รอคุณ {waiting}</Text>
           <Box flexDirection="row" gap={2}>
@@ -4323,7 +4356,7 @@ export const register: Register = on => {
     const scopeWarn = problemsInScope.map(s => <Text key={`phone-scope-${s.name}`} wrap="wrap" color={s.owns ? P.warn : P.dim}>{s.owns ? `⚠ ${s.name} นอก owns ${s.inside}/${s.edited}: ${s.outside.slice(0, 2).join(', ')}${s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}` : `${s.name} ไม่มี owns`}</Text>)
     const rows = e.props.scroll?.bodyRows
     const tree = (
-      <Box flexDirection="column" gap={1} minHeight={rows && rows > 20 ? rows - 1 : undefined}>
+      <Box flexDirection="column" gap={phone ? 0 : 1} minHeight={rows && rows > 20 ? rows - 1 : undefined}>
         <Box flexDirection="row" justifyContent="space-between">
           <Text bold color={P.accent}>onscope <Text color={P.dim}>// master</Text></Text>
           <Text color={P.dim}>{clock(now)}</Text>
@@ -4361,6 +4394,7 @@ export const register: Register = on => {
             <Text>b l m  สลับ บอร์ด / ล่าสุด / รายงาน (รายงานล่าสุดของแต่ละ worker; จอแคบกด o ก่อน) · p  รายการพักไว้</Text>
             <Text>@ชื่อ worker ข้อความ  พิมพ์ใน master แล้วส่งเข้า worker นั้นตรงๆ (ปุ่ม ตอบ ใส่ @ชื่อ ให้)</Text>
             <Text>o  (จอแคบ ≤60 คอลัมน์) เปิด/ซ่อน บอร์ด ล่าสุด รายงาน</Text>
+            <Text>i  (จอแคบ) เปิด/ซ่อน รายละเอียดของคำขอแรก: เหตุผล ทำไมถาม push และ cwd</Text>
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>r  รายงานปัญหา: เก็บสิ่งที่ pane เห็นและทำล่าสุดลงไฟล์ใน incidents/ ไว้ให้ตามรอยได้</Text>
             <Text>ทิ้ง / ปิด  ซ่อนรายการนั้นจนกว่าต้นทางจะเปลี่ยน · คืนที่ทิ้งไว้  เอากลับมาทั้งหมด</Text>
