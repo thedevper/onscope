@@ -21,6 +21,11 @@
 //                                       kept) when it is clean and its work is in the default branch; else it is named
 //   node worker.mjs --end <name> --remove-worktree   the same, but a worktree that must stay ends nothing
 //   node worker.mjs --end <name> --keep-worktree     leave its worktree as it is
+//   node worker.mjs --fresh <name>      a background worker that reported `restart me fresh`: once it is not mid-command,
+//                                       --pending lists nothing of it, its inbox is read and its thread holds a handoff
+//                                       note from its session, --end (worktree kept) and start it again with its entry's
+//                                       arguments, its thread's domain and destination plus "Resume from the handoff in
+//                                       thread:<name>."; else it says why and changes nothing
 //   node worker.mjs --sweep [--dry-run]  every Claude Code worktree of the registered repos: removes the clean, merged,
 //                                       idle ones (branches kept), names the rest with size and why
 //   node worker.mjs --checks            in a worker's worktree: print the PR body's Checks block for its HEAD (head, tree,
@@ -411,7 +416,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'context'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'context', 'fresh'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -457,6 +462,7 @@ if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
 if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
+if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name');
 if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
 // #864, the master's review of #903: --go with --scope was dropped (the --scope run exits before --go is read).
 if (o.go !== undefined) {
@@ -541,7 +547,7 @@ async function tellPeers(peers, name) {
     // #512: a message starts a turn, so a worker whose turn ended (idle, or waiting for input: master-start.mjs turnEnded)
     // is not told: each new worker in its repo woke it for nothing. It hears it with the next thing it is sent, or reads
     // it in a rebriefed brief. One waiting on a permission dialog is mid-turn and is told.
-    if (s?.status === 'idle' || (s?.status === 'waiting' && s.waitingFor === 'input needed')) return ` ${w.name} works in this repo too but is ${s.status}, so it was not told (a message would wake it): add it to the next message you send ${w.name}, or run --rebrief ${w.name} then.`;
+    if (turnEnded(s)) return ` ${w.name} works in this repo too but is ${s.status}, so it was not told (a message would wake it): add it to the next message you send ${w.name}, or run --rebrief ${w.name} then.`;
     return s
       ? ` Tell ${w.name} with SendMessage to "${sendTo(s, running)}": ${name} now works in your repo too, so ${SHARED}.`
       : ` ${w.name} works in this repo too but has no live session${blind}: run --rebrief ${w.name}, so it reads that it shares the repo when it resumes.`;
@@ -984,7 +990,9 @@ function readInbox(name) {
       else if (!x.session) x.note = `unverified: written outside any Claude session, so not shown to be ${w.name}'s`;
       else if (![w.session, lastLive(moved, w)].includes(x.session)) x.note = `unverified: written by session ${x.session}, not one onscope knows for ${w.name}`;
     }
-    writeAll(batchText(batch, name));
+    // A verified report that asks for a fresh restart (brief.md) names the command that does it.
+    const asks = moved ? [...new Set(batch.filter((x) => !x.note && /restart me fresh/i.test(x.text)).map((x) => x.from))] : [];
+    writeAll(batchText(batch, name) + asks.map((n) => `${n} asks to restart fresh: run --fresh ${n}; it checks first that ${n} is not mid-command, has no approval open, has read its inbox and wrote its handoff\n`).join(''));
   };
   try {
     takeInbox(D, name, { session: ownSession().sid || undefined, deliver });
@@ -1071,9 +1079,14 @@ function openQuestions(w) {
 const questionsOf = (w) => openQuestions(w).map((x) => x.what);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 function pendingList() {
-  const reg = readRegistry().workers ?? [];
   const all = queued(D);
-  const lines = reg.flatMap((w) => [
+  const lines = (readRegistry().workers ?? []).flatMap((w) => pendingOf(w, all));
+  process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
+  process.exit(0);
+}
+// One worker's --pending lines (`all`: the broker queue, read once for every worker).
+function pendingOf(w, all = queued(D)) {
+  return [
     ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied)`),
     ...openQuestions(w).flatMap(({ what: q, stamp }) => {
       // #605: a question the owner already answered is closed as the pane closes it (master-pane.tsx chatDecisionOf): a
@@ -1094,8 +1107,75 @@ function pendingList() {
       return [`${said}, expired unused: ${q}`];
     }),
     ...droppedLines(w),
-  ]);
-  process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
+  ];
+}
+// A worker whose context passed about 150k reports `restart me fresh` once its handoff is in its thread (brief.md): the
+// master starts it again under its name on that handoff (SKILL.md), a new session whose context is empty, its worktree
+// and branch reopened. Refused, with the reason and nothing changed, while it is mid-command, an approval of it is still
+// listed (--pending), its inbox holds unread messages, or its thread has no handoff note from its own session (an
+// earlier run's never counts). The start gets the entry's arguments, the thread's domain and its latest destination
+// (the brief's at its start when the thread has none) plus "Resume from the handoff in <thread>.", once.
+const turnEnded = (s) => s?.status === 'idle' || (s?.status === 'waiting' && s.waitingFor === 'input needed');
+async function fresh(name) {
+  const reg = readRegistry().workers ?? [];
+  const w = reg.find((x) => x.name === name);
+  if (!w) fail(`no worker named ${name}`);
+  const no = (why) => fail(`${name} was not restarted: ${why}. Nothing was changed`);
+  if (w.kind !== 'bg') no(`it is ${w.kind === 'adopted' ? "an adopted session, the owner's own" : 'no background worker'}, and only a background worker is restarted fresh`);
+  const type = /^(feat|fix|hotfix|release|chore)\/(.+)$/.exec(w.branch ?? '');
+  if (type?.[2] !== name || typeof w.thread !== 'string' || typeof w.repoPath !== 'string') no(`its registry entry does not hold a thread, a repo and a <type>/${name} branch to start it again with`);
+  const live = await liveOf(reg);
+  if (!live.read) no(`claude agents --json could not be read, so a session ${name} moved to cannot be seen: run --fresh ${name} again once it can`);
+  const s = live.of(w);
+  // One open in the owner's terminal (claude --resume) stays open through --end, and would hold the thread.
+  if (s && s.kind !== 'bg') no(`its session ${s.sessionId} is open as ${s.kind}, which --end leaves running: it is restarted once that session is closed`);
+  if (s && !turnEnded(s)) no(`its session ${s.sessionId} is ${s.status ?? 'running'}${s.waitingFor ? ` (${s.waitingFor})` : ''}, mid-command: run --fresh ${name} again once its turn has ended`);
+  // An answer the owner gave that the worker never used is no open approval: its question waits in the thread for the new session.
+  const pending = pendingOf(w).filter((l) => !/^\S+ \S+ answered .*, expired unused: /.test(l));
+  if (pending.length) no(`it has approvals listed by --pending:\n${pending.join('\n')}\nRun --fresh ${name} again once none is listed`);
+  const unread = unreadInbox(D, name).length;
+  if (unread) no(`its inbox holds ${unread} unread message${unread > 1 ? 's' : ''}: wake it with --nudge ${name} to read ${unread > 1 ? 'them' : 'it'} first`);
+  const text = threadText(w.thread).replace(/\r\n?/g, '\n');
+  if (!text) no(`its thread ${w.thread} could not be read`);
+  const mine = new Set([w.session, s?.sessionId, lastLive(lastLiveIds(), w)].filter(Boolean).map(sessionSlug));
+  const notes = text.split(/^## Notes$/m)[1]?.split(/^## /m)[0] ?? '';
+  if (![...notes.matchAll(/^- \S+ \S+ ([^\s:]+): handoff:/gm)].some((m) => mine.has(sessionSlug(m[1])))) no(`its thread ${w.thread} has no handoff note from its session (--note "handoff: …"): ask it to write one, then run --fresh ${name} again`);
+  const domain = frontmatter(text).domain;
+  if (typeof domain !== 'string' || !domain) no(`its thread ${w.thread} names no domain`);
+  const tail = `Resume from the handoff in ${w.thread}.`;
+  // The brief's line, rewritten by --rebrief, holds the start's destination in "(at your start: …)" (or none).
+  const briefSaid = /^\*\*Destination \(the owner's words\):\*\* (.*)$/m.exec(quiet(() => readFileSync(w.brief, 'utf8'), ''))?.[1].replace(/^the latest Destination line in your thread(?: \(at your start: (.*)\))?$/, '$1');
+  const said = (/^\*\*Destination:\*\*[ \t]*(\S.*)$/m.exec(text)?.[1] ?? briefSaid)?.trim();
+  if (!said) no(`neither its thread ${w.thread} nor its brief holds a destination`);
+  const destination = said.includes(tail) ? said : `${said} ${tail}`;
+  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [w.role, ...(w.helpers ?? [])].join(',')], ['--model', w.model], ['--master', w.master]];
+  // --flag=value: a value starting with - (a destination "- refunds …") is no option to parseArgs then.
+  const args = [['--repo', w.repoPath], ['--name', name], ['--domain', domain], ['--thread', w.thread], ['--destination', destination], ['--type', type[1]], ['--owns', w.owns], ...given].flatMap(([f, v]) => (v ? [`${f}=${v}`] : []));
+  // A `reported` mark would let --end mark its thread done (closeEndedThread): the work goes on in the new session. It
+  // comes back when --end fails, so a refusal still changes nothing.
+  const mark = (reported) => updateRegistry((ws) => ws.map((x) => {
+    if (x.name !== name) return x;
+    const { reported: _r, ...rest } = x;
+    return reported ? { ...rest, reported } : rest;
+  }));
+  mark(undefined);
+  const child = (a, ms) => spawnSync(process.execPath, [SELF, ...a], { encoding: 'utf8', env: process.env, cwd: CWD, timeout: ms, maxBuffer: 10e6 });
+  // Each child's stdout, and its stderr (--end's "stop … by hand" warnings), passed on whether it worked or not.
+  const pass = (r) => {
+    writeAll(r.stdout ?? '');
+    if (r.stderr) process.stderr.write(r.stderr);
+  };
+  const end = child(['--end', name, '--keep-worktree'], 120e3);
+  pass(end);
+  if (end.status !== 0) {
+    const stays = (readRegistry().workers ?? []).some((x) => x.name === name);
+    if (stays && w.reported) mark(w.reported);
+    fail(stays ? `${name} was not restarted: --end ${name} failed (${firstLine(end)}); it stays registered` : `${name} was not restarted: --end ${name} did not finish (${firstLine(end) || `exit ${end.status ?? end.signal}`}) but removed it from the registry; start it with: node ${WORKER_CMD} ${args.map(quote).join(' ')}`);
+  }
+  const again = child(args, 600e3);
+  pass(again);
+  if (again.status !== 0) fail(`${name} was ended, but its start again failed (${firstLine(again)}). Its worktree and branch stay; start it with: node ${WORKER_CMD} ${args.map(quote).join(' ')}`);
+  writeAll(`restarted ${name} fresh: a new session on its handoff in ${w.thread}\n`);
   process.exit(0);
 }
 // #685: one the worker took out of its thread leaves only on a decision recorded since it was asked; until then it is
@@ -1892,6 +1972,7 @@ try {
   if (o.report !== undefined) await report(o.report, positionals);
   if (o.approved !== undefined) approvedCheck(o.approved, positionals);
   if (o.pending) pendingList();
+  if (o.fresh !== undefined) await fresh(o.fresh);
   if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);
   if (o.go !== undefined) go(o.go, positionals);

@@ -1,0 +1,170 @@
+// worker.mjs --fresh <name>: a worker that reported `restart me fresh` (brief.md) is ended and started again on its
+// handoff by one command, with the same arguments; refused with the reason, nothing changed, while it is mid-command, an
+// approval of it is listed, its inbox holds unread messages or its thread has no handoff from its session. The fakes and
+// setup are tests/lib/worker-fixture.mjs's (a fake claude whose --bg writes the session file).
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { send } from '../scripts/lib/inbox.mjs';
+import { AS_WORKER, NO_THREAD, gitIn, run, setup, threadFile, workers } from './lib/worker-fixture.mjs';
+
+const TAIL = 'Resume from the handoff in thread:refund.';
+const EXTRA = ['--shares', 'docs/formats.md', '--check', 'npm test', '--out-of-scope', 'the billing page', '--model', 'sonnet'];
+
+// A started worker with one commit in its worktree and its thread as a worker that asked for a fresh restart leaves it:
+// its latest destination, a handoff note from its session (`by`), and `waiting` questions.
+function started({ by, destination = 'refunds also reach the ledger', waiting = 'null', front = '' } = {}) {
+  const s = setup();
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...NO_THREAD, ...EXTRA]);
+  assert.equal(res.code, 0, res.stderr);
+  const [w] = workers(s);
+  writeFileSync(join(w.worktree, 'refund.md'), 'a refund\n');
+  gitIn(w.worktree, 'add', 'refund.md');
+  gitIn(w.worktree, 'commit', '-qm', 'feat: refund');
+  mkdirSync(join(s.data, 'domains', 'shop-demo', 'threads'), { recursive: true });
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: in-progress\nowner: ${w.session}\nwaiting_on_owner: ${waiting}\n${front}---\n# refund\n**Destination:** ${destination}\n**Check:** ⏳\n\n## Next\n- tests\n\n## Notes\n- 2026-12-05 10:00 ${by ?? w.session}: handoff: the endpoint is done, its tests are next\n`);
+  return { s, w };
+}
+const bgStarts = (s) => s.claudeCalls().filter((c) => c.argv[0] === '--bg');
+const destinationOf = (s) => /^\*\*Destination \(the owner's words\):\*\* (.*)$/m.exec(readFileSync(workers(s)[0].brief, 'utf8'))[1];
+
+test('--fresh ends the worker and starts it again with the same arguments, the thread destination and the handoff line, its worktree kept', () => {
+  const { s, w } = started();
+  // A `reported` mark would have --end mark the thread done: --fresh drops it first.
+  assert.equal(run(s, ['--reported', 'refund']).code, 0);
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /removed refund from the worker registry/);
+  assert.match(res.stdout, /restarted refund fresh: a new session on its handoff in thread:refund/);
+  assert.equal(bgStarts(s).length, 2, 'one start, then one start again');
+  const [n] = workers(s);
+  for (const k of ['repoPath', 'owns', 'shares', 'check', 'outOfScope', 'model', 'master', 'branch', 'thread', 'worktree']) assert.deepEqual(n[k], w[k], k);
+  assert.equal(n.reported, undefined);
+  assert.notEqual(n.started, undefined);
+  assert.equal(destinationOf(s), `refunds also reach the ledger ${TAIL}`);
+  assert.match(readFileSync(n.brief, 'utf8'), /^\*\*Domain:\*\* shop-demo$/m);
+  assert.ok(existsSync(join(w.worktree, 'refund.md')), 'its worktree and commit stay');
+  assert.equal(gitIn(w.worktree, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim(), 'feat/refund');
+  assert.match(readFileSync(threadFile(s, 'refund'), 'utf8'), /^status: in-progress$/m, 'the thread stays open');
+});
+
+test('--fresh appends the handoff line once: a destination that already holds it is not doubled', () => {
+  const { s } = started({ destination: `refunds also reach the ledger ${TAIL} Also the CSV export` });
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(destinationOf(s), `refunds also reach the ledger ${TAIL} Also the CSV export`);
+});
+
+test('--fresh passes a destination that starts with - as a value, never as an option', () => {
+  const { s } = started({ destination: '- refunds also reach the ledger' });
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(destinationOf(s), `- refunds also reach the ledger ${TAIL}`);
+});
+
+test('--fresh reads the start destination out of a rebriefed brief when the thread has none', () => {
+  const { s } = started({ destination: '' });
+  assert.equal(run(s, ['--rebrief', 'refund']).code, 0);
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(destinationOf(s), `a customer can request a refund ${TAIL}`);
+});
+
+test('--fresh refuses a worker open in a terminal (--end would leave it running); an answer never used blocks nothing', () => {
+  const { s, w } = started();
+  s.session(process.pid, { sessionId: w.session, kind: 'interactive', name: 'refund', cwd: w.worktree, status: 'idle' });
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /its session \S+ is open as interactive, which --end leaves running/);
+  assert.deepEqual(workers(s), [w]);
+
+  // The owner answered two hours ago, after it was asked; the worker never used it: --pending says expired unused.
+  const q = '[อนุมัติ] push feat/refund? [push | wait]';
+  const asked = new Date(Date.now() - 3 * 3600e3).toISOString();
+  const used = started({ waiting: q, front: `waiting_stamps: ${asked}\n` });
+  const id = /refund (a-[0-9a-f]{8}) question/.exec(run(used.s, ['--pending']).stdout)[1];
+  writeFileSync(join(used.s.data, 'approvals.jsonl'), `${JSON.stringify({ worker: 'refund', id, decision: 'allow', choice: 'push', at: new Date(Date.now() - 2 * 3600e3).toISOString() })}\n`);
+  assert.match(run(used.s, ['--pending']).stdout, /expired unused/);
+  const ok = run(used.s, ['--fresh', 'refund']);
+  assert.equal(ok.code, 0, ok.stderr);
+});
+
+test('--fresh refuses, changing nothing, while the worker is mid-command, then goes once its turn has ended', () => {
+  const { s, w } = started();
+  s.session(process.pid, { sessionId: w.session, kind: 'bg', name: 'refund', cwd: w.worktree, status: 'busy' });
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /refund was not restarted: its session \S+ is busy, mid-command: run --fresh refund again once its turn has ended\. Nothing was changed/);
+  assert.deepEqual(workers(s), [w]);
+  assert.equal(bgStarts(s).length, 1);
+  // Its turn ended: the claude stop the fake runs takes its session file away.
+  s.session(process.pid, { sessionId: w.session, jobId: w.session.slice(0, 8), kind: 'bg', name: 'refund', cwd: w.worktree, status: 'idle' });
+  assert.equal(run(s, ['--fresh', 'refund']).code, 0);
+  assert.equal(bgStarts(s).length, 2);
+});
+
+test('--fresh whose --end fails leaves the worker registered with its reported mark', () => {
+  const { s, w } = started();
+  assert.equal(run(s, ['--reported', 'refund']).code, 0);
+  const marked = workers(s)[0].reported;
+  s.session(process.pid, { sessionId: w.session, jobId: w.session.slice(0, 8), kind: 'bg', name: 'refund', cwd: w.worktree, status: 'idle' });
+  writeFileSync(join(s.bin, 'mode'), 'stopfails');
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /refund was not restarted: --end refund failed \(.*\); it stays registered/);
+  assert.deepEqual(workers(s), [{ ...w, reported: marked }]);
+  assert.equal(bgStarts(s).length, 1);
+});
+
+test('--fresh refuses while an approval of the worker is open, its inbox holds an unread message, or no handoff is from its session', () => {
+  const ask = started({ waiting: '[อนุมัติ] push feat/refund? [push | wait]' });
+  const a = run(ask.s, ['--fresh', 'refund']);
+  assert.equal(a.code, 1);
+  assert.match(a.stderr, /refund was not restarted: it has approvals listed by --pending:\nrefund a-[0-9a-f]{8} question \[อนุมัติ\] push feat\/refund\? \[push \| wait\]\nRun --fresh refund again once none is listed/);
+  assert.deepEqual(workers(ask.s), [ask.w]);
+
+  const box = started();
+  send(join(box.s.data), 'refund', { from: 'master', text: 'also add the CSV export' });
+  const b = run(box.s, ['--fresh', 'refund']);
+  assert.equal(b.code, 1);
+  assert.match(b.stderr, /its inbox holds 1 unread message: wake it with --nudge refund to read it first\. Nothing was changed/);
+  assert.deepEqual(workers(box.s), [box.w]);
+
+  // A handoff an earlier run of the worker wrote (another session) is no handoff of this one.
+  const old = started({ by: '0ld0ld00-0000-4000-8000-earlier' });
+  const c = run(old.s, ['--fresh', 'refund']);
+  assert.equal(c.code, 1);
+  assert.match(c.stderr, /its thread thread:refund has no handoff note from its session/);
+  assert.deepEqual(workers(old.s), [old.w]);
+  assert.equal(bgStarts(old.s).length, 1);
+});
+
+test('--fresh refuses an entry that is no background worker; a start that fails after the end names the full start line', () => {
+  const { s, w } = started();
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  writeFileSync(s.registry, JSON.stringify({ ...reg, workers: [{ ...w, kind: 'adopted' }] }));
+  assert.match(run(s, ['--fresh', 'refund']).stderr, /refund was not restarted: it is an adopted session, the owner's own, and only a background worker is restarted fresh/);
+  writeFileSync(s.registry, JSON.stringify(reg));
+  writeFileSync(join(s.bin, 'mode'), 'untrusted');
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /refund was ended, but its start again failed \(.*\)\. Its worktree and branch stay; start it with: node \S+worker\.mjs .*'?--destination=refunds also reach the ledger Resume from the handoff in thread:refund\.'?/);
+  assert.deepEqual(workers(s), []);
+  assert.ok(existsSync(join(w.worktree, 'refund.md')));
+});
+
+test('--fresh takes only a registered worker name', () => {
+  const s = setup();
+  assert.match(run(s, ['--fresh', 'nobody']).stderr, /no worker named nobody/);
+  assert.match(run(s, ['--fresh', 'refund', '--model', 'opus']).stderr, /--fresh takes only the worker name/);
+});
+
+test('--inbox master names --fresh under a verified report that asks for a fresh restart', () => {
+  const { s, w } = started();
+  assert.equal(run(s, ['--report', 'refund', 'handoff written; restart me fresh'], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: w.session }).code, 0);
+  assert.equal(run(s, ['--report', 'refund', 'restart me fresh'], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: 'not-a-known-sid' }).code, 0);
+  const res = run(s, ['--inbox', 'master']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout.match(/refund asks to restart fresh: run --fresh refund;/g)?.length, 1, 'once, for the verified report only');
+});
