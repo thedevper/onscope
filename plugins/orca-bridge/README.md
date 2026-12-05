@@ -127,11 +127,26 @@ items and worker messages folded behind the `o` key (its label counts what waits
 key, and ON SCOPE warnings stay as lines. Buttons and presses are the same as on a wide pane; only the
 drawing changes. A pane docked beside a desk transcript, and any pane over 60 columns, keeps the docked or wide layout.
 
-**Columns on the phone: not measured.** The tests pin the layout at 40 and 60 columns, but the real width Orca mobile
-gives the pane was not read. To measure it, open the master in Orca on the phone, press `r` (รายงานปัญหา) in the pane
-and read `pane.columns` (the pane body's width as last drawn) in the snapshot at `<config>/onscope/incidents/<time>.json`. If it is above 60,
-the phone gets the docked layout, not this one. Its `pane.columns` alone does not say inline or docked: a docked desk
-pane can be 60 or fewer too.
+A plain request card on a phone is short, its buttons right under the command: the worker and its command, wrapped over
+up to three lines (a longer one says how many characters are cut and that the rest is under รายละเอียด, so nothing is
+approved unseen without a sign), how long it waits, why push asks (a warning, shown above the buttons as at the desk),
+then อนุมัติ and ปฏิเสธ, each half the row, a larger target for a tap. Whether the buttons now
+show without scrolling on a real phone is not yet checked. The reason, the cwd, the whole command and เปิด session
+fold behind รายละเอียด (`i` opens the first card's). A
+destructive request keeps the full card and its two presses, with no keys. A worker's `[อนุมัติ]` question gets the
+same short card: its text over up to three lines (cut with a notice), then its choices grown (two share the row, more
+take a row each); its whole text and ไม่ทำ, เก็บไว้ทีหลัง and อื่นๆ fold behind its รายละเอียด. After an answer the
+focus goes to a key of the next approval that sends nothing, as the pane drew it last: อื่นๆ when it is shown,
+รายละเอียด on the phone while อื่นๆ is folded behind it. An approval with neither drawn is passed over. So a stray
+Enter answers nothing. What a phone pairing grants, which hosts it
+talks to and how to unpair it: [`docs/orca.md`](../../docs/orca.md).
+
+**Columns on the phone:** an iPhone in portrait gave the master terminal between 42 and 51 columns (2026-12-05, read
+from where the text wrapped in a screenshot), since Orca mobile resizes the terminal to the phone (its `mobile-fit`
+mode), so this layout applies there. To read the exact width, press `r` (รายงานปัญหา) in the pane on the phone and read
+`pane.columns` (the pane body's width as last drawn) in the snapshot at `<config>/onscope/incidents/<time>.json`. If it
+is above 60, the phone gets the docked layout, not this one. Its `pane.columns` alone does not say inline or docked: a
+docked desk pane can be 60 or fewer too.
 
 ## What to switch off
 
