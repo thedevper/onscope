@@ -86,6 +86,11 @@ test('#995: a GitHub-side merge with no go, a go at another head, no pinned head
     [[goRec()], 'gh api -X PUT repos/acme/demo-api/pulls/7/merge', /^the merge names no head: run it with -f sha=/],
     [[goRec()], `gh api -X PUT repos/acme/demo-api/pulls/7/merge -f title=sha=${HEAD}`, /^the merge names no head/],
     [[goRec()], `gh pr merge 7 --admin --match-head-commit ${HEAD}`, /--admin skips the repo's rules/],
+    [[goRec()], `gh pr merge 7 --admin=true --match-head-commit ${HEAD}`, /--admin skips the repo's rules/],
+    [[goRec()], `gh api -X PUT repos/acme/demo-api/pulls/7/merge -f sha=${HEAD} --input body.json`, /--input sends a body/],
+    [[goRec()], `gh api -X DELETE repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /method other than PUT/],
+    [[goRec()], `gh api -XDELETE repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /method other than PUT/],
+    [[goRec()], `gh api --method=PATCH repos/acme/demo-api/pulls/7/merge -f sha=${HEAD}`, /method other than PUT/],
   ];
   for (const [approvals, command, why] of cases) {
     const s = setup(approvals);
@@ -96,7 +101,9 @@ test('#995: a GitHub-side merge with no go, a go at another head, no pinned head
     assert.deepEqual(spent(s), [], command);
   }
   // A line that is more than one gh call, quotes or expands, or is no merge, is no go merge: it waits, spending nothing.
-  for (const command of [`gh pr merge 7 --match-head-commit ${HEAD} && echo done`, `gh pr merge 7 --match-head-commit "${HEAD}"`, `gh pr merge 7 --match-head-commit $H`, `cd x; gh pr merge 7 --match-head-commit ${HEAD}`, 'gh api repos/acme/demo-api/pulls/7 --jq .mergeable', `gh api graphql -f sha=${HEAD}`]) {
+  for (const command of [`gh pr merge 7 --match-head-commit ${HEAD} && echo done`, `gh pr merge 7 --match-head-commit "${HEAD}"`, `gh pr merge 7 --match-head-commit $H`, `cd x; gh pr merge 7 --match-head-commit ${HEAD}`, 'gh api repos/acme/demo-api/pulls/7 --jq .mergeable', `gh api graphql -f sha=${HEAD}`,
+    // A merge path that is another option's value, the endpoint another one (lens review of #1005).
+    `gh api repos/acme/demo-api/git/refs/heads/main -X PUT -f sha=${HEAD} -q pulls/7/merge`, `gh api -H pulls/7/merge repos/acme/demo-api/git/refs/heads/main -f sha=${HEAD}`]) {
     const s = setup([goRec()]);
     const r = await outcome(s, command);
     assert.ok(r.queued, command);

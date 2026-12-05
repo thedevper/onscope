@@ -433,7 +433,7 @@ function unspentGo(lib, D, worker, no) {
   // (its merge landed another way) must not carry a new worker's push.
   // #717: a `started` missing or not the ISO time worker.mjs writes (a hand-edited entry; Date.parse reads '2026' as
   // a date) refuses, never reads as 0, the dawn of time.
-  const since = /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(worker.started ?? '') ? Date.parse(worker.started) : NaN;
+  const since = startedMs(worker);
   if (!Number.isFinite(since)) return no('your started in workers.json is not an ISO time, so no go can be dated after it: ask the master, never edit workers.json'), null;
   const go = recs.findLast((r) => r.kind === lib.GO && Date.parse(r.at) >= since);
   if (!go || typeof go.id !== 'string') return no('no go from the master since you started: ask the master for --go'), null;
@@ -457,9 +457,18 @@ async function goMerge(input, worker, D, why = {}) {
   const command = String(input.tool_input?.command ?? '').trim();
   const words = command.split(' ');
   const api = words[1] === 'api';
-  if (!GH_MERGE.test(command) || (api && !words.some((w) => /^(?:\/?repos\/[\w.-]+\/[\w.-]+\/)?pulls\/\d+\/merge$/.test(w)))) return false;
+  if (!GH_MERGE.test(command)) return false;
+  // gh api's endpoint is its one positional word: every option of gh api that takes a value is skipped with its value,
+  // so a merge path given as another option's value (-q pulls/1/merge) is no endpoint (lens review of #1005).
+  const VALUED = /^(?:-X|--method|-f|-F|--field|--raw-field|-H|--header|-q|--jq|-t|--template|--hostname|-p|--preview|--cache|--input)$/;
+  const positional = api ? words.slice(2).filter((w, i, a) => !w.startsWith('-') && !VALUED.test(a[i - 1] ?? '')) : [];
+  if (api && !(positional.length === 1 && /^(?:\/?repos\/[\w.-]+\/[\w.-]+\/)?pulls\/\d+\/merge$/.test(positional[0]))) return false;
   const no = (text) => ((why.text = text), (why.by = 'go'), false);
-  if (words.includes('--admin')) return no('a merge with --admin skips the repo\'s rules: it waits for the owner');
+  if (words.some((w) => /^--admin(?:=|$)/.test(w))) return no('a merge with --admin skips the repo\'s rules: it waits for the owner');
+  // The merge endpoint takes PUT alone; any other method, or one written in a form not read here, waits.
+  if (api && words.some((w, i) => /^(?:-X.|--method=)/.test(w) || (/^(?:-X|--method)$/.test(words[i - 1] ?? '') && w !== 'PUT'))) return no('a merge call with a method other than PUT waits for the owner');
+  // --input sends a file as the body, whose own sha would stand over the pinned field.
+  if (api && words.some((w) => /^--input(?:=|$)/.test(w))) return no('a merge with --input sends a body the broker cannot read: pin the head with -f sha=<the reviewed head> alone');
   // The pinned sha: --match-head-commit <sha> or =<sha>; on the endpoint, a -f/-F/--field/--raw-field sha=<sha>.
   const pinned = words.flatMap((w, i) => (api
     ? (/^(?:-f|-F|--field|--raw-field)$/.test(words[i - 1]) && /^sha=/.test(w) ? [w.slice(4)] : /^--(?:raw-)?field=sha=/.test(w) ? [w.replace(/^--(?:raw-)?field=sha=/, '')] : [])

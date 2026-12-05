@@ -97,7 +97,7 @@ import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirt
 import { branchOk } from '../../git/branch.mjs';
 import { missingTool, STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
-import { grantsOf, openAsks } from '../../../scripts/lib/push-grant.mjs';
+import { grantsOf, openAsks, startedOk } from '../../../scripts/lib/push-grant.mjs';
 import { installedRoot, writeShims } from './shim.mjs';
 import { intoMasterFailure, masterProcess } from './restart.mjs';
 import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
@@ -858,12 +858,12 @@ const nudgeText = (name, id) => (id
 // #969: why a go line for worker w would carry no go, else null: no go recorded since it started, or its latest one
 // spent by a merge the broker let through (as broker.mjs unspentGo reads them).
 function goLineRefused(w) {
-  const since = /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(w.started ?? '') ? Date.parse(w.started) : NaN;
+  const since = startedOk(w) ? Date.parse(w.started) : NaN;
   if (!Number.isFinite(since)) return `its started in workers.json is not an ISO time, so no go can be dated after it`;
   const recs = transcriptEntries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === w.name);
   const go = recs.findLast((r) => r.kind === GO && Date.parse(r.at) >= since);
   if (!go || typeof go.id !== 'string') return 'no go is recorded for it since it started';
-  if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return `its go ${go.id} was spent on an earlier merge`;
+  if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return `its go ${go.id} was spent on an earlier merge push`;
   return null;
 }
 async function wakeWorker(name, words, { record = true } = {}) {
