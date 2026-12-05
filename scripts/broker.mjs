@@ -425,6 +425,83 @@ function ownLease(input, worker, re, merge = false, why = {}) {
   if (typeof worker.branch === 'string' && worker.branch !== branch) return (why.text = `${branch} is not the branch you were started on (${worker.branch})`), (why.other = true), undefined;
   return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, merge, why) ? branch : undefined;
 }
+// The worker's latest go, recorded since it started and spent by no merge yet (a go-merge record carrying its id), or
+// null with the reason given to `no`. Read under the approvals lock by goPush and goMerge, which spend it.
+function unspentGo(lib, D, worker, no) {
+  const recs = lib.entries(join(D, lib.APPROVALS_FILE)).filter((r) => r?.worker === worker.name);
+  // Only a go recorded since this worker started: a name is used again after --end, and an old unspent go
+  // (its merge landed another way) must not carry a new worker's push.
+  // #717: a `started` missing or not the ISO time worker.mjs writes (a hand-edited entry; Date.parse reads '2026' as
+  // a date) refuses, never reads as 0, the dawn of time.
+  const since = startedMs(worker);
+  if (!Number.isFinite(since)) return no('your started in workers.json is not an ISO time, so no go can be dated after it: ask the master, never edit workers.json'), null;
+  const go = recs.findLast((r) => r.kind === lib.GO && Date.parse(r.at) >= since);
+  if (!go || typeof go.id !== 'string') return no('no go from the master since you started: ask the master for --go'), null;
+  // #717: the go is spent when the merge is let through, so a merge the remote refused needs a new --go.
+  if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return no(`the go ${go.id} was spent on an earlier merge push: ask the master for a new --go`), null;
+  return go;
+}
+const spend = (lib, D, input, worker, go) => lib.record(D, {
+  at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
+  decision: 'allow', by: 'master', via: 'broker', proof: 'go-merge', carried: go.id, session: input.session_id,
+});
+
+// #995: a GitHub-side merge by a worker (gh pr merge, gh api …/pulls/<n>/merge, raised by the worker settings' ask
+// rules) runs on the master's go as the merge push does, and spends it: one gh call of plain words (no shell operator,
+// quote or expansion, no --admin) that pins the go's reviewed head (gh pr merge --match-head-commit <sha>, or the merge
+// endpoint's sha field), so GitHub itself refuses the merge when the PR's head is not that commit. Any other form,
+// an unpinned merge included, waits for the owner.
+const GH_MERGE = /^gh (?:pr merge|api)(?: [\w./:#=@-]+)*$/;
+async function goMerge(input, worker, D, why = {}) {
+  if (input.tool_name !== 'Bash') return false;
+  const command = String(input.tool_input?.command ?? '').trim();
+  if (!GH_MERGE.test(command)) return false;
+  const words = command.split(' ');
+  const api = words[1] === 'api';
+  // Read as gh reads it: each option that takes a value (gh api's, gh pr merge's) with its value, written
+  // `--name value` or `--name=value`, so a merge path or the pin flag given as another option's value is neither
+  // (lens and code-review of #1005). A short option with its value attached (-Fsha=…, -XDELETE) is not read here.
+  const VALUED = api ? /^(?:-X|--method|-f|-F|--field|--raw-field|-H|--header|-q|--jq|-t|--template|--hostname|-p|--preview|--cache|--input)$/ : /^(?:-t|--subject|-b|--body|-F|--body-file|-A|--author-email|-R|--repo|--match-head-commit)$/;
+  const opts = [];
+  const positional = [];
+  let unread = false;
+  for (let i = api ? 2 : 3; i < words.length; i++) {
+    const w = words[i];
+    if (/^--[\w-]+=/.test(w)) opts.push([w.slice(0, w.indexOf('=')), w.slice(w.indexOf('=') + 1)]);
+    else if (/^-[^-]./.test(w)) unread = true;
+    else if (w.startsWith('-')) opts.push([w, VALUED.test(w) ? words[++i] : undefined]);
+    else positional.push(w);
+  }
+  if (api && !(positional.length === 1 && /^(?:\/?repos\/[\w.-]+\/[\w.-]+\/)?pulls\/\d+\/merge$/.test(positional[0]))) return false;
+  const no = (text) => ((why.text = text), (why.by = 'go'), false);
+  if (unread) return no('a merge with a short option and its value in one word (as -Fsha=… or -XPUT) is not read here: write the option and its value apart, or it waits for the owner');
+  const named = (re) => opts.filter(([n]) => re.test(n));
+  if (named(/^--admin$/).length) return no('a merge with --admin skips the repo\'s rules: it waits for the owner');
+  if (named(/^--disable-auto$/).length) return no('--disable-auto is no merge, so it spends no go: it waits for the owner');
+  // The merge endpoint takes PUT alone, named once: gh sends POST without -X, which the endpoint refuses (a 404), and
+  // a go spent on that call would be lost.
+  const method = named(/^(?:-X|--method)$/);
+  if (api && !(method.length === 1 && method[0][1] === 'PUT')) return no('a merge call goes through only with -X PUT, named once: add it, or it waits for the owner');
+  // --input sends a file as the body, whose own sha would stand over the pinned field.
+  if (named(/^--input$/).length) return no('a merge with --input sends a body the broker cannot read: pin the head with -f sha=<the reviewed head> alone');
+  // The pinned sha: --match-head-commit <sha>; on the endpoint, the one field named sha (-f, -F, --field, --raw-field).
+  const pinned = api ? named(/^(?:-f|-F|--field|--raw-field)$/).map(([, v]) => v ?? '').filter((v) => /^sha=/.test(v)).map((v) => v.slice(4)) : named(/^--match-head-commit$/).map(([, v]) => v ?? '');
+  if (pinned.length !== 1 || !/^[0-9a-f]{40}$/.test(pinned[0])) return no(`the merge names no head: run it with ${api ? '-X PUT … -f sha=<the reviewed head, 40 hex>' : '--match-head-commit <the reviewed head, 40 hex>'}, the head the master's go names, or it waits for the owner`);
+  try {
+    const lib = await import('../skills/master/scripts/lib/approve.mjs');
+    const { withLock } = await import('./lib/lock.mjs');
+    return withLock(join(D, lib.APPROVALS_FILE), () => {
+      const go = unspentGo(lib, D, worker, no);
+      if (!go) return false;
+      if (go.head !== pinned[0]) return no(`the go ${go.id} is for ${String(go.head ?? 'no head').slice(0, 12)}, not ${pinned[0].slice(0, 12)}: ask the master for a go at the PR's head`);
+      spend(lib, D, input, worker, go);
+      return true;
+    });
+  } catch {
+    return false; // a library or the lock that fails: the request is queued, as any other
+  }
+}
+
 // #625: the merge rule's last push, `git push origin <branch>:main` after the squash, runs on the master's go
 // (worker.mjs --go, a `go` line in approvals.jsonl): a plain push (no force, no +) of the worker's own branch to main,
 // when the worker's latest go has carried no merge push yet and the push is a fast-forward of the clone's origin/main
@@ -446,22 +523,10 @@ async function goPush(input, worker, D, why = {}) {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
     return withLock(join(D, lib.APPROVALS_FILE), () => {
-      const recs = lib.entries(join(D, lib.APPROVALS_FILE)).filter((r) => r?.worker === worker.name);
-      // Only a go recorded since this worker started: a name is used again after --end, and an old unspent go
-      // (its merge landed another way) must not carry a new worker's push.
-      // #717: a `started` missing or not the ISO time worker.mjs writes (a hand-edited entry; Date.parse reads '2026' as
-      // a date) refuses, never reads as 0, the dawn of time.
-      const since = /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(worker.started ?? '') ? Date.parse(worker.started) : NaN;
-      if (!Number.isFinite(since)) return no('your started in workers.json is not an ISO time, so no go can be dated after it: ask the master, never edit workers.json');
-      const go = recs.findLast((r) => r.kind === lib.GO && Date.parse(r.at) >= since);
-      if (!go || typeof go.id !== 'string') return no('no go from the master since you started: ask the master for --go');
-      // #717: the go is spent when the push is let through, so a push the remote refused needs a new --go.
-      if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return no(`the go ${go.id} was spent on an earlier merge push: ask the master for a new --go`);
+      const go = unspentGo(lib, D, worker, no);
+      if (!go) return false;
       if (spawnSync('git', ['-C', worker.worktree, 'merge-base', '--is-ancestor', 'refs/remotes/origin/main', `refs/heads/${branch}`], { stdio: 'ignore', timeout: 5000 }).status !== 0) return no(`${branch} is not a fast-forward of origin/main in your clone: git fetch origin, rebase onto origin/main, run the check, and ask the master for a new --go`);
-      lib.record(D, {
-        at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
-        decision: 'allow', by: 'master', via: 'broker', proof: 'go-merge', carried: go.id, session: input.session_id,
-      });
+      spend(lib, D, input, worker, go);
       return true;
     });
   } catch {
@@ -615,6 +680,8 @@ async function serve(input, worker, D) {
   }
   // #573, #625: the merge push of the worker's own branch to main, on the master's recorded go.
   if (await goPush(input, worker, D, why)) answer('allow');
+  // #995: a GitHub-side merge (gh pr merge, gh api …/merge) pinned to the go's head, on the same go, spent the same way.
+  if (await goMerge(input, worker, D, why)) answer('allow');
   // #737: a plain push to a branch the owner granted this worker.
   if (await grantPush(input, worker, D, why)) answer('allow');
   // #766: the owner's approvals auto switch allows a routine request at once, recorded (by switch, proof approvals-auto),
