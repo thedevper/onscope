@@ -695,6 +695,7 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `echo $(( # ((\ntrue ) ); K=1 ${T} -f x`,
     `echo $(( # ((\ntrue ) ); K=1 ${T} -f x; echo ))`,
     `echo $(( 1 + ( 2 ; K=1 ${T} -f x`,
+    `echo $((true;#((\ntrue ) ); K=1 ${T} -f x; true;#))`,
     // A backquote (inside ` ` the shell ends there first) or any backslash (\<newline> joins $ and ( ): Gemini review.
     'echo "$(( `K=1 ' + T + ' -f x` ))"',
     'echo `echo $(( 1` ; echo `' + T + ' -f x # ))`',
@@ -702,7 +703,7 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `echo $(( $\\\n(K=1 ${T} -f x) ))`,
     `echo $(( 0$\\\n{a:+))} # $(K=1 ${T} -f x) ))`,
   ]) assert.ok(killCommands(c).some((k) => k.unreadable), c);
-  for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`, `echo $(( \${n:-1} + 2 ))`, `echo $(( 16#ff + 1 ))`]) assert.deepEqual(killCommands(c), [], c);
+  for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`, `echo $(( \${n:-1} + 2 ))`, `echo $(( 16#ff + 1 ))`, `echo $(( $# + \${#x} ))`]) assert.deepEqual(killCommands(c), [], c);
 });
 
 // #867 item 7: an interpreter's code refuses any mention of the tool, also where no word runs it as a command (an argv
