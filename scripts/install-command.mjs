@@ -15,8 +15,7 @@ export const MARK = '.onscope-source';
 // `dest`; a skill path "." is the whole repo.
 // The clone folder `clone` is a literal path, not $(mktemp -d), so the line reads the same every time it
 // is printed. Plain mkdir refuses it if it already exists, and only then is the trap
-// set, so the chain never removes a folder it did not make. No glob outside a read either: a
-// pattern under a temp folder whose path holds "claude" counts as one that may name the data folder.
+// set, so the chain never removes a folder it did not make.
 export function skillInstall({ source, ref, skills, names }, dest, clone) {
   const d = quote(clone);
   const to = quote(dest);
