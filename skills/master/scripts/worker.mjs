@@ -529,8 +529,20 @@ const testsLine = (repoDir, owns) => {
 // Workers in one repo share its local services (2026-11-17: two workers in one web repo met each other's seed data,
 // port and login rate limit, and one took the other's failing test for a bug). The others registered on repoDir.
 const SHARED = "you share its local services: the database, seed files, ports and login rate limits. Run your server on a port of your own, rerun a failing test alone once before you call it a bug, and keep each migration additive and safe while another worker's server runs";
+// #979: the line and the Tell messages are for a repo that has local services; a repo without them (onscope itself) got
+// one SendMessage per peer for nothing. A few file checks: a compose file, an .env* naming a database, redis or port,
+// or a package.json script that starts a server.
+const hasServices = (repoDir) => quiet(() => {
+  const names = readdirSync(repoDir);
+  if (names.some((n) => /^(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml$/.test(n))) return true;
+  // One unreadable entry (a .envs/ folder) must not hide the other signs.
+  if (names.some((n) => /^\.env(?:\..+)?$/.test(n) && quiet(() => /^\s*(?:export\s+)?(?:DATABASE_URL|REDIS_URL|PORT)\s*=/m.test(readFileSync(join(repoDir, n), 'utf8')), false))) return true;
+  const scripts = quiet(() => readJson(join(repoDir, 'package.json'))?.scripts, {}) ?? {};
+  return Object.entries(scripts).some(([k, v]) => /^(?:dev|start|serve|server)(?::|$)/.test(k) && typeof v === 'string');
+}, false);
 const peersOf = (ws, repoDir, self) => {
   if (typeof repoDir !== 'string') return []; // an old registry entry without repoPath
+  if (!hasServices(repoDir)) return [];
   const here = real(repoDir);
   return ws.filter((w) => w.name !== self && typeof w.repoPath === 'string' && real(w.repoPath) === here);
 };

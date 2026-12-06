@@ -675,6 +675,7 @@ test("--role: the skills line names only the role's own skills, never another ro
 // for the earlier ones.
 test('two workers in one repo: the later brief names the earlier one and the start prints the line for it; --rebrief names both ways', () => {
   const s = setup();
+  writeFileSync(join(s.repo, 'docker-compose.yml'), 'services: {}\n'); // a repo with local services
   const first = start(s, 'web-a', ['--thread', 'shop-demo/web-a']);
   assert.equal(first.code, 0, first.stderr);
   const brief = (n) => readFileSync(join(s.data, 'briefs', `${n}.md`), 'utf8');
@@ -696,11 +697,46 @@ test('two workers in one repo: the later brief names the earlier one and the sta
   assert.doesNotMatch(brief('web-a'), /\*\*Shared repo:\*\*/);
 });
 
+// #979: a repo with no local services got the Shared repo line and one Tell per peer for nothing.
+test('#979: no Shared repo line and no Tell line without local services; each service sign brings both back', () => {
+  const signs = {
+    none: null,
+    'a script that is no server': ['package.json', JSON.stringify({ scripts: { test: 'node --test', build: 'tsc' } }), false],
+    compose: ['compose.yaml', 'services: {}\n', true],
+    'a database in .env.local': ['.env.local', 'DATABASE_URL=postgres://localhost/demo\n', true],
+    'a port in .env': ['.env', 'PORT=3000\n', true],
+    'a comment in .env': ['.env', '# PORT=3000\n', false],
+    'a dev script': ['package.json', JSON.stringify({ scripts: { dev: 'next dev' } }), true],
+    'a start:dev script': ['package.json', JSON.stringify({ scripts: { 'start:dev': 'nest start --watch' } }), true],
+    'a .envs folder beside a dev script': ['.envs/x', '', true, JSON.stringify({ scripts: { dev: 'next dev' } })],
+  };
+  for (const [what, sign] of Object.entries(signs)) {
+    const s = setup();
+    const services = sign ? sign[2] : false;
+    if (sign) {
+      mkdirSync(dirname(join(s.repo, sign[0])), { recursive: true });
+      writeFileSync(join(s.repo, sign[0]), sign[1]);
+      if (sign[3]) writeFileSync(join(s.repo, 'package.json'), sign[3]);
+    }
+    assert.equal(start(s, 'web-a', ['--thread', 'shop-demo/web-a']).code, 0);
+    const a = workers(s).find((w) => w.name === 'web-a');
+    s.session(process.pid, { sessionId: a.session, cwd: a.worktree, kind: 'bg', name: 'web-a', status: 'busy' });
+    const second = start(s, 'web-b', ['--thread', 'shop-demo/web-b']);
+    assert.equal(second.code, 0, second.stderr);
+    const brief = readFileSync(join(s.data, 'briefs', 'web-b.md'), 'utf8');
+    for (const [text, re] of [[brief, /\*\*Shared repo:\*\*/], [second.stdout, /Tell web-a with SendMessage/]]) {
+      if (services) assert.match(text, re, what);
+      else assert.doesNotMatch(text, re, what);
+    }
+  }
+});
+
 // #512: each new worker in a repo printed a Tell line for every earlier one, and the message woke an idle or waiting
 // worker for nothing. Those are not told; a busy one, one running a shell or one mid-turn on a permission dialog still is.
 test('#512: a start beside an idle or waiting worker prints no Tell line for it; a busy, shell or permission-waiting one is still told', () => {
   for (const [status, told, waitingFor] of [['idle', false], ['waiting', false, 'input needed'], ['waiting', true, 'permission'], ['busy', true], ['shell', true]]) {
     const s = setup();
+    writeFileSync(join(s.repo, 'docker-compose.yml'), 'services: {}\n');
     assert.equal(start(s, 'web-a', ['--thread', 'shop-demo/web-a']).code, 0);
     const a = workers(s).find((w) => w.name === 'web-a');
     s.session(process.pid, { sessionId: a.session, cwd: a.worktree, kind: 'bg', name: 'web-a', status, ...(waitingFor ? { waitingFor } : {}) });
