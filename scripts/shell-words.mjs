@@ -350,6 +350,9 @@ function math(line, i) {
   let d = 0;
   for (let j = i + 3; j < line.length; j++) {
     if (`'"\\\``.includes(line[j]) || (line.startsWith('${', j) && /^[^}]*[()'"\\$`]/.test(line.slice(j + 2)))) r.unsure = true;
+    // A # where a comment can start (not 16#ff): sh reads $(( # ((<newline>true ) ); cmd as $( ( ) ), so ( ) in it count for
+    // nothing and cmd runs (Gemini review).
+    if (line[j] === '#' && /[\s(]/.test(line[j - 1])) r.unsure = true;
     if (line[j] === '\\') j++;
     else if (line.startsWith('$((', j)) {
       const m = math(line, j);
@@ -370,6 +373,8 @@ function math(line, i) {
       break;
     }
   }
+  // Read to the line's end without its end: whatever the shell runs after its own end is hidden here.
+  if (r.end === line.length && !r.sub) r.unsure = true;
   memo.at.set(i, r);
   return r;
 }
