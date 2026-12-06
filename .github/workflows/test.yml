@@ -121,7 +121,7 @@ jobs:
       - if: steps.tested.outputs.hit != 'true'
         run: |
           prefix="$RUNNER_TEMP/npm-global"
-          npm install -g --prefix "$prefix" @anthropic-ai/claude-code@2.1.317
+          npm install -g --prefix "$prefix" @anthropic-ai/claude-code@2.1.337
           echo "$prefix/bin" >> "$GITHUB_PATH"
       - if: steps.tested.outputs.hit != 'true'
         run: |
