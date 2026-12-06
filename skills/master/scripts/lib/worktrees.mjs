@@ -31,12 +31,17 @@ let GIT_ENV;
 // git's own folder and node's, then the system folders; no system config, no hooks, no fsmonitor (as worker.mjs runs it),
 // and no signature check, whose gpg.program a worker's repo config names (#572: the broker's watch reads worker trees).
 const gitEnv = () => (GIT_ENV ??= { PATH: [...new Set([dirname(GIT ??= which('git')), dirname(real(process.execPath)), '/usr/bin', '/bin'])].join(':'), HOME: quiet(() => real(home()), process.env.HOME ?? ''), GIT_CONFIG_NOSYSTEM: '1', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) });
-export function git(args, raw = false, timeout = undefined, env = gitEnv(), input = undefined) {
-  const res = spawnSync((GIT ??= which('git')), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', ...args], { encoding: 'utf8', env, timeout, input, maxBuffer: 256 * 1024 * 1024 });
+// The limit of a git call that names none: none by default (worker.mjs --sweep and --end wait as long as git takes); the
+// morning report sets one (#1013: under launchd, git on a repo on an external volume the job has no privacy grant for
+// waits in open() with no error, so only a timeout ends it). SIGKILL, so a git that ignores SIGTERM still ends.
+let TIMEOUT;
+export const gitTimeout = (ms) => (TIMEOUT = ms);
+export function git(args, raw = false, timeout = TIMEOUT, env = gitEnv(), input = undefined) {
+  const res = spawnSync((GIT ??= which('git')), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', ...args], { encoding: 'utf8', env, timeout, killSignal: 'SIGKILL', input, maxBuffer: 256 * 1024 * 1024 });
   if (res.status !== 0) {
     let i = 0;
     while (i < args.length && args[i].startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
-    const reason = (res.stderr || res.error?.message || '').trim();
+    const reason = res.error?.code === 'ETIMEDOUT' ? `git timed out after ${Math.ceil(timeout / 1000)} s` : (res.stderr || res.error?.message || '').trim();
     throw Object.assign(new Error(`git ${args[i] ?? ''} failed: ${reason}`), { reason });
   }
   return raw ? res.stdout : res.stdout.trim();
@@ -306,7 +311,10 @@ export function unmerged(top, ref) {
 // and `ref`); `commits` maps each commit to the paths it touched.
 function ahead(top, ref) {
   git(['-C', top, 'rev-parse', '--verify', '-q', `${ref}^{commit}`]);
-  if (quiet(() => git(['-C', top, 'rev-parse', '--is-shallow-repository']), '') === 'true' && spawnSync((GIT ??= which('git')), ['-C', top, 'merge-base', ref, 'HEAD'], { env: gitEnv() }).status !== 0) {
+  const shallow = quiet(() => git(['-C', top, 'rev-parse', '--is-shallow-repository']), '') === 'true';
+  const base = shallow && spawnSync((GIT ??= which('git')), ['-C', top, 'merge-base', ref, 'HEAD'], { env: gitEnv(), timeout: TIMEOUT, killSignal: 'SIGKILL' });
+  if (base?.error) throw base.error;
+  if (base && base.status !== 0) {
     throw new Error(`the clone is shallow and its history no longer reaches ${ref}; git fetch --unshallow there restores it`);
   }
   const all = ['-c', 'diff.ignoreSubmodules=none', '-C', top];
@@ -375,7 +383,7 @@ function undoes(at, into, from, to) {
   try {
     const env = { ...gitEnv(), GIT_INDEX_FILE: join(dir, 'index') };
     git([...at, 'read-tree', into], false, undefined, env);
-    const undo = spawnSync(GIT, [...at, 'apply', '--cached', '--check', '-R', '--unidiff-zero'], { input: git([...at, 'diff', ...DIFF, '-U0', from, to], true), encoding: 'utf8', env });
+    const undo = spawnSync(GIT, [...at, 'apply', '--cached', '--check', '-R', '--unidiff-zero'], { input: git([...at, 'diff', ...DIFF, '-U0', from, to], true), encoding: 'utf8', env, timeout: TIMEOUT, killSignal: 'SIGKILL' });
     if (undo.error) throw undo.error;
     return undo.status === 0;
   } finally {
@@ -463,7 +471,8 @@ const claudeMade = (repo, e) => under(quiet(() => real(e.path), e.path), join(re
 // Every worktree Claude Code made under `repos`, judged and, unless dryRun, removed when it may go. Rows of
 // { repo, path, branch, kib, removed, keep }. `read` reads the live sessions (readLive), once to judge and again
 // before each removal; a read that fails keeps every worktree.
-export function sweep(repos, { dryRun = false, read = readLive, live = read(), workers = [] } = {}) {
+// `sizes: false` leaves out du (up to 300 s a worktree) for a caller that prints no size (the morning report).
+export function sweep(repos, { dryRun = false, read = readLive, live = read(), workers = [], sizes = true } = {}) {
   const rows = [];
   for (const r of repos) {
     let repo;
@@ -483,7 +492,7 @@ export function sweep(repos, { dryRun = false, read = readLive, live = read(), w
       base = { error: first(err) };
     }
     for (const e of list) {
-      const kib = sizeKiB(e.path);
+      const kib = sizes ? sizeKiB(e.path) : null;
       const v = judge(repo, e, { base, live, workers });
       const done = v.remove && !dryRun ? removeTree(repo, e, read()) : v;
       // #792: an idle worktree that stays loses its build output; a session that started in it meanwhile keeps it.

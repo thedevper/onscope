@@ -4,12 +4,21 @@ import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSyn
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { deniedOnTimeout, github, learnCount, leftBehind, main, prState, redRuns, render, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
-import { tempDir } from './helpers.mjs';
+import { ROOT, tempDir } from './helpers.mjs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { which } from '../scripts/lib/tools.mjs';
 
 const NOW = Date.parse('2026-12-06T00:30:00Z');
 const SINCE = Date.parse('2026-12-05T00:30:00Z');
 const lines = (rows) => rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
 const report = (from, at) => ({ id: `m-${from}-${at}`, at, from, text: 'done' }); // an inbox message as inbox.mjs writes it
+
+// A registered repo the report can read: main reads each with git before the rest (#1013).
+function gitRepo() {
+  const dir = tempDir();
+  execFileSync('git', ['-C', dir, 'init', '-q'], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+  return dir;
+}
 
 function data({ threads = {}, events = [], reports = [] } = {}) {
   const D = tempDir();
@@ -138,6 +147,7 @@ test('worktrees: a failed session read is a FAIL; a registered worker\'s or a li
   };
   const r = leftBehind({ repos: ['/r/app'], live: [{ cwd: '/r/app/.claude/worktrees/live' }], workers: [{ name: 'w1', worktree: '/r/app/.claude/worktrees/w1' }], run });
   assert.equal(opts.dryRun, true, 'never removes');
+  assert.equal(opts.sizes, false, 'no du: the report prints no size (#1013)');
   assert.deepEqual(r, { rows: ['app/done (fix/done): รวมแล้ว สะอาด ลบได้ด้วย worker.mjs --sweep', 'app/old (fix/old): it holds 2 ignored files'], fail: '/r/gone: cannot list its worktrees (not a git repo)' });
 });
 
@@ -169,7 +179,7 @@ test('main: writes the report and moves the mark; a failed merged read keeps it;
   t.mock.method(process.stdout, 'write', () => true);
   const calls = [];
   const ok = (args) => (calls.push(args), []);
-  const deps = (gh, now) => ({ now, repos: ['/r/app'], live: [], gh, slug: () => 'o/app' });
+  const deps = (gh, now) => ({ now, repos: [gitRepo()], live: [], gh, slug: () => 'o/app' });
   writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
   const mark = () => JSON.parse(readFileSync(join(D, 'morning-report.json'), 'utf8')).lastAt;
   const report = () => readFileSync(join(D, 'morning-report.md'), 'utf8');
@@ -209,7 +219,7 @@ test('main: a mark after now is a FAIL line, the last day is read and the mark s
   const future = new Date(NOW + 3 * 24 * 3600_000).toISOString();
   writeFileSync(join(D, 'morning-report.json'), JSON.stringify({ lastAt: future }));
   const calls = [];
-  main([], { now: NOW, repos: ['/r/app'], live: [], gh: (args) => (calls.push(args), []), slug: () => 'o/app' });
+  main([], { now: NOW, repos: [gitRepo()], live: [], gh: (args) => (calls.push(args), []), slug: () => 'o/app' });
   assert.equal(JSON.parse(readFileSync(join(D, 'morning-report.json'), 'utf8')).lastAt, future, 'the mark stays');
   const text = readFileSync(join(D, 'morning-report.md'), 'utf8');
   assert.match(text, /- FAIL: เวลาในบันทึกครั้งก่อนอยู่ในอนาคต/);
@@ -255,6 +265,46 @@ test('github: a repo whose origin cannot be read is a FAIL row naming it; an ori
     assert.match(out[k].fail, /^\/r\/broken: origin อ่านไม่ได้ \(fatal: No such remote 'origin'\)$/, k);
     assert.deepEqual(out[k].rows, []);
   }
+});
+
+// #1013: under launchd, git on a repo on an external volume the job has no privacy grant for blocks in open() with no
+// error. A fake git that sleeps on one repo, deaf to SIGTERM so only the SIGKILL ends it, stands in for it: the report is written within the timeout, that repo is one
+// line, the other repo is still read, and the mark stays (its merged PRs were not read).
+test('main: a repo whose git read hangs is one could-not-read line within the timeout; the rest of the report is written', () => {
+  const config = tempDir();
+  const D = join(config, 'onscope');
+  mkdirSync(D, { recursive: true });
+  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
+  const hang = join(tempDir(), 'stuck-app');
+  mkdirSync(hang);
+  const ok = gitRepo();
+  const bin = tempDir();
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *stuck-app*) trap '' TERM; exec sleep 60;; esac\nexec ${which('git')} "$@"\n`);
+  chmodSync(join(bin, 'git'), 0o755);
+  const script = `import { main } from ${JSON.stringify(join(ROOT, 'skills/master/scripts/morning-report.mjs'))};
+main([], { now: ${NOW}, repos: ${JSON.stringify([hang, ok])}, live: [], gh: () => [], slug: () => 'o/app', gitTimeout: 1000 });`;
+  const t0 = Date.now();
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL', env: { ...process.env, CLAUDE_CONFIG_DIR: config, PATH: `${bin}:${process.env.PATH}` } });
+  const took = Date.now() - t0;
+  assert.equal(r.status, 0, `the report ends (took ${took} ms, signal ${r.signal}): ${r.stderr}`);
+  assert.ok(took < 15_000, `within the timeout, not the fake git's 60 s (took ${took} ms)`);
+  const text = readFileSync(join(D, 'morning-report.md'), 'utf8');
+  assert.match(text, new RegExp(`- FAIL: ${hang.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: could not read \\(git timed out after 1 s\\)`));
+  assert.equal(text.split(hang).length - 1, 1, 'one line for the unreadable repo');
+  assert.match(text, /## worker ที่ติด[^\n]*\n- ไม่มี worker ติด/, 'the rest is written');
+  for (const h of ['PR ที่ merge แล้ว', 'CI แดงบน main', 'worktree ที่ค้างไว้']) assert.match(text, new RegExp(`## ${h}\\n- FAIL: 1 repo อ่านไม่ได้ \\(บรรทัด FAIL ด้านบน\\)\\n`), `${h}: never "none" with a repo left out`);
+  assert.match(text, /รายงานถัดไปเริ่มจากเวลาเดิมอีกครั้ง/);
+  assert.throws(() => readFileSync(join(D, 'morning-report.json')), /ENOENT/, 'the mark stays');
+});
+
+// gemini review of #1014: the launchd job names the script through the install record's path, which may run through a
+// link; the entry check compared it with node's real path as written, so the job ran nothing and exited 0.
+test('morning-report.mjs run through a linked folder still runs', () => {
+  const link = join(tempDir(), 'link');
+  symlinkSync(ROOT, link);
+  const r = spawnSync(process.execPath, [join(link, 'skills/master/scripts/morning-report.mjs'), '--since', 'yesterday'], { encoding: 'utf8' });
+  assert.equal(r.status, 1, 'it ran and refused the bad --since');
+  assert.match(r.stderr, /morning-report: FAIL --since "yesterday" is not a time/);
 });
 
 function empty() {

@@ -13,9 +13,11 @@
 //   state `unknown`, never `down`.
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
 import { unread } from '../../../../scripts/lib/inbox.mjs';
+import { quote } from '../../../../scripts/lib/quote.mjs';
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
 import { listAgents, MASTER_VAR, STALL_SETTLE_MS, stalled } from '../../../../scripts/lib/wake.mjs';
 import { githubRepo } from './inbox-watch.mjs';
@@ -181,20 +183,30 @@ export function beatStep(saved, state, t) {
 const LABEL = 'com.onscope.change-watch';
 // The launchd job that runs --beat every 5 minutes (macOS); printed for the owner to install by hand. launchd gives a
 // job only /usr/bin:/bin:/usr/sbin:/sbin, where claude is not found and the master would always read unknown: the
-// job carries the PATH (and CLAUDE_CONFIG_DIR, when set) of the shell that printed it.
-export function plist(node, script, env = process.env) {
+// job carries the PATH (and CLAUDE_CONFIG_DIR, when set) of the shell that printed it. Like scripts/morning-report.plist
+// it finds the installed onscope (Claude Code's install record, a user install first) and node (on that PATH) at each
+// run, never a versioned plugin cache folder or a Homebrew Cellar node that the next update removes (#1013). `config`:
+// the Claude config folder whose install record it reads.
+export function plist(config, env = process.env) {
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const vars = ['PATH', 'CLAUDE_CONFIG_DIR'].filter((k) => env[k]).map((k) => `    <key>${k}</key><string>${esc(env[k])}</string>\n`).join('');
+  const find = `const p=require(process.argv[1]).plugins;const e=Object.entries(p).flatMap(([k,l])=>k.startsWith("onscope@")?l:[]).sort((a,b)=>(b.scope==="user")-(a.scope==="user"))[0];if(!e)process.exit(1);console.log(e.installPath)`;
+  const sh = `root="$(node -e ${quote(find)} ${quote(join(config, 'plugins', 'installed_plugins.json'))})" || { echo "change-watch: FAIL onscope is not installed"; exit 1; }; exec node "$root/skills/master/scripts/lib/change-watch.mjs" --beat`;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  onscope's change watch beat (skills/master/scripts/lib/change-watch.mjs, its beat), every 5 minutes. It runs the installed
+  onscope's copy with the node on PATH, both found at each run. It reads no repo, so it needs no Removable Volumes or
+  Full Disk Access grant (the morning report's job does, for a repo on an external volume).
+-->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>${LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${esc(node)}</string>
-    <string>${esc(script)}</string>
-    <string>--beat</string>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>${esc(sh)}</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -242,10 +254,16 @@ async function beat() {
   if (JSON.stringify(save) !== JSON.stringify(saved)) writeJsonAtomic(file, save);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// argv[1] by its real path: node loads the module by its real one, and the job names it through the install record's
+// path, which may run through a link (gemini review of #1014: a linked path ran nothing and exited 0).
+let started = process.argv[1];
+try {
+  started = realpathSync.native(started);
+} catch {}
+if (started && fileURLToPath(import.meta.url) === started) {
   const arg = process.argv[2];
   if (arg === '--beat') await beat();
-  else if (arg === '--plist') process.stdout.write(plist(process.execPath, fileURLToPath(import.meta.url)));
+  else if (arg === '--plist') process.stdout.write(plist((await import('../../../../scripts/lib/paths.mjs')).configDir()));
   else {
     process.stderr.write('usage: change-watch.mjs --beat | --plist\n');
     process.exit(2);

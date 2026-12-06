@@ -22,12 +22,13 @@ import { liveAgents } from '../../../scripts/lib/live.mjs';
 import { linesOf, MISSED_FILE } from '../../../scripts/lib/missed-rows.mjs';
 import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
 import { githubRepo } from './lib/inbox-watch.mjs';
-import { liveIn, readLive, registeredRepos, sweep } from './lib/worktrees.mjs';
+import { git, gitTimeout, liveIn, readLive, registeredRepos, sweep } from './lib/worktrees.mjs';
 import { frontmatter } from '../../map/scripts/store.mjs';
 
 const DAY = 24 * 3600_000;
 const IDLE_MS = 2 * 3600_000; // an in-progress thread untouched this long, its session not busy, is idle
 const MARK = 'morning-report.json';
+const GIT_MS = 20_000; // each git call's limit (#1013); a fetch keeps its own 60 s
 const OUT = 'morning-report.md';
 const first = (err) => String(err?.stderr || err?.message || err).trim().split('\n')[0].slice(0, 200);
 const jsonl = (text) => String(text ?? '').split('\n').flatMap((l) => { try { return l.trim() ? [JSON.parse(l)] : []; } catch { return []; } });
@@ -129,7 +130,7 @@ export function leftBehind({ repos, live, workers, run = sweep }) {
   const held = new Set(workers.map((w) => typeof w.worktree === 'string' && realOr(w.worktree)));
   const rows = [];
   const fails = [];
-  for (const r of run(repos, { dryRun: true, live, workers })) {
+  for (const r of run(repos, { dryRun: true, live, workers, sizes: false })) {
     if (r.error) fails.push(`${r.repo}: ${r.error}`);
     else if (!held.has(realOr(r.path)) && !liveIn(live, realOr(r.path))) rows.push(`${basename(r.repo)}/${basename(r.path)} (${r.branch ?? 'detached'}): ${r.may ? 'รวมแล้ว สะอาด ลบได้ด้วย worker.mjs --sweep' : String(r.keep).split('; ')[0].replace(/ \(.*/s, '')}`);
   }
@@ -165,13 +166,15 @@ export function redRuns(runs) {
   return red;
 }
 
-const ghCall = (args) => JSON.parse(execFileSync('gh', args, { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] }));
+// SIGKILL on a timeout, so a child that ignores SIGTERM still ends (#1013).
+const ghCall = (args) => JSON.parse(execFileSync('gh', args, { encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] }));
 
-// owner/name of a repo's GitHub origin, or '' for an origin elsewhere; throws when the origin cannot be read.
-const slugOf = (dir) => githubRepo(execFileSync('git', ['-C', dir, 'remote', 'get-url', 'origin'], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] })) ?? '';
+// owner/name of a repo's GitHub origin, or '' for an origin elsewhere; throws when the origin cannot be read. Through
+// worktrees.mjs's git(), so the report's one git limit holds here too.
+const slugOf = (dir) => githubRepo(git(['-C', dir, 'remote', 'get-url', 'origin'])) ?? '';
 function defaultBranch(dir) {
   try {
-    return execFileSync('git', ['-C', dir, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().replace(/^origin\//, '');
+    return git(['-C', dir, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).replace(/^origin\//, '');
   } catch {
     return 'main';
   }
@@ -202,6 +205,22 @@ export function github(repos, since, { gh = ghCall, slug = slugOf, base = defaul
     read('red', ['run', 'list', '-R', s, '--branch', base(dir), '--limit', '30', '--json', 'workflowName,status,conclusion,url'], redRuns);
   }
   return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.fails.length ? { rows: v.rows, fail: v.fails.join('; ') } : { rows: v.rows }]));
+}
+
+// The repos git can read, and one line for each it cannot (#1013): a read that fails or times out leaves that repo out
+// of the GitHub and worktree reads instead of holding up the report. Every later git call has the same limit.
+export function readable(repos) {
+  const ok = [];
+  const unread = [];
+  for (const dir of repos) {
+    try {
+      git(['-C', dir, 'rev-parse', '--git-common-dir']);
+      ok.push(dir);
+    } catch (err) {
+      unread.push(`${dir}: could not read (${first(err.reason || err)})`);
+    }
+  }
+  return { ok, unread };
 }
 
 // New learn proposals: the items of learn.md's sections whose window ends after `since`. No rows when there is no file.
@@ -237,6 +256,7 @@ export function render(s, { since, now }) {
     `# รายงานเช้า ${t(now)}`,
     `ช่วง ${t(since)} ถึง ${t(now)}. อ่านอย่างเดียว ไม่มี model; FAIL = อ่านไม่ได้ ไม่ใช่ "ไม่มี".`,
     ...(s.markFail ? [`- FAIL: ${s.markFail}`] : []),
+    ...(s.unread ?? []).map((l) => `- FAIL: ${l}`),
     '',
     section('PR ที่ merge แล้ว', s.merged),
     section('PR ที่เปิดอยู่', s.open),
@@ -283,6 +303,9 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     }
   }
   if (!repoFail && !repos.length) repoFail = 'ไม่มี repo ที่ลงทะเบียนไว้ (broker.json repos ว่างหรือไม่มีไฟล์)';
+  gitTimeout(deps.gitTimeout ?? GIT_MS);
+  const { ok, unread } = readable(repos);
+  repos = ok;
   let workers;
   let regFail = '';
   try {
@@ -301,7 +324,10 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     worktrees: regFail || repoFail ? { fail: regFail || repoFail } : leftBehind({ repos, live, workers }),
     learn: learnCount(join(configDir(), 'skills', 'onscope-audit', 'runs', 'learn.md'), since),
     markFail,
+    unread,
   };
+  // A section that left a repo out says so, never "none"; its merged PRs unread also keep the mark.
+  if (unread.length) for (const k of ['merged', 'open', 'red', 'worktrees']) s[k] = { ...s[k], fail: [s[k].fail, `${unread.length} repo อ่านไม่ได้ (บรรทัด FAIL ด้านบน)`].filter(Boolean).join('; ') };
   const scheduled = o.since === undefined && o.out === undefined;
   const keep = !!markFail || WINDOWED.some((k) => s[k].fail);
   let text = render(s, { since, now });
@@ -315,7 +341,9 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   process.stdout.write(`${file}\n`);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+// argv[1] by its real path: node loads the module by its real one, and the launchd job names it through the install
+// record's path, which may run through a link (gemini review of #1014: a linked path ran nothing and exited 0).
+if (import.meta.url === pathToFileURL(realOr(process.argv[1] ?? '')).href) {
   try {
     main();
   } catch (err) {

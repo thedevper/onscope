@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 import { send } from '../scripts/lib/inbox.mjs';
@@ -242,10 +242,41 @@ test('repoOf reads the GitHub repo and default branch through the runner; plist 
   assert.deepEqual(await repoOf(noHead({ exitCode: 1, stdout: '', stderr: 'HTTP 401: Bad credentials\n' }), '/x'), { error: 'no origin/HEAD and gh repo view failed (HTTP 401: Bad credentials)' });
   assert.deepEqual(await repoOf(git({ exitCode: 128, stdout: '', stderr: 'fatal: not a git repository\n' }), '/x'), { error: 'fatal: not a git repository' });
   assert.deepEqual(await repoOf(git(undefined), '/x'), { error: 'git did not run or ran past 10 s' });
-  const p = plist('/usr/bin/node', '/a&b/change-watch.mjs', { PATH: '/tmp/example/bin:/usr/bin', HOME: '/tmp/example' });
-  assert.match(p, /<string>\/a&amp;b\/change-watch\.mjs<\/string>\s*<string>--beat<\/string>/);
+  const p = plist('/tmp/example/.claude', { PATH: '/tmp/example/bin:/usr/bin', HOME: '/tmp/example' });
   assert.match(p, /<key>EnvironmentVariables<\/key>\s*<dict>\s*<key>PATH<\/key><string>\/tmp\/example\/bin:\/usr\/bin<\/string>\s*<\/dict>/, 'launchd PATH has no claude');
   assert.match(p, /<key>StartInterval<\/key><integer>300<\/integer>/);
+});
+
+// #1013: the job found the installed copy and node when it was printed, so a plugin update or brew upgrade left it on a
+// removed path. Now both are found at each run, as scripts/morning-report.plist does.
+test('plist names no versioned plugin cache or node path, and runs the copy the install record names at run time', () => {
+  const config = join(tempDir(), "it's config"); // a quote in the path stays one shell word
+  const install = (v) => {
+    const root = join(config, 'plugins', 'cache', 'onscope', 'onscope', v);
+    mkdirSync(join(root, 'skills', 'master', 'scripts', 'lib'), { recursive: true });
+    writeFileSync(join(root, 'skills', 'master', 'scripts', 'lib', 'change-watch.mjs'), `console.log('ran ${v}', process.argv.slice(2).join(' '))\n`);
+    writeFileSync(join(config, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'onscope@onscope': [{ scope: 'project', installPath: '/tmp/example/elsewhere' }, { scope: 'user', installPath: root }] } }));
+  };
+  install('9.9.1');
+  const p = plist(config, { PATH: '/tmp/example/bin:/usr/bin:/bin' });
+  assert.doesNotMatch(p, /\d+\.\d+\.\d+/, 'no version in the job');
+  assert.doesNotMatch(p, new RegExp(process.execPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'no node path pinned');
+  if (process.platform === 'darwin') execFileSync('plutil', ['-lint', '-'], { input: p }); // launchd's own parser (macOS only)
+  const sh = /<string>-c<\/string>\s*<string>([^<]*)<\/string>/.exec(p)[1].replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
+  const run = () => execFileSync('/bin/sh', ['-c', sh], { encoding: 'utf8', env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin` } });
+  assert.equal(run(), 'ran 9.9.1 --beat\n');
+  install('9.9.2'); // a plugin update: the same job runs the new copy
+  assert.equal(run(), 'ran 9.9.2 --beat\n');
+  assert.doesNotMatch(p.replace(/<!DOCTYPE[^>]*>/, '').replace(/<!--([\s\S]*?)-->/g, (_, c) => (c.includes('--') ? '<BAD>' : '')), /<BAD>/, 'no -- inside an XML comment');
+});
+
+// gemini review of #1014: the job names the script through the install record's path, which may run through a link,
+// while node loads the module by its real path; the entry check compared the two as written, so it ran nothing.
+test('change-watch.mjs run through a linked folder still runs', () => {
+  const link = join(tempDir(), 'link');
+  symlinkSync(ROOT, link);
+  const out = execFileSync(process.execPath, [join(link, 'skills/master/scripts/lib/change-watch.mjs'), '--plist'], { encoding: 'utf8' });
+  assert.match(out, /<key>Label<\/key><string>com\.onscope\.change-watch<\/string>/);
 });
 
 // The broker's seen file (code-review on PR #1001): a --once that ends before its first change read lands keeps the

@@ -9,6 +9,9 @@
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.onscope.morning-report.plist
   and removes it with launchctl bootout gui/$(id -u)/com.onscope.morning-report, then trashes the copy.
   Its errors go to ~/Library/Logs/onscope-morning-report.log.
+  A registered repo on an external volume (/Volumes/...) needs the node this job runs to have Removable Volumes (or Full
+  Disk Access) in System Settings, Privacy &amp; Security: without it git waits on macOS's privacy check, the report stops
+  that read at its timeout and lists the repo as "could not read".
 -->
 <plist version="1.0">
 <dict>
