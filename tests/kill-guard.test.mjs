@@ -405,6 +405,10 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
     // #939 security review: a local remote's text is a shell line here, read whole.
     `ssh localhost 'cd /tmp && pkill -f ${OUT}'`,
     `ssh -t 127.0.0.1 "sleep 1; killall ${OUT}"`,
+    // #1006: a substitution inside arithmetic.
+    `echo $(( $(K=1 pkill -f ${OUT}) ))`,
+    `echo $(( $(true && pkill -f ${OUT}) ))`,
+    `echo "$(( \`K=1 pkill -f ${OUT}\` ))"`,
   ];
   const res = guard(bad);
   bad.forEach((c, i) => {
@@ -432,6 +436,8 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
     `pkill -f nothing-matches-${tag}`,
     `killall nothing-matches-${tag}`,
     `kill 999999`, // kill <pid> is not this guard's
+    'echo $(( 1 + 2 ))', // #1006: arithmetic, with and without a substitution
+    'echo $(( $(echo 3) + 1 ))',
     `echo pkill -f ${OUT}`,
     `grep -rn killall docs`,
     `git log --grep 'pkill -f ${OUT}' -1`, // a program that only reads its words
@@ -645,6 +651,21 @@ test('an ssh option that runs a local command line is read as one; the remote co
     `ssh -o ServerAliveInterval=30 host ${T} -f gunicorn`,
     `mosh --ssh="ssh -p 2222" host -- ${T} -f gunicorn`,
   ]) assert.deepEqual(killCommands(c), [], c);
+});
+
+// #1006: a substitution inside $(( )) runs its command like one anywhere else, so a kill there is read.
+test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a kill', () => {
+  const T = 'pk' + 'ill';
+  for (const c of [
+    `echo $(( $(K=1 ${T} -f x) ))`,
+    `echo $(( $(true && ${T} -f x) ))`,
+    'echo "$(( `K=1 ' + T + ' -f x` ))"',
+    `echo $(( 1 + $(${T} -f x) ))`,
+    `echo $(( $(( $(true; ${T} -f x) )) + 1 ))`,
+    `n=$(( $(sh -c '${T} -f x') ))`,
+    `echo $(( \\\n$(K=1 ${T} -f x) ))`,
+  ]) assert.deepEqual(killCommands(c), [{ prog: T, args: ['-f', 'x'] }], c);
+  for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`]) assert.deepEqual(killCommands(c), [], c);
 });
 
 // #867 item 7: an interpreter's code refuses any mention of the tool, also where no word runs it as a command (an argv

@@ -333,11 +333,24 @@ export function subEnd(line, i, close) {
   }
   return line.length;
 }
-// The index of the last ) of a $(( )) at i, as the main loop reads it.
-const math = (line, i) => {
-  const j = line.indexOf('))', i + 3);
-  return j < 0 ? line.length : j + 1;
-};
+// The index of the last ) of a $(( )) at i (or the line's end), past nested ( ), $(( )), $( ) and ` `: a )) that
+// closes a $( ) inside ends nothing ($(( $(echo 1))), #1006). subs gets [from, to) of each $( ) and ` ` inside, the
+// commands the shell runs there.
+function math(line, i, subs = []) {
+  let d = 0;
+  for (let j = i + 3; j < line.length; j++) {
+    if (line[j] === '\\') j++;
+    else if (line.startsWith('$((', j)) j = math(line, j, subs);
+    else if (line[j] === '`' || line.startsWith('$(', j)) {
+      const from = j + (line[j] === '`' ? 1 : 2);
+      j = subEnd(line, from, line[j] === '`' ? '`' : ')');
+      subs.push([from, j]);
+    } else if (line[j] === '(') d++;
+    else if (line[j] === ')' && d) d--;
+    else if (line[j] === ')' && line[j + 1] === ')') return j + 1;
+  }
+  return line.length;
+}
 
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];
@@ -408,11 +421,14 @@ export function shellWords(line, depth = 0, offset = 0) {
       at().t += t;
       k = j;
     } else if (two === '$(' && line[k + 2] === '(') {
-      const j = line.indexOf('))', k + 3);
+      const subs = [];
+      const j = math(line, k, subs);
+      // A $( ) or ` ` inside runs as its own command, as one outside does (#1006).
+      for (const [a, b] of subs) for (const sub of shellWords(line.slice(a, b), depth + group + 1, offset + a)) out.push({ ...sub, inSub: true });
       mark(true);
       at().dyn = true;
-      at().t += line.slice(k, j < 0 ? line.length : j + 2);
-      k = j < 0 ? line.length : j + 1;
+      at().t += line.slice(k, j + 1);
+      k = j;
     } else if (c === '`' || ((c === '$' || (!q && (c === '<' || c === '>'))) && line[k + 1] === '(')) {
       const from = k + (c === '`' ? 1 : 2);
       const j = subEnd(line, from, c === '`' ? '`' : ')');

@@ -119,3 +119,18 @@ test('a substitution holds exactly its own commands: comment, backslash, nested 
   ])
     assert.deepEqual(read(line), want, line);
 });
+
+// #1006: a $( ) or ` ` inside $(( )) runs as its own command, and a )) or ( ) inside ends no $(( )) early. sh, bash and
+// zsh print 1x y, 6z and 3 for the first three lines (measured).
+test('a substitution inside $(( )) is read as its own command, and the $(( )) ends where the shell ends it', () => {
+  const read = (line) => shellWords(line).map((c) => `${c.depth}${c.inSub ? ' sub' : ''} ${c.w.map((x) => x.t).join(' ')}`);
+  for (const [line, want] of [
+    ['echo $(( $(echo 1)))x y', ['1 sub echo 1', '0 echo $(( $(echo 1)))x y']],
+    ['echo $(( (1+(2)) * `echo 2` ))z', ['1 sub echo 2', '0 echo $(( (1+(2)) * `echo 2` ))z']],
+    ['echo "$(( $(( $(echo 2) )) + 1 ))"', ['1 sub echo 2', '0 echo $(( $(( $(echo 2) )) + 1 ))']],
+    ['echo $(( $(true && rm -rf build) ))', ['1 sub true', '1 sub rm -rf build', '0 echo $(( $(true && rm -rf build) ))']],
+    ['x=$(( 1 + 2 )); rm -rf build', ['0 x=$(( 1 + 2 ))', '0 rm -rf build']],
+    ['echo $(( 1 + 2', ['0 echo $(( 1 + 2']],
+  ])
+    assert.deepEqual(read(line), want, line);
+});
