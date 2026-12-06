@@ -132,6 +132,20 @@ test('the self-tune window starts at the commit that added the newest note', () 
   assert.doesNotMatch(step7, /git log -1 /);
 });
 
+// The 2026-12-06 tune: step 7 reads only tune-notes.md's last line (the file is 31 KB and grows each tune), and its
+// steps live in references/self-tune.md. A last `--until` anywhere in the file can be an older note's (a newest note
+// with none, or one quoting an older end), so the gate takes the last line's first `--until` and its date.
+test('the self-tune gate reads the newest note from the last line, and its steps from self-tune.md', () => {
+  const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
+  assert.match(step7, /tail -n 1 <tune-notes\.md> \| cut -c3-12; tail -n 1 <tune-notes\.md> \| grep -o -- '--until \[\^ \)`\]\*' \| head -n 1/);
+  assert.match(step7, /references\/self-tune\.md/);
+  assert.match(read('skills/review/references/self-tune.md'), /^2\. Retire a check only when/m);
+  const last = read('skills/review/references/tune-notes.md').replace(/\n$/, '').split('\n').pop(); // what tail -n 1 prints
+  assert.match(last, /^- \d{4}-\d{2}-\d{2}[:,]/, 'the last line is a dated note');
+  const until = /--until ([^ )`]*)/.exec(last)?.[1];
+  assert.ok(until && !Number.isNaN(Date.parse(until)), `the newest note's first --until is a date: ${until}`);
+});
+
 // #813: a lens wrote guard samples with a shell here-document closed by EOF; one sample held its own EOF line, the
 // outer one closed early and the next sample lines ran as commands in the session's folder. Samples are data: they
 // never pass through a shell parser, they reach the guard from node, and every probe runs inside the throwaway copy.
