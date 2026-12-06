@@ -544,8 +544,24 @@ test('the ledger is read again under the lock: a job another submit sent meanwhi
       clearTimeout(timer);
     }
   };
+  // The second feed may open only after the run's first read reached its end: a writer that opens while that read is
+  // still open is read by it (the sent line would be taken as the start's read, and the read under the lock would then
+  // wait for a writer for ever). The run takes the lock after its first read and before its second, so the lock file
+  // is the end condition (a fixed sleep would race the same way under load).
+  const lockFile = join(s.money, 'locks', 'pics.lock');
+  let ended;
+  run.then((r) => (ended = r));
+  const firstReadDone = async () => {
+    const until = Date.now() + 15000;
+    while (!existsSync(lockFile)) {
+      if (ended) throw new Error(`the run ended without waiting on the ledger again:${ended.out}${ended.err}`);
+      if (Date.now() > until) throw new Error('the run never took the lock');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
   try {
     await feed(''); // the start's read: nothing sent yet
+    await firstReadDone();
     await feed(sentLine); // the read under the lock: sent meanwhile
   } finally {
     // A reader held open to the end (it never reads): it frees a blocked open for writing, and a write of a run that
