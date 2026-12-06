@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { under } from '../scripts/lib/paths.mjs';
@@ -98,6 +98,22 @@ test('adopt moves the draft into the skills folder and never overwrites', () => 
   const user = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', join(s.cfg, 'skills')] });
   assert.equal(user.code, 1);
   assert.match(user.stderr, /loads in every session/);
+  assert.ok(!existsSync(join(s.cfg, 'skills', 'freeze-clock')));
+  // Only a project's .claude/skills: a typo'd repo root or the config folder itself is refused.
+  for (const other of [join(s.home, 'anywhere'), s.cfg, join(s.home, 'work', 'example-app'), join(s.home, 'x.claude', 'skills')]) {
+    const r2 = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', other] });
+    assert.equal(r2.code, 1, other);
+    assert.match(r2.stderr, /a project's \.claude\/skills/);
+    assert.ok(!existsSync(join(other, 'freeze-clock')));
+  }
+  // A link that names a project skills folder but leads to <config>/skills is read by where it leads.
+  mkdirSync(join(s.cfg, 'skills'), { recursive: true });
+  const linked = join(s.home, 'linked', '.claude');
+  mkdirSync(linked, { recursive: true });
+  symlinkSync(join(s.cfg, 'skills'), join(linked, 'skills'));
+  const viaLink = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', join(linked, 'skills')] });
+  assert.equal(viaLink.code, 1);
+  assert.match(viaLink.stderr, /loads in every session/);
   assert.ok(!existsSync(join(s.cfg, 'skills', 'freeze-clock')));
   assert.ok(existsSync(join(s.drafts, 'freeze-clock', 'SKILL.md')));
 });

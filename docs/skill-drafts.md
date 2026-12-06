@@ -20,7 +20,7 @@ Workers propose skills from merged work. The master reviews each draft before it
    - A draft of that name already waits.
    - The name is not lower-case kebab. This also stops a path in a name.
 4. The master runs `skill-drafts.mjs list` and reads each draft against its PR's diff and checks. Then it decides:
-   - `adopt <name> --into <skills folder>` moves the draft into the folder, normally `<repo>/.claude/skills` in a worker's worktree. It never overwrites a skill of the same name. It refuses a target inside the drafts folder. It also refuses `<config>/skills` and `<config>/plugins`, which load in every session with no PR. The worker commits the skill on a branch and opens a PR as usual.
+   - `adopt <name> --into <skills folder>` moves the draft into the folder, normally `<repo>/.claude/skills` in a worker's worktree. It never overwrites a skill of the same name. It refuses a target inside the drafts folder. It also refuses `<config>/skills` and `<config>/plugins`, which load in every session with no PR. It accepts only a folder whose real path ends in `.claude/skills`, with links followed. These checks stop a mistake such as a repo root or a typo. They do not stop a steered worker that passes another project's skills folder: the master's review does. The worker commits the skill on a branch and opens a PR as usual.
    - `drop <name>` moves the draft to `skill-drafts/.dropped/<name>-<time>/`. Moving it back undoes the drop.
 
 ## Why no session loads a draft

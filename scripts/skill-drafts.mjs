@@ -10,7 +10,7 @@
 //   node scripts/skill-drafts.mjs drop <name>
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { configDir, dataDir, real, under } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
@@ -143,6 +143,9 @@ function adopt(name, into) {
   if (under(real(into), real(draftsDir()))) fail(`--into ${into} is inside the drafts folder`);
   // The user's own skills and plugins load in every session at once, with no branch or PR: adopt goes to a repo.
   for (const live of ['skills', 'plugins']) if (under(real(into), real(join(configDir(), live)))) fail(`--into ${into} loads in every session with no PR: adopt into <repo>/.claude/skills in a worktree`);
+  // Only a project's skills folder, read where any link leads: this stops a mistake (a repo root, a typo), not a
+  // worker steered to pass another project's folder.
+  if (!real(into).endsWith(sep + join('.claude', 'skills'))) fail(`--into ${into} is not a project's .claude/skills folder: adopt into <repo>/.claude/skills in a worktree`);
   const to = join(resolve(into), name);
   if (existsSync(to)) fail(`${to} exists: adopt never overwrites a skill; drop the draft or rename it`);
   mkdirSync(resolve(into), { recursive: true });
