@@ -337,18 +337,23 @@ export function subEnd(line, i, close) {
 // closes a $( ) inside ends nothing ($(( $(echo 1))), #1006). subs gets [from, to) of each $( ) and ` ` inside, the
 // commands the shell runs there. sub: a ) that ends it alone, not as )), makes it a $( ( … ) ) that ends at end, as sh,
 // bash and zsh read $((cmd) | tr) or $(( 1 ) ). Each $(( of a line is read once: nested ones read again at every level
-// took exponential time (24 levels, 16 s). A ( or ) in quotes counts for nothing, as sh and bash read it ($((echo
-// "))"; cmd) ) runs cmd, Gemini review); a $( ) or ` ` in double quotes still runs.
+// took exponential time (24 levels, 16 s). Gemini review, each read in sh, bash and zsh: a ( or ) in quotes counts for
+// nothing ($((echo "))"; cmd) ) runs cmd in sh and bash), and nor does one in ${ } (zsh runs the $( ) after
+// $(( 0${a:+))}; sh and bash run nothing there); a $( ) or ` ` in single or double quotes still runs; a quote still open
+// at the line's end ends it at the first )) it hid (zsh takes the ' of "$(( ${a:+'} ))"; cmd" as text and runs
+// cmd; sh and bash run nothing).
 let memo = { line: '', at: new Map() };
 function math(line, i) {
   if (memo.line !== line) memo = { line, at: new Map() };
   if (memo.at.has(i)) return memo.at.get(i);
   const r = { end: line.length, subs: [], sub: false };
   let d = 0;
+  let braces = 0;
   let q = '';
+  let open = -1; // the first )) a quote still open hides
   for (let j = i + 3; j < line.length; j++) {
-    if (q === "'") q = line[j] === "'" ? '' : q;
-    else if (line[j] === '\\') j++;
+    if (q && !d && open < 0 && line.startsWith('))', j)) open = j + 1;
+    if (line[j] === '\\') j++;
     else if (line.startsWith('$((', j)) {
       const m = math(line, j);
       if (m.sub) r.subs.push([j + 2, m.end]);
@@ -359,8 +364,13 @@ function math(line, i) {
       const from = j + (tick ? 1 : 2);
       j = subEnd(line, from, tick ? '`' : ')');
       r.subs.push([from, j]);
-    } else if (q) q = line[j] === '"' ? '' : q;
+    } else if (q) q = line[j] === q ? '' : q;
     else if (line[j] === "'" || line[j] === '"') q = line[j];
+    else if (line.startsWith('${', j)) {
+      braces++;
+      j++;
+    } else if (line[j] === '}' && braces) braces--;
+    else if (braces) continue;
     else if (line[j] === '(') d++;
     else if (line[j] === ')' && d) d--;
     else if (line[j] === ')') {
@@ -369,6 +379,7 @@ function math(line, i) {
       break;
     }
   }
+  if (q && open >= 0) Object.assign(r, { end: open, subs: r.subs.filter(([from]) => from < open) });
   memo.at.set(i, r);
   return r;
 }
