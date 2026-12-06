@@ -111,11 +111,13 @@ test('property: a git push or commit is seen in every place of a multi-line or j
 
 test('the scan budget is one hook run, not the age of a process that only imports gitActions (#992)', () => {
   // Under load the property above ran past the 20 s import-time deadline and git() threw OutOfTime. Here the budget is
-  // 100 ms and the process waits 400 ms first: a library call must still read the line.
+  // 1500 ms and the process waits 1800 ms first: a library call must still read the line. The budget is far above a git
+  // spawn on a loaded runner (a 100 ms one failed CI with OutOfTime, #1028), and the wait is still past it, so an
+  // import-time deadline is spent before the call.
   const code = `import { gitActions } from ${JSON.stringify(new URL('../scripts/secret-scan.mjs', import.meta.url).href)};
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 1800));
     console.log(JSON.stringify(gitActions('git push origin main && git commit -m x', process.argv[1]).map((a) => a.kind)));`;
-  const res = spawnSync(process.execPath, ['--input-type=module', '-e', code, process.cwd()], { env: { ...process.env, ONSCOPE_SCAN_BUDGET_MS: '100' }, encoding: 'utf8' });
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', code, process.cwd()], { env: { ...process.env, ONSCOPE_SCAN_BUDGET_MS: '1500' }, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
   assert.equal(res.stdout.trim(), '["push","commit"]');
 });
