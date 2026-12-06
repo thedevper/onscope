@@ -26,7 +26,7 @@ To add a repo: bind it in the map or add it to `"repos"` in `broker.json`, then 
 ## Start workers
 1. **Split** only along independent lines (separate repos or files); coupled parts stay with one worker. A file most tasks add to (a locale catalog, a changelog) goes to each with `--shares`; each adds only its own entries. `--scope <name> --shares "<globs>"` adds to what a worker shares, as `--owns` adds to what it owns; `--replace` sets each list given instead and names what it replaced.
 
-   The "Shared repo" brief line and each "Tell <peer>" line print only when the repo's top folder shows local services (a compose file, an `.env*` with DATABASE_URL, REDIS_URL or PORT, or a package.json `dev`, `start`, `serve` or `server` script); a monorepo whose services sit in a subfolder is not seen.
+   The "Shared repo" brief line and each "Tell <peer>" line print only when the repo's top folder shows local services (a compose file, an `.env*` with DATABASE_URL, REDIS_URL or PORT, or a package.json `dev`, `start`, `serve` or `server` script that is not empty); a monorepo whose services sit in a subfolder is not seen, and a repo of another stack (manage.py, Go, a Makefile) shows services only through a compose file or an `.env*`.
 2. **Understand first:** grep the callers, read the tests that pin them, note data formats and nearby workers. Write it into the destination as `The master's Understanding (measured on <sha>): …`, each claim measured, inferred or guess, and give `--owns` every file it names, tests included.
 3. **Start each one:**
    ```

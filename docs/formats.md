@@ -29,6 +29,7 @@ D/
   queue/<id>.json          a worker's pending permission request (scripts/broker.mjs); folder 0700, file 0600
   queue/<id>.decision      the owner's decision for it (the master pane, or worker.mjs --approve)
   approvals.jsonl          every approval decided from the master chat (worker.mjs --approve) and every allow the broker gives itself (by owner, master or switch, Broker below), who and when; 0600
+  approvals-used.jsonl     `{"at","worker","id","of"}`: one line each time a worker's `--approved` reads an allow (`of` is that allow's `at`); `--pending` drops an answered row once it holds the line, and decides nothing else (#1004); any process can append one, as to approvals.jsonl; 0600
   asks.jsonl               the master's own [อนุมัติ] questions for a worker (worker.mjs --ask); 0600
   push-grants.jsonl        the owner's push grants for a worker (scripts/push-grant.mjs; Push grants below); 0600
   missed.jsonl             each worker request the broker denied unanswered (scripts/missed.mjs; Timeout below); 0600
