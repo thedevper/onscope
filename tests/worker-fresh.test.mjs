@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { send } from '../scripts/lib/inbox.mjs';
-import { AS_WORKER, NO_THREAD, gitIn, run, setup, threadFile, workers } from './lib/worker-fixture.mjs';
+import { AS_WORKER, NO_THREAD, gitIn, roles, run, setup, threadFile, workers } from './lib/worker-fixture.mjs';
 
 const TAIL = 'Resume from the handoff in thread:refund.';
 const EXTRA = ['--shares', 'docs/formats.md', '--check', 'npm test', '--out-of-scope', 'the billing page', '--model', 'sonnet'];
@@ -167,4 +167,39 @@ test('--inbox master names --fresh under a verified report that asks for a fresh
   const res = run(s, ['--inbox', 'master']);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(res.stdout.match(/refund asks to restart fresh: run --fresh refund;/g)?.length, 1, 'once, for the verified report only');
+});
+
+// #996 (surviving mutants): a worker started with --role a,b is started again with both roles, not the first alone.
+test('--fresh starts the worker again with its helper roles: --role keeps every role', () => {
+  const s = setup();
+  roles(s, 'dev-web', 'dev-backend');
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...NO_THREAD, '--role', 'dev-web,dev-backend']);
+  assert.equal(res.code, 0, res.stderr);
+  const [w] = workers(s);
+  assert.deepEqual([w.role, w.helpers], ['dev-web', ['dev-backend']]);
+  mkdirSync(join(s.data, 'domains', 'shop-demo', 'threads'), { recursive: true });
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: in-progress\nowner: ${w.session}\nwaiting_on_owner: null\n---\n# refund\n**Destination:** refunds also reach the ledger\n**Check:** ⏳\n\n## Notes\n- 2026-12-05 10:00 ${w.session}: handoff: the endpoint is done\n`);
+  const again = run(s, ['--fresh', 'refund']);
+  assert.equal(again.code, 0, again.stderr);
+  const [n] = workers(s);
+  assert.deepEqual([n.role, n.helpers], ['dev-web', ['dev-backend']]);
+});
+
+test('--fresh fails closed when claude agents --json cannot be read: no worker is ended', () => {
+  const { s, w } = started();
+  writeFileSync(join(s.bin, 'agents.json'), 'not json');
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /refund was not restarted: claude agents --json could not be read/);
+  assert.deepEqual(workers(s), [w]);
+  assert.equal(bgStarts(s).length, 1);
+});
+
+test('--inbox master names --fresh for no report that is unverified', () => {
+  const { s } = started();
+  assert.equal(run(s, ['--report', 'refund', 'restart me fresh'], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: 'not-a-known-sid' }).code, 0);
+  const res = run(s, ['--inbox', 'master']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /unverified: written by session not-a-known-sid/);
+  assert.doesNotMatch(res.stdout, /asks to restart fresh/);
 });

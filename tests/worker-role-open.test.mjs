@@ -708,7 +708,11 @@ test('#979: no Shared repo line and no Tell line without local services; each se
     'a comment in .env': ['.env', '# PORT=3000\n', false],
     'a dev script': ['package.json', JSON.stringify({ scripts: { dev: 'next dev' } }), true],
     'a start:dev script': ['package.json', JSON.stringify({ scripts: { 'start:dev': 'nest start --watch' } }), true],
-    'a .envs folder beside a dev script': ['.envs/x', '', true, JSON.stringify({ scripts: { dev: 'next dev' } })],
+    // .env.d matches the .env* name test but is a folder: reading it throws, and the dev script still counts (#1017 review).
+    'a .env.d folder beside a dev script': ['.env.d/x', '', true, JSON.stringify({ scripts: { dev: 'next dev' } })],
+    'a .env.d folder alone': ['.env.d/x', '', false],
+    'a capitalised Compose.yml': ['Compose.yml', 'services: {}\n', true],
+    'an empty dev script': ['package.json', JSON.stringify({ scripts: { dev: ' ' } }), false],
   };
   for (const [what, sign] of Object.entries(signs)) {
     const s = setup();

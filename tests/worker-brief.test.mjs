@@ -133,3 +133,30 @@ test('a fitted role brings its done-check into the brief; only a release worker 
   assert.doesNotMatch(brief('feat-one'), /onscope:git/);
   assert.match(brief('feat-one'), /^\*\*Role done-check \(dev-web\):\*\*/m, 'a rebrief keeps the fitted done-check');
 });
+
+// #978 (#964): the brief's {{context}} is filled at a start and a rebrief (a dropped fill ships an empty
+// command), and `--context <session>` prints what the session's last call carried, or refuses.
+test('--context: the brief names the command at a start and a rebrief; the command prints the context or refuses', () => {
+  const s = fx.setup();
+  const line = /read it at each thread call, in the same Bash call: `node \S*worker\.mjs --context "\$\{CLAUDE_CODE_SESSION_ID\}"`\./;
+  const started = fx.briefOf(s, 'ctx-a');
+  assert.match(started, line);
+  assert.doesNotMatch(started, /\{\{/);
+  assert.equal(fx.start(s, 'ctx-b', ['--thread', 'shop-demo/ctx-b']).code, 0);
+  assert.equal(fx.run(s, ['--rebrief', 'ctx-b']).code, 0);
+  const rebriefed = readFileSync(join(s.data, 'briefs', 'ctx-b.md'), 'utf8');
+  assert.match(rebriefed, line);
+  assert.doesNotMatch(rebriefed, /\{\{/);
+
+  const sid = 'abcd1234-0000-4000-8000-000000000001';
+  const dir = join(s.cfg ?? join(s.data, '..'), 'projects', '-example-app');
+  mkdirSync(dir, { recursive: true });
+  const usage = (input, write, read) => JSON.stringify({ message: { model: 'm', usage: { input_tokens: input, cache_creation_input_tokens: write, cache_read_input_tokens: read, output_tokens: 9 } } });
+  writeFileSync(join(dir, `${sid}.jsonl`), `${usage(1, 2, 3)}\n${usage(10, 200, 3000)}\n{"torn":`);
+  const ok = fx.run(s, ['--context', sid]);
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(ok.stdout.trim(), 'context 3210', 'the last usage line, torn tail skipped');
+  assert.equal(fx.run(s, ['--context', 'abcd1234-0000-4000-8000-000000000002']).code, 1, 'no transcript is a failure');
+  assert.match(fx.run(s, ['--context', 'not a session']).stderr, /--context takes a session id/);
+  assert.match(fx.run(s, ['--context', sid, '--model', 'opus']).stderr, /--context takes only the session id/);
+});
