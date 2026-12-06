@@ -18,8 +18,9 @@
 // The check's output is passed through as it runs and read for node --test's totals, kept in the record (#821).
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:os';
 import { resolve } from 'node:path';
-import { cleanEnv, git, hidesEdits, isClean, latest, ledgerPath, record, recordMutant, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
+import { cleanEnv, git, hidesEdits, isClean, latest, ledgerPath, mutantsOf, record, recordMutant, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
 
 const argv = process.argv.slice(2);
 const dash = argv.indexOf('--');
@@ -93,10 +94,21 @@ if (o.tested) {
   process.exit(1);
 }
 
+let stoppedBy = null; // the signal that stopped done-check itself (#915 6)
 // The command with its output passed through and read for its totals; resolves to {exit, signal, error, counts}.
 async function runCheck() {
   for (const out of [process.stdout, process.stderr]) out.on('error', () => {}); // a reader that left (| head) does not stop the run or its record
   const child = spawn(cmd[0], cmd.slice(1), { cwd: dir, env: cleanEnv(), stdio: ['inherit', 'pipe', 'pipe'] });
+  // #915 6: done-check stopped by a signal while the check runs passes it on, so the check does not run on as an
+  // orphan; the run is not recorded, whatever the check then exits with, and done-check exits 128+N as a process
+  // stopped by that signal reads. A signal after the check ended changes nothing: its outcome stands.
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.once(sig, () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      stoppedBy = sig;
+      child.kill(sig);
+    });
+  }
   const sums = totals();
   for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
     from.setEncoding('utf8'); // whole characters: a chunk may end inside the ℹ of a totals line
@@ -125,7 +137,7 @@ async function runCheck() {
 // Exit once our own output is out: on macOS a write to a pipe is async, and process.exit would cut the check's tail.
 async function end(code) {
   for (const out of [process.stdout, process.stderr]) await new Promise((r) => out.write('', r));
-  process.exit(code);
+  process.exit(stoppedBy ? 128 + constants.signals[stoppedBy] : code);
 }
 // The mutant: the worktree's diff from HEAD, staged or not, and its hash; null when the files equal HEAD's.
 const untracked = () => git(dir, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none').split('\n').some((l) => l.startsWith('??'));
@@ -149,12 +161,23 @@ if (o.mutant !== undefined) {
   // a kill counts only against a check that passes without the mutant: a typo'd test path or a red head kills every one
   if (newest(t)?.exit !== 0) usage(`--mutant needs a passing ${command} recorded on HEAD's tree ${short(t)} first: run it on the clean worktree (done-check -- <the same command>), then the mutant`);
   const res = await runCheck();
-  if (res.error) console.log(`done-check: could not run ${command} (${res.error.message}); mutant not recorded.`);
-  else if (res.signal) console.log(`done-check: ${command} stopped by ${res.signal}; mutant not recorded.`);
   // #898: timeout(1)'s 124, or 128+N as timeout and a shell report a child stopped by signal N: a timed-out or stopped
-  // run says nothing of the mutant, so it counts neither killed nor survived
-  else if (res.exit === 124 || (res.exit > 128 && res.exit < 160)) console.log(`done-check: ${command} exit ${res.exit}: timed out or stopped by a signal; mutant not recorded.`);
-  else if (treeOf(dir, 'HEAD') !== t || diffHash() !== d || untracked()) console.log(`done-check: the worktree changed during the run; mutant not recorded.`);
+  // run says nothing of the mutant, so it counts neither killed nor survived. #915 1: it also clears an earlier run of
+  // the label, so a kill recorded before stands no more.
+  const silent = res.error ? `could not run ${command} (${res.error.message})` : res.signal ? `${command} stopped by ${res.signal}`
+    : stoppedBy ? `done-check stopped by ${stoppedBy} (${command} exit ${res.exit})` : res.exit === 124 || (res.exit > 128 && res.exit < 160) ? `${command} exit ${res.exit}: timed out or stopped by a signal` : '';
+  if (silent) {
+    let cleared = '';
+    try {
+      if (mutantsOf(dir, t).some((m) => m.label === o.mutant)) {
+        recordMutant(dir, { tree: t, head: git(dir, 'rev-parse', 'HEAD'), label: o.mutant, diff: d, command, exit: null, counted: false }); // no integer exit: an older reader skips the line, never reads a kill
+        cleared = '; its earlier run on this tree no longer counts';
+      }
+    } catch (e) {
+      cleared = `; cannot clear its earlier run (${e.code ?? e.message})`;
+    }
+    console.log(`done-check: ${silent}; mutant not recorded${cleared}.`);
+  } else if (treeOf(dir, 'HEAD') !== t || diffHash() !== d || untracked()) console.log(`done-check: the worktree changed during the run; mutant not recorded.`);
   else {
     const how = `${res.exit ? 'killed' : 'survived'} (${command} exit ${res.exit})`;
     try {
@@ -178,6 +201,7 @@ const res = await runCheck();
 const { exit } = res;
 if (res.error) console.log(`done-check: could not run ${command} (${res.error.message}); not recorded.`);
 else if (res.signal) console.log(`done-check: ${command} stopped by ${res.signal}; not recorded.`);
+else if (stoppedBy) console.log(`done-check: stopped by ${stoppedBy}; ${command} exit ${exit} not recorded.`);
 else if (!t0) console.log(`done-check: the worktree has uncommitted or untracked files; ${command} exit ${exit} not recorded.`);
 else if (!isClean(dir) || treeOf(dir, 'HEAD') !== t0) console.log(`done-check: the worktree changed during the run; ${command} exit ${exit} not recorded.`);
 else {

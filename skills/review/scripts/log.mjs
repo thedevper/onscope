@@ -100,7 +100,7 @@ function add() {
   const depth = Number(values.depth);
   if (![0, 1, 2].includes(depth) || values.depth?.trim() === '') fail('--depth must be 0, 1 or 2');
   const repo = (values.repo || repoName()).trim();
-  // --model (#659): the reviewing session's model, so the log can tell a mechanical worker's (sonnet) reviews apart.
+  // --model (#659): the reviewing session's model, so the log can tell reviews by model apart (workers run on sonnet by default since #956).
   // One it cannot read is said and left off the rows: the findings are never lost over it.
   let model = values.model?.trim();
   if (values.model !== undefined && !isModel(model)) {
