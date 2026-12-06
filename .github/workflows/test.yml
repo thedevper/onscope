@@ -28,6 +28,7 @@ name: test
 # as passing, so a fork PR needs a local npm test instead.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths-ignore: ['.onscope/**/*.md', 'docs/**/*.md']
   push:
     branches: [main]
@@ -47,13 +48,15 @@ on:
         type: string
         default: ''
 
-# A newer push to a PR cancels that PR's older run still in progress. The group is per PR
-# number (unique across forks, unlike the head branch name); a push has no PR number, so it
-# gets its own group per run id (10+ digits, never a PR number) and never waits behind or
-# cancels another main run.
+# A newer push to a PR cancels that PR's older run, queued or running (#935). The group is per PR
+# number (unique across forks, unlike the head branch name). Closing or merging the PR runs this
+# workflow once more in the same group (types has closed): that run cancels the PR's older runs and
+# its job is skipped by the job's if, so it takes no runner. A push to main shares one group, so a
+# newer main run replaces an older one (each push's tree is tested by the newest run; a skipped
+# tree is recorded by the PR run). A manual run gets its own group per run id.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
@@ -68,7 +71,7 @@ jobs:
   test:
     # A fork PR is skipped, not run: with CI_RUNS_ON set its code would run on the owner's Mac. This is
     # a backstop; the boundary is the repo's Actions settings (approval for outside contributors' runs).
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ inputs.os != 'default' && inputs.os || fromJSON(vars.CI_RUNS_ON || '"macos-latest"') }}
     # 60 (owner, 2026-12-04): a GitHub-hosted runner runs the suite slower (its tests took 22.5 min on
     # ubuntu-latest), and hosted minutes are free once the repo is public. On the owner's Mac a run
@@ -78,8 +81,7 @@ jobs:
       # A throwaway HOME, Claude config folder and TMPDIR for every later step (validate, gh, npm,
       # the tests' temp dirs), never the owner's; the job's claude never updates itself (an update
       # would install outside the job-local prefix); and npm's cache in the runner's work folder,
-      # kept between jobs. TMPDIR is under /tmp, not RUNNER_TEMP: the rm-trash guard (and its
-      # tests) trusts a TMPDIR only below /tmp or /var/folders. It is this runner's own folder,
+      # kept between jobs. TMPDIR is this runner's own folder under /tmp,
       # emptied here first, so a cancelled or timed-out run's leftovers go at the next run.
       - run: |
           mkdir -p "$RUNNER_TEMP/home/.claude"
@@ -119,7 +121,7 @@ jobs:
       - if: steps.tested.outputs.hit != 'true'
         run: |
           prefix="$RUNNER_TEMP/npm-global"
-          npm install -g --prefix "$prefix" @anthropic-ai/claude-code@2.1.317
+          npm install -g --prefix "$prefix" @anthropic-ai/claude-code@2.1.337
           echo "$prefix/bin" >> "$GITHUB_PATH"
       - if: steps.tested.outputs.hit != 'true'
         run: |
@@ -139,7 +141,7 @@ jobs:
         run: npm test -- $FILES
       - name: validate
         if: steps.tested.outputs.hit != 'true'
-        run: claude plugin validate .
+        run: claude plugin validate . --strict
       - name: budgets
         if: steps.tested.outputs.hit != 'true'
         run: node scripts/budget-check.mjs
