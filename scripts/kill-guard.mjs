@@ -379,6 +379,8 @@ export function killCommands(line, named = mentions(line)) {
   let stage = 0; // the compounds still open in a pipeline stage fed a pipe (| { a; sh; }, | while …; do sh; done)
   for (const c of shellWords(line)) {
     const raw = c.raw ?? '';
+    // A $(( )) whose end sh, bash and zsh may read differently (quotes, a backslash or ${ } in it) can hide a command (#1006).
+    if (named && [...c.w, ...c.out].some((x) => x.unsure)) out.push(unreadable(raw || line));
     const before = line.slice(0, c.start);
     // Input the guard does not read: a pipe (into a group or compound too), a >(…) it sits in, a < redirect or <(…),
     // or a here-string made by a substitution. The outermost ( the pipe opens holds every command up to its own ).

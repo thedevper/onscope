@@ -131,15 +131,17 @@ test('a substitution inside $(( )) is read as its own command, and the $(( )) en
     ['echo $(( $(true && rm -rf build) ))', ['1 sub true', '1 sub rm -rf build', '0 echo $(( $(true && rm -rf build) ))']],
     ['x=$(( 1 + 2 )); rm -rf build', ['0 x=$(( 1 + 2 ))', '0 rm -rf build']],
     ['echo $(( 1 + 2', ['0 echo $(( 1 + 2']],
-    // A ) that ends it alone makes it $( ( … ) ): sh, bash and zsh run 1, then echo INNER) and echo y (measured).
-    ['echo "a:$(( 1 \\)) ; echo INNER ))"', ['2 sub 1 )', '1 sub echo INNER', '0 echo a:)']],
+    // A ) that ends it alone makes it $( ( … ) ): sh, bash and zsh run 1, then echo y (measured).
     ['echo $(( 1 ) ) ; echo after', ['2 sub 1', '0 echo ', '0 echo after']],
     ['echo $((echo x) | tr x y)', ['2 sub echo x', '1 sub tr x y', '0 echo ']],
-    // Quotes and ${ } hide a ( or ) (Gemini review): sh and bash print a:)) then RAN, and b:2.
-    ['echo "a:$((echo "))"; echo RAN) )"', ['2 sub echo ))', '2 sub echo RAN', '0 echo a:']],
-    ["echo \"b:$(( 0${1:+'a))'} + $(echo 2) ))\"", ['1 sub echo 2', "0 echo b:$(( 0${1:+'a))'} + $(echo 2) ))"]],
   ])
     assert.deepEqual(read(line), want, line);
+  // A quote, a backslash or ${ } holding ( ) or a quote: sh, bash and zsh may end it in different places (Gemini review,
+  // measured), so the word says the reading is unsure; plain arithmetic and ${n} are not.
+  const unsure = (line) => shellWords(line).some((c) => c.w.some((x) => x.unsure));
+  for (const line of ['echo "a:$(( 1 \\)) ; echo INNER ))"', 'echo $((echo "))"; echo RAN) )', "echo $(( 0${1:+'a))'} + $(echo 2) ))", "echo $(( '$(echo 1)' ))", 'echo $(( 0${a:+))} # $(echo 1) ))', 'x=$(echo $(( "1" )))'])
+    assert.ok(unsure(line), line);
+  for (const line of ['echo $(( 1 + 2 ))', 'echo $(( ${n} + $(echo "1") ))', 'echo "$(( $(echo \'1\') ))"']) assert.ok(!unsure(line), line);
 });
 
 // Code review: nested $(( read again at every level took exponential time (20 levels 1.3 s, 24 levels 16 s, past the

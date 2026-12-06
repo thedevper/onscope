@@ -668,18 +668,23 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `x=$((K=1 ${T} -f x) )`,
     `echo $(( (K=1 ${T} -f x) ) )`,
     `echo "$((true && ${T} -f x) | cat)"`,
-    // A ( or ) in quotes ends nothing (Gemini review; sh and bash run what follows).
+  ]) assert.deepEqual(killCommands(c), [{ prog: T, args: ['-f', 'x'] }], c);
+  // Gemini review: sh, bash and zsh read a quote, a backslash or ${ } in $(( )) differently, and each of these runs the
+  // kill in one of them (measured with echo); a line naming the tool with such a $(( )) is unreadable.
+  for (const c of [
     `echo $((echo "))"; K=1 ${T} -f x) )`,
     `echo $((echo '))'; K=1 ${T} -f x) )`,
-    `echo $(( 0\${1:+'a))'} + $(K=1 ${T} -f x) ))`,
-    `echo $(( "$(K=1 ${T} -f x)" ))`,
-    // Gemini review, read in sh, bash and zsh: a $( ) in single quotes runs; zsh reads ${ } and takes a ' in "…" as text.
+    `echo $(( 0\${1:+'a))'} + 1 )); K=1 ${T} -f x`,
     `echo $(( '$(K=1 ${T} -f x)' ))`,
     `echo "$(( 0\${a:+'} ))"; K=1 ${T} -f x`,
     `echo $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`,
-    `echo $(( 0\${a:+))} '$(K=1 ${T} -f x)' ))`,
-  ]) assert.deepEqual(killCommands(c), [{ prog: T, args: ['-f', 'x'] }], c);
-  for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`]) assert.deepEqual(killCommands(c), [], c);
+    `echo $(( 0\${a:+'$('} )); K=1 ${T} -f x`,
+    `echo $((echo '\\'; K=1 ${T} -f x) )`,
+    `echo "$(( (0\${a:+'} + 1) ))"; K=1 ${T} -f x # '`,
+    `echo $(( 1 \\)) ; K=1 ${T} -f x ))`,
+    `echo $(( 0\${a:+))}\nK=1 ${T} -f x`,
+  ]) assert.ok(killCommands(c).some((k) => k.unreadable), c);
+  for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`, `echo $(( \${n:-1} + 2 ))`]) assert.deepEqual(killCommands(c), [], c);
 });
 
 // #867 item 7: an interpreter's code refuses any mention of the tool, also where no word runs it as a command (an argv
