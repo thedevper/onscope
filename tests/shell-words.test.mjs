@@ -119,3 +119,42 @@ test('a substitution holds exactly its own commands: comment, backslash, nested 
   ])
     assert.deepEqual(read(line), want, line);
 });
+
+// #1006: a $( ) or ` ` inside $(( )) runs as its own command, and a )) or ( ) inside ends no $(( )) early. sh, bash and
+// zsh print 1x y, 6z and 3 for the first three lines (measured).
+test('a substitution inside $(( )) is read as its own command, and the $(( )) ends where the shell ends it', () => {
+  const read = (line) => shellWords(line).map((c) => `${c.depth}${c.inSub ? ' sub' : ''} ${c.w.map((x) => x.t).join(' ')}`);
+  for (const [line, want] of [
+    ['echo $(( $(echo 1)))x y', ['1 sub echo 1', '0 echo $(( $(echo 1)))x y']],
+    ['echo $(( (1+(2)) * `echo 2` ))z', ['1 sub echo 2', '0 echo $(( (1+(2)) * `echo 2` ))z']],
+    ['echo "$(( $(( $(echo 2) )) + 1 ))"', ['1 sub echo 2', '0 echo $(( $(( $(echo 2) )) + 1 ))']],
+    ['echo $(( $(true && rm -rf build) ))', ['1 sub true', '1 sub rm -rf build', '0 echo $(( $(true && rm -rf build) ))']],
+    ['x=$(( 1 + 2 )); rm -rf build', ['0 x=$(( 1 + 2 ))', '0 rm -rf build']],
+    ['echo $(( 1 + 2', ['0 echo $(( 1 + 2']],
+    // A ) that ends it alone makes it $( ( … ) ): sh, bash and zsh run 1, then echo y (measured).
+    ['echo $(( 1 ) ) ; echo after', ['2 sub 1', '0 echo ', '0 echo after']],
+    ['echo $((echo x) | tr x y)', ['2 sub echo x', '1 sub tr x y', '0 echo ']],
+  ])
+    assert.deepEqual(read(line), want, line);
+  // A quote, a backslash or ${ } holding ( ) or a quote: sh, bash and zsh may end it in different places (Gemini review,
+  // measured), so the command says the reading is unsure, in any word (a < target too); plain arithmetic and ${n} are
+  // not.
+  const unsure = (line) => shellWords(line).some((c) => c.unsure);
+  for (const line of ['echo "a:$(( 1 \\)) ; echo INNER ))"', 'echo $((echo "))"; echo RAN) )', "echo $(( 0${1:+'a))'} + $(echo 2) ))", "echo $(( '$(echo 1)' ))", 'echo $(( 0${a:+))} # $(echo 1) ))', 'x=$(echo $(( "1" )))'])
+    assert.ok(unsure(line), line);
+  for (const line of ['echo $(( 1 + 2 ))', 'echo $(( ${n} + $(echo "1") ))', 'echo "$(( $(echo \'1\') ))"']) assert.ok(!unsure(line), line);
+});
+
+// Code review: nested $(( read again at every level took exponential time (20 levels 1.3 s, 24 levels 16 s, past the
+// kill guard's 15 s); each is read once now (200 levels, a few ms).
+test('nested $(( )) read in linear time', () => {
+  const t0 = Date.now();
+  const n = 200;
+  const line = `x=$(echo "${'$(( '.repeat(n)}$(echo 1)${' ))'.repeat(n)}"); rm -rf build`;
+  assert.deepEqual(shellWords(line).map((c) => c.w[0]?.t), ['echo', 'echo', 'x=', 'rm']);
+  // Master review: the nest that falls back to $( ( ) ) at every level is the one the memo keeps fast (measured without
+  // it: 18 levels 6.4 s, about double per level); 20 levels read in a few ms with it.
+  const fallback = `x=$(echo "${'$((a; '.repeat(20)}${' ) )'.repeat(20)}"); rm -rf build`;
+  assert.equal(shellWords(fallback).at(-1).w[0].t, 'rm');
+  assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+});
