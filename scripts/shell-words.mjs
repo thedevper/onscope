@@ -310,11 +310,11 @@ export function subEnd(line, i, close) {
     else if (ch === '"') {
       for (i++; i < line.length && line[i] !== '"'; i++) {
         if (line[i] === '\\') i++;
-        else if (line.startsWith('$((', i)) i = arith(line, i);
+        else if (line.startsWith('$((', i)) i = math(line, i).end;
         else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
         else if (line[i] === '`' && close !== '`') i = subEnd(line, i + 1, '`');
       }
-    } else if (line.startsWith('$((', i)) i = arith(line, i);
+    } else if (line.startsWith('$((', i)) i = math(line, i).end;
     else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
     else if (ch === '`') i = subEnd(line, i + 1, '`');
     // A comment in a ` ` substitution ends at its closing backquote: the shell finds that one first (#826).
@@ -335,28 +335,43 @@ export function subEnd(line, i, close) {
 }
 // The index of the last ) of a $(( )) at i (or the line's end), past nested ( ), $(( )), $( ) and ` `: a )) that
 // closes a $( ) inside ends nothing ($(( $(echo 1))), #1006). subs gets [from, to) of each $( ) and ` ` inside, the
-// commands the shell runs there. -1: a ) that ends it alone, not as )), makes it a $( ( … ) ), as sh, bash and zsh read
-// $((cmd) | tr) or $(( 1 ) ); the caller reads it as a substitution.
-function math(line, i, subs = []) {
+// commands the shell runs there. sub: a ) that ends it alone, not as )), makes it a $( ( … ) ) that ends at end, as sh,
+// bash and zsh read $((cmd) | tr) or $(( 1 ) ). Each $(( of a line is read once: nested ones read again at every level
+// took exponential time (24 levels, 16 s). A ( or ) in quotes counts for nothing, as sh and bash read it ($((echo
+// "))"; cmd) ) runs cmd, Gemini review); a $( ) or ` ` in double quotes still runs.
+let memo = { line: '', at: new Map() };
+function math(line, i) {
+  if (memo.line !== line) memo = { line, at: new Map() };
+  if (memo.at.has(i)) return memo.at.get(i);
+  const r = { end: line.length, subs: [], sub: false };
   let d = 0;
+  let q = '';
   for (let j = i + 3; j < line.length; j++) {
-    const inner = [];
-    if (line[j] === '\\') j++;
-    else if (line.startsWith('$((', j) && math(line, j, inner) >= 0) {
-      j = math(line, j);
-      subs.push(...inner);
+    if (q === "'") q = line[j] === "'" ? '' : q;
+    else if (line[j] === '\\') j++;
+    else if (line.startsWith('$((', j)) {
+      const m = math(line, j);
+      if (m.sub) r.subs.push([j + 2, m.end]);
+      else for (const s of m.subs) r.subs.push(s);
+      j = m.end;
     } else if (line[j] === '`' || line.startsWith('$(', j)) {
-      const from = j + (line[j] === '`' ? 1 : 2);
-      j = subEnd(line, from, line[j] === '`' ? '`' : ')');
-      subs.push([from, j]);
-    } else if (line[j] === '(') d++;
+      const tick = line[j] === '`';
+      const from = j + (tick ? 1 : 2);
+      j = subEnd(line, from, tick ? '`' : ')');
+      r.subs.push([from, j]);
+    } else if (q) q = line[j] === '"' ? '' : q;
+    else if (line[j] === "'" || line[j] === '"') q = line[j];
+    else if (line[j] === '(') d++;
     else if (line[j] === ')' && d) d--;
-    else if (line[j] === ')') return line[j + 1] === ')' ? j + 1 : -1;
+    else if (line[j] === ')') {
+      if (line[j + 1] === ')') r.end = j + 1;
+      else Object.assign(r, { end: subEnd(line, i + 2, ')'), subs: [], sub: true });
+      break;
+    }
   }
-  return line.length;
+  memo.at.set(i, r);
+  return r;
 }
-// The end of a $(( )) or of the $( ) it turns out to be.
-const arith = (line, i) => (math(line, i) < 0 ? subEnd(line, i + 2, ')') : math(line, i));
 
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];
@@ -426,9 +441,8 @@ export function shellWords(line, depth = 0, offset = 0) {
       mark(false);
       at().t += t;
       k = j;
-    } else if (two === '$(' && line[k + 2] === '(' && math(line, k) >= 0) {
-      const subs = [];
-      const j = math(line, k, subs);
+    } else if (two === '$(' && line[k + 2] === '(' && !math(line, k).sub) {
+      const { end: j, subs } = math(line, k);
       // A $( ) or ` ` inside runs as its own command, as one outside does (#1006).
       for (const [a, b] of subs) for (const sub of shellWords(line.slice(a, b), depth + group + 1, offset + a)) out.push({ ...sub, inSub: true });
       mark(true);

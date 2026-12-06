@@ -668,6 +668,11 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `x=$((K=1 ${T} -f x) )`,
     `echo $(( (K=1 ${T} -f x) ) )`,
     `echo "$((true && ${T} -f x) | cat)"`,
+    // A ( or ) in quotes ends nothing (Gemini review; sh and bash run what follows).
+    `echo $((echo "))"; K=1 ${T} -f x) )`,
+    `echo $((echo '))'; K=1 ${T} -f x) )`,
+    `echo $(( 0\${1:+'a))'} + $(K=1 ${T} -f x) ))`,
+    `echo $(( "$(K=1 ${T} -f x)" ))`,
   ]) assert.deepEqual(killCommands(c), [{ prog: T, args: ['-f', 'x'] }], c);
   for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`]) assert.deepEqual(killCommands(c), [], c);
 });

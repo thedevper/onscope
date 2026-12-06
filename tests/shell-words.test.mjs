@@ -135,6 +135,19 @@ test('a substitution inside $(( )) is read as its own command, and the $(( )) en
     ['echo "a:$(( 1 \\)) ; echo INNER ))"', ['2 sub 1 )', '1 sub echo INNER', '0 echo a:)']],
     ['echo $(( 1 ) ) ; echo after', ['2 sub 1', '0 echo ', '0 echo after']],
     ['echo $((echo x) | tr x y)', ['2 sub echo x', '1 sub tr x y', '0 echo ']],
+    // Quotes and ${ } hide a ( or ) (Gemini review): sh and bash print a:)) then RAN, and b:2.
+    ['echo "a:$((echo "))"; echo RAN) )"', ['2 sub echo ))', '2 sub echo RAN', '0 echo a:']],
+    ["echo \"b:$(( 0${1:+'a))'} + $(echo 2) ))\"", ['1 sub echo 2', "0 echo b:$(( 0${1:+'a))'} + $(echo 2) ))"]],
   ])
     assert.deepEqual(read(line), want, line);
+});
+
+// Code review: nested $(( read again at every level took exponential time (20 levels 1.3 s, 24 levels 16 s, past the
+// kill guard's 15 s); each is read once now (200 levels, a few ms).
+test('nested $(( )) read in linear time', () => {
+  const t0 = Date.now();
+  const n = 200;
+  const line = `x=$(echo "${'$(( '.repeat(n)}$(echo 1)${' ))'.repeat(n)}"); rm -rf build`;
+  assert.deepEqual(shellWords(line).map((c) => c.w[0]?.t), ['echo', 'echo', 'x=', 'rm']);
+  assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
 });
