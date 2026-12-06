@@ -3143,6 +3143,7 @@ async function limitPass($: EngineInterface, D: string, list: Worker[], found: M
     due.push({ w, stop: { ...stop, resetAt: stop.resetAt }, key, tried })
   }
   // The batch rule first (no read), broker.json only when a batch may start.
+  if (limitBatchAt !== undefined && now < limitBatchAt) limitBatchAt = now // a clock set back: the batch started just now
   const slots = due.length && limitWakesNow(limitWaking.size, limitBatchAt, now) ? await readLimitWakeAtOnce($, D) : 0
   if (slots) limitBatchAt = now
   limitQueued = new Set(due.slice(slots).map(d => d.w.name))

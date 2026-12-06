@@ -147,7 +147,7 @@ test('#823: a press on a row the broker closed since it was drawn writes no allo
   await ui.press({ key: 'missed-allow-1700000000000-42' })
   await w.clock.advance(1_000)
   expect(answerLines(w).map(l => l.decision)).toEqual(['reasked'])
-  expect(woke(w).some(t => /1700000000000-42/.test(t))).toBe(false)
+  expect(woke(w).some(t => /1700000000000-42/.test(t ?? ''))).toBe(false)
   expect(w.toasts.join('\n')).toContain('ตอบหรือขอใหม่ไปแล้ว')
   await ui.unmount()
 })

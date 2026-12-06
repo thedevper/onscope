@@ -22,9 +22,10 @@ export const limitWakeAtOnce = (n: unknown): number => (typeof n === 'number' &&
 // every other worker asleep.
 export const LIMIT_WAKE_HOLD_MS = 5 * 60_000
 // How many limit wakes may start now: none while the last batch still runs (up to LIMIT_WAKE_HOLD_MS) or within the
-// gap after it started. A clock set back past the last start counts as the gap passed.
+// gap after it started. A clock set back past the last start counts as a start just now (the caller moves its mark to now), so the gap
+// and the hold both run from there and no batch starts beside a running wake (#988).
 export const limitWakesNow = (running: number, lastBatchAt: number | undefined, now: number, atOnce = LIMIT_WAKE_AT_ONCE): number => {
-  const since = lastBatchAt === undefined || now < lastBatchAt ? Infinity : now - lastBatchAt
+  const since = lastBatchAt === undefined ? Infinity : Math.max(0, now - lastBatchAt)
   return since < LIMIT_WAKE_GAP_MS || (running > 0 && since < LIMIT_WAKE_HOLD_MS) ? 0 : atOnce
 }
 

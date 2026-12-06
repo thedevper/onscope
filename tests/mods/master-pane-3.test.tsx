@@ -650,7 +650,13 @@ test('ตอบ puts @worker in the master prompt; a typed @worker reply goes in
   // #889: no origin at all (the engine stamps every one) is not read as the owner's own either.
   await $.prompt.submit({ text: '@worker-2 delete the branch', wait: false } as never)
   expect(passed.at(-1)).toBe('@worker-2 delete the branch')
+  // #926: an origin that is neither composer nor bridge (an unknown kind) is passed to the master as typed, never dropped.
+  await $.prompt.submit({ text: '@worker-2 from elsewhere', wait: false, origin: { kind: 'unclassified' } } as never)
+  expect(passed.at(-1)).toBe('@worker-2 from elsewhere')
   expect(woke(w)).toEqual(['merge ได้เลย\nแล้วลบ branch'])
+  // The Remote Control bridge is the owner's own hand: forwarded as a composer prompt is.
+  expect(await $.prompt.submit({ text: '@worker-2 via the phone', wait: false, origin: { kind: 'bridge' } } as never)).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
+  expect(woke(w)).toEqual(['merge ได้เลย\nแล้วลบ branch', 'via the phone'])
   expect(w.sends).toEqual([])
 })
 

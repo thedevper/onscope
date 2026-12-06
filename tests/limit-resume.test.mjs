@@ -25,6 +25,8 @@ test('a batch that never settles holds the next only LIMIT_WAKE_HOLD_MS; a clock
   const now = 1_000_000_000;
   assert.equal(limitWakesNow(1, now - LIMIT_WAKE_HOLD_MS + 1, now), 0, 'still within the hold');
   assert.equal(limitWakesNow(1, now - LIMIT_WAKE_HOLD_MS, now), 2, 'the hold passed: one stuck wake keeps no one else asleep');
-  assert.equal(limitWakesNow(0, now + 3_600_000, now), 2, 'the last start an hour ahead of the clock');
-  assert.equal(limitWakesNow(1, now + 3_600_000, now), 2, 'and so for a stuck batch too');
+  // #988 item 1: a start ahead of the clock (set back) reads as a start just now; the pane moves its own mark to now, so
+  // the gap and the hold then run from there and a stuck wake is not waited for past the hold.
+  assert.equal(limitWakesNow(0, now + 3_600_000, now), 0, 'the last start an hour ahead of the clock: within the gap');
+  assert.equal(limitWakesNow(1, now + 3_600_000, now), 0, 'and never beside a wake that still runs');
 });

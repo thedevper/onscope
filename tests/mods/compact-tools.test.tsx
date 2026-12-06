@@ -353,7 +353,7 @@ test('a long notification summary is cut before its duration; a row with no orig
   expect(line!.endsWith('… · 6s')).toBe(true)
   expect([...line!].length).toBeLessThanOrEqual(58)
   expect(await drawMessage($, { origin: undefined })).toEqual(['ENGINE UserMessage'])
-  const other = await $.ui.mount({ plugin: 'onscope', surface: 'terminal', component: 'ToolProgress', requestId: 'p2', props: { tool_use_id: 'toolu_1', kind: 'other', hint: 'x' }, viewport: { columns: 60, rows: 30 } })
+  const other = await $.ui.mount({ plugin: 'onscope', surface: 'terminal', component: 'ToolProgress', requestId: 'p2', props: { tool_use_id: 'toolu_1', kind: 'other', hint: 'x' } as never, viewport: { columns: 60, rows: 30 } })
   expect(await texts(other)).toEqual(['ENGINE ToolProgress'])
   await other.unmount()
 })
@@ -420,6 +420,8 @@ test("a reply's later block, ctrl+o, another origin, other surfaces and the swit
   const stored = engine(on)
   await settle($)
   const plain = (component: string) => ({ texts: [`ENGINE ${component}`], marginTop: undefined })
+  // The view is the plain transcript first: only then would a later block be pulled, were the isFirstOfReply guard gone (#999 item 1).
+  await pulled($, 'TurnDuration', TURN)
   expect(await pulled($, 'AssistantMessage', { ...REPLY, isFirstOfReply: false })).toEqual(plain('AssistantMessage'))
   expect(await pulled($, 'TurnDuration', { ...TURN, isExpanded: true })).toEqual(plain('TurnDuration'))
   expect(await pulled($, 'TurnDuration', { ...TURN, isExpanded: undefined })).toEqual(plain('TurnDuration'))
