@@ -534,11 +534,11 @@ const SHARED = "you share its local services: the database, seed files, ports an
 // or a package.json script that starts a server.
 const hasServices = (repoDir) => quiet(() => {
   const names = readdirSync(repoDir);
-  if (names.some((n) => /^(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml$/.test(n))) return true;
-  // One unreadable entry (a .envs/ folder) must not hide the other signs.
+  if (names.some((n) => /^(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml$/i.test(n))) return true;
+  // One unreadable entry (a .env.d/ folder) must not hide the other signs.
   if (names.some((n) => /^\.env(?:\..+)?$/.test(n) && quiet(() => /^\s*(?:export\s+)?(?:DATABASE_URL|REDIS_URL|PORT)\s*=/m.test(readFileSync(join(repoDir, n), 'utf8')), false))) return true;
   const scripts = quiet(() => readJson(join(repoDir, 'package.json'))?.scripts, {}) ?? {};
-  return Object.entries(scripts).some(([k, v]) => /^(?:dev|start|serve|server)(?::|$)/.test(k) && typeof v === 'string');
+  return Object.entries(scripts).some(([k, v]) => /^(?:dev|start|serve|server)(?::|$)/.test(k) && typeof v === 'string' && v.trim() !== '');
 }, false);
 const peersOf = (ws, repoDir, self) => {
   if (typeof repoDir !== 'string') return []; // an old registry entry without repoPath

@@ -346,6 +346,12 @@ test('#876: any other step before the own push, or add and commit before another
     `git commit -aS -m "x" && ${own}`, // a letter outside a and q
     `git commit -an -m "x" && ${own}`,
     `git commit -ac "x" && ${own}`,
+    // #989: a flag cluster ending in m must be a and q only (-n skips the hooks, -s signs off): the `-[a-z]*m` mutant passed these.
+    `git commit -anm "x" && ${own}`,
+    `git commit -asm "x" && ${own}`,
+    `git commit -qnm "x" && ${own}`,
+    // #989: after `cd <dir> &&` a read joined by ; (not only a fetch) is refused: a failed cd would run what follows elsewhere.
+    `cd ${s.wt} && git add a.mjs && git commit -m "x" && git status --short; ${own}`,
     `git commit -am "x" --amend && ${own}`,
     `git commit -a --no-verify -m "x" && ${own}`,
     `git commit -am "$(date)" && ${own}`,
