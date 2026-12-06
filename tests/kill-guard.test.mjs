@@ -659,11 +659,9 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
   for (const c of [
     `echo $(( $(K=1 ${T} -f x) ))`,
     `echo $(( $(true && ${T} -f x) ))`,
-    'echo "$(( `K=1 ' + T + ' -f x` ))"',
     `echo $(( 1 + $(${T} -f x) ))`,
     `echo $(( $(( $(true; ${T} -f x) )) + 1 ))`,
     `n=$(( $(sh -c '${T} -f x') ))`,
-    `echo $(( \\\n$(K=1 ${T} -f x) ))`,
     // A ) that ends it alone makes it a $( ( … ) ), which runs its commands (sh, bash and zsh).
     `x=$((K=1 ${T} -f x) )`,
     `echo $(( (K=1 ${T} -f x) ) )`,
@@ -686,6 +684,12 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `echo $(( 0\${a:-\${b}))} # $(K=1 ${T} -f x) ))`, // a nested ${ } or ` ` hides the } (Gemini review)
     'echo $(( 0${a:-`echo }`} ))} # $(K=1 ' + T + ' -f x) ))',
     `echo > $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`, // a redirect's target
+    // A backquote (inside ` ` the shell ends there first) or any backslash (\<newline> joins $ and ( ): Gemini review.
+    'echo "$(( `K=1 ' + T + ' -f x` ))"',
+    'echo `echo $(( 1` ; echo `' + T + ' -f x # ))`',
+    `echo $(( \\\n$(K=1 ${T} -f x) ))`,
+    `echo $(( $\\\n(K=1 ${T} -f x) ))`,
+    `echo $(( 0$\\\n{a:+))} # $(K=1 ${T} -f x) ))`,
   ]) assert.ok(killCommands(c).some((k) => k.unreadable), c);
   for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`, `echo $(( \${n:-1} + 2 ))`]) assert.deepEqual(killCommands(c), [], c);
 });
