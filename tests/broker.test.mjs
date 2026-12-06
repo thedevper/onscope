@@ -435,9 +435,9 @@ function chainSetup() {
   const s = setup({ config: FAST, workers: { version: 1, workers: [{ name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: wt, thread: 'thread:demo', started: '2026-11-01T10:00:00+07:00' }] } });
   return { ...s, wt };
 }
+const chainInput = (s, command, cwd = s.wt) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
 async function chainOutcome(s, command, cwd = s.wt) {
-  const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
-  const b = start(s.env, input);
+  const b = start(s.env, chainInput(s, command, cwd));
   let ended;
   b.done.then((o) => (ended = o));
   const file = await waitFor(() => ended || (existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith(`-${b.child.pid}.json`))), 120_000); // as broker-reach's STUCK: a loaded runner
@@ -600,4 +600,39 @@ test('#823: a re-run the approvals switch would allow uses the owner\'s re-offer
   const answers = readFileSync(join(s.data, 'missed-answers.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(answers.slice(1).map((l) => [l.id, l.used]), [['miss-1', true]]);
   assert.deepEqual(records(s).map((r) => [r.by, r.proof, r.carried]), [['owner', 're-offer', 'miss-1']]);
+});
+
+// #1011: three lines a worker sent one night, each waited 600 s for the owner and was denied with no hint. Measured in
+// the worker's transcript: each held its own push with other steps (sed, rm, a commit, a check, the --checks node call)
+// around it, and only the push asks (the worker's `Bash(git push *)` ask rule; a sed -i or a commit chained with `;`
+// raised no request in a headless bypassPermissions probe). Through the broker each line waits, the push alone runs, and
+// the deny tells the worker to run the push as its own call and the rest as their own calls.
+const INCIDENT_1011 = [
+  'git push --force-with-lease origin fix/demo 2>&1 | tail -2; node /x/bin/worker.mjs --checks',
+  'git commit -qam "test(a): b\n\nCo-Authored-By: A <a@example.com>"; timeout 280 node scripts/done-check.mjs -- node --test t.mjs 2>&1 | grep -E "done-check"; git push origin fix/demo 2>&1 | tail -1; node /x/bin/worker.mjs --checks',
+  'sed -i.bak \'s/a cap/the cap/\' docs/f.md; rm docs/f.md.bak; git diff --stat; git commit -qam "m"; git push origin fix/demo 2>&1 | tail -1',
+];
+test('#1011: an own push chained with other steps waits, the push alone runs, and the deny says to split it', async () => {
+  const s = chainSetup();
+  for (const c of INCIDENT_1011) assert.equal(await chainOutcome(s, c), 'queued', c);
+  for (const c of ['git push --force-with-lease origin fix/demo 2>&1 | tail -2', 'git push origin fix/demo 2>&1 | tail -1']) assert.equal(await chainOutcome(s, c), 'allow', c);
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 1, pollMs: 50 }));
+  for (const c of INCIDENT_1011) {
+    const d = decisionOf(await start(s.env, chainInput(s, c)).done);
+    assert.equal(d.behavior, 'deny', c);
+    assert.match(d.message, /No answer from the owner within 1 s, so this call did not run\./, c);
+    assert.ok(d.message.includes('This line joins your own push with other steps, so it waited for the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.'), `${c}: ${d.message}`);
+    assert.doesNotMatch(d.message, /Do not run it again unasked/, c);
+  }
+  // No hint where splitting would not make it run: no push, another branch's push, a push in a form the step match reads
+  // past (git -c), or a push cut from a cd, pushd or GIT_DIR that has it run in another folder or repo (a folder inside
+  // the worktree, so only that guard stops it).
+  mkdirSync(join(s.wt, 'sub'));
+  for (const c of ['npm publish', 'git push origin main; git status --short', 'git push origin fix/demo; git -c a.b=c push origin main', 'cd sub && git push origin fix/demo; npm test', 'pushd sub && git push origin fix/demo; npm test', `GIT_DIR=${s.wt}/.git git push origin fix/demo; npm test`]) {
+    assert.doesNotMatch(decisionOf(await start(s.env, chainInput(s, c)).done).message, /joins your own push/, c);
+  }
+  // A line the push switch already gives a reason for (all git steps, so pushRunsBySwitch reads it) keeps that reason.
+  const d = decisionOf(await start(s.env, chainInput(s, 'git push origin fix/demo; git rebase main')).done);
+  assert.match(d.message, /^push auto asks: push auto here is the default/);
+  assert.doesNotMatch(d.message, /joins your own push/);
 });

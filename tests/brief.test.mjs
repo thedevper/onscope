@@ -176,3 +176,12 @@ test('the brief raises a deploying merge in the pane, pushes as it goes behind a
   assert.match(brief, /A go line that names squash-and-fast-forward is the yes for its one `git push --force-with-lease origin \{\{branch\}\}` of your own PR branch \(#842\)/);
   assert.match(brief, /Sync with the default branch by rebase, never by merging it in/);
 });
+
+// #1011: "Fewer, bigger calls" invited workers to chain a push, a commit or a sed with checks in one Bash call; the
+// push in such a line waited 600 s for the owner. The brief says next to that advice that each goes as its own call.
+test('#1011: next to "Fewer, bigger calls" the brief says a push, a commit and a file edit each go as their own call', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const line = brief.split('\n').find((l) => l.startsWith('- **Fewer, bigger calls:**'));
+  assert.ok(line, 'the Fewer, bigger calls line');
+  assert.ok(line.includes('Batch reads only: a git push, a git commit and a file edit each go as their own Bash call, with no pipe, `;` or `&&` joining them to other steps (`| tail -N` on the push\'s output is fine), and a text change uses the Edit tool, never `sed -i` (#1011).'), line);
+});

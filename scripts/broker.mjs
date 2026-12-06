@@ -358,6 +358,37 @@ const unanswered = (secs, asks) => `${asks ? `push auto asks: ${asks}. ` : ''}No
 // #724: a go or grant reason (`by`) leads with its own words (approve.mjs asksLead), and only the push switch's reasons
 // are the worker's to fix.
 const unansweredBy = (secs, asks, by, lead) => (!asks || !by ? unanswered(secs, asks) : `${lead(by)}: ${asks}. ${unanswered(secs)} Once the master has done what the reason asks, run the same call again.`);
+// #1011: a line that joins the worker's own push with other steps (a commit, a sed, a check) waits, though the push
+// alone runs unasked (ownPush) and the other steps raise no request without it (measured: the push ask rule raised all
+// three incident lines). So the deny says to split it, instead of sending the worker to the master.
+const SPLIT = 'This line joins your own push with other steps, so it waited for the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.';
+const unansweredSplit = (secs) => `No answer from the owner within ${secs} s, so this call did not run. ${SPLIT}`;
+// True when `input` is a line of more than one step whose every git push, taken as its own call, ownPush runs: as many
+// pushes as gitActions finds (a push in a form the word match reads past, such as git -c or GIT_DIR=… git, gives no
+// hint), none hidden ('any', as after export GIT_DIR), each in the call's own folder (one cut from a cd or pushd would be
+// judged in another).
+async function splitPush(input, worker) {
+  try {
+    const command = String(input.tool_input?.command ?? '');
+    if (input.tool_name !== 'Bash' || !/\bpush\b/.test(command)) return false;
+    const { shellWords } = await import('./shell-words.mjs');
+    const { gitActions } = await import('./secret-scan.mjs');
+    const steps = shellWords(command);
+    const pushes = steps.filter(({ w }) => w[0]?.t === 'git' && (w[1]?.t === 'push' || (w[1]?.t === '-C' && w[3]?.t === 'push')));
+    if (steps.length < 2 || !pushes.length) return false;
+    const cwd = resolve(String(input.cwd || process.cwd()));
+    const actions = gitActions(command, cwd);
+    const found = actions.filter((a) => a.kind === 'push');
+    if (actions.some((a) => a.kind === 'any') || found.length !== pushes.length || found.some((a) => resolve(a.ctx.dir) !== cwd)) return false;
+    for (const st of pushes) {
+      const alone = command.slice(st.start, st.end).trim();
+      if (!(await ownPush({ ...input, tool_input: { ...input.tool_input, command: alone } }, worker))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 // A worker's `git push --force-with-lease origin <its branch>`: the same shapes as PUSH, no +, no :<other>. #914: also
 // with the lease written out, `--force-with-lease=<its branch>:<object id>` (or refs/heads/<its branch>), the ref named
 // (`lr`) checked by pushOf to be the branch pushed, the value 7 to 64 hex digits (SHA-1 or SHA-256); an empty value (must not exist) or a ref as the value still asks.
@@ -726,6 +757,9 @@ async function serve(input, worker, D) {
   const { asksLead, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
   const { missedCall, recordMissed } = await import('./missed.mjs');
   writeJsonAtomic(requestPath, request);
+  // #1011: worked out now, after the request is in the pane, so its git reads never eat the hook's last seconds (a line
+  // with no push word costs nothing).
+  const split = !why.text && (await splitPush(input, worker));
 
   for (;;) {
     // An empty file may be a pane write still in progress: wait for the next poll.
@@ -742,7 +776,7 @@ async function serve(input, worker, D) {
       } catch (err) {
         process.stderr.write(`onscope broker: the missed call was not recorded (${err.message})\n`);
       }
-      answer('deny', unansweredBy(timeoutSeconds, why.text, why.by, asksLead));
+      answer('deny', split ? unansweredSplit(timeoutSeconds) : unansweredBy(timeoutSeconds, why.text, why.by, asksLead));
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }
