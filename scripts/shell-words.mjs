@@ -416,7 +416,8 @@ export function shellWords(line, depth = 0, offset = 0) {
   const cut = (piped = false) => {
     end();
     next = '';
-    if (cur.w.length || cur.here || cur.out.length) {
+    // unsure: the command holds a $(( )) the shells may end in different places, in any word (a < target too).
+    if (cur.w.length || cur.here || cur.out.length || cur.unsure) {
       cur.start += offset;
       cur.end += offset;
       out.push(cur);
@@ -449,7 +450,7 @@ export function shellWords(line, depth = 0, offset = 0) {
       mark(true);
       at().dyn = true;
       at().t += line.slice(k, j + 1);
-      if (math(line, k).unsure) word.unsure = true;
+      if (math(line, k).unsure) cur.unsure = true;
       k = j;
     } else if (c === '`' || ((c === '$' || (!q && (c === '<' || c === '>'))) && line[k + 1] === '(')) {
       const from = k + (c === '`' ? 1 : 2);
@@ -459,7 +460,7 @@ export function shellWords(line, depth = 0, offset = 0) {
       mark(true);
       at().dyn = true;
       at().sub = true;
-      if (line.startsWith('$((', k) && math(line, k).unsure) word.unsure = true; // a $(( read as $( ( ) )
+      if (line.startsWith('$((', k) && math(line, k).unsure) cur.unsure = true; // a $(( read as $( ( ) )
       // Before the word's first =, so the shell reads no assignment there ($(echo git push -o)X=1 is the program, #319).
       if (!word.t.includes('=')) word.pre = true;
       k = j;

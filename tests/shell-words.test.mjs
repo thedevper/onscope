@@ -137,8 +137,9 @@ test('a substitution inside $(( )) is read as its own command, and the $(( )) en
   ])
     assert.deepEqual(read(line), want, line);
   // A quote, a backslash or ${ } holding ( ) or a quote: sh, bash and zsh may end it in different places (Gemini review,
-  // measured), so the word says the reading is unsure; plain arithmetic and ${n} are not.
-  const unsure = (line) => shellWords(line).some((c) => c.w.some((x) => x.unsure));
+  // measured), so the command says the reading is unsure, in any word (a < target too); plain arithmetic and ${n} are
+  // not.
+  const unsure = (line) => shellWords(line).some((c) => c.unsure);
   for (const line of ['echo "a:$(( 1 \\)) ; echo INNER ))"', 'echo $((echo "))"; echo RAN) )', "echo $(( 0${1:+'a))'} + $(echo 2) ))", "echo $(( '$(echo 1)' ))", 'echo $(( 0${a:+))} # $(echo 1) ))', 'x=$(echo $(( "1" )))'])
     assert.ok(unsure(line), line);
   for (const line of ['echo $(( 1 + 2 ))', 'echo $(( ${n} + $(echo "1") ))', 'echo "$(( $(echo \'1\') ))"']) assert.ok(!unsure(line), line);
@@ -151,5 +152,9 @@ test('nested $(( )) read in linear time', () => {
   const n = 200;
   const line = `x=$(echo "${'$(( '.repeat(n)}$(echo 1)${' ))'.repeat(n)}"); rm -rf build`;
   assert.deepEqual(shellWords(line).map((c) => c.w[0]?.t), ['echo', 'echo', 'x=', 'rm']);
+  // Master review: the nest that falls back to $( ( ) ) at every level is the one the memo keeps fast (measured without
+  // it: 18 levels 6.4 s, about double per level); 20 levels read in a few ms with it.
+  const fallback = `x=$(echo "${'$((a; '.repeat(20)}${' ) )'.repeat(20)}"); rm -rf build`;
+  assert.equal(shellWords(fallback).at(-1).w[0].t, 'rm');
   assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
 });

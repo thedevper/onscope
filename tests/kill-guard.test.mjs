@@ -683,7 +683,14 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `echo $(( 0\${a:+))}\nK=1 ${T} -f x`,
     `echo $(( 0\${a:-\${b}))} # $(K=1 ${T} -f x) ))`, // a nested ${ } or ` ` hides the } (Gemini review)
     'echo $(( 0${a:-`echo }`} ))} # $(K=1 ' + T + ' -f x) ))',
-    `echo > $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`, // a redirect's target
+    `echo > $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`, // a redirect's target, < and a bare < too (master review)
+    `cat < $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`,
+    `cat < $((echo "))"; K=1 ${T} -f x) )`,
+    `cat 0< $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`,
+    `cat 2>&1 < $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`,
+    `< $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`,
+    `while true; do :; done < $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`,
+    `sh -c 'cat < $(( 0\${a:+))} # $(K=1 ${T} -f x) ))'`,
     // A backquote (inside ` ` the shell ends there first) or any backslash (\<newline> joins $ and ( ): Gemini review.
     'echo "$(( `K=1 ' + T + ' -f x` ))"',
     'echo `echo $(( 1` ; echo `' + T + ' -f x # ))`',
