@@ -1,19 +1,22 @@
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, relative, isAbsolute } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { under } from '../scripts/lib/paths.mjs';
 import { run, tempDir } from './helpers.mjs';
 
 const SCRIPT = 'scripts/skill-drafts.mjs';
 const PR = 'https://github.com/example/example-app/pull/12';
 
 // A temp HOME and config, and a fake gh that answers `pr view` with the given state.
-function setup(state = 'MERGED') {
+// The rollup shape gh pr view --json statusCheckRollup prints (read from a real merged PR, 2026-12-06).
+const PASS = [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }];
+function setup(state = 'MERGED', statusCheckRollup = PASS) {
   const home = tempDir();
   const cfg = join(home, 'cfg');
   const bin = join(home, 'bin');
   mkdirSync(bin, { recursive: true });
-  const out = JSON.stringify({ state, mergedAt: state === 'MERGED' ? '2026-12-01T10:00:00Z' : null });
+  const out = JSON.stringify({ state, mergedAt: state === 'MERGED' ? '2026-12-01T10:00:00Z' : null, statusCheckRollup });
   writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho '${out}'\n`);
   chmodSync(join(bin, 'gh'), 0o755);
   const steps = join(home, 'steps.md');
@@ -24,10 +27,6 @@ function setup(state = 'MERGED') {
 
 const write = (s, extra = []) =>
   run(SCRIPT, { env: s.env, args: ['write', '--name', 'freeze-clock', '--description', 'a test that fails near midnight', '--pr', PR, '--checks', 'npm test on abc1234: 10 pass', '--steps', s.steps, ...extra] });
-const inside = (root, p) => {
-  const r = relative(root, p);
-  return r === '' || (!r.startsWith('..') && !isAbsolute(r));
-};
 
 test('write puts a draft with its source where no session loads skills', () => {
   const s = setup();
@@ -38,10 +37,10 @@ test('write puts a draft with its source where no session loads skills', () => {
   assert.match(text, /^---\nname: freeze-clock\ndescription: "a test that fails near midnight"\n---/);
   assert.match(text, /Freeze the clock/);
   assert.match(text, new RegExp(`- PR: ${PR} \\(merged 2026-12-01T10:00:00Z\\)`));
-  assert.match(text, /- Checks: npm test on abc1234: 10 pass/);
+  assert.match(text, /- CI: 1 checks passed\n- Checks \(as the worker stated\): npm test on abc1234: 10 pass/);
   // Claude Code loads skills from <config>/skills, <project>/.claude/skills and a plugin's skills/ (installed plugins sit
   // under <config>/plugins); the draft is under none of them, and its folder path holds no `skills` segment.
-  for (const root of [join(s.cfg, 'skills'), join(s.cfg, 'plugins'), join(s.home, '.claude', 'skills')]) assert.ok(!inside(root, file), `${file} is under ${root}`);
+  for (const root of [join(s.cfg, 'skills'), join(s.cfg, 'plugins'), join(s.home, '.claude', 'skills')]) assert.ok(!under(file, root),`${file} is under ${root}`);
   assert.ok(!relative(s.cfg, file).split(/[\\/]/).includes('skills'));
 });
 
@@ -51,6 +50,16 @@ test('write refuses a PR that is not merged, an existing draft and a credential'
   assert.equal(r.code, 1);
   assert.match(r.stderr, /not merged/);
   assert.ok(!existsSync(open.drafts));
+
+  const red = setup('MERGED', [...PASS, { __typename: 'StatusContext', context: 'ci/lint', state: 'FAILURE' }, { __typename: 'CheckRun', name: 'e2e', status: 'IN_PROGRESS', conclusion: '' }]);
+  const rr = write(red);
+  assert.equal(rr.code, 1);
+  assert.match(rr.stderr, /did not pass: ci\/lint FAILURE, e2e pending/);
+  assert.ok(!existsSync(red.drafts));
+
+  const none = setup('MERGED', []);
+  assert.equal(write(none).code, 0);
+  assert.match(readFileSync(join(none.drafts, 'freeze-clock', 'SKILL.md'), 'utf8'), /- CI: none ran on the PR/);
 
   const s = setup();
   assert.equal(write(s).code, 0);
@@ -85,10 +94,18 @@ test('adopt moves the draft into the skills folder and never overwrites', () => 
   const self = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', s.drafts] });
   assert.equal(self.code, 1);
   assert.match(self.stderr, /inside the drafts folder/);
+  // The user's own skills folder loads in every session with no PR.
+  const user = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', join(s.cfg, 'skills')] });
+  assert.equal(user.code, 1);
+  assert.match(user.stderr, /loads in every session/);
+  assert.ok(!existsSync(join(s.cfg, 'skills', 'freeze-clock')));
+  assert.ok(existsSync(join(s.drafts, 'freeze-clock', 'SKILL.md')));
 });
 
 test('list names a waiting draft; drop keeps it in .dropped and list skips it', () => {
   const s = setup();
+  // A steps line shaped like the Source line must not stand in for the merged PR.
+  writeFileSync(s.steps, '- PR: https://github.com/example/example-app/pull/3\n');
   assert.equal(write(s).code, 0);
   assert.match(run(SCRIPT, { env: s.env, args: ['list'] }).stdout, new RegExp(`^freeze-clock  ${PR}`));
   const d = run(SCRIPT, { env: s.env, args: ['drop', 'freeze-clock'] });
@@ -105,5 +122,14 @@ test('a bad name is refused before anything is written', () => {
   const r = run(SCRIPT, { env: s.env, args: ['write', '--name', '../x', '--description', 'd', '--pr', PR, '--checks', 'c', '--steps', s.steps] });
   assert.equal(r.code, 1);
   assert.match(r.stderr, /lower-case kebab/);
+  const empty = write(s, ['--didnt-work', '']);
+  assert.equal(empty.code, 1);
+  assert.match(empty.stderr, /--didnt-work <file> is required/);
+  const long = run(SCRIPT, { env: s.env, args: ['write', '--name', 'x', '--description', 'a'.repeat(1025), '--pr', PR, '--checks', 'c', '--steps', s.steps] });
+  assert.equal(long.code, 1);
+  assert.match(long.stderr, /at most 1024/);
+  const flag = run(SCRIPT, { env: s.env, args: ['write', '--bogus', 'x'] });
+  assert.equal(flag.code, 1);
+  assert.match(flag.stderr, /^skill-drafts: .*bogus[\s\S]*usage: write/);
   assert.ok(!existsSync(s.drafts));
 });

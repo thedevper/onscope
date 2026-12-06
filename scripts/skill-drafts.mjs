@@ -10,9 +10,9 @@
 //   node scripts/skill-drafts.mjs drop <name>
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { dataDir, real } from './lib/paths.mjs';
+import { configDir, dataDir, real, under } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
 
 export const draftsDir = () => join(dataDir(), 'skill-drafts');
@@ -40,10 +40,14 @@ const readText = (file, what) => {
   }
 };
 
-// The PR must be merged: a draft is a verified trace of work that landed, never of work in review.
+// A check run carries `conclusion`, a commit status `state` (gh pr view --json statusCheckRollup, read 2026-12-06).
+const PASSED = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+
+// The PR must be merged with no failed or pending check: a draft is a verified trace of work that landed. A PR with
+// no CI (a docs-only one) says so; the worker's own --checks line is kept beside it, labelled as stated.
 function mergedPr(url) {
   if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url ?? '')) fail(`--pr is a GitHub pull request URL; got "${url ?? ''}"`);
-  const r = spawnSync('gh', ['pr', 'view', url, '--json', 'state,mergedAt'], { encoding: 'utf8' });
+  const r = spawnSync('gh', ['pr', 'view', url, '--json', 'state,mergedAt,statusCheckRollup'], { encoding: 'utf8' });
   if (r.error || r.status !== 0) fail(`could not read ${url} with gh: ${(r.stderr || r.error?.message || '').trim()}`);
   let pr;
   try {
@@ -52,18 +56,23 @@ function mergedPr(url) {
     fail(`gh printed no JSON for ${url}`);
   }
   if (pr.state !== 'MERGED' || !pr.mergedAt) fail(`${url} is ${pr.state ?? 'unknown'}, not merged: a draft comes only from merged work`);
-  return pr.mergedAt;
+  const checks = Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [];
+  const bad = checks.filter((c) => !PASSED.has(c?.conclusion || c?.state)).map((c) => `${c?.name || c?.context || '?'} ${c?.conclusion || c?.state || 'pending'}`);
+  if (bad.length) fail(`${url} has checks that did not pass: ${bad.join(', ')}`);
+  return { mergedAt: pr.mergedAt, ci: checks.length ? `${checks.length} checks passed` : 'none ran on the PR' };
 }
 
 function write(o) {
   const name = nameOf(o.name);
   const description = oneLine(o.description, 'description');
+  // The Agent Skills format caps a description at 1024 characters.
+  if (description.length > 1024) fail(`--description is ${description.length} characters; a skill's cue is at most 1024`);
   const checks = oneLine(o.checks, 'checks');
   const steps = readText(o.steps, 'steps');
-  const didnt = o['didnt-work'] ? readText(o['didnt-work'], 'didnt-work') : null;
+  const didnt = o['didnt-work'] !== undefined ? readText(o['didnt-work'], 'didnt-work') : null;
   const dir = join(draftsDir(), name);
   if (existsSync(dir)) fail(`a draft named ${name} already waits at ${dir}: pick another name, or have the master adopt or drop it first`);
-  const mergedAt = mergedPr(o.pr);
+  const { mergedAt, ci } = mergedPr(o.pr);
   const text = [
     '---',
     `name: ${name}`,
@@ -79,7 +88,8 @@ function write(o) {
     '## Source',
     `- Version: 1`,
     `- PR: ${o.pr} (merged ${mergedAt})`,
-    `- Checks: ${checks}`,
+    `- CI: ${ci}`,
+    `- Checks (as the worker stated): ${checks}`,
     `- Drafted: ${new Date().toISOString()}`,
     '',
   ].join('\n');
@@ -96,7 +106,8 @@ function list() {
   if (!names.length) return process.stdout.write('no skill drafts wait\n');
   for (const n of names) {
     const text = readFileSync(join(draftsDir(), n, 'SKILL.md'), 'utf8');
-    const pr = /^- PR: (\S+)/m.exec(text)?.[1] ?? '?';
+    // Source is the last section; the worker's steps above it may hold a `- PR:` line of their own.
+    const pr = [...text.matchAll(/^- PR: (\S+)/gm)].at(-1)?.[1] ?? '?';
     process.stdout.write(`${n}  ${pr}  ${join(draftsDir(), n, 'SKILL.md')}\n`);
   }
 }
@@ -107,13 +118,21 @@ const draftDir = (name) => {
   return dir;
 };
 
-// Move a folder; across volumes rename fails, so copy and then remove the draft.
+// Move a folder; across volumes rename fails, so copy to a temp name beside the target, rename that into place (a
+// failed copy leaves no half skill at the target), then remove the draft.
 function move(from, to) {
   try {
     renameSync(from, to);
   } catch (err) {
-    if (err.code !== 'EXDEV') throw err;
-    cpSync(from, to, { recursive: true, errorOnExist: true, force: false });
+    if (err.code !== 'EXDEV') fail(`could not move ${from} to ${to}: ${err.code ?? err.message}`);
+    const tmp = `${to}.moving-${process.pid}`;
+    try {
+      cpSync(from, tmp, { recursive: true, errorOnExist: true, force: false });
+      renameSync(tmp, to);
+    } catch (e) {
+      rmSync(tmp, { recursive: true, force: true });
+      fail(`could not copy ${from} to ${to}: ${e.code ?? e.message}`);
+    }
     rmSync(from, { recursive: true });
   }
 }
@@ -121,8 +140,9 @@ function move(from, to) {
 function adopt(name, into) {
   const from = draftDir(name);
   if (!into || !isAbsolute(into)) fail('--into <skills folder> is an absolute path, such as <repo>/.claude/skills in a worker worktree');
-  const rel = relative(real(draftsDir()), real(into));
-  if (!rel || (!rel.startsWith('..') && !isAbsolute(rel))) fail(`--into ${into} is inside the drafts folder`);
+  if (under(real(into), real(draftsDir()))) fail(`--into ${into} is inside the drafts folder`);
+  // The user's own skills and plugins load in every session at once, with no branch or PR: adopt goes to a repo.
+  for (const live of ['skills', 'plugins']) if (under(real(into), real(join(configDir(), live)))) fail(`--into ${into} loads in every session with no PR: adopt into <repo>/.claude/skills in a worktree`);
   const to = join(resolve(into), name);
   if (existsSync(to)) fail(`${to} exists: adopt never overwrites a skill; drop the draft or rename it`);
   mkdirSync(resolve(into), { recursive: true });
@@ -139,13 +159,19 @@ function drop(name) {
   process.stdout.write(`dropped ${name}: kept at ${to} (move it back to undo)\n`);
 }
 
-const { values: o, positionals: p } = parseArgs({
-  allowPositionals: true,
-  options: Object.fromEntries(['name', 'description', 'pr', 'checks', 'steps', 'didnt-work', 'into'].map((k) => [k, { type: 'string' }])),
-});
+const USAGE = 'usage: write --name <kebab> --description "<cue>" --pr <url> --checks "<line>" --steps <file> [--didnt-work <file>] | list | adopt <name> --into <skills folder> | drop <name>';
+let o, p;
+try {
+  ({ values: o, positionals: p } = parseArgs({
+    allowPositionals: true,
+    options: Object.fromEntries(['name', 'description', 'pr', 'checks', 'steps', 'didnt-work', 'into'].map((k) => [k, { type: 'string' }])),
+  }));
+} catch (err) {
+  fail(`${err.message}\n${USAGE}`);
+}
 const cmd = p[0];
 if (cmd === 'write') write(o);
 else if (cmd === 'list') list();
 else if (cmd === 'adopt') adopt(p[1], o.into);
 else if (cmd === 'drop') drop(p[1]);
-else fail('usage: write --name <kebab> --description "<cue>" --pr <url> --checks "<line>" --steps <file> [--didnt-work <file>] | list | adopt <name> --into <skills folder> | drop <name>');
+else fail(USAGE);
