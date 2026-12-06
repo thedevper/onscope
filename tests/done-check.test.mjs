@@ -591,6 +591,21 @@ test('#915: a timed-out or stopped rerun of a killed mutant clears its kill to n
   for (const r of clears) assert.equal(r.exit, null, JSON.stringify(r));
 });
 
+// #973 1: a run that leaves the worktree changed also clears the label's earlier kill.
+test('#973: a mutant run that changes the worktree clears the label\'s earlier kill', () => {
+  const s = setup();
+  assert.equal(s.dc().code, 0, 'the baseline');
+  const checks = () => run('skills/master/scripts/worker.mjs', { args: ['--checks'], env: { HOME: s.home }, cwd: s.repo }).stdout;
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  writeFileSync(join(s.home, 'exit'), '1');
+  assert.match(s.dc(['--mutant', 'x is 2']).stdout, /mutant "x is 2" killed/);
+  assert.match(checks(), /Mutation probe: 1 mutants, 1 killed, 0 survived/);
+  writeFileSync(join(s.home, 'touch'), '');
+  const r = s.dc(['--mutant', 'x is 2']);
+  assert.match(r.stdout, /the worktree changed during the run; mutant not recorded; its earlier run on this tree no longer counts/);
+  assert.doesNotMatch(checks(), /Mutation probe/, 'the old kill still stands');
+});
+
 // #915 6: done-check stopped by a signal stops its check too, instead of leaving it running as an orphan.
 test('#915: done-check stopped by SIGTERM or SIGINT leaves no check running', async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

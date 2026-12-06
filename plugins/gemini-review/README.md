@@ -119,7 +119,7 @@ The scan knows only these shapes: it is a net, not a guarantee. It stops a real 
 Google; nothing stops one with no known shape, so what goes out is still the user's own review. Known misses, so a
 review of such a diff is sent: a password in a URL for a placeholder host (`localhost`, `example.com`); any value of a
 generic shape with no provider prefix in a test file of source code; a secret made only of the placeholder words
-(`MyTestPass1`); a quoted value that reads as a regex source;
+(`MyTestPass1`, `api-test-key`: a value of vocabulary words passes by design); a quoted value that reads as a regex source;
 an all-letter unquoted value (`DB_PASSWORD=changemeplease`); an unquoted value holding `#`, `(` or another stop
 character; a quoted value with a space, holding the other quote, in backticks or shorter than 8 characters; Go's `:=`,
 Ruby's `=>` and a typed TypeScript field (`apiKey: string = "…"`); a fallback literal after `||`, `or` or a getenv

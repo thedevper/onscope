@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  onscope's morning report (skills/master/scripts/morning-report.mjs): 07:30 every day, after the 07:00 learn run, or at the next wake
-  when the Mac slept through it. It runs the installed onscope's copy (from Claude Code's install record, a user install
+  onscope's morning report (skills/master/scripts/morning-report.mjs): 07:30 every day, or at the next wake when the Mac slept
+  through it (it does not wait for any other job). It runs the installed onscope's copy (from Claude Code's install record, a user install
   first) and writes ~/.claude/onscope/morning-report.md and its mark, nothing else. Shipped, never installed by onscope:
   the owner installs it with
     sed "s|__HOME__|$HOME|g" scripts/morning-report.plist > ~/Library/LaunchAgents/com.onscope.morning-report.plist
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.onscope.morning-report.plist
   and removes it with launchctl bootout gui/$(id -u)/com.onscope.morning-report, then trashes the copy.
+  node and gh must be on the PATH below: a node from nvm or fnm is not found there, and the failure shows only in the log
+  (add its folder to the PATH key before installing).
   Its errors go to ~/Library/Logs/onscope-morning-report.log.
   A registered repo on an external volume (/Volumes/...) needs the node this job runs to have Removable Volumes (or Full
   Disk Access) in System Settings, Privacy &amp; Security: without it git waits on macOS's privacy check, the report stops
@@ -20,7 +22,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>root="$(node -e 'const p=require(process.argv[1]).plugins;const e=Object.entries(p).flatMap(([k,l])=>k.startsWith("onscope@")?l:[]).sort((a,b)=>(b.scope==="user")-(a.scope==="user"))[0];if(!e)process.exit(1);console.log(e.installPath)' __HOME__/.claude/plugins/installed_plugins.json)" || { echo "morning-report: FAIL onscope is not installed"; exit 1; }; exec node "$root/skills/master/scripts/morning-report.mjs"</string>
+    <string>root="$(node -e 'const p=require(process.argv[1]).plugins;const e=Object.entries(p).flatMap(([k,l])=>k.startsWith("onscope@")?l:[]).sort((a,b)=>(b.scope==="user")-(a.scope==="user"))[0];if(!e)process.exit(1);console.log(e.installPath)' __HOME__/.claude/plugins/installed_plugins.json)" || { echo "morning-report: FAIL could not read the installed onscope (onscope is not installed, or node is not on the PATH: the log may hold an error from node above)"; exit 1; }; exec node "$root/skills/master/scripts/morning-report.mjs"</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>

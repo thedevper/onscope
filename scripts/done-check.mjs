@@ -4,7 +4,7 @@
 //     A worker's done-check. On a clean worktree (no change, no untracked file) whose tree has a passing record of the
 //     same command, it says so and runs nothing. Otherwise it runs the command in <dir> with no git repo variables in
 //     its env (GIT_DIR and the other repo-locating ones), and when the worktree was clean before and is clean on the same tree after, appends the outcome to the
-//     ledger (scripts/lib/tested-trees.mjs). A dirty worktree runs as before and records nothing. Exits as the command.
+//     ledger (scripts/lib/tested-trees.mjs). A dirty worktree runs as before and records nothing. Exits as the command, or 128+N when done-check itself was stopped by signal N.
 //   node scripts/done-check.mjs [-C <dir>] --tested <rev> [--base <rev>] [-- <command…>]
 //     The master's read. Exit 0 and one line when <rev>'s tree passed the command, or when <base>'s tree passed it and
 //     <rev> differs from <base> only in version fields and release notes (a release PR on a checked main). Exit 1 and
@@ -164,8 +164,9 @@ if (o.mutant !== undefined) {
   // #898: timeout(1)'s 124, or 128+N as timeout and a shell report a child stopped by signal N: a timed-out or stopped
   // run says nothing of the mutant, so it counts neither killed nor survived. #915 1: it also clears an earlier run of
   // the label, so a kill recorded before stands no more.
-  const silent = res.error ? `could not run ${command} (${res.error.message})` : res.signal ? `${command} stopped by ${res.signal}`
+  const stopReason = res.error ? `could not run ${command} (${res.error.message})` : res.signal ? `${command} stopped by ${res.signal}`
     : stoppedBy ? `done-check stopped by ${stoppedBy} (${command} exit ${res.exit})` : res.exit === 124 || (res.exit > 128 && res.exit < 160) ? `${command} exit ${res.exit}: timed out or stopped by a signal` : '';
+  const silent = stopReason || (treeOf(dir, 'HEAD') !== t || diffHash() !== d || untracked() ? 'the worktree changed during the run' : '');
   if (silent) {
     let cleared = '';
     try {
@@ -177,8 +178,7 @@ if (o.mutant !== undefined) {
       cleared = `; cannot clear its earlier run (${e.code ?? e.message})`;
     }
     console.log(`done-check: ${silent}; mutant not recorded${cleared}.`);
-  } else if (treeOf(dir, 'HEAD') !== t || diffHash() !== d || untracked()) console.log(`done-check: the worktree changed during the run; mutant not recorded.`);
-  else {
+  } else {
     const how = `${res.exit ? 'killed' : 'survived'} (${command} exit ${res.exit})`;
     try {
       recordMutant(dir, { tree: t, head: git(dir, 'rev-parse', 'HEAD'), label: o.mutant, diff: d, command, exit: res.exit });
