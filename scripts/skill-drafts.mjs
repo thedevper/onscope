@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 import { configDir, dataDir, real, under } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
 
-export const draftsDir = () => join(dataDir(), 'skill-drafts');
+const draftsDir =() => join(dataDir(), 'skill-drafts');
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 function fail(msg) {
