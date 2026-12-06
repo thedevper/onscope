@@ -310,11 +310,11 @@ export function subEnd(line, i, close) {
     else if (ch === '"') {
       for (i++; i < line.length && line[i] !== '"'; i++) {
         if (line[i] === '\\') i++;
-        else if (line.startsWith('$((', i)) i = math(line, i);
+        else if (line.startsWith('$((', i)) i = arith(line, i);
         else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
         else if (line[i] === '`' && close !== '`') i = subEnd(line, i + 1, '`');
       }
-    } else if (line.startsWith('$((', i)) i = math(line, i);
+    } else if (line.startsWith('$((', i)) i = arith(line, i);
     else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
     else if (ch === '`') i = subEnd(line, i + 1, '`');
     // A comment in a ` ` substitution ends at its closing backquote: the shell finds that one first (#826).
@@ -335,22 +335,28 @@ export function subEnd(line, i, close) {
 }
 // The index of the last ) of a $(( )) at i (or the line's end), past nested ( ), $(( )), $( ) and ` `: a )) that
 // closes a $( ) inside ends nothing ($(( $(echo 1))), #1006). subs gets [from, to) of each $( ) and ` ` inside, the
-// commands the shell runs there.
+// commands the shell runs there. -1: a ) that ends it alone, not as )), makes it a $( ( … ) ), as sh, bash and zsh read
+// $((cmd) | tr) or $(( 1 ) ); the caller reads it as a substitution.
 function math(line, i, subs = []) {
   let d = 0;
   for (let j = i + 3; j < line.length; j++) {
+    const inner = [];
     if (line[j] === '\\') j++;
-    else if (line.startsWith('$((', j)) j = math(line, j, subs);
-    else if (line[j] === '`' || line.startsWith('$(', j)) {
+    else if (line.startsWith('$((', j) && math(line, j, inner) >= 0) {
+      j = math(line, j);
+      subs.push(...inner);
+    } else if (line[j] === '`' || line.startsWith('$(', j)) {
       const from = j + (line[j] === '`' ? 1 : 2);
       j = subEnd(line, from, line[j] === '`' ? '`' : ')');
       subs.push([from, j]);
     } else if (line[j] === '(') d++;
     else if (line[j] === ')' && d) d--;
-    else if (line[j] === ')' && line[j + 1] === ')') return j + 1;
+    else if (line[j] === ')') return line[j + 1] === ')' ? j + 1 : -1;
   }
   return line.length;
 }
+// The end of a $(( )) or of the $( ) it turns out to be.
+const arith = (line, i) => (math(line, i) < 0 ? subEnd(line, i + 2, ')') : math(line, i));
 
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];
@@ -420,7 +426,7 @@ export function shellWords(line, depth = 0, offset = 0) {
       mark(false);
       at().t += t;
       k = j;
-    } else if (two === '$(' && line[k + 2] === '(') {
+    } else if (two === '$(' && line[k + 2] === '(' && math(line, k) >= 0) {
       const subs = [];
       const j = math(line, k, subs);
       // A $( ) or ` ` inside runs as its own command, as one outside does (#1006).

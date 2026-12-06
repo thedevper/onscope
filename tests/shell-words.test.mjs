@@ -131,6 +131,10 @@ test('a substitution inside $(( )) is read as its own command, and the $(( )) en
     ['echo $(( $(true && rm -rf build) ))', ['1 sub true', '1 sub rm -rf build', '0 echo $(( $(true && rm -rf build) ))']],
     ['x=$(( 1 + 2 )); rm -rf build', ['0 x=$(( 1 + 2 ))', '0 rm -rf build']],
     ['echo $(( 1 + 2', ['0 echo $(( 1 + 2']],
+    // A ) that ends it alone makes it $( ( … ) ): sh, bash and zsh run 1, then echo INNER) and echo y (measured).
+    ['echo "a:$(( 1 \\)) ; echo INNER ))"', ['2 sub 1 )', '1 sub echo INNER', '0 echo a:)']],
+    ['echo $(( 1 ) ) ; echo after', ['2 sub 1', '0 echo ', '0 echo after']],
+    ['echo $((echo x) | tr x y)', ['2 sub echo x', '1 sub tr x y', '0 echo ']],
   ])
     assert.deepEqual(read(line), want, line);
 });

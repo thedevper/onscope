@@ -664,6 +664,10 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `echo $(( $(( $(true; ${T} -f x) )) + 1 ))`,
     `n=$(( $(sh -c '${T} -f x') ))`,
     `echo $(( \\\n$(K=1 ${T} -f x) ))`,
+    // A ) that ends it alone makes it a $( ( … ) ), which runs its commands (sh, bash and zsh).
+    `x=$((K=1 ${T} -f x) )`,
+    `echo $(( (K=1 ${T} -f x) ) )`,
+    `echo "$((true && ${T} -f x) | cat)"`,
   ]) assert.deepEqual(killCommands(c), [{ prog: T, args: ['-f', 'x'] }], c);
   for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`]) assert.deepEqual(killCommands(c), [], c);
 });
