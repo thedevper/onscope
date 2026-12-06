@@ -683,6 +683,9 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `echo "$(( (0\${a:+'} + 1) ))"; K=1 ${T} -f x # '`,
     `echo $(( 1 \\)) ; K=1 ${T} -f x ))`,
     `echo $(( 0\${a:+))}\nK=1 ${T} -f x`,
+    `echo $(( 0\${a:-\${b}))} # $(K=1 ${T} -f x) ))`, // a nested ${ } or ` ` hides the } (Gemini review)
+    'echo $(( 0${a:-`echo }`} ))} # $(K=1 ' + T + ' -f x) ))',
+    `echo > $(( 0\${a:+))} # $(K=1 ${T} -f x) ))`, // a redirect's target
   ]) assert.ok(killCommands(c).some((k) => k.unreadable), c);
   for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`, `echo $(( \${n:-1} + 2 ))`]) assert.deepEqual(killCommands(c), [], c);
 });

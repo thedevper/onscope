@@ -337,7 +337,8 @@ export function subEnd(line, i, close) {
 // closes a $( ) inside ends nothing ($(( $(echo 1))), #1006). subs gets [from, to) of each $( ) and ` ` inside, the
 // commands the shell runs there. sub: a ) that ends it alone, not as )), makes it a $( ( … ) ) that ends at end, as sh,
 // bash and zsh read $((cmd) | tr) or $(( 1 ) ). Each $(( of a line is read once: nested ones read again at every level
-// took exponential time (24 levels, 16 s). unsure: a quote, a backslash or a ${ } holding ( ) or a quote before the
+// took exponential time (24 levels, 16 s). unsure: a quote, a backslash or a ${ } holding ( ), a quote, a $ or a ` (a
+// nested ${ } or ` ` can hide its }) before the
 // end, which sh, bash and zsh read differently there ($((echo "))"; cmd) ) runs cmd in bash, $(( 0${a:+))} # $(cmd) ))
 // runs cmd in zsh; Gemini review), so the end read here may not be the shell's.
 let memo = { line: '', at: new Map() };
@@ -347,7 +348,7 @@ function math(line, i) {
   const r = { end: line.length, subs: [], sub: false, unsure: false };
   let d = 0;
   for (let j = i + 3; j < line.length; j++) {
-    if (`'"`.includes(line[j]) || (line[j] === '\\' && line[j + 1] !== '\n') || (line.startsWith('${', j) && /^[^}]*[()'"\\]/.test(line.slice(j + 2)))) r.unsure = true;
+    if (`'"`.includes(line[j]) || (line[j] === '\\' && line[j + 1] !== '\n') || (line.startsWith('${', j) && /^[^}]*[()'"\\$`]/.test(line.slice(j + 2)))) r.unsure = true;
     if (line[j] === '\\') j++;
     else if (line.startsWith('$((', j)) {
       const m = math(line, j);
