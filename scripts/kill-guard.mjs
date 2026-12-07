@@ -412,8 +412,12 @@ export function killCommands(line, named = mentions(line)) {
       continue;
     }
     // A here-document with an unquoted delimiter runs $(…) and `…` in its text, whatever program reads it; on a line that
-    // names the word, the substitution may build it from a variable (K=pkill; cat <<EOF … $($K -f x), #826).
-    if ((c.body && !c.hereQuoted && /\$\(|`/.test(c.body) && (named || mentions(c.body))) || (set && w.length)) {
+    // names the word, the substitution may build it from a variable (K=pkill; cat <<EOF … $($K -f x), #826); bash 5.3
+    // runs a ${ cmd; } there too (#1029). A backslash-newline joins $ to ( or { in it, and in a ` ` substitution's text, where
+    // \\ is one \ when it runs, \\<newline> does too (master review).
+    const join = c.tick ? '(?:\\\\{1,2}\\n)*' : '(?:\\\\\\n)*';
+    const runs = new RegExp(`\\$${join}\\(|\`|\\$${join}\\{${join}[\\s|]`);
+    if ((c.body && !c.hereQuoted && runs.test(c.body) && (named || mentions(c.body))) || (set && w.length)) {
       out.push(unreadable(raw));
       continue;
     }

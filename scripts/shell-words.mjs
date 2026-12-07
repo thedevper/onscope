@@ -283,7 +283,7 @@ function docEnd(line, k, h) {
   }
 }
 
-// The index of the ) or ` that closes a substitution whose text starts at i (or the line's end), read as the shell
+// The index of the ), ` or } (a funsub's) that closes a substitution whose text starts at i (or the line's end), read as the shell
 // reads it: quotes, escapes, comments, nested substitutions, $(( )) and case patterns end nothing, and here-document
 // text is skipped (a << in quotes or in $(( )) opens none).
 export function subEnd(line, i, close) {
@@ -302,7 +302,8 @@ export function subEnd(line, i, close) {
   const isCase = (j) => word(j, 'case') && command(j) && /^case[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|()])+[ \t\n]+in(?=[\s;]|$)/.test(line.slice(j));
   for (; i < line.length; i++) {
     const ch = line[i];
-    if (ch === close && (close === '`' || (d === 0 && !cases))) return i;
+    // A funsub's } ends it only as a command word (${ echo ${x}; }, #1029).
+    if (ch === close && (close === '`' || (d === 0 && !cases && (close !== '}' || command(i))))) return i;
     if (ch === '\\') i++;
     // An ANSI-C $'…' ends at a quote no backslash escapes ($'it\'s )', #826).
     else if (ch === '$' && line[i + 1] === "'") for (i += 2; i < line.length && line[i] !== "'"; i++) i += line[i] === '\\' ? 1 : 0;
@@ -310,11 +311,14 @@ export function subEnd(line, i, close) {
     else if (ch === '"') {
       for (i++; i < line.length && line[i] !== '"'; i++) {
         if (line[i] === '\\') i++;
+        else if (close === '}' && funsub(line, i) >= 0) i = subEnd(line, funsub(line, i), '}');
         else if (line.startsWith('$((', i)) i = math(line, i).end;
         else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
         else if (line[i] === '`' && close !== '`') i = subEnd(line, i + 1, '`');
       }
-    } else if (line.startsWith('$((', i)) i = math(line, i).end;
+    } else if (close === '}' && funsub(line, i) >= 0) i = subEnd(line, funsub(line, i), '}');
+    // A funsub nested in a funsub ends nothing of it (Gemini review); in a $( ) or ` ` the ends are read as without it.
+    else if (line.startsWith('$((', i)) i = math(line, i).end;
     else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
     else if (ch === '`') i = subEnd(line, i + 1, '`');
     // A comment in a ` ` substitution ends at its closing backquote: the shell finds that one first (#826).
@@ -334,14 +338,26 @@ export function subEnd(line, i, close) {
   return line.length;
 }
 // The index of the last ) of a $(( )) at i (or the line's end), past nested ( ), $(( )), $( ) and ` `: a )) that
-// closes a $( ) inside ends nothing ($(( $(echo 1))), #1006). subs gets [from, to) of each $( ) and ` ` inside, the
+// closes a $( ) inside ends nothing ($(( $(echo 1))), #1006). subs gets [from, to) of each $( ), ` ` and funsub inside, the
 // commands the shell runs there. sub: a ) that ends it alone, not as )), makes it a $( ( … ) ) that ends at end, as sh,
 // bash and zsh read $((cmd) | tr) or $(( 1 ) ). Each $(( of a line is read once: nested ones read again at every level
 // took exponential time (24 levels, 16 s). unsure: a quote, a backslash (a backslash-newline can join $ and ( ), a
-// backquote (inside ` ` the shell ends at it first) or a ${ } holding ( ), a quote, a $ or a ` (a nested ${ } or ` ` can
-// hide its }) before the
-// end, which sh, bash and zsh read differently there ($((echo "))"; cmd) ) runs cmd in bash, $(( 0${a:+))} # $(cmd) ))
-// runs cmd in zsh; Gemini review), so the end read here may not be the shell's.
+// backquote (inside ` ` the shell ends at it first) or a ${ } holding ( ), or a $ (a nested ${ } can hide its })
+// before the end, which sh, bash and zsh read differently there ($((echo "))"; cmd) ) runs cmd in bash, $(( 0${a:+))} #
+// $(cmd) )) runs cmd in zsh; Gemini review), so the end read here may not be the shell's; or a funsub. A quote, backslash
+// or backquote in a ${ } needs no clause of its own: the loop reaches it before any end, since an end inside the ${ } is a
+// ) the class marks (#1029).
+// bash 5.3's and ksh93's ${ cmd; } and ${| cmd; } run cmd; bash 3.2, zsh and dash refuse them (measured, #1029). The
+// index where the command of the one at k starts, or -1: backslash-newlines inside ${ are joined first, as the shell joins
+// them ($\<newline>{ cmd; } is one too, master review). shellWords reads the command as its own, like $( ), and marks the
+// command holding it unsure, since the shells that do not run it read other ends there.
+export function funsub(line, k, tick = false) {
+  // In a ` ` substitution's text \\ is one \ when it runs, so \\<newline> joins there too (Gemini review).
+  const skip = (j) => (line.startsWith('\\\n', j) ? skip(j + 2) : tick && line.startsWith('\\\\\n', j) ? skip(j + 3) : j);
+  if (line[k] !== '$' || line[skip(k + 1)] !== '{') return -1;
+  const j = skip(skip(k + 1) + 1);
+  return /[\s|]/.test(line[j]) ? j + (line[j] === '|') : -1;
+}
 let memo = { line: '', at: new Map() };
 function math(line, i) {
   if (memo.line !== line) memo = { line, at: new Map() };
@@ -349,10 +365,12 @@ function math(line, i) {
   const r = { end: line.length, subs: [], sub: false, unsure: false };
   let d = 0;
   for (let j = i + 3; j < line.length; j++) {
-    if (`'"\\\``.includes(line[j]) || (line.startsWith('${', j) && /^[^}]*[()'"\\$`]/.test(line.slice(j + 2)))) r.unsure = true;
+    if (`'"\\\``.includes(line[j]) || funsub(line, j) >= 0 || (line.startsWith('${', j) && /^[^}]*[()$]/.test(line.slice(j + 2)))) r.unsure = true;
     // A # where a comment can start (not 16#ff, $# or ${#x}): sh reads $(( # ((<newline>true ) ); cmd as $( ( ) ), so
     // ( ) in it count for nothing and cmd runs (Gemini review; after ; & | ) too).
     if (line[j] === '#' && !/[\w${]/.test(line[j - 1])) r.unsure = true;
+    // A funsub's command is read as well; the end is still read as without it, so it hides nothing (Gemini review).
+    if (funsub(line, j) >= 0) r.subs.push([funsub(line, j), subEnd(line, funsub(line, j), '}')]);
     if (line[j] === '\\') j++;
     else if (line.startsWith('$((', j)) {
       const m = math(line, j);
@@ -364,7 +382,7 @@ function math(line, i) {
       const tick = line[j] === '`';
       const from = j + (tick ? 1 : 2);
       j = subEnd(line, from, tick ? '`' : ')');
-      r.subs.push([from, j]);
+      r.subs.push([from, j, tick]);
     } else if (line[j] === '(') d++;
     else if (line[j] === ')' && d) d--;
     else if (line[j] === ')') {
@@ -379,8 +397,20 @@ function math(line, i) {
   return r;
 }
 
-export function shellWords(line, depth = 0, offset = 0) {
+// tick: line is (inside) a ` ` substitution's text, which the shell unescapes before it runs it. seen: where the
+// substitutions already read start, on the whole line.
+export function shellWords(line, depth = 0, offset = 0, tick = false, seen = new Set()) {
   const out = [];
+  // Each substitution is read once, by the first reading that reaches it: a funsub's and the text around it both reach
+  // those inside it, and read again at every level they took exponential time (Gemini review). Once as a ` ` text and once
+  // not, and once per end, at most: a reading that misses the ` ` around it, or ends it early, must not stop the one that
+  // reads it whole (Gemini review).
+  const read = (a, b, t) => {
+    const key = `${offset + a}:${offset + b}${t ? '`' : ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    for (const sub of shellWords(line.slice(a, b), depth + group + 1, offset + a, t, seen)) out.push({ ...sub, inSub: true });
+  };
   let cur;
   let word = null;
   let q = '';
@@ -409,7 +439,8 @@ export function shellWords(line, depth = 0, offset = 0) {
     lit &&= eq;
     if (expands && !q && eq) word.split = true;
   };
-  const open = (piped) => (cur = { w: [], out: [], piped, here: false, body: '', raw: '', start: 0, end: 0, depth: depth + group });
+  // tick: the command is (inside) a ` ` substitution's text, unescaped before it runs.
+  const open = (piped) => (cur = { w: [], out: [], piped, here: false, body: '', raw: '', start: 0, end: 0, depth: depth + group, tick });
   const end = () => {
     if (word) word.src = line.slice(from, k);
     if (word && next === 'here') cur.body += `${word.t}\n`;
@@ -421,7 +452,8 @@ export function shellWords(line, depth = 0, offset = 0) {
   const cut = (piped = false) => {
     end();
     next = '';
-    // unsure: the command holds a $(( )) the shells may end in different places, in any word (a < target too).
+    // unsure: the command holds a $(( )) the shells may end in different places, in any word (a < target too), or a
+    // funsub.
     if (cur.w.length || cur.here || cur.out.length || cur.unsure) {
       cur.start += offset;
       cur.end += offset;
@@ -433,6 +465,14 @@ export function shellWords(line, depth = 0, offset = 0) {
   for (; k < line.length; k++) {
     const c = line[k];
     const two = line.slice(k, k + 2);
+    // A funsub runs its command as its own, as a $( ) does, so that is read too; the text around it, and every end, is
+    // read as without it, so where the shells end it elsewhere ("${ x" ; cmd) nothing is hidden (Gemini review). In a ` `
+    // substitution's text the shell turns \$ into $ before it runs it, so a \${ cmd; } runs there too (#1029).
+    const fun = q === "'" ? -1 : funsub(line, k, tick) >= 0 ? funsub(line, k, tick) : tick && c === '\\' ? funsub(line, k + 1, tick) : -1;
+    if (fun >= 0) {
+      read(fun, subEnd(line, fun, '}'), tick);
+      cur.unsure = true;
+    }
     if (q === "'") {
       if (c === "'") q = '';
       else at().t += c;
@@ -451,7 +491,7 @@ export function shellWords(line, depth = 0, offset = 0) {
     } else if (two === '$(' && line[k + 2] === '(' && !math(line, k).sub) {
       const { end: j, subs } = math(line, k);
       // A $( ) or ` ` inside runs as its own command, as one outside does (#1006).
-      for (const [a, b] of subs) for (const sub of shellWords(line.slice(a, b), depth + group + 1, offset + a)) out.push({ ...sub, inSub: true });
+      for (const [a, b, t] of subs) read(a, b, tick || t);
       mark(true);
       at().dyn = true;
       at().t += line.slice(k, j + 1);
@@ -461,7 +501,7 @@ export function shellWords(line, depth = 0, offset = 0) {
       const from = k + (c === '`' ? 1 : 2);
       const j = subEnd(line, from, c === '`' ? '`' : ')');
       // inSub: the shell uses its output as words or a script file, like a pipe's (delete-match keeps a printed literal there).
-      for (const sub of shellWords(line.slice(from, j), depth + group + 1, offset + from)) out.push({ ...sub, inSub: true });
+      read(from, j, tick || c === '`');
       mark(true);
       at().dyn = true;
       at().sub = true;

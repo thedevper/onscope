@@ -666,6 +666,7 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `x=$((K=1 ${T} -f x) )`,
     `echo $(( (K=1 ${T} -f x) ) )`,
     `echo "$((true && ${T} -f x) | cat)"`,
+    `echo $(( 1 + $((K=1 ${T} -f x) ) ))`, // a nested one read as $( ( ) ) (#1029)
   ]) assert.deepEqual(killCommands(c), [{ prog: T, args: ['-f', 'x'] }], c);
   // Gemini review: sh, bash and zsh read a quote, a backslash or ${ } in $(( )) differently, and each of these runs the
   // kill in one of them (measured with echo); a line naming the tool with such a $(( )) is unreadable.
@@ -702,8 +703,39 @@ test('a kill in a substitution inside $(( )) is read; plain arithmetic is not a 
     `echo $(( \\\n$(K=1 ${T} -f x) ))`,
     `echo $(( $\\\n(K=1 ${T} -f x) ))`,
     `echo $(( 0$\\\n{a:+))} # $(K=1 ${T} -f x) ))`,
+    // An unsure nested $(( )) makes the outer one unsure (#1029).
+    `echo $(( 1 + $(( 0\${a:+))} )) + $(K=1 ${T} -f x) ))`,
+    // bash 5.3's ${ cmd; }, which bash 3.2, zsh and dash refuse (#1029): unquoted, quoted, in $(( )), in a here-document.
+    `x=\${ K=1 ${T} -f x; }`,
+    `echo "\${ K=1 ${T} -f x; }"`,
+    `echo $(( \${ K=1 ${T} -f x; } ))`,
+    `echo \${| K=1 ${T} -f x; }`,
+    `cat <<EOF\n\${ K=1 ${T} -f x; }\nEOF`,
+    `cat <<EOF\n\${| K=1 ${T} -f x; }\nEOF`,
+    'echo `echo \\${ K=1 ' + T + ' -f x; }`', // in a ` `, \$ is a $ when it runs (code review)
+    // A backslash-newline joins past ${ or $ (bash 5.3 runs each, master review).
+    `echo \${\\\n ${T} x; }`,
+    `echo $\\\n{ ${T} x; }`,
+    `cat <<EOF\n\${\\\n ${T} x; }\nEOF`,
+    `cat <<EOF\n$\\\n{ ${T} x; }\nEOF`,
+    'echo `cat <<E\n${\\\\\n ' + T + ' x; }\nE\n`', // \\<newline> joins in a here-document in a ` ` (master review)
+    'echo `cat <<E\n$\\\\\n{ ' + T + ' x; }\nE\n`',
+    'echo `cat <<E\n${\\\\\n| ' + T + ' x; }\nE\n`',
+    `cat <<EOF\n$\\\n(${T} x)\nEOF`, // and $<backslash-newline>( (master review)
+    // In a ` `, \\ is one \ when it runs, so \\<newline> joins there (Gemini review).
+    'echo `echo "${\\\\\n ' + T + ' -f x; }"`',
+    'echo `echo "$\\\\\n{ ' + T + ' -f x; }"`',
+    'echo `echo $(echo "a \\${ ' + T + ' -f x; }")`', // in a $( ) or $(( )) in the ` ` too (Gemini review)
+    'echo `echo $(( $(echo "a \\${ ' + T + ' -f x; }") ))`',
+    // Its command is read as its own, so a name built at run time is unreadable as in a $( ) (master review).
+    'X=pk; Y=ill; echo ${ $X$Y x; }',
+    'X=pk; Y=ill; echo ${| $X$Y x; }',
+    'X=pk; Y=ill; echo "${ $X$Y x; }"',
+    'X=pk; Y=ill; echo $(( ${ $X$Y x; } ))',
+    'X=pk; Y=ill; echo `echo \\${ $X$Y x; }`',
+    'X=pk; Y=ill; echo $(( `echo \\${ $X$Y x; }` ))',
   ]) assert.ok(killCommands(c).some((k) => k.unreadable), c);
-  for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`, `echo $(( \${n:-1} + 2 ))`, `echo $(( 16#ff + 1 ))`, `echo $(( $# + \${#x} ))`]) assert.deepEqual(killCommands(c), [], c);
+  for (const c of ['echo $(( 1 + 2 ))', 'echo $(( $(echo 3) + 1 ))', `echo $(( $(echo ${T}) ))x`, `echo $(( \${n:-1} + 2 ))`, `echo $(( 16#ff + 1 ))`, `echo $(( $# + \${#x} ))`, `echo '\${ ${T} -f x; }'`, `cat <<'EOF'\n\${ ${T} -f x; }\nEOF`]) assert.deepEqual(killCommands(c), [], c);
 });
 
 // #867 item 7: an interpreter's code refuses any mention of the tool, also where no word runs it as a command (an argv

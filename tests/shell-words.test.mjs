@@ -134,15 +134,63 @@ test('a substitution inside $(( )) is read as its own command, and the $(( )) en
     // A ) that ends it alone makes it $( ( … ) ): sh, bash and zsh run 1, then echo y (measured).
     ['echo $(( 1 ) ) ; echo after', ['2 sub 1', '0 echo ', '0 echo after']],
     ['echo $((echo x) | tr x y)', ['2 sub echo x', '1 sub tr x y', '0 echo ']],
+    // #1029: a $( ) ends a $(( )) inside it where math() ends it, in quotes too, so a << shift opens no here-document
+    // (sh, bash and zsh set x to 4 and run what follows, measured).
+    ['x=$(echo $(( 1 << 2\n))); rm -rf build', ['1 sub echo $(( 1 << 2\n))', '0 x=', '0 rm -rf build']],
+    ['x="$(echo "$(( 1 << 2\n))")"; rm -rf build', ['1 sub echo $(( 1 << 2\n))', '0 x=', '0 rm -rf build']],
+    // #1029: an escaped $ in it starts no substitution (sh, bash, zsh and dash run nothing there, measured).
+    ['echo $(( 1 \\$(echo RAN) ))', ['0 echo $(( 1 \\$(echo RAN) ))']],
   ])
     assert.deepEqual(read(line), want, line);
   // A quote, a backslash or ${ } holding ( ) or a quote: sh, bash and zsh may end it in different places (Gemini review,
   // measured), so the command says the reading is unsure, in any word (a < target too); plain arithmetic and ${n} are
   // not.
   const unsure = (line) => shellWords(line).some((c) => c.unsure);
-  for (const line of ['echo "a:$(( 1 \\)) ; echo INNER ))"', 'echo $((echo "))"; echo RAN) )', "echo $(( 0${1:+'a))'} + $(echo 2) ))", "echo $(( '$(echo 1)' ))", 'echo $(( 0${a:+))} # $(echo 1) ))', 'x=$(echo $(( "1" )))'])
+  for (const line of ['echo "a:$(( 1 \\)) ; echo INNER ))"', 'echo $((echo "))"; echo RAN) )', "echo $(( 0${1:+'a))'} + $(echo 2) ))", "echo $(( '$(echo 1)' ))", 'echo $(( 0${a:+))} # $(echo 1) ))', 'x=$(echo $(( "1" )))', 'echo $(( 1 + $(( "1" )) ))', 'echo $(( 0${a:+(} )) ))'])
     assert.ok(unsure(line), line);
   for (const line of ['echo $(( 1 + 2 ))', 'echo $(( ${n} + $(echo "1") ))', 'echo "$(( $(echo \'1\') ))"']) assert.ok(!unsure(line), line);
+});
+
+// #1029: bash 5.3 and ksh93 run ${ cmd; } and ${| cmd; }; bash 3.2, zsh and dash refuse them (measured), so the command
+// that holds one is unsure, in quotes and in $(( )) too, and its command is read as its own, as a $( )'s is (master
+// review); ${x}, ${#x} and ${x:-a b} are not.
+test('a bash 5.3 ${ cmd; } is read as its own command and makes its command unsure', () => {
+  const unsure = (line) => shellWords(line).some((c) => c.unsure);
+  for (const line of ['x=${ echo 1; }', 'echo "${ echo 1; }"', 'echo $(( ${ echo 1; } ))', 'echo ${| echo 1; }', 'echo ${\techo 1; }', 'echo ${\\\n echo 1; }', 'echo $\\\n{ echo 1; }']) assert.ok(unsure(line), line);
+  for (const line of ['echo ${x} ${#x} ${x:-a b} "${y}"', "echo '${ echo 1; }'", 'echo $(( ${n} + 1 ))', 'echo ${\\\necho 1; }']) assert.ok(!unsure(line), line);
+  const read = (line) => shellWords(line).map((c) => `${c.depth}${c.inSub ? ' sub' : ''} ${c.w.map((x) => x.t).join(' ')}`);
+  // The text around it, and every end, is read as before as well, so where the shells end it elsewhere nothing is hidden
+  // (Gemini review).
+  for (const [line, want] of [
+    ['echo ${ echo ${x}; rm -rf build; } a; echo after', ['1 sub echo ${x}', '1 sub rm -rf build', '0 echo ${ echo ${x}', '0 rm -rf build', '0 } a', '0 echo after']],
+    ['echo ${| a | b; }; echo after', ['1 sub a', '1 sub b', '0 echo ${', '0 a', '0 b', '0 }', '0 echo after']],
+    ['echo "${ echo }; }"; echo after', ['1 sub echo }', '0 echo ${ echo }; }', '0 echo after']],
+    ['echo $(( ${ echo 1; } + 1 ))', ['1 sub echo 1', '0 echo $(( ${ echo 1; } + 1 ))']],
+    ['x=$(echo ${ echo ); }; ); echo after', ['2 sub echo', '1 sub echo ${ echo', '0 x=', '0 }', '0 echo after']],
+    ['x=$(echo "${ echo "a)"; }"); echo after', ['2 sub echo a', '1 sub echo ${ echo a', '0 x=; }', '0 echo after']],
+    // bash 3.2 and zsh run git push here; bash 5.3 reads one funsub to the end (Gemini review).
+    ['echo "${ foo" ; git push', ['1 sub foo ; git push', '0 echo ${ foo', '0 git push']],
+    // A substitution inside it is read once, by its own reading.
+    ['echo ${ x=$(( $(echo 1) )); }; echo after', ['2 sub echo 1', '1 sub x=$(( $(echo 1) ))', '0 echo ${ x=$(( $(echo 1) ))', '0 }', '0 echo after']],
+    ['echo ${ x=$(echo 1); }; echo after', ['2 sub echo 1', '1 sub x=', '0 echo ${ x=', '0 }', '0 echo after']],
+    // An escaped \${ outside a ` ` is text.
+    ['echo "\\${ foo" ; git push', ['0 echo ${ foo', '0 git push']],
+  ])
+    assert.deepEqual(read(line), want, line);
+  assert.ok(!unsure('echo "\\${ a; }"; echo \\${ a; }'));
+  // A substitution a funsub's reading reaches outside its ` ` is read again inside it, as ` ` text (Gemini review).
+  const here = shellWords('false && echo "${ \'" ; echo `echo "\'" $(cat <<E\nx\nE\n)`').filter((c) => c.here);
+  assert.ok(here.some((c) => c.tick), JSON.stringify(here.map((c) => c.tick)));
+  // A funsub an outer one's reading ends early is read whole too (bash 5.3 runs the last command, measured with echo).
+  // A funsub nested in one ends nothing of it, in quotes too (Gemini review).
+  for (const line of ['echo ${ echo "${ echo " ; }"; git push; }"; }', 'echo "${ echo ${ echo 1; }; git push; }"', 'echo ${ echo ${ echo 1; }; git push; }',
+    'echo "${ echo "${ echo "; }"; }"; git push; }"'])
+    assert.ok(read(line).some((c) => /^\d sub git push$/.test(c)), line);
+  // A reading that ends a funsub early (here an unclosed ` `) does not stop the later whole reading of it.
+  assert.ok(read('echo `${| "\\${ git push"; }"').some((c) => /^\d sub git push; }$/.test(c)));
+  // A funsub with no end of its own hides nothing the shells that do not run it run (Gemini review).
+  for (const line of ['false && echo "${ #" ; echo $(git push)', `echo "\${ '" ; echo $(git push)`, 'false && echo `echo ${ #` ; git push', 'echo `echo ${ echo 1` ; git push', 'false && echo $(( ${ #} )) ; git push'])
+    assert.ok(read(line).some((c) => /^\d( sub)? git push$/.test(c)), line);
 });
 
 // Code review: nested $(( read again at every level took exponential time (20 levels 1.3 s, 24 levels 16 s, past the
@@ -156,5 +204,9 @@ test('nested $(( )) read in linear time', () => {
   // it: 18 levels 6.4 s, about double per level); 20 levels read in a few ms with it.
   const fallback = `x=$(echo "${'$((a; '.repeat(20)}${' ) )'.repeat(20)}"); rm -rf build`;
   assert.equal(shellWords(fallback).at(-1).w[0].t, 'rm');
+  // Gemini review: $( ) and ${ } alternating were read again by the funsub's reading and the text around it (14 levels,
+  // 65,534 commands); each is read once now (#1029).
+  const funs = `echo ${'${ $('.repeat(12)}echo 1${'); }'.repeat(12)}; rm -rf build`;
+  assert.ok(shellWords(funs).length < 200, `${shellWords(funs).length} commands`);
   assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
 });
