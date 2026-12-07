@@ -96,6 +96,14 @@ test('the brief tells a started and an adopted worker to paste the block worker.
   }
 });
 
+// #657: a worker may write one skill draft after the merge, and says so in its last report.
+test('the brief lets a worker write one skill draft after the merge and before --end', () => {
+  const s = setup();
+  for (const args of [['--repo', s.repo, '--name', 'refund', '--thread', 'shop-demo/refund-flow'], ['--adopt', 'mbp-own', '--name', 'refund']]) {
+    assert.match(briefOf(s, args), /\*\*Skill draft \(#657\), optional:\*\* after the merge and before `--end`.*not a one-off fix.*skill-drafts\.mjs write.*says so in its last report/, args[0]);
+  }
+});
+
 test('worker.mjs --checks takes nothing else, and outside a git worktree says why', () => {
   const s = setup();
   for (const extra of [['--name', 'x'], ['word']]) {

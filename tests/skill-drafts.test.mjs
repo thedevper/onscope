@@ -26,7 +26,7 @@ function setup(state = 'MERGED', statusCheckRollup = PASS) {
 }
 
 const write = (s, extra = []) =>
-  run(SCRIPT, { env: s.env, args: ['write', '--name', 'freeze-clock', '--description', 'a test that fails near midnight', '--pr', PR, '--checks', 'npm test on abc1234: 10 pass', '--steps', s.steps, ...extra] });
+  run(SCRIPT, { env: s.env, args: ['write', '--name', 'freeze-clock', '--description', 'when a test fails near midnight', '--pr', PR, '--checks', 'npm test on abc1234: 10 pass', '--steps', s.steps, ...extra] });
 
 test('write puts a draft with its source where no session loads skills', () => {
   const s = setup();
@@ -34,7 +34,7 @@ test('write puts a draft with its source where no session loads skills', () => {
   assert.equal(r.code, 0, r.stderr);
   const file = join(s.drafts, 'freeze-clock', 'SKILL.md');
   const text = readFileSync(file, 'utf8');
-  assert.match(text, /^---\nname: freeze-clock\ndescription: "a test that fails near midnight"\n---/);
+  assert.match(text, /^---\nname: freeze-clock\ndescription: "when a test fails near midnight"\n---/);
   assert.match(text, /Freeze the clock/);
   assert.match(text, new RegExp(`- PR: ${PR} \\(merged 2026-12-01T10:00:00Z\\)`));
   assert.match(text, /- CI: 1 checks passed\n- Checks \(as the worker stated\): npm test on abc1234: 10 pass/);
@@ -82,7 +82,8 @@ test('adopt moves the draft into the skills folder and never overwrites', () => 
   const into = join(s.home, 'work', 'example-app', '.claude', 'skills');
   const r = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', into] });
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(readFileSync(join(into, 'freeze-clock', 'SKILL.md'), 'utf8'), before);
+  // The draft's text arrives whole, plus the source marks adopt adds to the frontmatter.
+  assert.equal(readFileSync(join(into, 'freeze-clock', 'SKILL.md'), 'utf8').replace(/source-pr: .*\nsource-version: .*\nadopted: .*\n/, ''), before);
   assert.ok(!existsSync(join(s.drafts, 'freeze-clock')));
   assert.match(run(SCRIPT, { env: s.env, args: ['list'] }).stdout, /no skill drafts wait/);
 
@@ -148,4 +149,113 @@ test('a bad name is refused before anything is written', () => {
   assert.equal(flag.code, 1);
   assert.match(flag.stderr, /^skill-drafts: .*bogus[\s\S]*usage: write/);
   assert.ok(!existsSync(s.drafts));
+});
+
+test('write lints the cue, the length and the number of open drafts (#657)', () => {
+  const s = setup();
+  const w = (description, steps) => {
+    if (steps) writeFileSync(s.steps, steps);
+    return run(SCRIPT, { env: s.env, args: ['write', '--name', 'freeze-clock', '--description', description, '--pr', PR, '--checks', 'c', '--steps', s.steps] });
+  };
+  const noCue = w('a clock helper');
+  assert.equal(noCue.code, 1);
+  assert.match(noCue.stderr, /says when to use the skill/);
+  const long = w('when a test fails near midnight', Array.from({ length: 201 }, (_, i) => `${i}. step`).join('\n'));
+  assert.equal(long.code, 1);
+  assert.match(long.stderr, /201 lines; a draft is at most 200/);
+  assert.ok(!existsSync(s.drafts));
+  assert.equal(w('when a test fails near midnight', Array.from({ length: 200 }, (_, i) => `${i}. step`).join('\n')).code, 0);
+
+  for (let i = 0; i < 19; i++) {
+    mkdirSync(join(s.drafts, `d${i}`), { recursive: true });
+    writeFileSync(join(s.drafts, `d${i}`, 'SKILL.md'), '---\nname: d\n---\n');
+  }
+  // 20 now wait (freeze-clock and d0-d18): a 21st is refused.
+  const full = run(SCRIPT, { env: s.env, args: ['write', '--name', 'other-one', '--description', 'when x', '--pr', PR, '--checks', 'c', '--steps', s.steps] });
+  assert.equal(full.code, 1);
+  assert.match(full.stderr, /20 drafts already wait/);
+  assert.ok(!existsSync(join(s.drafts, 'other-one')));
+});
+
+test('write and list warn about a near existing skill, and refuse nothing for it', () => {
+  const s = setup();
+  const repo = join(s.home, 'work', 'example-app');
+  mkdirSync(join(repo, '.claude', 'skills', 'freeze-test-clock'), { recursive: true });
+  writeFileSync(join(repo, '.claude', 'skills', 'freeze-test-clock', 'SKILL.md'), '---\nname: freeze-test-clock\ndescription: "when a test fails near midnight, freeze the clock"\n---\n# x\n');
+  const r = write(s, ['--repo', repo]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /warning: near an existing skill: freeze-test-clock/);
+  assert.ok(existsSync(join(s.drafts, 'freeze-clock', 'SKILL.md')));
+  const l = run(SCRIPT, { env: s.env, args: ['list', '--repo', repo] });
+  assert.match(l.stdout, /warning: near an existing skill: freeze-test-clock/);
+  // A repo with no such skill: no warning.
+  const other = join(s.home, 'work', 'other-app');
+  mkdirSync(other, { recursive: true });
+  assert.doesNotMatch(run(SCRIPT, { env: s.env, args: ['list', '--repo', other] }).stdout, /warning/);
+});
+
+test('adopt marks the skill; retire lists never-used and the highest-correction adopted skills and removes nothing', () => {
+  const s = setup();
+  assert.equal(write(s).code, 0);
+  const into = join(s.home, 'work', 'example-app', '.claude', 'skills');
+  assert.equal(run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', into] }).code, 0);
+  const marked = readFileSync(join(into, 'freeze-clock', 'SKILL.md'), 'utf8');
+  assert.match(marked, new RegExp(`^---\\nname: freeze-clock\\ndescription: "[^"]+"\\nsource-pr: ${PR}\\nsource-version: 1\\nadopted: \\d{4}-\\d\\d-\\d\\d\\n---\\n`));
+
+  const adopted = (name, day) => {
+    mkdirSync(join(into, name), { recursive: true });
+    writeFileSync(join(into, name, 'SKILL.md'), `---\nname: ${name}\ndescription: "when x"\nsource-pr: ${PR}\nsource-version: 1\nadopted: ${day}\n---\n`);
+  };
+  adopted('idle-skill', '2026-01-01');
+  adopted('noisy-skill', '2026-01-01');
+  adopted('calm-skill', '2026-01-01');
+  adopted('young-skill', new Date().toISOString().slice(0, 10));
+  // A skill with no source-pr is nobody's draft: never listed.
+  mkdirSync(join(into, 'own-skill'), { recursive: true });
+  writeFileSync(join(into, 'own-skill', 'SKILL.md'), '---\nname: own-skill\ndescription: "when y"\n---\n');
+  // 12 known runs each, now: noisy 6 corrections, calm 1.
+  const rows = [];
+  const now = new Date().toISOString();
+  for (const [skill, bad] of [['noisy-skill', 6], ['calm-skill', 1]]) {
+    for (let i = 0; i < 12; i++) {
+      rows.push({ at: now, skill, id: `${skill}-${i}` }, { signal: `${skill}-${i}`, at: now, correction: i < bad, error: false, exit: false });
+    }
+  }
+  mkdirSync(join(s.cfg, 'onscope'), { recursive: true });
+  writeFileSync(join(s.cfg, 'onscope', 'skill-usage.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+  const r = run(SCRIPT, { env: s.env, args: ['retire', '--from', into] });
+  assert.equal(r.code, 0, r.stderr);
+  const lines = r.stdout.split('\n').filter((l) => /^\S+  https:/.test(l));
+  // freeze-clock and young-skill were adopted today: too young to be "unused for 30 days".
+  assert.deepEqual(lines.map((l) => l.split('  ')[0]).sort(), ['idle-skill', 'noisy-skill']);
+  assert.match(r.stdout, /idle-skill .*no run in 30 days/);
+  assert.match(r.stdout, /noisy-skill .*highest correction rate 50% over 12 runs/);
+  assert.match(r.stdout, /listing only/);
+  for (const n of ['idle-skill', 'noisy-skill', 'calm-skill', 'young-skill']) assert.ok(existsSync(join(into, n, 'SKILL.md')), n);
+
+  assert.match(run(SCRIPT, { env: s.env, args: ['retire', 'calm-skill', '--from', into] }).stdout, /calm-skill: not due for retirement/);
+  const own = run(SCRIPT, { env: s.env, args: ['retire', 'own-skill', '--from', into] });
+  assert.equal(own.code, 1);
+  assert.match(own.stderr, /not an adopted skill/);
+});
+
+test('retire refuses a skills folder that does not exist, and counts only the skill\'s own log key', () => {
+  const s = setup();
+  for (const from of [join(s.home, 'nonexistent'), '']) {
+    const r = run(SCRIPT, { env: s.env, args: ['retire', '--from', from] });
+    assert.equal(r.code, 1, JSON.stringify(from));
+    assert.doesNotMatch(r.stdout, /no adopted skill/);
+  }
+  assert.match(run(SCRIPT, { env: s.env, args: ['retire', '--from', join(s.home, 'nonexistent')] }).stderr, /nonexistent is not a skills folder that exists/);
+  assert.match(run(SCRIPT, { env: s.env, args: ['retire', '--from', ''] }).stderr, /absolute path/);
+
+  // An adopted repo skill `review` is not credited with the runs of a plugin's `onscope:review`.
+  const into = join(s.home, 'work', 'example-app', '.claude', 'skills');
+  mkdirSync(join(into, 'review'), { recursive: true });
+  writeFileSync(join(into, 'review', 'SKILL.md'), `---\nname: review\ndescription: "when x"\nsource-pr: ${PR}\nsource-version: 1\nadopted: 2026-01-01\n---\n`);
+  const now = new Date().toISOString();
+  mkdirSync(join(s.cfg, 'onscope'), { recursive: true });
+  writeFileSync(join(s.cfg, 'onscope', 'skill-usage.jsonl'), JSON.stringify({ at: now, skill: 'onscope:review', id: 'r1' }) + '\n');
+  assert.match(run(SCRIPT, { env: s.env, args: ['retire', '--from', into] }).stdout, /review .*no run in 30 days/);
 });
