@@ -435,7 +435,7 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
     `killall ${IN}`,
     `pkill -f nothing-matches-${tag}`,
     `killall nothing-matches-${tag}`,
-    `kill 999999`, // kill <pid> is not this guard's
+    `kill ${spawnSync('true').pid}`, // #1025: a plain kill is read for its pids; one of a process that has ended runs
     'echo $(( 1 + 2 ))', // #1006: arithmetic, with and without a substitution
     'echo $(( $(echo 3) + 1 ))',
     `echo pkill -f ${OUT}`,

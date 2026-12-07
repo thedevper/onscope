@@ -17,7 +17,11 @@
 // (procps pkill, psmisc killall; tests/kill-guard.test.mjs runs on both, #938). It is not a sandbox. A process is
 // known by the name its kernel keeps, as pkill and killall know it: on Linux one that renames itself (Node names its
 // main thread node-MainThread) goes by that name; Claude Code's own claude keeps claude there.
-// Not covered: kill <pid> (kill $(pgrep …) included), a kill inside a script file or another language, a script written
+// #1025: a plain kill reads its literal pids too (killPid below; a process group -<pgid> by its leader): pid 1, -1, launchd, claude daemon run, any claude
+// process and another user's process are refused, grant or not; the owner's kill grant (scripts/kill-grant.mjs) lets
+// the master's one `kill [-<signal>] <pid>` of exactly the granted process through once; any other kill of the user's
+// own processes runs as before.
+// Not covered: kill of a pid not written as a number (kill $(pgrep …), kill %1, kill $PID), a kill inside a script file or another language, a script written
 // and run on the same line (cat > s.sh <<EOF … EOF; sh s.sh) or across two calls, an alias or a function defined in an
 // earlier call, a variable or config file set in an earlier call (export PAGER=…, git config core.pager …), a kill
 // through a program the guard cannot read, and a deliberate bypass: $'pk\x69ll', pk$(true)ill, pk\<newline>ill,
@@ -28,8 +32,10 @@ import { spawnSync } from 'node:child_process';
 import { readlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, isAbsolute, join } from 'node:path';
-import { readStdin } from './lib/io.mjs';
+import { readJson, readStdin } from './lib/io.mjs';
 import { dataDir, home, pluginRoot, real, under } from './lib/paths.mjs';
+import { withLock } from './lib/lock.mjs';
+import { GRANTS_FILE, grantsOf, isClaudeExe, liveGrants, neverWhy, processOf, record, sameProcess } from './lib/kill-grant.mjs';
 import { CODE, CODE_ATTACHED, codeWords, INTERP, SCRIPT, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
@@ -40,7 +46,7 @@ const isClaude = (comm) => /(^|\/)claude( |$)/i.test(comm) || /\/claude\/version
 // executable (readable for the user's own processes) is read too, a native install's versions/<v> or npm's claude.exe,
 // " (deleted)" after it once an update has replaced the file (#938). It only marks the process as a claude: kill-all
 // matches the kernel's name (comm), as killall does.
-export const isClaudeExe = (exe) => /\/claude\/versions\/[^/]+$|\/claude-code\/bin\/claude\.exe$/.test(exe.replace(/ \(deleted\)$/, ''));
+export { isClaudeExe };
 function exeLink(pid) {
   try {
     return readlinkSync(`/proc/${pid}/exe`);
@@ -533,10 +539,89 @@ export function check(command) {
   return '';
 }
 
+// #1025: the literal pids of each plain kill on the line (kill, /bin/kill, after a wrapper), as numbers; a pid not
+// written as a number ($PID, %1, $(pgrep …)) is not read. kill -l and -L list signals and kill nothing.
+export function killPids(line) {
+  const out = [];
+  for (const c of shellWords(line)) {
+    const r = skipWrapper(c.w, () => true);
+    const w = r.uncertain ? undefined : r.w;
+    // macOS finds /bin/KILL on its case-blind disk, as it finds PKILL.
+    if (!w?.length || w[0].dyn || basename(w[0].t).toLowerCase() !== 'kill') continue;
+    const a = w.slice(1);
+    let i = 0;
+    if (/^-[lL]$/.test(a[0]?.t ?? '')) continue;
+    if (/^(-[sn]|--signal)$/.test(a[0]?.t ?? '')) i = 2;
+    else if (/^-./.test(a[0]?.t ?? '') && a[0].t !== '--' && a.length > 1) i = 1;
+    // Signal 0 only asks whether the process is alive.
+    if ((i === 2 ? a[1]?.t : i === 1 ? a[0].t.slice(1) : '') === '0') continue;
+    if (a[i]?.t === '--') i++;
+    // The shell reads +690 as 690.
+    out.push(...a.slice(i).filter((x) => !x.dyn && !x.sub && /^[+-]?\d+$/.test(x.t)).map((x) => Number(x.t)));
+  }
+  return out;
+}
+
+// The one form a kill grant passes: the whole line is one kill of one pid, with at most a signal.
+const GRANTED_FORM = /^\s*kill(?:\s+-[A-Za-z0-9]+)?\s+([1-9]\d*)\s*$/;
+
+// #1025: { deny } for a kill of a process never killed (pid 1, -1, launchd, claude daemon run, a claude process, another
+// user's) or of a granted pid now held by another process (pid reuse); { allow, grant } for the master's one kill a live
+// grant names; null for any other kill, which runs as before. D: the onscope data folder; session: the hook's session.
+export function killPid(command, { session, D = dataDir(), uid = process.getuid() } = {}) {
+  // As the shell reads it: k'i'll and k\ill are kill.
+  if (!/\bkill\b/i.test(command.replace(/[\\'"]/g, ''))) return null;
+  const pids = [...new Set(killPids(command))];
+  if (!pids.length) return null;
+  if (pids.includes(-1)) return { deny: 'kill -1 reaches every process of this user, the claude ones too' };
+  if (pids.includes(0)) return { deny: 'kill 0 reaches every process in the shell\'s process group, which may hold claude' };
+  // A process group (-<pgid>) is read by its leader, the process whose pid is the group's id.
+  let procs;
+  try {
+    procs = pids.map((pid) => [pid, processOf(Math.abs(pid))]);
+  } catch (err) {
+    return { deny: `the kill guard could not read the process (${err.message})` };
+  }
+  for (const [, p] of procs) {
+    const why = p && neverWhy(p, uid);
+    if (why) return { deny: `kill would reach ${why}: never killed from a session, grant or not` };
+  }
+  const live = liveGrants(grantsOf(D));
+  // A pid with live grants none of which names its process now (an older grant of a process since ended may stand
+  // beside a new one).
+  for (const [pid, p] of procs) {
+    const gs = live.filter((x) => x.pid === pid);
+    const g = gs[0];
+    // A new ask and the owner's yes for the process the pid holds now can lift this one.
+    if (g && !gs.some((x) => sameProcess(x, p))) return { deny: `pid ${pid} is no longer the process kill grant ${g.id} named (${p ? 'another start time or command: the pid was reused' : 'it has ended'})`, grantable: true };
+  }
+  const m = GRANTED_FORM.exec(command);
+  const g = m && live.find((x) => x.pid === Number(m[1]) && sameProcess(x, new Map(procs).get(x.pid)));
+  if (!g || !session || session !== readJson(join(D, 'master-session.json'))?.sessionId) return null;
+  // Used once: a second hook run for the same grant, or a kill racing it, finds it used.
+  const spent = withLock(join(D, GRANTS_FILE), () => {
+    if (!liveGrants(grantsOf(D)).some((x) => x.id === g.id)) return false;
+    record(D, { at: new Date().toISOString(), kind: 'used', id: g.id, pid: g.pid, session, command: command.trim().slice(0, 200) });
+    return true;
+  });
+  return spent ? { allow: `onscope: kill grant ${g.id} (the owner's yes) lets this one kill of pid ${g.pid} (${g.command.slice(0, 120)}) through; the grant is now used`, grant: g.id } : null;
+}
+
 if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
-  const command = (await readStdin({ strict: true }))?.tool_input?.command; // input it cannot read refuses (onFailure block)
+  const input = await readStdin({ strict: true }); // input it cannot read refuses (onFailure block)
+  const command = input?.tool_input?.command;
   if (typeof command !== 'string') process.exit(0);
   const why = check(command);
+  const k = why ? null : killPid(command, { session: input.session_id });
+  if (k?.deny) {
+    // Name the grant path only where a grant can lift the refusal.
+    const reason = k.grantable
+      ? `onscope: ${k.deny}. Kill only the PIDs you started; for a process of your own user the owner names, the master asks kill-grant.mjs --ask <pid> and the owner's typed yes grants one kill.`
+      : `onscope: ${k.deny}. No kill grant lifts this.`;
+    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
+  } else if (k?.allow) {
+    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: k.allow } }));
+  }
   if (why) {
     const fix = why.startsWith(UNREAD)
       ? 'This line names pkill or killall in a form the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable); if the word is only text a program reads (a message, a note), not code it or a shell runs, write that text to a file and pass "$(cat file)"; if it kills, record the PID of what you start ($!) and kill <pid>.'

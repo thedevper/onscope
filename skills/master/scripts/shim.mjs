@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // The scripts a copy may run, by the copy's own name. Any other name runs nothing. terminal.mjs is the master pane's
 // (its Terminal window, docs/formats.md), which a plugin update would otherwise leave on the version the pane loaded.
-export const TARGETS = { 'worker.mjs': ['skills', 'master', 'scripts', 'worker.mjs'], 'map.mjs': ['skills', 'map', 'scripts', 'map.mjs'], 'terminal.mjs': ['skills', 'master', 'scripts', 'terminal.mjs'], 'push-grant.mjs': ['scripts', 'push-grant.mjs'] };
+export const TARGETS = { 'worker.mjs': ['skills', 'master', 'scripts', 'worker.mjs'], 'map.mjs': ['skills', 'map', 'scripts', 'map.mjs'], 'terminal.mjs': ['skills', 'master', 'scripts', 'terminal.mjs'], 'push-grant.mjs': ['scripts', 'push-grant.mjs'], 'kill-grant.mjs': ['scripts', 'kill-grant.mjs'] };
 
 const realOr = (p) => {
   try {

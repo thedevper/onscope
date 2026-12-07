@@ -59,7 +59,8 @@ test('hooks.json holds the 15 planned entries', () => {
 });
 
 // Run through sh: the secret scan (no node: ask before a commit or push), the pane watch (no node start outside a master),
-// the kill guard (node starts only for a line naming pkill or killall, #805), the here-document guard (only for a line holding <<),
+// the kill guard (node starts only for a line naming pkill, killall or a plain kill, #805, #1025; with no node a plain kill runs
+// as before), the here-document guard (only for a line holding <<),
 // the skill shell guard (no node: refuse a skill's line any guard reads, #772).
 const SH_GATED = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs', 'scripts/skill-shell-guard.mjs', 'skills/master/scripts/pane-watch.mjs'];
 
@@ -221,6 +222,19 @@ test('the secret-scan wrapper runs the scan when it cannot read the command fiel
     const res = spawnSync('/bin/sh', argv(h), { env: { PATH: bin, HOME: tempDir(), NODE_OPTIONS: `--import=${crash}` }, input: hookInput(command), encoding: 'utf8', timeout: h.timeout * 1000 });
     assert.match(res.stderr, /guard crashed while loading/, `${file}: a failing sed must still reach the scan`);
   }
+});
+
+// A Linux machine may hold node in /usr/bin: there no PATH with sed and tr lacks it, and the test is skipped.
+const systemNode = spawnSync('/bin/sh', ['-c', 'command -v node'], { env: { PATH: '/usr/bin:/bin' } }).status === 0;
+test('with no node on PATH the kill guard lets a plain kill run and still refuses pkill (#1025)', { skip: systemNode && 'node is in /usr/bin or /bin' }, () => {
+  const h = handlers.find((x) => script(x) === 'scripts/kill-guard.mjs');
+  const PATH = '/usr/bin:/bin';
+  const go = (command) => spawnSync('/bin/sh', argv(h), { env: { PATH, HOME: tempDir() }, input: hookInput(command), encoding: 'utf8', timeout: h.timeout * 1000 });
+  for (const command of ['kill 4242', 'kill -9 4242']) {
+    const r = go(command);
+    assert.deepEqual([r.status, r.stdout], [0, ''], command);
+  }
+  assert.notEqual(go('pkill -f example').status, 0);
 });
 
 test('with no node on PATH every node hook fails, and none of them is configured to block', () => {
