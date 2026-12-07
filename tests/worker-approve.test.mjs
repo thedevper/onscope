@@ -493,16 +493,51 @@ test('--ask stays open an hour: an older ask is no longer pending', () => {
   assert.doesNotMatch(run(s, ['--pending']).stdout, /a-00000000|merge PR #6/);
 });
 
-test('--ask of a question the worker holds, its spacing and (แนะนำ) marks aside, is that question: its id, no new line', () => {
+test('--ask of a question the worker holds, its spacing and (แนะนำ) marks aside, is that question: its id, recorded as the master\'s ask', () => {
   const s = setup();
   const a = approvals(s, { question: MERGE_Q });
   const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
   const res = run(s, ['--ask', 'refund', 'squash-merge  PR #3 into main?', 'merge เลย', 'not now']);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, new RegExp(`^refund ${id} question \\[อนุมัติ\\] squash-merge PR #3 into main\\? \\[merge เลย \\(แนะนำ\\) \\| not now\\]\nalready open: `));
-  assert.equal(existsSync(join(s.data, 'asks.jsonl')), false);
+  // #1031: the ask is recorded under the worker's id, so it stays open its hour though the thread lets the question go.
+  const asks = () => readFileSync(join(s.data, 'asks.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(asks().map((r) => [r.id, r.what]), [[id, MERGE_Q]]);
+  // Asked again while that ask is open: no second line.
+  assert.equal(run(s, ['--ask', 'refund', 'squash-merge PR #3 into main?', 'merge เลย', 'not now']).code, 0);
+  assert.equal(asks().length, 1);
+  // Held by the thread, so the pane shows it: a refusal never calls it the master's own question the pane does not show.
+  const wrong = run(s, ['--approve', 'refund', id, 'allow', 'go']);
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.stderr, /it still waits in the pane/);
+  assert.doesNotMatch(wrong.stderr, /the pane does not show/);
   // Other choices are another question.
   assert.doesNotMatch(run(s, ['--ask', 'refund', 'squash-merge PR #3 into main?', 'merge เลย', 'later']).stdout, new RegExp(id));
+});
+
+// #1031: the issue's repro. The master asks a question the worker's thread holds too; the worker then clears, rewrites
+// or finishes its thread; the owner's yes comes 30 minutes later. --approve records it, by the owner.
+test('a master --ask stays answerable for its hour whatever the worker does to its thread (#1031)', () => {
+  const Q = '[อนุมัติ] create the alert? [yes | no]';
+  const edits = {
+    cleared: (t) => t.replace(/^waiting_on_owner: .*$/m, 'waiting_on_owner: null'),
+    rewritten: (t) => t.replace(/^waiting_on_owner: .*$/m, 'waiting_on_owner: [อนุมัติ] tag v2? [tag | wait]'),
+    finished: (t) => t.replace(/^status: .*$/m, 'status: done').replace(/^waiting_on_owner: .*$/m, 'waiting_on_owner: null'),
+  };
+  for (const [how, edit] of Object.entries(edits)) {
+    const s = setup();
+    const a = approvals(s, { question: Q });
+    listAgents(s, []);
+    const id = /^refund (a-[0-9a-f]{8})/.exec(run(s, ['--ask', 'refund', 'create the alert?', 'yes', 'no']).stdout)[1];
+    const file = join(s.data, 'asks.jsonl');
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/"at":"[^"]+"/, `"at":"${new Date(Date.now() - 30 * 60_000).toISOString()}"`));
+    writeFileSync(threadFile(s, 'refund'), edit(readFileSync(threadFile(s, 'refund'), 'utf8')));
+    assert.match(run(s, ['--pending']).stdout, new RegExp(`^refund ${id} question \\[อนุมัติ\\] create the alert\\?`, 'm'), how);
+    a.say([...pressRows(`refund (${id}): create the alert?`, 'yes', { labels: ['yes', 'no'] })]);
+    const res = run(s, ['--approve', 'refund', id, 'allow', 'yes']);
+    assert.equal(res.code, 0, `${how}: ${res.stderr}`);
+    assert.deepEqual(a.records().map((r) => [r.id, r.decision, r.by]), [[id, 'allow', 'owner']], how);
+  }
 });
 
 // #864 item 2: an allow given as --deploys <id> had no age once its question left the thread: a yes for an earlier PR

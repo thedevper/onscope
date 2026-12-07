@@ -41,8 +41,9 @@
 //   node worker.mjs --pending           every approval a worker waits on (a broker request, an [อนุมัติ] question), with its id;
 //                                       read only, so from any folder or session
 //   node worker.mjs --ask <worker> "<question>" ["<choice>"…]   the master's own [อนุมัติ] question for a worker, for an
-//                                       owner decision the worker has not asked (#403): prints its id for --approve;
-//                                       recorded in D/asks.jsonl, open an hour or until decided
+//                                       owner decision (#403; one the worker holds keeps its id): prints its id for
+//                                       --approve; recorded in D/asks.jsonl, open an hour or until decided, whatever
+//                                       the worker's thread does meanwhile (#1031)
 //   node worker.mjs --approve <worker> <id> allow|deny ["<choice>"]   decide one, on the owner's own word in the master chat
 //                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
 //   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
@@ -1104,6 +1105,9 @@ function openQuestions(w) {
   const mine = held.map((x) => x.what);
   return [...held, ...asksOf(w).filter((r) => !mine.includes(r.what)).map((r) => ({ ...r, stamp: r.at }))];
 }
+// The master's own --ask question the worker's thread does not hold, so the pane does not show it (#1031: an ask of a
+// held question is recorded too).
+const masterOnly = (w, q) => asksOf(w).some((r) => r.what === q) && !heldTexts(w).some((t) => approvalsOf(rawLine(t, 'waiting_on_owner')).includes(q));
 const questionsOf = (w) => openQuestions(w).map((x) => x.what);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 function pendingList() {
@@ -1384,7 +1388,9 @@ function askOwner(name, [question, ...given]) {
   const what = held ?? asked;
   const id = questionId(what);
   const open = held !== undefined;
-  if (!open) appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: name, id, what, master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
+  // #1031: recorded even when the worker's thread holds it, so it stays open its hour though the worker clears or
+  // rewrites its thread; an ask of the id still open here is not recorded twice.
+  if (!asksOf(w).some((r) => r.id === id)) appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: name, id, what, master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
   const labels = choicesOf(what);
   process.stdout.write(`${name} ${id} question ${what}\n${open ? 'already open: ' : ''}ask the owner now: run ${PENDING_LINE} first, then AskUserQuestion with the question starting "${name} (${id})"${labels.length ? ` and the options ${labels.map((c) => `"${c}"`).join(', ')}` : ' and a yes and a no option'}; on the owner's yes, node ${WORKER_CMD} --approve ${name} ${id} allow${labels.length ? ' "<choice>"' : ''}. Open for an hour.\n`);
   process.exit(0);
@@ -1411,7 +1417,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const askAgain = `ask the owner again in one AskUserQuestion whose question starts "${name} (${id})"${exactly}, nothing of your own, then pass the pressed label`;
   const next = verdict === 'deny' ? '. A no takes no choice: run this again with deny alone'
     : !exactly ? '. A question with no choices takes a plain yes: run this again with allow alone'
-    : q && asksOf(w).some((r) => r.what === q) ? `. Pass one of those labels word for word; ${id} is the master's own --ask question, which the pane does not show: ${askAgain}`
+    : q && masterOnly(w, q) ? `. Pass one of those labels word for word; ${id} is the master's own --ask question, which the pane does not show: ${askAgain}`
     : `. Pass one of those labels word for word; it still waits in the pane. Only if the pane is not running, ${askAgain}`;
   if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${quoted.length ? quoted.join(' or ') : 'no choices'}; "${choice}" is none of them${next}`);
   // #425: the pane is the one place to answer. A question the owner already answered there the same way is not decided
@@ -1467,7 +1473,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   // older than it: a typed yes, an earlier merge order.
   if (allow && proof.ok && pressed?.noAt && !(Date.parse(pressed.noAt) < Date.parse(proof.entry.timestamp))) proof = { ok: false, why: `the owner's later no: ${pressed.why}` };
   // The master's own --ask question is not in the pane: it is asked here (SKILL.md Approvals).
-  if (allow && !proof.ok && asksOf(w).some((r) => r.what === q)) throw new Error(`not approved: ${proof.why}. Nothing was decided. ${id} is the master's own --ask question, which the pane does not show: ask it here as SKILL.md Approvals says, then run this again on the owner's yes`);
+  if (allow && !proof.ok && masterOnly(w, q)) throw new Error(`not approved: ${proof.why}. Nothing was decided. ${id} is the master's own --ask question, which the pane does not show: ask it here as SKILL.md Approvals says, then run this again on the owner's yes`);
   if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It waits in the pane: tell the owner in one line (${name}'s ${id}, รอในแท็บ pane) and never ask it again in chat; run this again only on a yes the owner types here unasked. If the pane is not running, ask it with AskUserQuestion whose question starts "${name} (${id})"${exactly}, then run this again on the owner's press (#763)`);
   const at = new Date().toISOString();
   const rec = {
