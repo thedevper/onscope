@@ -30,6 +30,7 @@ export function openStore(dir, { clean = (s) => s, name = 'jobs.jsonl' } = {}) {
     // Lines skipped as unreadable (not JSON, or no string id).
     bad: () => bad,
     all: () => [...jobs.values()],
+    get: (id) => jobs.get(id),
     // Writes the changed fields of one job; the job is the merge of all its lines.
     put(id, fields) {
       const rec = JSON.parse(clean(JSON.stringify({ id, ...fields, at: new Date().toISOString() })));

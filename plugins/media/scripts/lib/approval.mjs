@@ -10,8 +10,9 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 
 const CHOICES = ['สร้าง', 'ไม่สร้าง'];
 // The question the worker asks, word for word; the record's `what` must be these words.
-export const askText = ({ batch, hash, jobs, usd }) => `[อนุมัติ] media batch ${batch} (${hash}): ${jobs} job${jobs === 1 ? '' : 's'}, est. $${usd.toFixed(2)} [${CHOICES.join(' | ')}]`;
-const ASK = /^\[อนุมัติ\] media batch ([a-z0-9-]+) \(([0-9a-f]{12})\): (\d+) jobs?, est\. \$(\d+\.\d{2}) \[/;
+// est. is the estimate; up to is what the yes allows (the estimate x gen.mjs HEADROOM).
+export const askText = ({ batch, hash, jobs, usd, upToUsd }) => `[อนุมัติ] media batch ${batch} (${hash}): ${jobs} job${jobs === 1 ? '' : 's'}, est. $${usd.toFixed(2)}, up to $${upToUsd.toFixed(2)} [${CHOICES.join(' | ')}]`;
+const ASK = /^\[อนุมัติ\] media batch ([a-z0-9-]+) \(([0-9a-f]{12})\): (\d+) jobs?, est\. \$(\d+\.\d{2}), up to \$(\d+\.\d{2}) \[/;
 // onscope's question id (a- and 8 hex of the SHA-256 of the trimmed text); tests/media/role.test.mjs pins it to onscope's.
 export const questionId = (q) => `a-${createHash('sha256').update(String(q).trim()).digest('hex').slice(0, 8)}`;
 
@@ -31,8 +32,10 @@ export function onscopeData() {
   const config = configDir();
   if (!config) return { why: 'CLAUDE_CONFIG_DIR is not an absolute path' };
   const data = join(config, 'onscope');
-  if (!existsSync(data)) return { why: `no onscope data folder (${data}): a paid submit needs onscope, whose master records the owner's answers` };
-  return { data };
+  // path: where the folder is or would be, so status and fetch can record a cost a paid job learns even after the
+  // folder was moved away (they create it, as submit's lock does).
+  if (!existsSync(data)) return { path: data, why: `no onscope data folder (${data}): a paid submit needs onscope, whose master records the owner's answers` };
+  return { data, path: data };
 }
 
 // From onscope's contract: the record's file in onscope's data folder, and how long an answer in it stays good.
@@ -62,7 +65,7 @@ export const lastDecision = (data, name, id) => entries(join(data, APPROVALS_FIL
 
 // Checks that `id` is the owner's allow, recorded for `worker`, of the question this batch asks, within the window.
 // Returns { ok: true, approvedUsd, record } or { ok: false, why }.
-export function checkApproval({ worker, id, batch, hash, estUsd, now = Date.now() }) {
+export function checkApproval({ worker, id, batch, hash, needUsd, now = Date.now() }) {
   if (!/^a-[0-9a-f]{8}$/.test(id ?? '')) return { ok: false, why: 'no --approval <id> (the a-xxxxxxxx id of your [อนุมัติ] question)' };
   const { data, why } = onscopeData();
   if (!data) return { ok: false, why };
@@ -76,10 +79,10 @@ export function checkApproval({ worker, id, batch, hash, estUsd, now = Date.now(
   const m = ASK.exec(what);
   if (!m) return { ok: false, why: `${id} is not a media batch question: ${what.slice(0, 120)}` };
   // The whole question as askText writes it, so a hand-made line in another wording proves nothing.
-  if (what !== askText({ batch: m[1], hash: m[2], jobs: Number(m[3]), usd: Number(m[4]) })) return { ok: false, why: `${id} is not worded as gen.mjs asks` };
+  if (what !== askText({ batch: m[1], hash: m[2], jobs: Number(m[3]), usd: Number(m[4]), upToUsd: Number(m[5]) })) return { ok: false, why: `${id} is not worded as gen.mjs asks` };
   if (m[1] !== batch || m[2] !== hash) return { ok: false, why: `${id} approved batch ${m[1]} (${m[2]}), not ${batch} (${hash}): the batch changed since the owner said yes` };
-  const approvedUsd = Number(m[4]);
-  if (approvedUsd + 1e-9 < estUsd) return { ok: false, why: `${id} approved $${approvedUsd.toFixed(2)}, under this submit's estimate $${estUsd.toFixed(2)}` };
+  const approvedUsd = Number(m[5]);
+  if (approvedUsd + 1e-9 < needUsd) return { ok: false, why: `${id} approved up to $${approvedUsd.toFixed(2)}, under this submit's need $${needUsd.toFixed(2)} (the estimate plus headroom)` };
   // The pane records the pressed choice; a yes typed in words picks the first. Either way only สร้าง approves.
   if (last.choice !== undefined && String(last.choice).replace(/\s*\(แนะนำ\)\s*$/, '') !== CHOICES[0]) return { ok: false, why: `the owner chose "${last.choice}", not ${CHOICES[0]}` };
   return { ok: true, approvedUsd, record: { at: last.at, id, by: last.by } };

@@ -26,7 +26,7 @@ test('media declares its points at versions this onscope reads, and they read wi
 });
 
 test("the gate reads onscope's record as onscope does: the same question id, file name, window and last decision", () => {
-  const ask = askText({ batch: 'hero', hash: 'abcdef012345', jobs: 2, usd: 0.12 });
+  const ask = askText({ batch: 'hero', hash: 'abcdef012345', jobs: 2, usd: 0.12, upToUsd: 0.14 });
   assert.equal(questionId(ask), onscopeQuestionId(ask));
   assert.equal(media.APPROVALS_FILE, APPROVALS_FILE);
   assert.equal(media.RELAY_MS, RELAY_MS);
@@ -48,7 +48,7 @@ test("the gate reads onscope's record as onscope does: the same question id, fil
     for (const [w, i] of [['pics', id], ['other', id], ['pics', 'a-00000000'], ['nobody', id]]) assert.deepEqual(media.lastDecision(data, w, i), onscopeLastDecision(data, w, i), `${n} rows, ${w} ${i}`);
   }
   // A pane question is at most 200 characters (map.mjs --waiting), so the longest ask must fit.
-  assert.ok(askText({ batch: 'a'.repeat(40), hash: 'abcdef012345', jobs: 50, usd: 9999.99 }).length <= 200);
+  assert.ok(askText({ batch: 'a'.repeat(40), hash: 'abcdef012345', jobs: 50, usd: 9999.99, upToUsd: 9999.99 }).length <= 200);
 });
 
 test('media stands alone: no file reads the role file or imports from outside the plugin; skill links resolve', () => {

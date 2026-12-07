@@ -2,13 +2,14 @@
 // call. The money gate reads a throwaway onscope approvals record (CLAUDE_CONFIG_DIR) the way the master writes it.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, chmodSync, constants, openSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, constants, openSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from '../helpers.mjs';
 import { questionId } from '../../plugins/media/scripts/lib/approval.mjs';
+import { openStore } from '../../plugins/media/scripts/lib/store.mjs';
 
 const GEN = join(ROOT, 'plugins', 'media', 'scripts', 'gen.mjs');
 const KEY = 'AIzaFAKEtestkey-0123456789abcdef';
@@ -78,6 +79,8 @@ function gen(s, args, { base, env = {}, repo = 'example-app', assets = s.assets 
   });
 }
 
+// The ask with another approved figure (the owner's yes for more or less than gen.mjs asked).
+const upTo = (ask, usd) => ask.replace(/up to \$\d+\.\d{2}/, `up to $${usd}`);
 const IMG = ['submit', '--batch', 'hero', '--kind', 'image', '--prompt', 'a red kite over a beach', '--size', '2K'];
 const imageReply = () => [200, { id: 'int-img-1', status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'image', mime_type: 'image/png', data: PNG.toString('base64') }] }] }];
 // Every file a run wrote, to look for the key in.
@@ -90,7 +93,10 @@ test('--dry-run prints the estimate and the owner question, sends nothing and ne
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal(r.json.dryRun, true);
   assert.equal(r.json.estUsd, 0.06, '2K image at $0.0504, up to the cent');
-  assert.match(r.json.ask, /^\[อนุมัติ\] media batch hero \([0-9a-f]{12}\): 1 job, est\. \$0\.06 \[สร้าง \| ไม่สร้าง\]$/);
+  // The yes is asked for the estimate plus the job's headroom: $0.06 x 1.5.
+  assert.equal(r.json.needUsd, 0.09);
+  assert.match(r.json.ask, /^\[อนุมัติ\] media batch hero \([0-9a-f]{12}\): 1 job, est\. \$0\.06, up to \$0\.09 \[สร้าง \| ไม่สร้าง\]$/);
+  assert.match(r.json.headroom, /estimate x 1\.5/);
   assert.deepEqual(r.json.budget, { worker: 'pics', capUsd: 5, spentUsd: 0, leftUsd: 5, file: r.json.budget.file });
   assert.equal(api.seen.length, 0);
   assert.ok(!existsSync(join(s.assets, 'example-app', 'jobs.jsonl')), 'a dry run records no job');
@@ -123,11 +129,12 @@ test('the gate: no record, a forged id, another worker, a deny, an old allow, an
   const r = await gen(s, [...IMG, '--worker', s.worker, '--approval', questionId(other)], { base: api.url });
   assert.equal(r.code, 4);
   assert.match(r.json.refused, /approved batch hero \(000000000000\), not hero/);
-  const cheap = ask.replace('$0.06', '$0.01');
+  // A yes for the estimate alone is too little: it leaves the job no headroom.
+  const cheap = upTo(ask, '0.08');
   approve(s, cheap);
   const c = await gen(s, [...IMG, '--worker', s.worker, '--approval', questionId(cheap)], { base: api.url });
   assert.equal(c.code, 4);
-  assert.match(c.json.refused, /approved \$0\.01, under this submit's estimate \$0\.06/);
+  assert.match(c.json.refused, /approved up to \$0\.08, under this submit's need \$0\.09 \(the estimate plus headroom\)/);
   // A line whose id is not its text's hash proves nothing.
   appendFileSync(s.record, `${JSON.stringify({ at: new Date().toISOString(), worker: 'pics', id, kind: 'question', what: cheap, choice: 'สร้าง', decision: 'allow', by: 'owner' })}\n`);
   await refused(/holds other words than that id's question/);
@@ -144,7 +151,7 @@ test('the budget cap refuses a submit over it, even with the owner\'s allow', as
   approve(s, ask.ask);
   const r = await gen(s, [...IMG, '--worker', s.worker, '--approval', questionId(ask.ask)], { base: api.url });
   assert.equal(r.code, 4, r.out);
-  assert.match(r.json.refused, /^over budget: pics has spent \$0\.05 of \$0\.10, and this batch is est\. \$0\.06/);
+  assert.match(r.json.refused, /^over budget: pics has spent or holds \$0\.05 of \$0\.10, and this batch needs up to \$0\.09 \(est\. \$0\.06; /);
   assert.equal(api.seen.length, 0);
 });
 
@@ -156,20 +163,21 @@ test("one approval's money is spent once: a batch stops when its actual cost pas
   writeFileSync(spec, JSON.stringify({ batch: 'trio', jobs: ['a fox', 'a hare', 'an owl'].map((prompt) => ({ kind: 'image', prompt })) }));
   const dry = (await gen(s, ['submit', '--spec', spec, '--dry-run'], { base: api.url })).json;
   assert.equal(dry.estUsd, 0.12);
+  assert.equal(dry.needUsd, 0.18, '$0.12 x 1.5');
   approve(s, dry.ask);
   const first = await gen(s, ['submit', '--spec', spec, '--worker', s.worker, '--approval', questionId(dry.ask)], { base: api.url });
   assert.equal(api.seen.length, 1, 'job 2 is never sent once job 1 alone cost more than the yes');
-  assert.match(first.json.stopped, /^a-[0-9a-f]{8} approved \$0\.12 and \$0\.30 of it is spent: job trio-[0-9a-f]{6}-2 \(est\. \$0\.04\) and the 1 after it were not sent/);
+  assert.match(first.json.stopped, /^a-[0-9a-f]{8} approved up to \$0\.18 and \$0\.30 of it is spent or held: job trio-[0-9a-f]{6}-2 \(est\. \$0\.04, needs \$0\.06 left\) and the 1 after it were not sent/);
   assert.equal(first.code, 1, 'a stopped batch is an error');
-  // The rest (jobs 2 and 3, est. $0.08) under the same yes: $0.30 is already past $0.12.
+  // The rest (jobs 2 and 3, up to $0.12) under the same yes: $0.30 is already past $0.18.
   const rest = await gen(s, ['submit', '--spec', spec, '--worker', s.worker, '--approval', questionId(dry.ask)], { base: api.url });
   assert.equal(rest.code, 4, rest.out);
-  assert.match(rest.json.refused, /approved \$0\.12; \$0\.30 of it is spent and this needs \$0\.08 more: ask again/);
+  assert.match(rest.json.refused, /approved up to \$0\.18; \$0\.30 of it is spent or held and this needs up to \$0\.12 more: ask again/);
   // The same yes from another repo or another assets root finds the same spend.
   for (const where of [{ repo: 'other-app' }, { assets: join(s.dir, 'other-root') }, { assets: null, env: { MEDIA_ASSETS_DIR: join(s.dir, 'third-root') } }]) {
     const r = await gen(s, ['submit', '--spec', spec, '--worker', s.worker, '--approval', questionId(dry.ask)], { base: api.url, ...where });
     assert.equal(r.code, 4, r.out);
-    assert.match(r.json.refused, /\$0\.30 of it is spent/);
+    assert.match(r.json.refused, /\$0\.30 of it is spent or held/);
   }
   assert.equal(api.seen.length, 1);
 });
@@ -180,11 +188,11 @@ test('a batch whose actual cost runs past the cap stops there, even with room le
   const spec = join(s.dir, 'shots.json');
   writeFileSync(spec, JSON.stringify({ batch: 'trio', jobs: ['a fox', 'a hare', 'an owl'].map((prompt) => ({ kind: 'image', prompt })) }));
   const dry = (await gen(s, ['submit', '--spec', spec, '--dry-run'], { base: api.url })).json;
-  const generous = dry.ask.replace('est. $0.12', 'est. $1.00'); // the owner approved more than the estimate
+  const generous = upTo(dry.ask, '1.00'); // the owner approved more than was asked
   approve(s, generous);
   const r = await gen(s, ['submit', '--spec', spec, '--worker', s.worker, '--approval', questionId(generous)], { base: api.url });
-  assert.equal(api.seen.length, 2, 'job 3 would pass the $0.40 cap after $0.60 spent');
-  assert.match(r.json.stopped, /^pics has spent \$0\.60 of its \$0\.40 cap: job trio-[0-9a-f]{6}-3 \(est\. \$0\.04\) and the 0 after it were not sent/);
+  assert.equal(api.seen.length, 2, 'job 2 fits ($0.30 + $0.06 <= $0.40); job 3 would pass the $0.40 cap after $0.60 spent');
+  assert.match(r.json.stopped, /^pics has spent or holds \$0\.60 of its \$0\.40 cap: job trio-[0-9a-f]{6}-3 \(est\. \$0\.04, needs \$0\.06 left\) and the 0 after it were not sent/);
   assert.equal(r.code, 1);
 });
 
@@ -196,6 +204,9 @@ test('a spend ledger or a budget.json that cannot be read as meant stops every p
     ['a line with no id', `${JSON.stringify(sent)}\n${JSON.stringify({ worker: 'pics', estUsd: 3 })}\n`, /has 1 unreadable line\(s\)/],
     ['a cost that is no number', `${JSON.stringify({ ...sent, estUsd: '0.05' })}\n`, /has 0 unreadable line\(s\) and 1 job\(s\) without a number cost/],
     ['an actual cost that is no number', `${JSON.stringify({ ...sent, actualUsd: 'lots' })}\n`, /and 1 job\(s\) without a number cost/],
+    // A refusal count decides a resend: '1' would grow to '11', a negative one would allow paid 4xx calls forever.
+    ['a refusal count that is a string', `${JSON.stringify({ ...sent, refused: '1' })}\n`, /and 1 job\(s\) without a number cost or refusal count/],
+    ['a negative refusal count', `${JSON.stringify({ ...sent, refused: -5 })}\n`, /and 1 job\(s\) without a number cost or refusal count/],
   ];
   for (const [what, ledger, error] of cases) {
     const s = setup({ cap: 0.1 });
@@ -404,6 +415,84 @@ async function approved(s, api, args = IMG) {
   return { dry, paid: [...args, '--worker', s.worker, '--approval', questionId(dry.ask)] };
 }
 
+test('a job the provider refused with a 4xx is sent again once; a second 4xx makes it failed for good, named, from any assets root', async (t) => {
+  const s = setup();
+  const api = await fake(t, { 'POST /v1beta/interactions': () => [400, { error: { message: 'no' } }] });
+  const { paid } = await approved(s, api);
+  const first = await gen(s, paid, { base: api.url });
+  assert.equal(first.code, 1, first.out);
+  assert.doesNotMatch(first.json.stopped, /failed for good/, 'one refusal is not final');
+  const second = await gen(s, paid, { base: api.url });
+  assert.equal(api.seen.length, 2, 'sent again once under the same yes');
+  assert.equal(second.code, 1);
+  assert.match(second.json.stopped, /refused 2 times \(4xx\), so hero-[0-9a-f]{6}-1 is failed for good and never sent again/);
+  // The same yes again, here or under another assets root (the ledger holds the count): never a third call.
+  for (const where of [{}, { assets: join(s.dir, 'other-root') }]) {
+    const again = await gen(s, paid, { base: api.url, ...where });
+    assert.equal(again.code, 0, again.out);
+    assert.match(again.json.sent, /^nothing: no job left to send: hero-[0-9a-f]{6}-1 failed for good after 2 4xx refusals \(change the batch, which asks a new yes\)/);
+    assert.match(again.json.jobs[0].state, /^refused 2 times by the provider \(4xx\): failed for good/);
+  }
+  assert.equal(api.seen.length, 2);
+  // A sent:false record from before the count (no refused field) counts as one refusal: one more call at most.
+  const t2 = setup();
+  const api2 = await fake(t, { 'POST /v1beta/interactions': () => [400, { error: { message: 'no' } }] });
+  const { dry, paid: paid2 } = await approved(t2, api2);
+  const id = dry.jobs[0].id;
+  mkdirSync(t2.money, { recursive: true });
+  writeFileSync(join(t2.money, 'spend.jsonl'), `${JSON.stringify({ id: `pics:${id}`, worker: 'pics', job: id, estUsd: 0.06, sent: false, state: 'failed' })}\n`);
+  assert.match((await gen(t2, paid2, { base: api2.url })).json.stopped, /failed for good/);
+  assert.equal((await gen(t2, paid2, { base: api2.url })).json.jobs[0].state.startsWith('refused 2 times'), true);
+  assert.equal(api2.seen.length, 1);
+});
+
+test('a rate limit (429), a timeout (408) or a bad key (401) never count against the job; the 401 names the key', async (t) => {
+  for (const status of [429, 408, 401]) {
+    const s = setup();
+    let n = 0;
+    // Refused three times, then made: an uncounted 4xx never ends the job.
+    const api = await fake(t, { 'POST /v1beta/interactions': () => (++n <= 3 ? [status, { error: { message: 'not now' } }] : imageReply()) });
+    const { paid } = await approved(s, api);
+    for (let i = 1; i <= 3; i++) {
+      const r = await gen(s, paid, { base: api.url });
+      assert.equal(r.code, 1, `${status} #${i}: ${r.out}`);
+      assert.doesNotMatch(r.json.stopped, /failed for good/, `${status} #${i}`);
+      assert.match(r.json.stopped, status === 401 ? /the provider refused the key \(401\): fix the key/ : new RegExp(`asked to try later \\(${status}\\)`));
+      assert.equal(r.json.submitted[0].state, 'failed');
+    }
+    const ok = await gen(s, paid, { base: api.url });
+    assert.equal(ok.code, 0, `${status}: ${ok.out}`);
+    assert.equal(api.seen.length, 4, `${status}: sent a fourth time and made`);
+  }
+});
+
+test('a ledger write that fails leaves the job as it was: a later status polls it again and the cost reaches the ledger', { skip: process.getuid?.() === 0 && 'root writes through a read-only folder' }, async (t) => {
+  const s = setup();
+  const api = await fake(t, {
+    'POST /v1beta/interactions': () => [200, { id: 'int-vid-1', status: 'in_progress' }],
+    'GET /v1beta/interactions/int-vid-1': () => [200, { id: 'int-vid-1', status: 'completed', usage: { total_output_tokens: 28960 }, steps: [{ type: 'model_output', content: [{ type: 'video', mime_type: 'video/mp4', data: MP4.toString('base64') }] }] }],
+  });
+  const { paid } = await approved(s, api, ['submit', '--batch', 'teaser', '--kind', 'video', '--prompt', 'waves at dusk', '--seconds', '5']);
+  const id = (await gen(s, paid, { base: api.url })).json.submitted[0].id;
+  // The data folder moved away and the config dir read-only: the ledger cannot be made.
+  renameSync(join(s.config, 'onscope'), join(s.dir, 'onscope-moved'));
+  chmodSync(s.config, 0o500);
+  let failed;
+  try {
+    failed = await gen(s, ['status', id], { base: api.url });
+  } finally {
+    chmodSync(s.config, 0o700); // the temp folder's cleanup needs it writable
+  }
+  assert.equal(failed.code, 1, failed.out);
+  assert.match(failed.out, /EACCES/);
+  const store = openStore(join(s.assets, 'example-app'));
+  assert.equal(store.get(id).state, 'running', 'the store was not moved on without the ledger');
+  const done = await gen(s, ['status', id], { base: api.url });
+  assert.equal(done.json.jobs[0].state, 'ready', done.out);
+  const ledger = openStore(s.money, { name: 'spend.jsonl' });
+  assert.equal(ledger.get(`pics:${id}`).actualUsd, 28960 * 12 / 1e6, 'the cost is in the ledger');
+});
+
 test('a job that failed after it was sent is not sent again; one the provider refused with a 4xx is', async (t) => {
   for (const [status, resent] of [[500, false], [503, false], [400, true]]) {
     const s = setup();
@@ -424,10 +513,10 @@ test('a job that failed after it was sent is not sent again; one the provider re
       assert.equal(again.json.jobs[0].state, 'already submitted');
       assert.equal(api.seen.length, 1, `a failed ${status} job is not sent again`);
     }
-    // Under any other assets root too: the ledger holds the failed job.
+    // Under any other assets root too: the ledger holds the failed job (a twice-refused 4xx job is final there too).
     const moved = await gen(s, paid, { base: api.url, assets: join(s.dir, 'other-root') });
-    assert.equal(api.seen.length, resent ? 3 : 1, `${status} under a new assets root`);
-    assert.equal(moved.code, resent ? 1 : 0);
+    assert.equal(api.seen.length, resent ? 2 : 1, `${status} under a new assets root`);
+    assert.equal(moved.code, 0);
   }
 });
 
@@ -489,8 +578,9 @@ test('a paid submit needs a plain --worker name: none, a bad spelling or a path 
 });
 
 test('the cap is inclusive: spending exactly up to it is sent, a cent more is refused, past float noise', async (t) => {
-  // Image jobs here are est. $0.04; $0.07 is spent already, so the batch reaches $0.11 (0.07 + 0.04 > 0.11 in floats).
-  for (const [cap, sends] of [[0.11, true], [0.1, false], [0.04, false]]) {
+  // Image jobs here are est. $0.04, needing $0.06 left with headroom; $0.07 is spent already, so the batch needs a
+  // $0.13 cap (0.07 + 0.06 > 0.13 in floats). $0.11 would hold the estimate alone, not its headroom.
+  for (const [cap, sends] of [[0.13, true], [0.12, false], [0.11, false], [0.04, false]]) {
     const s = setup({ cap });
     mkdirSync(s.money, { recursive: true });
     writeFileSync(join(s.money, 'spend.jsonl'), `${JSON.stringify({ id: 'pics:old-1', worker: 'pics', job: 'old-1', estUsd: 0.07, state: 'fetched' })}\n`);
@@ -505,20 +595,94 @@ test('the cap is inclusive: spending exactly up to it is sent, a cent more is re
   }
 });
 
-test('inside a batch the cap is inclusive too: a job that lands exactly on it is sent, one over is not', async (t) => {
-  // Each job really costs $0.30 (est. $0.04): job 2 is checked against $0.30 + $0.04.
-  for (const [cap, sent] of [[0.34, 2], [0.33, 1]]) {
-    const s = setup({ cap });
+test('inside a batch each job needs its estimate x 1.5 left in the cap and in the yes, inclusive at the boundary', async (t) => {
+  // Each job really costs $0.30 (est. $0.04, so $0.06 with headroom): job 2 is checked against $0.30 + $0.06.
+  // Once with the cap as the limit (a generous yes), once with the yes as the limit (a generous cap).
+  for (const [w, usd, sent] of [['cap', 0.36, 2], ['cap', 0.35, 1], ['yes', 0.36, 2], ['yes', 0.35, 1]]) {
+    const s = setup({ cap: w === 'cap' ? usd : 10 });
     const api = await fake(t, { 'POST /v1beta/interactions': () => [200, { ...imageReply()[1], usage: { total_output_tokens: 10000 } }] });
     const spec = join(s.dir, 'shots.json');
     writeFileSync(spec, JSON.stringify({ batch: 'trio', jobs: ['a fox', 'a hare'].map((prompt) => ({ kind: 'image', prompt })) }));
     const dry = (await gen(s, ['submit', '--spec', spec, '--dry-run', '--worker', s.worker], { base: api.url })).json;
-    const generous = dry.ask.replace('est. $0.08', 'est. $1.00');
-    approve(s, generous);
-    const r = await gen(s, ['submit', '--spec', spec, '--worker', s.worker, '--approval', questionId(generous)], { base: api.url });
-    assert.equal(api.seen.length, sent, `cap ${cap}: ${r.out}`);
-    if (sent === 1) assert.match(r.json?.stopped, /^pics has spent \$0\.30 of its \$/);
+    assert.equal(dry.needUsd, 0.12, '$0.08 x 1.5');
+    const yes = upTo(dry.ask, w === 'yes' ? usd.toFixed(2) : '1.00');
+    approve(s, yes);
+    const r = await gen(s, ['submit', '--spec', spec, '--worker', s.worker, '--approval', questionId(yes)], { base: api.url });
+    assert.equal(api.seen.length, sent, `${w} ${usd}: ${r.out}`);
+    if (sent === 1) assert.match(r.json?.stopped, w === 'cap' ? /^pics has spent or holds \$0\.30 of its \$0\.35 cap: job trio-[0-9a-f]{6}-2 \(est\. \$0\.04, needs \$0\.06 left\)/ : /^a-[0-9a-f]{8} approved up to \$0\.35 and \$0\.30 of it is spent or held: job trio-[0-9a-f]{6}-2 \(est\. \$0\.04, needs \$0\.06 left\)/);
   }
+});
+
+test('a video still running holds its estimate x 1.5 against the cap and the yes until status learns its cost', async (t) => {
+  // Cap $1.00. Video A (est. $0.35) is sent and keeps running. Counted at its estimate, B (needs $0.53) would fit
+  // ($0.35 + $0.53); held at $0.53 it does not: two videos at 1.4x each could pass the cap otherwise.
+  const s = setup({ cap: 1 });
+  const api = await fake(t, { 'POST /v1beta/interactions': () => [200, { id: 'int-vid-1', status: 'in_progress' }] });
+  const V = (batch) => ['submit', '--batch', batch, '--kind', 'video', '--prompt', `waves ${batch}`, '--seconds', '5'];
+  const a = await approved(s, api, V('clip-a'));
+  assert.equal(a.dry.needUsd, 0.53, '$0.35 x 1.5, up to the cent');
+  assert.equal((await gen(s, a.paid, { base: api.url })).json.submitted[0].state, 'running');
+  const b = await approved(s, api, V('clip-b'));
+  assert.equal(b.dry.budget.spentUsd, 0.53, 'the running video is held at $0.525');
+  assert.equal(b.dry.overBudget, true);
+  const r = await gen(s, b.paid, { base: api.url });
+  assert.equal(r.code, 4, r.out);
+  assert.match(r.json.refused, /^over budget: pics has spent or holds \$0\.53 of \$1\.00, and this batch needs up to \$0\.53/);
+  assert.equal(api.seen.length, 1, 'video B was not sent');
+});
+
+test('a batch that fits its yes and its cap exactly is sent whole: the checks compare unrounded sums', async (t) => {
+  // Two videos, est. $0.35 each, $0.525 each with headroom: $1.05 in all. Video 1 still running is held at $0.525;
+  // rounded up to $0.53 on one side only, video 2 would be stopped ($0.53 + $0.525 > $1.05).
+  for (const [cap, yes, sent] of [[1.05, '1.05', 2], [1.04, '1.05', 0], [10, '1.05', 2], [10, '1.04', 0]]) {
+    const s = setup({ cap });
+    const api = await fake(t, { 'POST /v1beta/interactions': () => [200, { id: 'int-vid-1', status: 'in_progress' }] });
+    const spec = join(s.dir, 'clips.json');
+    writeFileSync(spec, JSON.stringify({ batch: 'pair', jobs: ['waves', 'dunes'].map((prompt) => ({ kind: 'video', prompt, params: { durationSeconds: '5' } })) }));
+    const dry = (await gen(s, ['submit', '--spec', spec, '--dry-run', '--worker', s.worker], { base: api.url })).json;
+    assert.equal(dry.needUsd, 1.05, dry.out);
+    const ask = upTo(dry.ask, yes);
+    approve(s, ask);
+    const r = await gen(s, ['submit', '--spec', spec, '--worker', s.worker, '--approval', questionId(ask)], { base: api.url });
+    assert.equal(api.seen.length, sent, `cap ${cap}, yes ${yes}: ${r.out}`);
+    assert.equal(r.code, sent ? 0 : 4, `cap ${cap}, yes ${yes}: ${r.out}`);
+  }
+});
+
+test('status and fetch write a cost they learn to the spend ledger even where the money folder is gone, making it again', async (t) => {
+  const s = setup();
+  let polls = 0;
+  const api = await fake(t, {
+    'POST /v1beta/interactions': () => [200, { id: 'int-vid-1', status: 'in_progress' }],
+    'GET /v1beta/interactions/int-vid-1': () => (++polls < 2 ? [200, { id: 'int-vid-1', status: 'in_progress' }] : [200, { id: 'int-vid-1', status: 'completed', usage: { total_output_tokens: 28960 }, steps: [{ type: 'model_output', content: [{ type: 'video', mime_type: 'video/mp4', data: MP4.toString('base64') }] }] }]),
+  });
+  const { paid } = await approved(s, api, ['submit', '--batch', 'teaser', '--kind', 'video', '--prompt', 'waves at dusk', '--seconds', '5']);
+  const sub = await gen(s, paid, { base: api.url });
+  assert.equal(sub.json.submitted[0].state, 'running', sub.out);
+  const id = sub.json.submitted[0].id;
+  // The whole onscope data folder is moved away (a new config, a cleanup): the money folder is gone with it.
+  renameSync(join(s.config, 'onscope'), join(s.dir, 'onscope-moved'));
+  // With no onscope, a dry run shows no budget: no paid submit could follow it.
+  assert.equal((await gen(s, ['submit', '--batch', 'other', '--kind', 'image', '--prompt', 'a fox', '--dry-run', '--worker', s.worker], { base: api.url })).json.budget, null);
+  assert.ok(!existsSync(join(s.config, 'onscope')), 'a dry run makes no folder');
+  const done = await gen(s, ['status', id, '--wait', '5'], { base: api.url });
+  assert.equal(done.json.jobs[0].state, 'ready', done.out);
+  const ledger = join(s.money, 'spend.jsonl');
+  assert.ok(existsSync(ledger), 'status made the money folder again');
+  // Read as gen.mjs reads it, a cut line counted.
+  const rec = () => {
+    const l = openStore(s.money, { name: 'spend.jsonl' });
+    assert.equal(l.bad(), 0);
+    return l.all().find((r) => r.job === id) ?? {};
+  };
+  assert.equal(rec().actualUsd, 28960 * 12 / 1e6, 'the actual cost is in the ledger, not only the job store');
+  assert.equal(rec().worker, 'pics');
+  // fetch after the folder is gone again: its state change reaches the ledger too.
+  renameSync(join(s.config, 'onscope'), join(s.dir, 'onscope-moved-2'));
+  const f = await gen(s, ['fetch', id], { base: api.url });
+  assert.equal(f.json.jobs[0].state, 'fetched', f.out);
+  assert.equal(rec().state, 'fetched');
+  assert.equal(rec().actualUsd, 28960 * 12 / 1e6);
 });
 
 // The job store and the ledger are read at the start and again under the lock, so a submit that ran in between and

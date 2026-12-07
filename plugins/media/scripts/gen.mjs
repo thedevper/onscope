@@ -23,6 +23,12 @@ import { charged, openStore } from './lib/store.mjs';
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const DEFAULT_CAP_USD = 5;
+// A job is sent only while what is left of the yes and of the cap covers its estimate x HEADROOM: its actual cost, by
+// the reply's usage, can pass the estimate, and a job once sent cannot be stopped. 1.5 is a guess to tune after the
+// first live checks (the estimate is the provider's list price; usage can add output tokens).
+const HEADROOM = 1.5;
+// A 4xx refusal is taken as unbilled and sent again, but only up to this many calls per job in all.
+const MAX_REFUSALS = 2;
 let scrub = (s) => s;
 
 class Exit extends Error {
@@ -80,14 +86,18 @@ function places() {
   if (isAbsolute(o.manifest) || o.manifest.split(/[\\/]/).includes('..')) throw new Exit(2, { error: '--manifest is a path inside the repo' });
   const p = { root: top ?? root, repo, assetsRoot, dir, store: openStore(dir, { clean: (s) => scrub(s) }), manifest: join(top ?? root, o.manifest) };
   // The money side lives in onscope's data folder, never under the assets root: a new --assets must not reset the cap,
-  // forget what was sent or let one approval pay again. Null without onscope (no paid submit runs then).
-  const { data } = onscopeData();
-  p.money = data ? { dir: join(data, 'media'), ledger: openStore(join(data, 'media'), { name: 'spend.jsonl', clean: (s) => scrub(s) }) } : null;
-  // A job's change goes to its store, and its money fields (keyed by worker and job id) to the ledger.
+  // forget what was sent or let one approval pay again. Set even when the folder is gone: a cost status or fetch learns
+  // for a paid job (one with a worker) is written there, the folder made again; no paid submit runs without onscope.
+  // Null only when the config dir is not an absolute path.
+  const { path } = onscopeData();
+  p.money = path ? { dir: join(path, 'media'), ledger: openStore(join(path, 'media'), { name: 'spend.jsonl', clean: (s) => scrub(s) }) } : null;
+  // A job's money fields (keyed by worker and job id) go to the ledger first, then the change to its store: a ledger
+  // write that fails leaves the store as it was, so a job is never ready in the store with its cost missing from the
+  // ledger (a later status would not poll it again).
   p.put = (id, fields) => {
-    const job = p.store.put(id, fields);
-    if (p.money && job.worker) p.money.ledger.put(`${job.worker}:${id}`, { worker: job.worker, job: id, approvalId: job.approvalId, estUsd: job.estUsd, actualUsd: job.actualUsd, sent: job.sent, state: job.state });
-    return job;
+    const job = { ...p.store.get(id), ...fields };
+    if (p.money && job.worker) p.money.ledger.put(`${job.worker}:${id}`, { worker: job.worker, job: id, approvalId: job.approvalId, estUsd: job.estUsd, actualUsd: job.actualUsd, sent: job.sent, state: job.state, refused: job.refused });
+    return p.store.put(id, fields);
   };
   return p;
 }
@@ -118,11 +128,14 @@ function connect(a) {
 }
 
 // What the ledger holds as spent: by a worker, or under one approval, across every repo and assets root.
-const spentBy = (p, keep) => (p.money ? p.money.ledger.all().filter(keep).reduce((s, j) => s + charged(j), 0) : 0);
+// A job sent but not yet costed (a video still running, a call cut mid-way) holds its estimate x HEADROOM, as the
+// per-job check let it in: counted at its estimate, a batch of videos that each cost a bit over could pass the yes.
+const held = (j) => (j.actualUsd == null && (j.state === 'running' || j.state === 'submitting') ? (j.estUsd ?? 0) * HEADROOM : charged(j));
+const spentBy = (p, keep) => (p.money ? p.money.ledger.all().filter(keep).reduce((s, j) => s + held(j), 0) : 0);
 
 // The worker's cap (onscope data folder, media/budget.json) and what it has spent; null without onscope.
 function budget(p, worker) {
-  if (!p.money) return null;
+  if (!p.money || !onscopeData().data) return null;
   let cfg = {};
   const file = join(p.money.dir, 'budget.json');
   if (existsSync(file)) {
@@ -214,15 +227,17 @@ async function submit() {
   const p = places();
   if (!o['dry-run']) {
     if (!o.worker || !NAME.test(o.worker)) throw new Exit(4, { refused: 'no --worker <name>: the approval and the budget are per worker' });
-    if (!p.money) throw new Exit(4, { refused: `not approved: ${onscopeData().why}` });
+    const onscope = onscopeData();
+    if (!onscope.data) throw new Exit(4, { refused: `not approved: ${onscope.why}` });
     lock(p.money.dir, o.worker);
     // Read again under the lock.
     p.store = openStore(p.dir, { clean: (s) => scrub(s) });
     p.money.ledger = openStore(p.money.dir, { name: 'spend.jsonl', clean: (s) => scrub(s) });
     // A ledger that cannot be read in full would count a cut or noisy line as $0 and "never sent": no paid call then.
     const num = (v) => typeof v === 'number' && Number.isFinite(v);
-    const odd = p.money.ledger.all().filter((j) => !num(j.estUsd) || (j.actualUsd != null && !num(j.actualUsd))).length;
-    if (p.money.ledger.bad() || odd) throw new Exit(1, { error: `${tilde(p.money.ledger.file)} has ${p.money.ledger.bad()} unreadable line(s) and ${odd} job(s) without a number cost: no paid call until the owner repairs it (the spend it holds cannot be counted)` });
+    // refused decides a resend, so a count that is no whole number stops the paid call too.
+    const odd = p.money.ledger.all().filter((j) => !num(j.estUsd) || (j.actualUsd != null && !num(j.actualUsd)) || (j.refused != null && !(Number.isInteger(j.refused) && j.refused >= 0))).length;
+    if (p.money.ledger.bad() || odd) throw new Exit(1, { error: `${tilde(p.money.ledger.file)} has ${p.money.ledger.bad()} unreadable line(s) and ${odd} job(s) without a number cost or refusal count: no paid call until the owner repairs it (the spend it holds cannot be counted)` });
   }
   const a = adapter();
   const spec = readSpec();
@@ -235,34 +250,50 @@ async function submit() {
   }
   const hash = createHash('sha256').update(JSON.stringify({ provider: a.name, batch: spec.batch, jobs })).digest('hex').slice(0, 12);
   const all = jobs.map((j, i) => ({ ...j, id: `${spec.batch}-${hash.slice(0, 6)}-${i + 1}`, estUsd: cents(a.estimate(j)) }));
-  // A job the provider refused before any work (a 4xx: sent false) may be sent again; any other recorded job is not,
-  // in this assets folder or (the ledger) under any other.
-  const sentOnce = (j) => !(j.state === 'failed' && j.sent === false);
-  const known = new Set([...p.store.all().filter(sentOnce).map((j) => j.id), ...(p.money && o.worker ? p.money.ledger.all().filter((j) => j.worker === o.worker && sentOnce(j)).map((j) => j.job) : [])]);
-  const pending = all.filter((j) => !known.has(j.id));
+  // A job the provider refused before any work (a 4xx: sent false) is sent again once; a second 4xx makes it failed for
+  // good, so a provider that does bill a 4xx costs at most two calls per job. Any other recorded job is not sent again,
+  // in this assets folder or (the ledger) under any other. A sent:false record from before the count counts as one.
+  const refusedNow = (j) => j.state === 'failed' && j.sent === false;
+  const refusals = (j) => j.refused ?? (refusedNow(j) ? 1 : 0);
+  const mine = [...p.store.all(), ...(p.money && o.worker ? p.money.ledger.all().filter((j) => j.worker === o.worker).map((j) => ({ ...j, id: j.job })) : [])];
+  const refusedOf = (id) => Math.max(0, ...mine.filter((j) => j.id === id).map(refusals));
+  const known = new Set(mine.filter((j) => !refusedNow(j)).map((j) => j.id));
+  const final = new Set(mine.filter((j) => refusals(j) >= MAX_REFUSALS).map((j) => j.id));
+  const pending = all.filter((j) => !known.has(j.id) && !final.has(j.id));
   const estUsd = cents(pending.reduce((s, j) => s + j.estUsd, 0));
-  const ask = askText({ batch: spec.batch, hash, jobs: pending.length, usd: estUsd });
-  const plan = { batch: spec.batch, hash, provider: a.name, jobs: all.map((j) => ({ ...view(j), prompt: j.prompt, params: j.params, state: known.has(j.id) ? 'already submitted' : 'to send' })), estUsd, ask };
+  // What the yes and the cap must hold for every job to pass the per-job check below when no job is costed yet (all
+  // videos still running, each held at its estimate x HEADROOM).
+  // Compared unrounded (need, spent()), rounded up to the cent only to show and ask: a rounded figure on one side of
+  // a check and not the other would stop a batch that fits its yes or its cap exactly.
+  const need = pending.reduce((s, j) => s + j.estUsd * HEADROOM, 0);
+  const needUsd = cents(need);
+  const spent = () => spentBy(p, (j) => j.worker === o.worker);
+  const ask = askText({ batch: spec.batch, hash, jobs: pending.length, usd: estUsd, upToUsd: needUsd });
+  const rowState = (j) => (final.has(j.id) ? `refused ${MAX_REFUSALS} times by the provider (4xx): failed for good, not sent again` : known.has(j.id) ? 'already submitted' : 'to send');
+  const nothingLeft = all.some((j) => final.has(j.id)) ? `no job left to send: ${all.filter((j) => final.has(j.id)).map((j) => j.id).join(', ')} failed for good after ${MAX_REFUSALS} 4xx refusals (change the batch, which asks a new yes), the rest are submitted already` : 'every job of this batch is submitted already';
+  const plan = { batch: spec.batch, hash, provider: a.name, jobs: all.map((j) => ({ ...view(j), prompt: j.prompt, params: j.params, state: rowState(j) })), estUsd, needUsd, ask };
   const cap = o.worker ? budget(p, o.worker) : null;
-  const over = cap && cap.spentUsd + estUsd > cap.capUsd + 1e-9;
-  if (o['dry-run']) return say({ dryRun: true, sent: 'nothing', ...plan, budget: cap, overBudget: !!over, next: pending.length ? 'ask the owner: put the ask line in your thread\'s waiting_on_owner as is; after worker.mjs --approved prints APPROVED, run the same submit with --worker <you> --approval <its a- id>' : 'every job of this batch is submitted already: run status' });
-  if (!pending.length) return say({ ...plan, sent: 'nothing: every job of this batch is submitted already' });
-  if (over) throw new Exit(4, { refused: `over budget: ${o.worker} has spent $${cap.spentUsd.toFixed(2)} of $${cap.capUsd.toFixed(2)}, and this batch is est. $${estUsd.toFixed(2)}. Raising the cap in ${cap.file} is the owner's [อนุมัติ]`, budget: cap, estUsd });
-  const proof = await checkApproval({ worker: o.worker, id: o.approval, batch: spec.batch, hash, estUsd });
-  if (!proof.ok) throw new Exit(4, { refused: `not approved: ${proof.why}`, ask, estUsd });
+  const over = cap && spent() + need > cap.capUsd + 1e-9;
+  const headroom = `each job is sent only while what is left of the yes and of the cap covers its estimate x ${HEADROOM}`;
+  if (o['dry-run']) return say({ dryRun: true, sent: 'nothing', ...plan, headroom, budget: cap, overBudget: !!over, next: pending.length ? 'ask the owner: put the ask line in your thread\'s waiting_on_owner as is; after worker.mjs --approved prints APPROVED, run the same submit with --worker <you> --approval <its a- id>' : `${nothingLeft}: run status` });
+  if (!pending.length) return say({ ...plan, sent: `nothing: ${nothingLeft}` });
+  if (over) throw new Exit(4, { refused: `over budget: ${o.worker} has spent or holds $${cap.spentUsd.toFixed(2)} of $${cap.capUsd.toFixed(2)}, and this batch needs up to $${needUsd.toFixed(2)} (est. $${estUsd.toFixed(2)}; ${headroom}). Raising the cap in ${cap.file} is the owner's [อนุมัติ]`, budget: cap, estUsd, needUsd });
+  const proof = await checkApproval({ worker: o.worker, id: o.approval, batch: spec.batch, hash, needUsd });
+  if (!proof.ok) throw new Exit(4, { refused: `not approved: ${proof.why}`, ask, estUsd, needUsd });
   const usedUnder = () => spentBy(p, (j) => j.approvalId === o.approval);
-  if (usedUnder() + estUsd > proof.approvedUsd + 1e-9) throw new Exit(4, { refused: `${o.approval} approved $${proof.approvedUsd.toFixed(2)}; $${cents(usedUnder()).toFixed(2)} of it is spent and this needs $${estUsd.toFixed(2)} more: ask again`, ask, estUsd });
+  if (usedUnder() + need > proof.approvedUsd + 1e-9) throw new Exit(4, { refused: `${o.approval} approved up to $${proof.approvedUsd.toFixed(2)}; $${cents(usedUnder()).toFixed(2)} of it is spent or held and this needs up to $${needUsd.toFixed(2)} more: ask again`, ask, estUsd, needUsd });
   const ctx = client(a);
   const done = [];
   for (const [n, j] of pending.entries()) {
-    // Before every job, from what the jobs before it really cost: a batch whose actual cost ran past the yes or the
-    // cap stops there, the rest unsent.
+    // Before every job, from what the jobs before it really cost: the job is sent only while what is left of the yes
+    // and of the cap each covers its estimate x HEADROOM, else the batch stops there, the rest unsent.
     const used = usedUnder();
     const now = budget(p, o.worker);
-    const why = used + j.estUsd > proof.approvedUsd + 1e-9 ? `${o.approval} approved $${proof.approvedUsd.toFixed(2)} and $${cents(used).toFixed(2)} of it is spent` : now.spentUsd + j.estUsd > now.capUsd + 1e-9 ? `${o.worker} has spent $${now.spentUsd.toFixed(2)} of its $${now.capUsd.toFixed(2)} cap` : null;
+    const jobNeed = j.estUsd * HEADROOM;
+    const why = used + jobNeed > proof.approvedUsd + 1e-9 ? `${o.approval} approved up to $${proof.approvedUsd.toFixed(2)} and $${cents(used).toFixed(2)} of it is spent or held` : spent() + jobNeed > now.capUsd + 1e-9 ? `${o.worker} has spent or holds $${now.spentUsd.toFixed(2)} of its $${now.capUsd.toFixed(2)} cap` : null;
     if (why) {
       process.exitCode = 1;
-      return say({ ...plan, submitted: done, budget: now, stopped: `${why}: job ${j.id} (est. $${j.estUsd.toFixed(2)}) and the ${pending.length - n - 1} after it were not sent; ask the owner again for the rest` });
+      return say({ ...plan, submitted: done, budget: now, stopped: `${why}: job ${j.id} (est. $${j.estUsd.toFixed(2)}, needs $${cents(jobNeed).toFixed(2)} left) and the ${pending.length - n - 1} after it were not sent; ask the owner again for the rest` });
     }
     // Written before the call: a crash mid-call leaves a 'submitting' job, never a silent resend.
     const job = p.put(j.id, { batch: spec.batch, hash, provider: a.name, worker: o.worker, kind: j.kind, model: j.model, prompt: j.prompt, params: j.params, estUsd: j.estUsd, state: 'submitting', sent: null, error: null, approvalId: o.approval, approvedAt: proof.record.at });
@@ -275,9 +306,19 @@ async function submit() {
       // (saving the file) is after the provider made it: billed, and said so.
       const sent = answer ? true : e.status >= 400 && e.status < 500 ? false : undefined;
       const error = answer ? `the provider made it (billed) but it could not be saved: ${e.message}` : e.message;
-      done.push(view(p.put(j.id, { state: 'failed', ...(sent !== undefined ? { sent } : {}), providerId: answer?.providerId, error })));
+      // Only a refusal of the request itself counts: a rate limit (429) or a timeout (408) is no fault of the job, and a
+      // 401 is the key's. The count is written either way, so an uncounted 4xx is not read as one by the old rule.
+      const kind = e.status === 401 ? 'key' : e.status === 408 || e.status === 429 ? 'later' : 'request';
+      const refused = sent === false ? refusedOf(j.id) + (kind === 'request' ? 1 : 0) : undefined;
+      done.push(view(p.put(j.id, { state: 'failed', ...(sent !== undefined ? { sent } : {}), ...(refused !== undefined ? { refused } : {}), providerId: answer?.providerId, error })));
       process.exitCode = 1;
-      return say({ ...plan, submitted: done, stopped: `job ${j.id} failed, the rest of the batch was not sent: ${scrub(error)}` });
+      const last =
+        sent !== false ? ''
+        : kind === 'key' ? `; the provider refused the key (401): fix the key, then submit again (not counted against ${j.id})`
+        : kind === 'later' ? `; the provider asked to try later (${e.status}): submit again later (not counted against ${j.id})`
+        : refused >= MAX_REFUSALS ? `; refused ${refused} times (4xx), so ${j.id} is failed for good and never sent again`
+        : '';
+      return say({ ...plan, submitted: done, stopped: `job ${j.id} failed, the rest of the batch was not sent: ${scrub(error)}${last}` });
     }
   }
   say({ ...plan, submitted: done, budget: budget(p, o.worker), next: done.some((j) => j.state === 'running') ? 'run status --batch ' + spec.batch + ' --wait 600 until each is ready, then fetch' : 'run fetch --batch ' + spec.batch });
