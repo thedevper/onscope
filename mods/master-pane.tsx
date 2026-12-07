@@ -3001,6 +3001,8 @@ const limitRead = new Map<string, { sig: string; checked: number; stop?: LimitSt
 const limitWoken = new Set<string>() // `${session}\n${resetAt}`: woken for that reset (kept in the store)
 let limitLoaded = false
 const limitTried = new Map<string, { at: number; misses: number }>() // worker -> its last wake not delivered (busy, open, unreached)
+// Tried again later, each time twice as long after (RECHECK_MS first, LIMIT_RETRY_MAX_MS at most).
+const limitRetryWait = (misses: number) => Math.min(LIMIT_RETRY_MAX_MS, RECHECK_MS * 2 ** (misses - 1))
 async function loadLimitWoken($: EngineInterface) {
   if (limitLoaded) return
   const raw = await $.store.get(LIMIT_WOKEN_KEY).catch(() => undefined)
@@ -3082,6 +3084,7 @@ async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | 
   const session = agent?.sessionId ?? w.session ?? undefined
   const id = session ?? w.name
   const had = limitRead.get(id)
+  if (had && now < had.checked) had.checked = now // a clock set back: the next read is due RECHECK_MS from now (#1027)
   if (had && !fresh && now - had.checked < RECHECK_MS) return had.stop
   // A running one's as อ่านล่าสุด finds it: an adopted session's moved under its worktree's folder (master review 8).
   const path = agent ? await transcriptPath($, w.name, agent, w) : transcriptFile(D, session, w.worktree)
@@ -3137,6 +3140,7 @@ async function limitPass($: EngineInterface, D: string, list: Worker[], found: M
     if (approving.has(w.name) || !stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS || limitWakeOf(w, stop, status, agent) === 'relogin') continue
     const key = `${w.session}\n${stop.resetAt}`
     const tried = limitTried.get(w.name)
+    if (tried && tried.at - now > limitRetryWait(tried.misses)) tried.at = now + limitRetryWait(tried.misses) // a clock set back: the wait runs from now (#1027)
     if (limitWoken.has(key) || waking.has(agent?.sessionId ?? w.session) || delivering.has(w.name) || (tried && now < tried.at)) continue
     // A kept answer about to go wakes it with the owner's own words: never a second wake beside it.
     if ([...answered].some(([k, s]) => s.queued && !s.held && workerOf(k) === w.name)) continue
@@ -3163,9 +3167,8 @@ async function limitWake($: EngineInterface, D: string, w: Worker, stop: LimitSt
   // The same stop still ends its transcript, read now: one resumed since gets no wake.
   const still = await limitOf($, D, w, agent, await $.clock.now(), true)
   const later = () => {
-    // Tried again later, each time twice as long after (RECHECK_MS first, LIMIT_RETRY_MAX_MS at most).
     const misses = (tried?.misses ?? 0) + 1
-    limitTried.set(w.name, { at: now + Math.min(LIMIT_RETRY_MAX_MS, RECHECK_MS * 2 ** (misses - 1)), misses })
+    limitTried.set(w.name, { at: now + limitRetryWait(misses), misses })
   }
   // Not read (then later), or resumed since (then its stop is gone and nothing comes again).
   if (still?.at !== stop.at || still.resetAt !== stop.resetAt) return later()

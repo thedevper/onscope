@@ -19,7 +19,7 @@ When the owner asks ("เปิด master", `/onscope:master`), or a script says
 ```
 node ${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/worker.mjs --master-settings --open
 ```
-It turns this session into the master in place where it can, else opens `onscope-master` in a new Orca tab, cmux workspace or Terminal window (`--tmux` for tmux). Tell the owner its first line and any `note:` in one line; on `restarting; this turn ends here:`, end the turn. Show a printed start line only when it started none. In Orca (a tab, a chat or an agent pane) `--open` only opens a new Orca tab: when Orca refuses, nothing else is opened (no cmux workspace, no Terminal window), and an Orca tab is not turned into the master in place. Never start a second master.
+It turns this session into the master in place where it can, else opens `onscope-master` in a new Orca tab, cmux workspace or Terminal window (`--tmux` for tmux). Tell the owner its first line and any `note:` in one line; on `restarting; this turn ends here:`, end the turn. Show a printed start line only when it started none. In Orca (a tab, a chat or an agent pane) `--open` only opens a new Orca tab: when Orca refuses, nothing else is opened (no cmux workspace, no Terminal window), except that an existing cmux local-tmux session named onscope-master is still used first (`openTmux` has no Orca check), and an Orca tab is not turned into the master in place. Never start a second master.
 
 To add a repo: bind it in the map or add it to `"repos"` in `broker.json`, then run `<worker command> --trust <folder>`; if a trust dialog opens, tell the owner to accept it and quit. Never accept it for them.
 

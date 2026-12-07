@@ -1159,12 +1159,12 @@ for (const status of ['done', 'parked']) test(`a worker whose thread is ${status
 // Limit wakes go a few at a time, spaced (lib/limit.ts limitWakesNow; Orca #56795: a resume that woke ~152 sessions at
 // once crashed its host). Three busy workers stopped at the limit, its reset past: two go, the third after the gap.
 // Busy background workers, each stopped at the limit with its reset two minutes past; `woken`: the limit wakes so far.
-async function limitWorld(...[$, on, names, files = {}]: [...Parameters<TestBody>, string[], Files?]) {
+async function limitWorld(...[$, on, names, files = {}, reset = NOW - 120_000]: [...Parameters<TestBody>, string[], Files?, number?]) {
   const tree = (n: string) => `/work/shop-demo-web-workers/${n}`
   const reg = workers(names.map(n => ({ name: n, kind: 'bg', session: `sess-${n}`, repo: 'shop-demo-web', worktree: tree(n), owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() })))
   const agents = names.map((n, i) => ({ ...WORKING_W3, pid: 30 + i, id: `a-${n}`, cwd: tree(n), sessionId: `sess-${n}`, name: n }))
   const w = world(on, { ...reg, ...CLAUDE_BIN, ...threads(), ...files }, { agents })
-  w.live.transcript = `${limitLine(NOW - 300_000, NOW - 120_000)}\n`
+  w.live.transcript = `${limitLine(reset - 180_000, reset)}\n`
   await $.session.start(START)
   return { w, woken: () => eventsOfKind(w, 'limit.wake').map(e => e.worker) }
 }
@@ -2191,5 +2191,52 @@ test('a refused call with its approval still in the queue shows the approval, no
   const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
   expect(row).toContain('รออนุมัติ: Bash')
   expect(row).not.toContain('ถูกยกเลิก')
+  await ui.unmount()
+})
+
+// #1027 item 3: a clock set back an hour moves the batch mark to now (limitPass), so the next batch starts after the
+// 30 s gap from the set-back. Were the mark left in the future, limitWakesNow would clamp `since` to 0 until the clock
+// caught up: the next batch would wait the hour and 30 s out.
+test('a clock set back an hour moves the limit batch mark to now: the next batch starts 30 s on, not after the set-back', { mockedBudgetMs: 3 * 60_000 }, async ($, on) => {
+  const { w, woken } = await limitWorld($, on, ['worker-3', 'worker-4', 'worker-5'], { [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, limitWakeAtOnce: 1 }), mtimeMs: OLD } }, NOW - 2 * 3_600_000) // reset two hours past: still past after the set-back
+  for (let i = 0; i < 10 && !woken().length; i++) await w.clock.advance(1_000)
+  expect(woken()).toEqual(['worker-3'])
+  const back = (await w.clock.now()) - 3_600_000
+  w.live.skew = 3_600_000
+  // Inside the gap from the set-back: none more.
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(woken()).toEqual(['worker-3'])
+  for (let i = 0; i < 6 && woken().length < 2; i++) await w.clock.advance(5_000)
+  expect(woken()).toEqual(['worker-3', 'worker-4'])
+  expect((await w.clock.now()) - w.live.skew - back).toBeLessThan(60_000)
+})
+
+// #1027 item 6: the retry time of a wake not delivered, and the transcript's re-read time, were kept as they stood
+// after a clock set back, so both waited out the whole set-back. They run from the new time (like the batch mark).
+test('a clock set back an hour: a limit wake not delivered is tried again about 30 s on, not after the set-back', { mockedBudgetMs: 3 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], WORKING_W3], undelivered: true })
+  w.live.transcript = `${limitLine(NOW - 2 * 3_600_000 - 180_000, NOW - 2 * 3_600_000)}\n`
+  await $.session.start(START)
+  for (let i = 0; i < 10 && !eventsOfKind(w, 'limit.wake').length; i++) await w.clock.advance(1_000)
+  expect(eventsOfKind(w, 'limit.wake').map(e => e.outcome)).toEqual(['unreached'])
+  w.live.skew = 3_600_000 // set back; the retry was due 30 s after the failed wake
+  for (let i = 0; i < 12 && eventsOfKind(w, 'limit.wake').length < 2; i++) await w.clock.advance(5_000)
+  expect(eventsOfKind(w, 'limit.wake').map(e => e.outcome)).toEqual(['unreached', 'unreached'])
+})
+
+test('a clock set back an hour: a transcript that moved on is read again within 30 s, not after the set-back', { mockedBudgetMs: 3 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], WORKING_W3] })
+  w.live.transcript = `${limitLine(NOW - 60_000, NOW + 3_600_000)}\n` // reset far off: shown, not woken
+  await $.session.start(START)
+  await w.clock.advance(31_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('usage limit')
+  await ui.unmount()
+  w.live.skew = 3_600_000
+  await w.clock.advance(5_000) // the pane sees the set-back
+  w.live.transcript += `${answerLine('ไปต่อ', await w.clock.now())}\n`
+  await w.clock.advance(35_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).not.toContain('usage limit')
   await ui.unmount()
 })

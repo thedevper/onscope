@@ -21,7 +21,7 @@ test('a batch starts only when none runs and the gap since the last batch has pa
   assert.equal(limitWakesNow(2, now - 2 * LIMIT_WAKE_GAP_MS, now), 0, 'past the gap, but still running');
 });
 
-test('a batch that never settles holds the next only LIMIT_WAKE_HOLD_MS; a clock set back counts as the gap passed', () => {
+test('a batch that never settles holds the next only LIMIT_WAKE_HOLD_MS; a clock set back counts as a start just now', () => {
   const now = 1_000_000_000;
   assert.equal(limitWakesNow(1, now - LIMIT_WAKE_HOLD_MS + 1, now), 0, 'still within the hold');
   assert.equal(limitWakesNow(1, now - LIMIT_WAKE_HOLD_MS, now), 2, 'the hold passed: one stuck wake keeps no one else asleep');
