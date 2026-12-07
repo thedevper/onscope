@@ -169,9 +169,12 @@ test('the brief raises a deploying merge in the pane, pushes as it goes behind a
   assert.match(brief, /where a merge deploys or you cannot tell, say so in your report and, once the PR is open, raise `\[อนุมัติ\] merge PR #<n> into <default> \(deploys to live\) \[merge \| not yet\]`/);
   assert.match(skill, /--go <worker> <reviewed head> --deploys no\|<approval id>\|full-control/);
   assert.match(skill, /An unknown deploy path gets no go until a read settles it/);
-  assert.match(brief, /\*\*Push as you go \(#831\):\*\* commit on \{\{branch\}\} in steps and push it after each commit; at the first push open the PR as a draft \(`gh pr create --draft`\)/);
+  assert.match(brief, /\*\*Push as you go \(#831\):\*\* commit on \{\{branch\}\} in steps and push it after each commit; at the first push open the PR as a draft \(`gh pr create --draft`, through the gh rule above\)/);
   assert.match(brief, /In a repo that is not the owner's own .* that first push and the draft are sending to other people: raise them as an `\[อนุมัติ\]`/);
-  assert.match(brief, /mark the PR ready \(`gh pr ready`/);
+  assert.match(brief, /mark the PR ready \(`gh pr ready`, through the gh rule above;/);
+  // dotclaude#156: a worker ran plain gh and bypassed the account wrapper the user's own CLAUDE.md requires.
+  assert.match(brief, /\*\*A gh write goes through the user's gh rule:\*\* a `gh` command that changes GitHub .*runs through the gh wrapper or account rule the user's own CLAUDE\.md names when it names one, and as plain `gh` only when it names none/);
+  assert.match(brief, /`gh run rerun <run id> --failed` \(through the gh rule above\)/);
   assert.match(skill, /a draft is work in progress, never reviewed or swept as finished/);
   assert.match(brief, /A go line that names squash-and-fast-forward is the yes for its one `git push --force-with-lease origin \{\{branch\}\}` of your own PR branch \(#842\)/);
   assert.match(brief, /Sync with the default branch by rebase, never by merging it in/);
