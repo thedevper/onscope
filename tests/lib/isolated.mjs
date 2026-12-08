@@ -32,7 +32,7 @@ const summed = () => !tap || (existsSync(tap) && /^# todo \d+\n# duration_ms [\d
 // cut log (`| tail`) still names it (the TAP above goes to its file only). A TAP run once lost the name of its one failure that way (2026-11-08).
 const steps = files.length
   ? [[process.execPath, ['--test', '--test-reporter=spec', ...flags, ...files]]]
-  : [[process.execPath, ['--test', '--test-reporter=spec', ...flags, 'tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev-web/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/dev-backend/*.test.mjs', 'tests/dev-app/*.test.mjs', 'tests/po-pm/*.test.mjs', 'tests/ux-ui/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/media/*.test.mjs', 'tests/mods/helpers/*.test.mjs']], [process.execPath, ['tests/mods/helpers/roots.mjs']]];
+  : [[process.execPath, ['--test', '--test-reporter=spec', ...flags, 'tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev-web/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/dev-backend/*.test.mjs', 'tests/dev-app/*.test.mjs', 'tests/product/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/media/*.test.mjs', 'tests/mods/helpers/*.test.mjs']], [process.execPath, ['tests/mods/helpers/roots.mjs']]];
 steps[0][1].splice(0, 2, ...node); // #613: the two literal flags above become node's reporter flags (spec, and TAP to its file)
 // The opt-in orca-bridge plugin's tests, in the whole run's first step (#616).
 if (!files.length) steps[0][1].push('tests/orca-bridge/*.test.mjs');

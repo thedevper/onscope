@@ -1,0 +1,37 @@
+{
+  "$comment": "product's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role product; product itself never reads it.",
+  "role": "product",
+  "brief": {
+    "v": 1,
+    "skills": [
+      "product"
+    ],
+    "rules": "onscope-role.md"
+  },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/check.mjs",
+    "pass": "it exits 0: each changed qa/requirements.md reads clean with qa's parser (ids unique, every requirement with a live criterion), no new or reworded criterion has an untestable word, no old id is gone; and where the branch touched design/ or docs/design/ or a contract exists, its five files exist, tokens parse as DTCG 2025.10, every component has every state, every contrast pair passes WCAG 2.2 AA",
+    "blocks": true,
+    "onFail": "fix each listed problem where it is: reword a vague criterion to what a person sees or does, with a number (a UI label goes in \"quotes\" or `backticks`); strike a dropped criterion, never delete an id; never drop a state or a contrast pair in design/ to pass. \"no requirements file changed\" passes only when the task wrote no stories; a critique with no contract says so in its report"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Problem first: does the work state the problem in the asker's or a user's own words, with its evidence (a quote, a number, an interview) and who has it, before any solution, and is that quote under the requirement in qa/requirements.md?",
+      "Testable criteria: does every new or changed criterion name one thing a person sees or does, with a number where there is one, so a test can pass or fail it; does every story that can fail have an error criterion naming what the user sees; and do the criteria make someone build each step of the journey (an existing id is not proof it is the right one)?",
+      "Scope: does the PRD list non-goals and an appetite (the time it is worth), and is the first release slice the thinnest one a user can use end to end, with later slices named but not built?",
+      "Who may do what: is every action that some role must not do a row in ## Roles with yes or no for each role, and an action allowed only on one's own records split into two rows?",
+      "Prioritisation: is the order backed by a named method whose inputs are written down (RICE reach, impact, confidence and effort; or MoSCoW with Must at no more than about 60% of the effort), with the confidence lowered where there is no evidence?",
+      "Success metrics: does each goal have one metric with its baseline, target and date, a guardrail metric that must not get worse, and a note of where the number is read?",
+      "Experiments: does any A/B test have its hypothesis, one primary metric, guardrails, the minimum detectable effect and the sample size it gives, and a run length in whole weeks, all written before it starts, with no peeking stop?",
+      "Direction: when the work is a roadmap or a direction, does docs/product/strategy.md name 2 to 4 options with their users, problem and revenue model, numbers printed by pm.mjs economics from inputs that each name a source, a dated competitor and price survey, the legal and data-licence risks, a cheap test with its success line per option, and one recommendation waiting for the owner's yes?",
+      "Design contract: does every flow in flows.md have its error, empty and exit paths and link the acceptance criteria it rests on; does every component list all eight states or name the missing ones under Not applicable with a reason a developer would accept; and are all colours, sizes and durations tokens, with components pointing at system tokens rather than palette values or raw numbers?",
+      "Design checks: is every colour pair the screens use in DESIGN.md's contrast table (focus rings, input borders, text on coloured buttons); is every interface string in copy.md, with buttons that say what happens and errors that say how to fix them; are research claims sourced or marked as assumptions; was no product code or brand copy written, and in a design-only task no criterion changed?"
+    ]
+  },
+  "recommend": {
+    "v": 1,
+    "catalog": "recommend.json"
+  }
+}

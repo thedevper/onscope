@@ -8,7 +8,7 @@ import { ROOT, run, tempDir } from './helpers.mjs';
 
 const catalog = JSON.parse(readFileSync(join(ROOT, 'skills/recommend/catalog.json'), 'utf8'));
 // The role plugins this repo ships, each with the catalog its role file's recommend point names.
-const ROLES = ['dev-app', 'dev-backend', 'dev-ops', 'dev-web', 'po-pm', 'ux-ui'];
+const ROLES = ['dev-app', 'dev-backend', 'dev-ops', 'dev-web', 'product'];
 const roleCatalog = (r) => JSON.parse(readFileSync(join(ROOT, 'plugins', r, JSON.parse(readFileSync(join(ROOT, 'plugins', r, 'onscope-role.json'), 'utf8')).recommend.catalog), 'utf8'));
 const allItems = [...catalog.items, ...ROLES.flatMap((r) => roleCatalog(r).items)];
 const record = (config, plugins) => {
@@ -694,7 +694,7 @@ const MOVED = {
   'dev-backend': { 'golang-samber': '4de18ba1aecbf297', 'golang-eduardo': '00f32c6dd8627c75', 'ecc-go': '59396026def849c1', 'ecc-backend': 'fbb1098fa4807548' },
   'dev-ops': { 'ecc-terminal-ops': 'a618687014655b92' },
   'dev-web': { 'frontend-design': 'd8519f0314da8db2', 'ecc-web': 'd9b508c2bed94dd5', 'nothing-design': 'c9235d25cd79d2bc', 'ui-ux-pro-max': '75ca56ffd3b3d080', vercel: '6bff991e04015c3f' },
-  'po-pm': { 'pm-product-on-purpose': '90ba6e6c911bbbb6', 'pm-wondelai': '2d126a81df522915', 'map-user-flow': 'db8439b69703e564' },
+  product: { 'pm-product-on-purpose': '90ba6e6c911bbbb6', 'pm-wondelai': '2d126a81df522915', 'map-user-flow': 'db8439b69703e564' },
 };
 // Every moved entry is still in its role catalog, byte for byte, and gone from onscope's. Other entries a role adds are
 // the catalog-shape test's to judge, not this one's.
@@ -716,15 +716,15 @@ test('moved entries keep their exact fields: each is the entry onscope 0.3 shipp
 });
 
 test('the moved-entry check lets a role add a well-formed entry, and still fails on one changed field or a missing entry', () => {
-  const real = roleCatalog('po-pm');
-  const only = { 'po-pm': MOVED['po-pm'] };
+  const real = roleCatalog('product');
+  const only = { product: MOVED.product };
   const extra = { ...real, items: [...real.items, { ...real.items[0], name: 'pm-new-entry' }] };
   assert.deepEqual(movedProblems(only, () => extra, catalog), []);
-  const target = real.items.find((i) => i.name in only['po-pm']);
+  const target = real.items.find((i) => i.name in only.product);
   const changed = { ...real, items: real.items.map((i) => (i === target ? { ...i, why: `${i.why} ` } : i)) };
-  assert.deepEqual(movedProblems(only, () => changed, catalog), [`po-pm: ${target.name} changed`]);
+  assert.deepEqual(movedProblems(only, () => changed, catalog), [`product: ${target.name} changed`]);
   const missing = { ...real, items: real.items.filter((i) => i !== target) };
-  assert.deepEqual(movedProblems(only, () => missing, catalog), [`po-pm: ${target.name} is missing`]);
+  assert.deepEqual(movedProblems(only, () => missing, catalog), [`product: ${target.name} is missing`]);
 });
 
 test('an answer recorded before the move still counts under the moved name', () => {

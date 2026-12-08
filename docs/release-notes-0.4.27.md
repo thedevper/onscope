@@ -20,3 +20,13 @@
   show, it exits 2 and the worker asks you which. A surface the repo fits but has not set up, beside one it has (a
   Next front end beside a set-up `qa/api/`), is not run: the output names it in `notSetUp` and the worker's report
   says it was not tested.
+- **po-pm and ux-ui are now one plugin, `product`.** One skill (`product:product`), one role (`--role product`), one
+  done-check (`scripts/check.mjs`: `pm.mjs check` on the requirements files the branch changed, then `contract.mjs
+  check` where the branch touched `design/` or `docs/design/` or a contract is already there), and the review
+  questions of both. Every script, template and reference is kept; the design references for each surface (web; iOS, Android and desktop; game menus) are their own files, read
+  only when that surface is in play. The `qa/requirements.md` format, `docs/product/` and the `design/` contract are
+  unchanged, so a repo needs no change. To switch, say to Claude: "uninstall po-pm and ux-ui from onscope and install
+  product" (it runs `/plugin uninstall po-pm@onscope`, `/plugin uninstall ux-ui@onscope`, `/plugin install
+  product@onscope`, then reloads the plugins). A master that started workers with `--role po-pm` or `--role ux-ui`
+  starts them with `--role product` from now on; a worker still running under one of the old roles finishes its
+  task before the old plugins are uninstalled, or is ended and started again with `--role product`.

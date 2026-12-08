@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, its role plugins (qa, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui, invest, media), and rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa, dev-web, dev-backend, dev-app, dev-ops, product, invest, media), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
@@ -34,14 +34,9 @@
       "description": "Builds the client side of mobile and desktop apps (Flutter, React Native and Expo, SwiftUI, Jetpack Compose) from the acceptance criteria qa-web tests against: test first, one screen at a time, secure tokens, sign-in, permissions, accessibility and large text, store readiness; fixes QA's bug reports, finishes on the repo's own format, analyze and tests."
     },
     {
-      "name": "po-pm",
-      "source": "./plugins/po-pm",
-      "description": "The product owner and product manager job: product and business direction before the backlog (business options, revenue models, unit economics computed in code, competitors and prices, licence risks, cheap tests), discovery (problem, users, jobs to be done, interviews), a PRD with scope and non-goals, user stories with testable acceptance criteria in the qa/requirements.md file dev-web, dev-backend and qa-web build and test from, prioritisation, a roadmap cut into release slices, success metrics and experiment design."
-    },
-    {
-      "name": "ux-ui",
-      "source": "./plugins/ux-ui",
-      "description": "Designs how a product works and looks: UX (usability tests, IA, flows, wireframes, interaction, microcopy), UI (DTCG 2025.10 tokens, components with every state, motion) and WCAG 2.2 AA accessibility, for web, iOS, Android, desktop and game menus. Writes a design contract developers build from, checked by script; never writes product code."
+      "name": "product",
+      "source": "./plugins/product",
+      "description": "The product role (replaces po-pm and ux-ui): direction with business options and unit economics computed in code, discovery, a PRD, user stories with testable acceptance criteria in the qa/requirements.md file dev builds and qa tests from, prioritisation, release slices, success metrics and experiment design; and UX and UI design (flows, wireframes, microcopy, DTCG 2025.10 tokens, components with every state, WCAG 2.2 AA) in a design contract checked by script. Never writes product code."
     },
     {
       "name": "invest",

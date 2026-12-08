@@ -1,0 +1,28 @@
+{
+  "name": "product",
+  "version": "0.2.0",
+  "description": "The product role: what to build and how it works and looks. Product owner and manager work (direction with options, revenue models and unit economics computed in code; discovery; a PRD with goals, non-goals and an appetite; user stories with testable acceptance criteria written into qa/requirements.md in the format qa tests and dev builds from; RICE or MoSCoW prioritisation; thin release slices; success metrics and A/B test design), and UX and UI design (usability tests, IA, flows, wireframes, microcopy, DTCG 2025.10 tokens, components with every state, WCAG 2.2 AA, for web, iOS, Android, desktop and game menus) in a design contract checked by script. Never writes product code.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "product-management",
+    "product-owner",
+    "prd",
+    "user-stories",
+    "acceptance-criteria",
+    "prioritization",
+    "roadmap",
+    "experiments",
+    "ux",
+    "ui",
+    "design-system",
+    "design-tokens",
+    "dtcg",
+    "accessibility",
+    "wcag",
+    "usability"
+  ]
+}
