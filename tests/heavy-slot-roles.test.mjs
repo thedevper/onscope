@@ -112,13 +112,13 @@ test('dev-ops check --trusted (it may build images) waits for a slot; without --
 
 test('qa-cli run waits for a heavy-check slot, then runs', async (t) => {
   const dir = repo({ 'qa/requirements.md': '---\nqa-web: 1\ncli: echo\n---\n\n## R1 Echo\n\n- AC1.1 It runs.\n' });
-  const out = await waitsForTheSlot(t, 'plugins/qa-cli/scripts/qa.mjs', ['run'], 'qa-cli run', dir, passing());
+  const out = await waitsForTheSlot(t, 'plugins/qa/cli/scripts/qa.mjs', ['run'], 'qa-cli run', dir, passing());
   assert.equal(JSON.parse(out).ok, true, out);
 });
 
 test('the five role plugins carry the same slot.mjs, byte for byte', () => {
   const copy = (p) => readFileSync(join(ROOT, 'plugins', p, 'scripts', 'lib', 'slot.mjs'), 'utf8');
-  for (const p of ['dev-backend', 'dev-ops', 'dev-web', 'qa-cli']) assert.equal(copy(p), copy('dev-app'), `plugins/${p}/scripts/lib/slot.mjs differs from dev-app's: copy dev-app's over it`);
+  for (const p of ['dev-backend', 'dev-ops', 'dev-web', 'qa']) assert.equal(copy(p), copy('dev-app'), `plugins/${p}/scripts/lib/slot.mjs differs from dev-app's: copy dev-app's over it`);
 });
 
 // An installed role plugin is a folder of its own (plugins/cache/<marketplace>/dev-web/<version>), outside any clone.

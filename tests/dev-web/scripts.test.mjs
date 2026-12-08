@@ -8,7 +8,7 @@ import { findSteps, marked, packageManager } from '../../plugins/dev-web/scripts
 import { ROOT, run, tempDir } from '../helpers.mjs';
 
 const PLUGIN = join(ROOT, 'plugins', 'dev-web');
-const QA_WEB = join(ROOT, 'plugins', 'qa-web');
+const QA_WEB = join(ROOT, 'plugins', 'qa', 'web');
 
 // build(cwd, [env,] ...args): env adds to the run's own (a PATH with a fake npm first).
 const build = (cwd, ...args) => {
@@ -256,7 +256,7 @@ test('bugs: a test path that is a folder is a note, not a crash; a report qa-web
 });
 
 test("dev-web's front matter reader is qa-web's, byte for byte", () => {
-  assert.equal(readFileSync(join(PLUGIN, 'scripts', 'lib', 'formats.mjs'), 'utf8'), readFileSync(join(QA_WEB, 'scripts', 'lib', 'formats.mjs'), 'utf8'), 'copy plugins/qa-web/scripts/lib/formats.mjs over it');
+  assert.equal(readFileSync(join(PLUGIN, 'scripts', 'lib', 'formats.mjs'), 'utf8'), readFileSync(join(QA_WEB, 'scripts', 'lib', 'formats.mjs'), 'utf8'), 'copy plugins/qa/web/scripts/lib/formats.mjs over it');
 });
 
 test("formats.md matches qa-web's: the same format versions, status words and expected-to-fail marks", () => {
@@ -268,7 +268,7 @@ test("formats.md matches qa-web's: the same format versions, status words and ex
   }
   const marks = (t) => [...t.matchAll(/`(test\.fail|test\.failing|xfail|\{ todo \}|todo)`/g)].map((m) => m[1].replace(/[{} ]/g, '')).sort();
   const skill = readFileSync(join(PLUGIN, 'skills', 'dev-web', 'SKILL.md'), 'utf8');
-  const qaRules = readFileSync(join(QA_WEB, 'onscope-role.md'), 'utf8');
+  const qaRules = readFileSync(join(QA_WEB, '..', 'onscope-role.md'), 'utf8');
   assert.deepEqual([...new Set(marks(ours))], [...new Set(marks(qaRules))]);
   assert.deepEqual([...new Set(marks(skill))], [...new Set(marks(qaRules))]);
 });

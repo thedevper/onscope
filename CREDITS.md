@@ -46,8 +46,8 @@ Every borrowed piece is listed here: what we took, from whom, and under what lic
 ## Ported code
 - Code importer (`skills/map/scripts/scan.mjs`): ported from dotclaude scripts/sysmap.mjs, the owner's own code (TS/JS and Go imports, SQL tables, compose services; simplified).
 
-## Used, not bundled (qa-web)
-- [Playwright](https://github.com/microsoft/playwright) and [playwright-cli](https://github.com/microsoft/playwright-cli): Apache-2.0, Microsoft. `plugins/qa-web` drives the copy the target repo installs; no code copied.
+## Used, not bundled (qa, web surface)
+- [Playwright](https://github.com/microsoft/playwright) and [playwright-cli](https://github.com/microsoft/playwright-cli): Apache-2.0, Microsoft. `plugins/qa` (its web surface) drives the copy the target repo installs; no code copied.
 - [axe-core](https://github.com/dequelabs/axe-core) through `@axe-core/playwright`: MPL-2.0, Deque Systems. Used only when the target repo installs it.
 
 ## Listed in the marketplace, not bundled

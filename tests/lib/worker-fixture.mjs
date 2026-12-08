@@ -585,13 +585,13 @@ export const MERGE_Q = '[อนุมัติ] squash-merge PR #3 into main? [m
 export const peerSays = (text) => ({ type: 'user', isMeta: true, origin: { kind: 'peer', from: 'uds:/tmp/cc-socks/1.sock' }, promptSource: 'system', message: { role: 'user', content: text }, timestamp: new Date().toISOString() });
 
 // --role (0.4.0): a role plugin's connection points, read from its onscope-role.json (docs/formats.md, Role file).
-export const QA_WEB = join(ROOT, 'plugins', 'qa-web');
+export const QA_WEB = join(ROOT, 'plugins', 'qa');
 export const rolePlugins = (s, record, settings) => {
   mkdirSync(join(s.cfg, 'plugins'), { recursive: true });
   writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: record }));
   if (settings) writeFileSync(join(s.cfg, 'settings.json'), JSON.stringify(settings));
 };
-export const qaWeb = (s, settings) => rolePlugins(s, { 'qa-web@onscope': [{ scope: 'user', installPath: QA_WEB, version: '0.1.0' }] }, settings);
+export const qaWeb = (s, settings) => rolePlugins(s, { 'qa@onscope': [{ scope: 'user', installPath: QA_WEB, version: '0.1.0' }] }, settings);
 // A role plugin of the test's own, with the given role file.
 export const fakeRole = (s, id, file) => {
   const dir = join(s.home, 'plugin-cache', id);

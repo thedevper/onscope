@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "note": "qa's recommend catalog, read by onscope's recommend skill while qa is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json. qa-web's and qa-app's catalogs, joined when the plugins merged (2026-12-08). Web: added 2026-11-17 from the qa-web prior-art survey; skill entries are pinned to the commit read on 2026-11-18. Left out on purpose: microsoft/playwright-mcp and ChromeDevTools/chrome-devtools-mcp (already in ux-ui's catalog), @axe-core/playwright (MPL-2.0, and an npm package the web app's repo adds itself; qa-web uses it when present), Lighthouse CI, ZAP baseline and Schemathesis (tools, not skills or plugins; Schemathesis is API QA, dev-backend's side), natural-language or AI-at-run-time test runners (antiwork/shortest, browserbase/stagehand as tests, browser-use, Momentic-style intent locators: non-deterministic results that hide drift), lost-pixel (archived 2026-04-22), Octomind (shut down), zivtech/accessibility-skills (GPL-3.0: ideas only), and any skill with a GO/NO-GO gate or missions read from a PR diff (both break qa-web's rules: report-only, and judged by what was asked, never the code). App: added 2026-11-19 from the qa-app prior-art survey; skill entries are pinned to the commit read that day. Left out on purpose: mobile-next/mobile-mcp (Apache-2.0, a driver like agent-device but with telemetry on by default and a paid cloud; if a user adds it anyway, set MOBILEMCP_DISABLE_TELEMETRY=1), Maestro's own `maestro mcp` (comes with the CLI qa-app already uses), Momentic and other AI-at-run-time runners (non-deterministic results that hide drift), fedecor9/qa-agent-kit (MIT, but its verdict compares the widget tree with the code, which breaks qa-app's never-the-code rule), and any kit that edits the app's code to make a test pass.",
+  "items": [
+    {
+      "name": "playwright-cli",
+      "for": "Microsoft's playwright-cli skill: drive a browser from the shell by accessibility-snapshot refs, with tracing and video",
+      "source": "https://github.com/microsoft/playwright-cli",
+      "ref": "b21724888b8100b05ef8dee3a92f2bb03bf4dcde",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-18 gh api repos/microsoft/playwright-cli: Apache-2.0",
+      "scope": "user",
+      "install": {
+        "skills": [
+          "skills/playwright-cli"
+        ]
+      },
+      "triggers": {
+        "packages": [
+          "@playwright/cli"
+        ],
+        "topics": [
+          "explore the site",
+          "playwright-cli",
+          "test like a user",
+          "ทดสอบเว็บ"
+        ]
+      },
+      "why": "qa-web's explorer already prefers playwright-cli as its driver (cheaper in tokens than an MCP); this is the CLI's own skill. The CLI itself (npm @playwright/cli) is installed separately, after a yes."
+    },
+    {
+      "name": "playwright-best-practices",
+      "for": "A large Playwright reference: flaky-test triage, visual thresholds, Docker baselines, axe options, auth, mocking and CI",
+      "source": "https://github.com/currents-dev/playwright-best-practices-skill",
+      "ref": "0b75b5835a87de1fdd202ba965f3bc5a27738fdf",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-18 gh api repos/currents-dev/playwright-best-practices-skill: MIT; its SKILL.md says license: MIT",
+      "scope": "project",
+      "install": {
+        "skills": [
+          "playwright-best-practices"
+        ]
+      },
+      "triggers": {
+        "files": [
+          "playwright.config.ts",
+          "playwright.config.js",
+          "playwright.config.mjs"
+        ],
+        "packages": [
+          "@playwright/test"
+        ],
+        "topics": [
+          "flaky test",
+          "Playwright test",
+          "visual regression",
+          "เทสต์ไม่นิ่ง"
+        ]
+      },
+      "why": "Reference depth qa-web does not carry, read when a Playwright test is flaky or hard to write. Advice only: qa-web's own rules (never edit an expect to pass, a baseline only after the owner's yes) still win."
+    },
+    {
+      "name": "agent-device",
+      "for": "Callstack's agent-device skill: drive an iOS Simulator or Android emulator from the shell by accessibility-tree refs, with screenshots, video and a replay you can export as a Maestro flow",
+      "source": "https://github.com/callstack/agent-device",
+      "ref": "a815a42af1e4aab06093618a1b83a841c4dff0ad",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-19 gh api repos/callstack/agent-device: MIT",
+      "scope": "user",
+      "install": {
+        "skills": [
+          "skills/agent-device"
+        ]
+      },
+      "triggers": {
+        "files": [
+          "pubspec.yaml",
+          "app.json",
+          "ios/Podfile"
+        ],
+        "topics": [
+          "explore the app",
+          "test the app on a simulator",
+          "agent-device",
+          "ทดสอบแอป"
+        ]
+      },
+      "why": "qa-app's explorer and judge prefer agent-device as their driver (a CLI, cheaper in tokens than an MCP); this is the CLI's own skill. The CLI itself (npm agent-device, Node 22.12 or newer) is installed separately, after a yes."
+    },
+    {
+      "name": "maestro-testing",
+      "for": "A Maestro reference skill: writing flows for each framework, with a selector table (React Native testID, Flutter Semantics identifier, iOS accessibilityIdentifier, Compose testTag)",
+      "source": "https://github.com/eagleisbatman/maestro-skill",
+      "ref": "829d85eb67bfac2402b12360e4d9a2e5dac53d1c",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-19 gh api repos/eagleisbatman/maestro-skill: MIT; LICENSE at the repo root",
+      "scope": "project",
+      "install": {
+        "skills": [
+          "skills/maestro-testing"
+        ]
+      },
+      "triggers": {
+        "files": [
+          ".maestro/config.yaml",
+          "qa/app/config.yaml"
+        ],
+        "topics": [
+          "Maestro flow",
+          "flaky flow",
+          "เขียน Maestro"
+        ]
+      },
+      "why": "Reference depth qa-app does not carry, read when a flow is hard to write or its selector does not hold. Advice only: qa-app's own rules (never weaken an assertion, a baseline only after the owner's yes, judged by the requirements and never the code) still win."
+    }
+  ]
+}

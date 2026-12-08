@@ -1,0 +1,29 @@
+{
+  "$comment": "qa's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role qa; qa itself never reads it. qa merges qa-web, qa-backend, qa-app and qa-cli (2026-12-08): one done-check over every surface set up in the repo, their review questions joined where they asked the same thing.",
+  "role": "qa",
+  "brief": { "v": 1, "skills": ["qa"], "rules": "onscope-role.md" },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/qa.mjs run --pr <PR>",
+    "pass": "its summary shows failed 0 and exit 0 (a summary starting \"not run\", or a surface in notRun, is no pass), run with the PR head checked out (gh pr checkout <PR>), never against production. Exit 4 (cli surface, cli-plugin set) prints atMostUsd: ask the owner that figure as an [อนุมัติ], and only after their yes run it again with --yes-spend <that figure>; never pass the flag on your own",
+    "blocks": false,
+    "appliesWhen": ["qa/*", "npm:dev", "npm:start", "**/openapi.*", "go.mod", "dep:fastapi", "dep:django", "dep:flutter", "dep:react-native", "*.xcodeproj"],
+    "onFail": "run node {{plugin}}/scripts/qa.mjs report --pr <PR> and post each surface's .qa-<surface>/comment.md it wrote on the PR with gh pr comment <PR> --body-file .qa-<surface>/comment.md, one --attach per image it lists"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Does every acceptance criterion in qa/requirements.md that this change touches have a regression test naming it (a Playwright test, a Hurl test in qa/api/, a Maestro flow in qa/app/, a scenario in qa/cli/), and does every bug found add one, with its report in qa/bugs/?",
+      "Does the diff change a screenshot baseline (qa/qa-web-ui.spec.mjs-snapshots/, qa/app/screenshots/ or qa/app/baseline.json)? Only after the owner confirmed the UI change was intended; a baseline updated to make the run pass is a weakened check.",
+      "Were expected-to-fail marks (test.fail, test.failing, xfail, todo) removed, or bug reports set to status: fixed, only where the test now passes, with no assertion, expected text, check: step or line after QA-CHECK changed, nothing made optional, and no test renamed or deleted?",
+      "Does the change keep accessibility (labels, alt text, control names, lang; in an app every control named for a screen reader, tap targets at least 44x44 points, text that fits at the largest size), and a web page hold at desktop and mobile size with no sideways scroll?",
+      "Does each endpoint the change adds or alters check who may call it: another user's record (BOLA), an admin-only action as a plain user, and fields a client must not set (mass assignment)?",
+      "Did any write request (POST, PUT, PATCH, DELETE) run against a host listed under production:, or a test use a real customer's account instead of a test account?",
+      "Does a change to the API contract (openapi, GraphQL schema) or to a tool's flags, exit codes, parseable output or written files break an existing client or user, and if so does the PR say so and how they move?",
+      "Does the PR claim something a simulator cannot show (a purchase, a push notification, the camera, Face ID)? Then the report must say it was not tested and needs a real device.",
+      "Does each CLI scenario run the real tool as a user would (its command line, stdin, files, exit code), in the sandbox qa.mjs gives it, and never read or write the real home, ~/.claude or ~/.gitconfig?",
+      "Does a scenario that starts headless Claude Code sessions stay within cli-sessions, and does the PR say what a full run costs?"
+    ]
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
+}

@@ -11,7 +11,7 @@ import { parseRequirements } from '../../plugins/po-pm/scripts/lib/formats.mjs';
 import { ROOT, run, tempDir } from '../helpers.mjs';
 
 const PLUGIN = join(ROOT, 'plugins', 'po-pm');
-const QA_WEB = join(ROOT, 'plugins', 'qa-web');
+const QA_WEB = join(ROOT, 'plugins', 'qa', 'web');
 const head = '---\nqa-web: 1\napp: A booking app\n---\n\n# Requirements\n\n';
 const GOOD = `${head}## R1 Book an appointment\n> "Patients book a slot without calling us." (the owner, 2026-11-16)\n\n- AC1.1 A signed-out visitor sees the open slots of the next 7 days on /book.\n- AC1.2 Choosing a slot and entering a name and phone number shows a booking number.\n`;
 
@@ -49,7 +49,7 @@ const pm = (cwd, ...args) => {
 };
 
 test("formats.mjs is qa-web's parser, byte for byte: po-pm writes what qa-web reads", () => {
-  assert.equal(readFileSync(join(PLUGIN, 'scripts', 'lib', 'formats.mjs'), 'utf8'), readFileSync(join(QA_WEB, 'scripts', 'lib', 'formats.mjs'), 'utf8'), 'copy plugins/qa-web/scripts/lib/formats.mjs over it');
+  assert.equal(readFileSync(join(PLUGIN, 'scripts', 'lib', 'formats.mjs'), 'utf8'), readFileSync(join(QA_WEB, 'scripts', 'lib', 'formats.mjs'), 'utf8'), 'copy plugins/qa/web/scripts/lib/formats.mjs over it');
 });
 
 test('check: a requirements file deleted or moved away on the branch fails, since every id it held is gone', () => {

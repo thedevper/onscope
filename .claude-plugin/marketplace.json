@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, its role plugins (qa-web, qa-backend, qa-app, qa-cli, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui, invest, media), and rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui, invest, media), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
@@ -9,24 +9,9 @@
       "description": "Working rules, safe settings setup and session memory for Claude Code."
     },
     {
-      "name": "qa-web",
-      "source": "./plugins/qa-web",
-      "description": "QA for web apps against the requirements, not the code: Playwright regression, screenshot and accessibility checks at mobile and desktop sizes, exploratory testing, one PR comment that never blocks."
-    },
-    {
-      "name": "qa-backend",
-      "source": "./plugins/qa-backend",
-      "description": "QA for servers and APIs against the requirements and the contract, not the code: a Hurl regression suite that grows with each bug, contract checks when installed, exploratory testing of authorization and state, one PR comment that never blocks."
-    },
-    {
-      "name": "qa-app",
-      "source": "./plugins/qa-app",
-      "description": "QA for mobile apps against the requirements, not the code (Flutter, React Native, native; iOS Simulator first): a Maestro regression suite that grows with each bug, screenshot baselines on one pinned simulator, accessibility from the accessibility tree, exploratory testing with a bug judge on a fresh simulator, one PR comment that never blocks."
-    },
-    {
-      "name": "qa-cli",
-      "source": "./plugins/qa-cli",
-      "description": "QA for command-line tools, scripts, libraries and Claude Code plugins against the requirements, black box: each scenario in a throwaway HOME, config folder and git repo, never your real one; real headless Claude Code sessions for a plugin under a session and budget cap; a failing regression test with each bug, a judge on a fresh sandbox, one PR comment that never blocks. A pre-release pass, not every PR."
+      "name": "qa",
+      "source": "./plugins/qa",
+      "description": "QA against the requirements, never the code, for web apps (Playwright regression, screenshots and accessibility at mobile and desktop sizes), servers and APIs (a Hurl suite, contract checks, authorization probes), mobile apps (Maestro on the iOS Simulator) and command-line tools or Claude Code plugins (each scenario in a throwaway sandbox): a regression test with each bug, a judge that tries to refute it, one PR comment that never blocks. Replaces qa-web, qa-backend, qa-app and qa-cli."
     },
     {
       "name": "dev-web",

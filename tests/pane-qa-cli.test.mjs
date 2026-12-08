@@ -1,5 +1,5 @@
-// plugins/qa-cli/scripts/qa.mjs (#778): a cli: line that starts and ends with a quoted word, and two runs at once in
-// one repo, each with its own session cap. Same fixture and fake claude as tests/qa-cli/scripts.test.mjs.
+// plugins/qa/cli/scripts/qa.mjs (#778): a cli: line that starts and ends with a quoted word, and two runs at once in
+// one repo, each with its own session cap. Same fixture and fake claude as tests/qa/cli/scripts.test.mjs.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -7,8 +7,8 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 
-const QA = join(ROOT, 'plugins', 'qa-cli', 'scripts', 'qa.mjs');
-const FIXTURE = join(ROOT, 'tests', 'qa-cli', 'fixtures', 'sample-cli');
+const QA = join(ROOT, 'plugins', 'qa', 'cli', 'scripts', 'qa.mjs');
+const FIXTURE = join(ROOT, 'tests', 'qa', 'cli', 'fixtures', 'sample-cli');
 
 function setup(front) {
   const dir = tempDir('qa-cli-test-');

@@ -1,0 +1,20 @@
+{
+  "name": "qa",
+  "version": "0.5.0",
+  "description": "QA for a pull request judged against the requirements, never the code, on four surfaces: a web app (Playwright regression, screenshots, screen sizes, accessibility), a server or API (a Hurl suite, contract checks, authorization probes), a mobile app (Maestro on the iOS Simulator) and a command-line tool or Claude Code plugin (scenarios in a throwaway sandbox). Each bug becomes a failing regression test; findings go to the PR as one comment that never blocks. Replaces qa-web, qa-backend, qa-app and qa-cli.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "qa",
+    "playwright",
+    "api",
+    "hurl",
+    "maestro",
+    "cli",
+    "accessibility",
+    "regression"
+  ]
+}

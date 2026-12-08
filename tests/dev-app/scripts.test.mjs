@@ -9,7 +9,7 @@ import { findStacks, manualStacks, marked, nodeManager } from '../../plugins/dev
 import { ROOT, run, tempDir } from '../helpers.mjs';
 
 const PLUGIN = join(ROOT, 'plugins', 'dev-app');
-const QA_WEB = join(ROOT, 'plugins', 'qa-web');
+const QA_WEB = join(ROOT, 'plugins', 'qa', 'web');
 
 const write = (dir, files) => {
   for (const [f, body] of Object.entries(files)) {
@@ -181,7 +181,7 @@ test('cli: started through a symlinked path it still runs; a wrong option is usa
 });
 
 test("dev-app's front matter reader is qa-web's, byte for byte", () => {
-  assert.equal(readFileSync(join(PLUGIN, 'scripts', 'lib', 'formats.mjs'), 'utf8'), readFileSync(join(QA_WEB, 'scripts', 'lib', 'formats.mjs'), 'utf8'), 'copy plugins/qa-web/scripts/lib/formats.mjs over it');
+  assert.equal(readFileSync(join(PLUGIN, 'scripts', 'lib', 'formats.mjs'), 'utf8'), readFileSync(join(QA_WEB, 'scripts', 'lib', 'formats.mjs'), 'utf8'), 'copy plugins/qa/web/scripts/lib/formats.mjs over it');
 });
 
 test("formats.md matches qa-web's: the same format versions, status words and expected-to-fail marks", () => {
@@ -192,7 +192,7 @@ test("formats.md matches qa-web's: the same format versions, status words and ex
     assert.ok(ours.includes(s), `dev-app says ${s}`);
   }
   const marks = (t) => [...new Set([...t.matchAll(/`(test\.fail|test\.failing|xfail|\{ todo \}|todo)`/g)].map((m) => m[1].replace(/[{} ]/g, '')))].sort();
-  assert.deepEqual(marks(ours), marks(readFileSync(join(QA_WEB, 'onscope-role.md'), 'utf8')));
+  assert.deepEqual(marks(ours), marks(readFileSync(join(QA_WEB, '..', 'onscope-role.md'), 'utf8')));
 });
 
 // #686: in a git repo the format step charges only the lines the change touched since the base, so a worker is never

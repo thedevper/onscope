@@ -6,27 +6,32 @@ import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 import { fittedRoleBrief, invokeLine, namedRoleSkills, POINTS, reachedStacks, readRole, ROLE_FILE, roleBrief } from '../skills/master/scripts/lib/role.mjs';
 
-const QA_WEB = join(ROOT, 'plugins', 'qa-web');
+const QA_WEB = join(ROOT, 'plugins', 'qa');
 const file = JSON.parse(readFileSync(join(QA_WEB, ROLE_FILE), 'utf8'));
 
 test('qa-web declares all three points at versions this onscope reads, and they read with no note', () => {
   for (const k of ['brief', 'doneCheck', 'review']) assert.ok(file[k]?.v <= POINTS[k], `${k} v${file[k]?.v}`);
-  const r = readRole({ id: 'qa-web@onscope', dir: QA_WEB, version: '0.1.0', file });
+  const r = readRole({ id: 'qa@onscope', dir: QA_WEB, version: '0.1.0', file });
   assert.deepEqual(r.notes, []);
-  assert.deepEqual(r.brief.skills, ['qa-web:qa-web']);
+  assert.deepEqual(r.brief.skills, ['qa:qa']);
   assert.equal(r.doneCheck.blocks, false, 'a failing QA comments on the PR and does not block the merge (owner 2026-11-16)');
 });
 
-test("qa-web's done-check names commands and options its own qa.mjs has", () => {
-  const qa = readFileSync(join(QA_WEB, 'scripts', 'qa.mjs'), 'utf8');
-  const commands = /const commands = \{([\s\S]*?)\n\};/.exec(qa)[1];
+test("qa's done-check names commands its entry script runs on every surface, and options each surface has", () => {
+  const entry = readFileSync(join(QA_WEB, 'scripts', 'qa.mjs'), 'utf8');
+  const surfaces = ['web', 'backend', 'app', 'cli'].map((s) => readFileSync(join(QA_WEB, s, 'scripts', 'qa.mjs'), 'utf8'));
+  assert.match(entry, /\['run', 'report', 'surfaces'\]\.includes/, 'the entry script takes run and report');
   for (const text of [file.doneCheck.run, file.doneCheck.onFail]) {
-    for (const [, cmd] of text.matchAll(/qa\.mjs (\w+)/g)) assert.match(commands, new RegExp(`^\\s+${cmd}[,:]`, 'm'), cmd);
-    for (const [, flag] of text.matchAll(/qa\.mjs \w+ --(\w[\w-]*)/g)) assert.match(qa, new RegExp(`'?${flag}'?: \\{ type:`), flag);
+    for (const [, cmd] of text.matchAll(/qa\.mjs (\w+)/g)) {
+      assert.ok(['run', 'report'].includes(cmd), cmd);
+      // A surface's commands are a `const commands = {…}` table or, in the app surface, `cmd === '<name>'` branches.
+      for (const qa of surfaces) assert.match(qa, new RegExp(`^  ${cmd}[,:]|cmd === '${cmd}'`, 'm'), cmd);
+    }
+    for (const [, flag] of text.matchAll(/qa\.mjs \w+ --(\w[\w-]*)/g)) for (const qa of surfaces) assert.match(qa, new RegExp(`'?${flag}'?: \\{ type:`), flag);
   }
   // It reads the run's summary key it names, which qa.mjs run prints (report.mjs count).
   assert.match(file.doneCheck.pass, /failed 0/);
-  assert.match(readFileSync(join(QA_WEB, 'scripts', 'lib', 'report.mjs'), 'utf8'), /STATUS_WORD = \{ passed: [^}]*failed:/);
+  assert.match(readFileSync(join(QA_WEB, 'web', 'scripts', 'lib', 'report.mjs'), 'utf8'), /STATUS_WORD = \{ passed: [^}]*failed:/);
 });
 
 test('qa-web works alone: none of its files reads the role file or imports from outside the plugin', () => {
@@ -84,10 +89,10 @@ test('brief.plugins: the plugin names a role\'s skills call are read; anything b
 });
 
 test("qa-web's done-check: not applicable in a repo with none of its markers, kept in one with any, and kept when the repo folder is gone (#311)", () => {
-  const read = (repo) => readRole({ id: 'qa-web@onscope', dir: QA_WEB, version: '', file }, repo).doneCheck;
+  const read = (repo) => readRole({ id: 'qa@onscope', dir: QA_WEB, version: '', file }, repo).doneCheck;
   const lib = tempDir();
   writeFileSync(join(lib, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
-  assert.match(read(lib).notApplicable, /^`qa\/requirements\.md`, a `dev` script/);
+  assert.match(read(lib).notApplicable, /^a file matching `qa\/\*`, a `dev` script/);
   writeFileSync(join(lib, 'package.json'), JSON.stringify({ scripts: { start: 'node server.js' } }));
   assert.equal(read(lib).notApplicable, undefined);
   // A worker's entry whose clone was moved: nothing can be read, so the check stays rather than being dropped.

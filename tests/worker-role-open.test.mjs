@@ -91,59 +91,59 @@ test('the master leaves every approval to the pane in one line, keeps --approve 
   assert.match(rule, /Never send the owner to a worker's session to approve/);
 });
 
-test('--role qa-web: the brief carries its skill and rules (point 1), its report-only done-check (point 2) and its review questions (point 3)', () => {
+test('--role qa: the brief carries its skill and rules (point 1), its report-only done-check (point 2) and its review questions (point 3)', () => {
   const s = setup();
   qaWeb(s);
-  // A repo qa-web tests: it has a requirements file (its appliesWhen).
+  // A repo qa tests: it has a requirements file (its appliesWhen).
   mkdirSync(join(s.repo, 'qa'), { recursive: true });
   writeFileSync(join(s.repo, 'qa', 'requirements.md'), '# Requirements\n');
-  const { code, stderr, out } = roleStart(s, 'qa-one', 'qa-web');
+  const { code, stderr, out } = roleStart(s, 'qa-one', 'qa');
   assert.equal(code, 0, stderr);
   const { brief, entry, role } = out;
   // 1: its skill, as plugin:skill, and the rules file's text as written.
-  assert.match(brief, /^\*\*Role: qa-web\*\* \(from the qa-web plugin 0\.1\.0\)\. Use its skills: qa-web:qa-web\.$/m);
+  assert.match(brief, /^\*\*Role: qa\*\* \(from the qa plugin 0\.1\.0\)\. Use its skills: qa:qa\.$/m);
   const rules = readFileSync(join(QA_WEB, 'onscope-role.md'), 'utf8').trim();
   assert.ok(brief.includes(rules), 'the rules file is in the brief as written');
   // 2: the whole-site run on the PR head, with the plugin's own path, and report-only.
-  const done = brief.split('\n').find((l) => l.startsWith('**Role done-check (qa-web):**'));
+  const done = brief.split('\n').find((l) => l.startsWith('**Role done-check (qa):**'));
   assert.ok(done, brief);
   assert.ok(done.includes(`node '${QA_WEB}'/scripts/qa.mjs run --pr <PR>`), done);
-  assert.match(done, /gh pr comment <PR> --body-file \.qa-web\/comment\.md/);
+  assert.match(done, /gh pr comment <PR> --body-file \.qa-<surface>\/comment\.md/);
   assert.match(done, /report-only: a failure never holds the PR, the merge or your report/);
   // 3: every question of the role file, numbered, for the lens's role lens.
-  const review = brief.split('\n').find((l) => l.startsWith('**Role review questions (qa-web):**'));
+  const review = brief.split('\n').find((l) => l.startsWith('**Role review questions (qa):**'));
   assert.ok(review, brief);
   const qs = JSON.parse(readFileSync(join(QA_WEB, 'onscope-role.json'), 'utf8')).review.questions;
   qs.forEach((q, i) => assert.ok(review.includes(`${i + 1}. ${q}`), `question ${i + 1}`));
   assert.match(review, /its `role` lens/);
   // The role is recorded, so --rebrief reads it again; nothing is left unfilled.
-  assert.equal(entry.role, 'qa-web');
-  assert.deepEqual(role, { name: 'qa-web', plugin: 'qa-web', version: '0.1.0', points: ['brief', 'doneCheck', 'review', 'recommend'], notes: [] });
+  assert.equal(entry.role, 'qa');
+  assert.deepEqual(role, { name: 'qa', plugin: 'qa', version: '0.1.0', points: ['brief', 'doneCheck', 'review', 'recommend'], notes: [] });
   assert.doesNotMatch(brief, /\{\{\w+\}\}/);
 });
 
-test('--role qa-web in a repo it does not test (no qa/requirements.md, no dev or start script): the done-check is said not applicable, with the reason (#311)', () => {
+test('--role qa in a repo it does not test (no qa/requirements.md, no dev or start script): the done-check is said not applicable, with the reason (#311)', () => {
   const s = setup();
   qaWeb(s);
   writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ name: 'example-lib', scripts: { test: 'node --test' } }));
-  const { code, stderr, out } = roleStart(s, 'qa-lib', 'qa-web');
+  const { code, stderr, out } = roleStart(s, 'qa-lib', 'qa');
   assert.equal(code, 0, stderr);
-  const done = out.brief.split('\n').filter((l) => l.startsWith('**Role done-check (qa-web):**'));
+  const done = out.brief.split('\n').filter((l) => l.startsWith('**Role done-check (qa):**'));
   assert.equal(done.length, 1, out.brief);
-  const missing = '`qa/requirements.md`, a `dev` script in package.json, a `start` script in package.json';
-  assert.ok(done[0].startsWith(`**Role done-check (qa-web):** not applicable in this repo: it has none of ${missing}, so it is not the kind of repo the qa-web check tests. Skip it and say "role done-check: not applicable" in your report.`), done[0]);
+  const missing = 'a file matching `qa/*`, a `dev` script in package.json, a `start` script in package.json, a file matching `**/openapi.*`, `go.mod`, a `fastapi` dependency, a `django` dependency, a `flutter` dependency, a `react-native` dependency, a file matching `*.xcodeproj`';
+  assert.ok(done[0].startsWith(`**Role done-check (qa):** not applicable in this repo: it has none of ${missing}, so it is not the kind of repo the qa check tests. Skip it and say "role done-check: not applicable" in your report.`), done[0]);
   // Read when the worker starts: the run is named only for a change that adds one of them, never as a step to do here.
   assert.match(done[0], / Only if your change adds one of them, it applies: `node .*qa\.mjs run --pr <PR>`, on the PR head\./);
   // The other points still reach the brief, and the start says why the check was left out.
-  assert.match(out.brief, /^\*\*Role review questions \(qa-web\):\*\*/m);
+  assert.match(out.brief, /^\*\*Role review questions \(qa\):\*\*/m);
   assert.deepEqual(out.role.notes, [`doneCheck not applicable: the repo has none of ${missing}`]);
   // A web app to run (a dev script) is the kind it tests, with no requirements file yet.
   const app = setup();
   qaWeb(app);
   writeFileSync(join(app.repo, 'package.json'), JSON.stringify({ name: 'example-app', scripts: { dev: 'vite' } }));
-  const r = roleStart(app, 'qa-app', 'qa-web');
+  const r = roleStart(app, 'qa-app', 'qa');
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.out.brief, /^\*\*Role done-check \(qa-web\):\*\* `node .*qa\.mjs run --pr <PR>`, on the PR head\./m);
+  assert.match(r.out.brief, /^\*\*Role done-check \(qa\):\*\* `node .*qa\.mjs run --pr <PR>`, on the PR head\./m);
   assert.deepEqual(r.out.role.notes, []);
 });
 
