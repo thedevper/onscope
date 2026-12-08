@@ -1,0 +1,34 @@
+{
+  "$comment": "dev's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role dev; dev itself never reads it. The review questions fit onscope's cap of 10 by surface; each surface's full list is in skills/dev/references/<surface>.md.",
+  "role": "dev",
+  "brief": {
+    "v": 1,
+    "skills": [
+      "dev"
+    ],
+    "rules": "onscope-role.md"
+  },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/check.mjs",
+    "pass": "it exits 0 with failed 0: the surface script it picked (app.mjs, backend.mjs or build.mjs, named on stderr) ran every format, lint, typecheck, build and test step the repo has on the PR head with at least one test run, and every changed migration has a down step (heuristic) or a comment forward-only: <why>",
+    "blocks": true,
+    "onFail": "exit 1: fix the code or migration the failing step names; tools, configs, lint rules and tests stay as strict as found. Exit 3: no test ran; write the tests first. Exit 2: a stack it does not automate (Swift or Xcode, Gradle, Java, Kotlin, .NET, Ruby, Elixir): run its checks by hand as the surface's reference lists and report each result in the PR. Wrong pick: rerun with --surface web|backend|app"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Authorization (backend): does every new or changed endpoint, resolver or RPC authenticate the caller (401), verifying a token's signature, algorithm, expiry, issuer and audience, and check the caller's right to the specific row or tenant before reading or writing it (403 or 404), denying by default, with a test that another user's row is refused?",
+      "Input at the boundary: is every server input (path, query, body, headers, job arguments) parsed with a schema, size-limited, allow-listed and refused with 400 or 422 naming the field; and is browser input validated before sending (required, format, length, the error next to its field, one submit per click)?",
+      "Queries and migrations (backend): no N+1, no unbounded list (LIMIT and a maximum page size), no SQL built from strings; on a possibly large table no long ACCESS EXCLUSIVE lock (nullable or constant-default columns, CONCURRENTLY, NOT VALID then VALIDATE, lock_timeout retried, expand-contract), no deployed migration edited, and a down step or forward-only with the reason?",
+      "Contract and breaking changes: is the OpenAPI, GraphQL or .proto file changed with the code, every response in its error shape with status codes by meaning and no stack trace, SQL or internal id leaking; is a removed, renamed or retyped field or a new required input a new version beside the old; does each client call only what the contract describes?",
+      "Secrets and logs: is no secret in client code or the app (no key, token or database URL in NEXT_PUBLIC_, VITE_ or PUBLIC_ variables, the bundle, app config or a committed .env), are passwords, tokens and personal data never logged or returned, app tokens kept in Keychain or Keystore-backed storage and cleared on sign-out, and startup failing on a missing secret?",
+      "Running twice and webhooks (backend): can each write a retry, double click, redelivered webhook or second instance repeats run twice safely (an atomic, caller-scoped idempotency key, a unique constraint or a lock, tested concurrently); does each webhook verify the signature over the raw body with a replay window before parsing, and dedupe on the event id; does a data script dry-run its apply path?",
+      "Screen and page states: does each new or changed page or screen show loading, empty, error with a retry, and (app) offline as the design contract names them, with a test for each, never a blank or a raw exception; are app writes kept until the server has them, local schema changes migrated, and sync conflicts settled by a stated rule?",
+      "Accessibility: do new controls use native elements with a label, work by keyboard with a visible focus ring (web, WCAG 2.2 AA, 24x24 px targets), have targets of 48x48 dp (Android) and 44x44 pt (iOS), meet AA contrast, show form errors as announced text by the field, and (app) pass a 200% text test with no overflow?",
+      "Web pages: for pages served without sign-in, its own title, meta description, one h1, content in server HTML, absolute self canonical, no noindex, real 404 or 5xx, a true sitemap lastmod and no FAQ or HowTo markup; and does the change keep LCP 2.5 s or less, INP 200 ms or less, CLS 0.1 or less, images sized, the largest never lazy, no new render-blocking script or large client library?",
+      "App release and sign-in: system sign-in (never a web view) with the ID token verified on the server, Sign in with Apple beside other social logins on iOS, in-app account deletion; permissions asked in context and working on a no; no cleartext HTTP in release; privacy manifest, Data safety, permission texts and build number updated, 16 KB aligned native libraries, signing keys out of the repo?"
+    ]
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
+}

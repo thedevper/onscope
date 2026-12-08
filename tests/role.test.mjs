@@ -48,7 +48,7 @@ test('qa-web works alone: none of its files reads the role file or imports from 
 });
 
 test('each shipped role with a recommend point reads it with no note, and counts its catalog items', () => {
-  for (const name of ['dev-app', 'dev-backend', 'dev-ops', 'dev-web', 'product']) {
+  for (const name of ['dev', 'dev-ops', 'product']) {
     const dir = join(ROOT, 'plugins', name);
     const role = JSON.parse(readFileSync(join(dir, ROLE_FILE), 'utf8'));
     const r = readRole({ id: `${name}@onscope`, dir, version: '0.1.0', file: role });

@@ -1,0 +1,321 @@
+{
+  "version": 1,
+  "note": "dev's recommend catalog, read by onscope's recommend skill while dev is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json. It joins the catalogs of dev-web, dev-backend and dev-app with every entry unchanged; the web and Go entries moved from onscope's catalog in 0.4.0. Added 2026-11-17 from the dev-backend prior-art survey: supabase-postgres, supabase, addy-api-security, pg-aiguide, stripe-best-practices. ECC's api-design and postgres-patterns (in ecc-backend) stay, but dev's steps win where they differ (a global ALTER SYSTEM timeout, no uuidv7, a custom error envelope). Added 2026-11-18 from the dev-app prior-art survey: the app entries. Plugin entries are not pinned (the marketplace serves its current version). Left out on purpose: wshobson's sql-migrations example (its backfill matches no rows), trailofbits skills (CC-BY-SA, outside this catalog's licences), apisec-inc and ahujakush skills (too new or little used), database MCPs (not an install shape here; never Neon's against production), the Flutter team's own skills (flutter/agent-plugins) and the Dart MCP server (dart-lang/ai), BSD-3-Clause, outside this catalog's licences, though they would be the first pick for Flutter; Apple's xcode plugin, which ships inside Xcode with no repo licence to check; device-control MCPs (mobile-mcp, Maestro's built-in MCP, agent-device), not an install shape here; AvdLee's SwiftUI skill, which overlaps swiftui-pro; wshobson's mobile plugins (outdated samples); and skill packs with no licence or little use.",
+  "items": [
+    {
+      "name": "frontend-design",
+      "for": "Distinctive, production-grade web UI instead of generic layouts",
+      "source": "https://github.com/anthropics/claude-plugins-official",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-01 gh api repos/anthropics/claude-plugins-official: Apache-2.0 (plugins/frontend-design ships its LICENSE)",
+      "scope": "user",
+      "install": { "plugin": "frontend-design@claude-plugins-official" },
+      "triggers": { "packages": ["react", "next", "vue", "svelte", "astro"], "topics": ["web UI", "landing page", "component design", "หน้าเว็บ", "ออกแบบหน้า"] },
+      "why": "Web front-end work; Anthropic's own skill, from the official marketplace."
+    },
+    {
+      "name": "ecc-web",
+      "for": "React and Next.js patterns (react-patterns, nextjs-turbopack)",
+      "source": "https://github.com/affaan-m/ECC",
+      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/react-patterns", "skills/nextjs-turbopack"] },
+      "triggers": { "packages": ["next", "react"], "topics": ["React component", "Next.js app router", "hooks"] },
+      "why": "React or Next.js repo: current patterns instead of guessed ones."
+    },
+    {
+      "name": "nothing-design",
+      "for": "Monochrome, typographic UI in the Nothing design language",
+      "source": "https://github.com/dominikmartn/nothing-design-skill",
+      "ref": "74affbb786af098b18503467b205c10a7df30126",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/dominikmartn/nothing-design-skill: MIT",
+      "scope": "user",
+      "install": { "skills": ["nothing-design"] },
+      "triggers": { "topics": ["Nothing style", "monochrome UI", "dot matrix", "minimal design"] },
+      "why": "A clear visual direction when the user wants that look."
+    },
+    {
+      "name": "ui-ux-pro-max",
+      "for": "UI design systems: styles, palettes, font pairings, UX checks",
+      "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/nextlevelbuilder/ui-ux-pro-max-skill: MIT",
+      "scope": "project",
+      "install": { "marketplace": "nextlevelbuilder/ui-ux-pro-max-skill", "plugin": "ui-ux-pro-max@ui-ux-pro-max-skill" },
+      "triggers": { "topics": ["design system", "color palette", "font pairing", "UX review", "ออกแบบ UI"] },
+      "why": "A design-heavy project. Per project only."
+    },
+    {
+      "name": "vercel",
+      "for": "Deploying and configuring apps on Vercel",
+      "source": "https://github.com/vercel/vercel-plugin",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-01 gh api repos/vercel/vercel-plugin: spdx NOASSERTION; its LICENSE file read: Apache License 2.0, Vercel Inc.",
+      "scope": "project",
+      "install": { "plugin": "vercel@claude-plugins-official" },
+      "triggers": { "files": ["vercel.json", ".vercel"], "topics": ["Vercel", "deploy to Vercel"] },
+      "why": "A repo deployed on Vercel. Per project only."
+    },
+    {
+      "name": "web-quality-skills",
+      "for": "Lighthouse-style audits: performance, Core Web Vitals, accessibility, SEO, best practices",
+      "source": "https://github.com/addyosmani/web-quality-skills",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/addyosmani/web-quality-skills: MIT",
+      "scope": "user",
+      "install": {
+        "marketplace": "addyosmani/web-quality-skills",
+        "plugin": "web-quality-skills@addy-web-quality-skills"
+      },
+      "triggers": {
+        "topics": [
+          "web quality audit",
+          "Core Web Vitals",
+          "Lighthouse",
+          "accessibility audit",
+          "SEO audit",
+          "ตรวจคุณภาพเว็บ"
+        ]
+      },
+      "why": "A whole-site quality pass with measured evidence; dev's page-speed steps follow its measurement rules."
+    },
+    {
+      "name": "modern-web-guidance",
+      "for": "Google Chrome's current web platform guidance: Baseline features, forms, legacy-code scan",
+      "source": "https://github.com/GoogleChrome/modern-web-guidance",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/GoogleChrome/modern-web-guidance: Apache-2.0",
+      "scope": "user",
+      "install": {
+        "marketplace": "GoogleChrome/modern-web-guidance",
+        "plugin": "modern-web-guidance@googlechrome"
+      },
+      "triggers": {
+        "topics": [
+          "Baseline",
+          "browser support",
+          "modern CSS",
+          "web platform feature",
+          "legacy code"
+        ]
+      },
+      "why": "Which platform feature to use today. It fetches guidance with npx at run time, so it needs network access."
+    },
+    {
+      "name": "svelte",
+      "for": "Svelte 5 and SvelteKit: official docs and the svelte-autofixer from the Svelte team",
+      "source": "https://github.com/sveltejs/ai-tools",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/sveltejs/ai-tools: MIT",
+      "scope": "project",
+      "install": {
+        "marketplace": "sveltejs/ai-tools",
+        "plugin": "svelte@svelte"
+      },
+      "triggers": {
+        "packages": [
+          "svelte",
+          "@sveltejs/kit"
+        ],
+        "topics": [
+          "Svelte",
+          "SvelteKit",
+          "runes"
+        ]
+      },
+      "why": "A Svelte repo: version-matched docs instead of Svelte 4 habits. Per project only."
+    },
+    {
+      "name": "golang-samber",
+      "for": "Go concurrency and testing patterns (golang-concurrency, golang-testing)",
+      "source": "https://github.com/samber/cc-skills-golang",
+      "ref": "246b6c4c1ab3077dee114beb9ade3bb0527dfebc",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/samber/cc-skills-golang: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/golang-concurrency", "skills/golang-testing"] },
+      "triggers": { "files": ["go.mod"], "topics": ["goroutine", "channel", "Go test", "table-driven test"] },
+      "why": "Go repo: concurrency and tests are where Go code most often goes wrong."
+    },
+    {
+      "name": "golang-eduardo",
+      "for": "Go error handling and observability (go-error-handling, go-observability)",
+      "source": "https://github.com/eduardo-sl/go-agent-skills",
+      "ref": "e25b517bbd0c11db35f75a83a14f18848c1abdb0",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/eduardo-sl/go-agent-skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/(code-quality)/go-error-handling", "skills/(safety)/go-observability"] },
+      "triggers": { "files": ["go.mod"], "topics": ["Go errors", "wrapping errors", "logging", "tracing", "metrics"] },
+      "why": "Go repo: consistent error wrapping and logs make failures findable."
+    },
+    {
+      "name": "ecc-go",
+      "for": "Idiomatic Go structure and conventions (golang-patterns)",
+      "source": "https://github.com/affaan-m/ECC",
+      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT (formerly affaan-m/everything-claude-code)",
+      "scope": "user",
+      "install": { "skills": ["skills/golang-patterns"] },
+      "triggers": { "files": ["go.mod"], "topics": ["idiomatic Go", "Go project layout"] },
+      "why": "Go repo: one short reference for idiomatic structure."
+    },
+    {
+      "name": "ecc-backend",
+      "for": "REST API design, safe database migrations and Postgres patterns",
+      "source": "https://github.com/affaan-m/ECC",
+      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/api-design", "skills/database-migrations", "skills/postgres-patterns"] },
+      "triggers": { "packages": ["pg", "postgres", "prisma", "drizzle-orm", "@neondatabase/serverless", "express", "fastify"], "topics": ["REST endpoint", "migration", "Postgres", "index", "schema"] },
+      "why": "Backend work: endpoints, schema changes and queries are hard to undo later."
+    },
+    {
+      "name": "supabase-postgres",
+      "for": "Postgres performance and security rules from Supabase: indexes, RLS, connections, locking",
+      "source": "https://github.com/supabase/agent-skills",
+      "ref": "c9be0e931b7930f7d02126d04774d904c381e7d7",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/supabase/agent-skills: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/supabase-postgres-best-practices"] },
+      "triggers": { "packages": ["pg", "postgres", "@neondatabase/serverless", "@supabase/supabase-js"], "topics": ["Postgres", "index", "RLS", "slow query"] },
+      "why": "Ranked Postgres rules with examples; its uuidv7 rule is out of date, and dev's steps win where they differ."
+    },
+    {
+      "name": "supabase",
+      "for": "Supabase products: Auth, RLS, Storage, Edge Functions and the supabase-js and ssr clients",
+      "source": "https://github.com/supabase/agent-skills",
+      "ref": "c9be0e931b7930f7d02126d04774d904c381e7d7",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/supabase/agent-skills: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/supabase"] },
+      "triggers": { "packages": ["@supabase/supabase-js", "@supabase/ssr"], "topics": ["Supabase", "RLS", "Edge Function"] },
+      "why": "Only for a Supabase project: its own vendor's rules for Auth, RLS and the clients."
+    },
+    {
+      "name": "addy-api-security",
+      "for": "Interface design and security hardening checklists for a service",
+      "source": "https://github.com/addyosmani/agent-skills",
+      "ref": "39b723ceebf81474d0557c1fecd01eddab585563",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/addyosmani/agent-skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/api-and-interface-design", "skills/security-and-hardening"] },
+      "triggers": { "packages": ["express", "fastify", "hono", "@nestjs/core"], "topics": ["API design", "contract", "security hardening"] },
+      "why": "A second view on contracts and hardening; dev's steps win where they differ."
+    },
+    {
+      "name": "pg-aiguide",
+      "for": "Searchable PostgreSQL docs by version, plus Postgres skills, through an MCP",
+      "source": "https://github.com/timescale/pg-aiguide",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/timescale/pg-aiguide: Apache-2.0",
+      "scope": "user",
+      "install": { "marketplace": "timescale/pg-aiguide", "plugin": "pg@aiguide" },
+      "triggers": { "packages": ["pg", "postgres", "@neondatabase/serverless"], "topics": ["Postgres", "PostgreSQL version"] },
+      "why": "Docs for the exact Postgres version; the MCP is hosted by TigerData, and its NOT NULL NOT VALID example is wrong for 18."
+    },
+    {
+      "name": "stripe-best-practices",
+      "for": "Stripe's own rules for payments, webhooks and API versions",
+      "source": "https://github.com/stripe/ai",
+      "ref": "2f0d00c931e70c145f1033113aefde677ab15f87",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/stripe/ai: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/stripe-best-practices"] },
+      "triggers": { "packages": ["stripe"], "topics": ["Stripe", "payment", "webhook"] },
+      "why": "Only for Stripe work: the vendor's own payment and webhook rules."
+    },
+    {
+      "name": "expo",
+      "for": "Expo's own skills: Expo Router, native UI, data fetching, EAS builds, updates and store submission",
+      "source": "https://github.com/expo/skills",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-18 gh api repos/expo/skills: MIT; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": { "plugin": "expo@claude-plugins-official" },
+      "triggers": { "packages": ["expo", "expo-router"], "topics": ["Expo", "EAS build", "Expo Router", "EAS Submit"] },
+      "why": "Expo app: the platform team's own steps for its router, EAS builds and store submission."
+    },
+    {
+      "name": "react-native-best-practices",
+      "for": "React Native performance (frame rate, startup, bundle, memory) and React Navigation, from Callstack",
+      "source": "https://github.com/callstackincubator/agent-skills",
+      "ref": "59e9d17446a248b21d86f078fcd0bd2d36db1ca4",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-18 gh api repos/callstackincubator/agent-skills: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/react-native-best-practices", "skills/react-navigation"] },
+      "triggers": { "packages": ["react-native"], "topics": ["React Native", "slow list", "re-render", "React Navigation", "bundle size"] },
+      "why": "React Native app: measured performance rules and navigation patterns from a core RN contributor."
+    },
+    {
+      "name": "flutter-ai-rules",
+      "for": "Flutter widget, unit and integration testing and accessibility skills",
+      "source": "https://github.com/evanca/flutter-ai-rules",
+      "ref": "ced864ab5189956dbf719a84011c24d860092116",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-18 gh api repos/evanca/flutter-ai-rules: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/testing", "skills/accessibility"] },
+      "triggers": { "files": ["pubspec.yaml"], "topics": ["Flutter test", "widget test", "Flutter accessibility", "Semantics"] },
+      "why": "Flutter app: deeper testing and accessibility steps than dev's own."
+    },
+    {
+      "name": "swiftui-pro",
+      "for": "Paul Hudson's SwiftUI review skill: current APIs, data flow, navigation, accessibility, performance",
+      "source": "https://github.com/twostraws/SwiftUI-Agent-Skill",
+      "ref": "f2920b63995263f57b3e198674e89a602efba6d2",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-18 gh api repos/twostraws/SwiftUI-Agent-Skill: MIT",
+      "scope": "project",
+      "install": { "skills": ["swiftui-pro"] },
+      "triggers": { "files": ["Package.swift"], "topics": ["SwiftUI", "iOS app", "@Observable", "NavigationStack"] },
+      "why": "SwiftUI app: keeps the code on current SwiftUI APIs instead of deprecated ones."
+    },
+    {
+      "name": "android-skills",
+      "for": "Google's Android skills: test setup, permissions and security, Play policy, edge-to-edge",
+      "source": "https://github.com/android/skills",
+      "ref": "c72942584fff970dac86ced78b367fce0c441e52",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-18 gh api repos/android/skills: Apache-2.0",
+      "scope": "project",
+      "install": { "skills": ["testing/testing-setup", "security/android-permissions-security", "play/play-policy-insights", "system/edge-to-edge"] },
+      "triggers": { "files": ["settings.gradle.kts", "settings.gradle", "gradlew"], "topics": ["Android", "Jetpack Compose", "Play policy", "edge-to-edge", "Android permission"] },
+      "why": "Android app: Google's own current steps for tests, permissions, Play policy and edge-to-edge."
+    },
+    {
+      "name": "asc-cli-skills",
+      "for": "App Store Connect from the command line: TestFlight groups and builds, a submission health check",
+      "source": "https://github.com/rorkai/app-store-connect-cli-skills",
+      "ref": "6d1c3c55fe4590fcbc3e3115de18c5721a73c23b",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-18 gh api repos/rorkai/app-store-connect-cli-skills: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/asc-testflight-orchestration", "skills/asc-submission-health"] },
+      "triggers": { "files": ["ios", "Package.swift"], "topics": ["TestFlight", "App Store Connect", "App Store review", "submission"] },
+      "why": "Shipping to TestFlight or the App Store: check a build's state and readiness before review."
+    },
+    {
+      "name": "firebase",
+      "for": "Firebase's MCP server: projects, Auth, Firestore, security rules, Cloud Messaging",
+      "source": "https://github.com/firebase/firebase-tools",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-18 gh api repos/firebase/firebase-tools: MIT; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": { "plugin": "firebase@claude-plugins-official" },
+      "triggers": { "files": ["firebase.json"], "packages": ["firebase", "@react-native-firebase/app"], "topics": ["Firebase", "FCM", "Firestore", "Firebase Auth"] },
+      "why": "App on Firebase: push, auth and data from the project itself rather than guesses."
+    }
+  ]
+}

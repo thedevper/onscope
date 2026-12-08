@@ -121,10 +121,10 @@ test('worker.mjs --checks takes nothing else, and outside a git worktree says wh
 // start and at a rebrief.
 test('a fitted role brings its done-check into the brief; only a release worker is told to invoke onscope:git', () => {
   const s = fx.setup();
-  fx.roles(s, 'dev-web');
+  fx.roles(s, 'dev');
   writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', 'react-dom': '19.2.0' } }));
   const fitted = fx.briefOf(s, 'web-fit');
-  assert.match(fitted, /^\*\*Role that fits this repo:\*\* .*`dev-web:dev-web`.*\n\*\*Role done-check \(dev-web\):\*\* `node .*scripts\/build\.mjs check`, on the PR head\..* It is part of done/m);
+  assert.match(fitted, /^\*\*Role that fits this repo:\*\* .*`dev:dev`.*\n\*\*Role done-check \(dev\):\*\* `node .*scripts\/check\.mjs`, on the PR head\..* It is part of done/m);
   const skillsLine = (b) => b.split('\n').find((l) => l.startsWith('**Skills to load first:**'));
   assert.doesNotMatch(fitted, /onscope:git/);
   assert.doesNotMatch(JSON.parse(fx.start(s, 'plain', ['--type', 'fix', '--dry-run']).stdout).brief, /onscope:git/);
@@ -132,14 +132,14 @@ test('a fitted role brings its done-check into the brief; only a release worker 
   const brief = (n) => readFileSync(join(s.data, 'briefs', `${n}.md`), 'utf8');
   assert.match(skillsLine(brief('cut')), /This is a release worker: besides any role skill above, \*\*Before your first edit,\*\* invoke the skill `onscope:git` with the Skill tool/);
   // --go reads it back with the role skills, so a release worker that skips it is reported (#919).
-  assert.deepEqual(namedRoleSkills(brief('cut')), ['dev-web:dev-web', 'onscope:git']);
-  assert.deepEqual(namedRoleSkills(fitted), ['dev-web:dev-web']);
+  assert.deepEqual(namedRoleSkills(brief('cut')), ['dev:dev', 'onscope:git']);
+  assert.deepEqual(namedRoleSkills(fitted), ['dev:dev']);
   // A rebrief reads the branch from the old brief: the release worker keeps the line, a feat one does not get it.
   assert.equal(fx.start(s, 'feat-one', ['--thread', 'shop-demo/feat-one']).code, 0);
   for (const n of ['cut', 'feat-one']) assert.equal(fx.run(s, ['--rebrief', n]).code, 0, n);
   assert.match(skillsLine(brief('cut')), /invoke the skill `onscope:git`/);
   assert.doesNotMatch(brief('feat-one'), /onscope:git/);
-  assert.match(brief('feat-one'), /^\*\*Role done-check \(dev-web\):\*\*/m, 'a rebrief keeps the fitted done-check');
+  assert.match(brief('feat-one'), /^\*\*Role done-check \(dev\):\*\*/m, 'a rebrief keeps the fitted done-check');
 });
 
 // #978 (#964): the brief's {{context}} is filled at a start and a rebrief (a dropped fill ships an empty

@@ -64,7 +64,7 @@ const timedOut = (r, steps) => {
 test('dev-app check: a flutter step that times out and exits 0 on SIGTERM is failed, not passed', () => {
   const bin = hanging('flutter', 'dart');
   const dir = repo({ 'pubspec.yaml': 'name: tasks\ndependencies:\n  flutter:\n    sdk: flutter\n', 'lib/main.dart': 'void main() {}\n', 'test/a_test.dart': 'void main() {}\n' });
-  const r = check('plugins/dev-app/scripts/app.mjs', dir, bin);
+  const r = check('plugins/dev/scripts/app.mjs', dir, bin);
   timedOut(r, r.steps);
   assert.ok(r.json.steps.every((s) => s.tests === undefined), 'a timed-out step is no "no tests" step');
 });
@@ -72,13 +72,13 @@ test('dev-app check: a flutter step that times out and exits 0 on SIGTERM is fai
 test('dev-backend check: a go step that times out and exits 0 on SIGTERM is failed, not passed', () => {
   const bin = hanging('go');
   const dir = repo({ 'go.mod': 'module example.test/api\n\ngo 1.24\n' });
-  const r = check('plugins/dev-backend/scripts/backend.mjs', dir, bin, (json) => json.steps.filter((s) => s.ecosystem === 'go' && s.command));
+  const r = check('plugins/dev/scripts/backend.mjs', dir, bin, (json) => json.steps.filter((s) => s.ecosystem === 'go' && s.command));
   timedOut(r, r.steps);
 });
 
 test('dev-web check: a test script that times out and exits 0 on SIGTERM is failed, not passed', () => {
   const bin = hanging('npm');
   const dir = repo({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }) });
-  const r = check('plugins/dev-web/scripts/build.mjs', dir, bin, (json) => json.steps.filter((s) => s.script));
+  const r = check('plugins/dev/scripts/build.mjs', dir, bin, (json) => json.steps.filter((s) => s.script));
   timedOut(r, r.steps);
 });

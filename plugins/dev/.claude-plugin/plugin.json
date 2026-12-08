@@ -1,0 +1,27 @@
+{
+  "name": "dev",
+  "version": "0.2.0",
+  "description": "Build apps from the acceptance criteria in qa/requirements.md, on whichever surface the work is: the browser side of web apps (pages, components, forms, SEO, page speed, accessibility), the server side in any language (endpoints and their OpenAPI, GraphQL or gRPC contract, validation and per-row authorization, safe reversible migrations, jobs and caching), and mobile and desktop apps (Flutter, React Native and Expo, SwiftUI, Compose, Electron, Tauri: screens, offline storage, secure tokens, sign-in, permissions, store readiness). Test first, one vertical slice at a time; fixes QA's bug reports and finishes on the repo's own checks.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "web",
+    "nextjs",
+    "react",
+    "frontend",
+    "backend",
+    "api",
+    "openapi",
+    "database",
+    "migrations",
+    "mobile",
+    "flutter",
+    "react-native",
+    "swiftui",
+    "compose",
+    "tdd"
+  ]
+}

@@ -670,12 +670,13 @@ function repoFacts(repoDir, owns) {
 }
 // The roles that fit a repo by what it holds, in this order (onscope 2026-11-19): briefs that only named a role were
 // never followed (its skill invoked 0 times in 16 briefs), so a start without --role names the installed role that
-// fits as a skill to invoke first. An app, a web frontend and a server can share one monorepo, so each that fits is
-// named; CI or infra files make dev-ops the role only where none of the three fits, since most repos have CI.
+// fits as a skill to invoke first. An app, a web frontend and a server are one role, dev (one plugin since 0.4.27):
+// each surface that fits is named in its why; CI or infra files make dev-ops the role only where no surface fits,
+// since most repos have CI.
 const ROLE_FIT = [
-  ['dev-app', 'a Flutter, React Native or Swift app', ({ files, pkgNames }) => files.has('pubspec.yaml') || [...files].some((f) => f.endsWith('.xcodeproj') || f.endsWith('.xcworkspace')) || pkgNames.some((d) => d === 'react-native' || d === 'expo')],
-  ['dev-web', 'a web frontend', ({ pkgNames }) => pkgNames.some((d) => ['next', 'nuxt', 'vue', 'svelte', '@sveltejs/kit', 'astro', 'vite', '@angular/core', 'solid-js', 'react-dom', '@remix-run/react'].includes(d))],
-  ['dev-backend', 'a server', ({ files, pkgNames }) => ['go.mod', 'manage.py', 'composer.json', 'gemfile'].some((f) => files.has(f)) || pkgNames.some((d) => ['express', 'fastify', 'koa', 'hono', '@nestjs/core', '@hapi/hapi'].includes(d))],
+  ['dev', 'a Flutter, React Native or Swift app', ({ files, pkgNames }) => files.has('pubspec.yaml') || [...files].some((f) => f.endsWith('.xcodeproj') || f.endsWith('.xcworkspace')) || pkgNames.some((d) => d === 'react-native' || d === 'expo')],
+  ['dev', 'a web frontend', ({ pkgNames }) => pkgNames.some((d) => ['next', 'nuxt', 'vue', 'svelte', '@sveltejs/kit', 'astro', 'vite', '@angular/core', 'solid-js', 'react-dom', '@remix-run/react'].includes(d))],
+  ['dev', 'a server', ({ files, pkgNames }) => ['go.mod', 'manage.py', 'composer.json', 'gemfile'].some((f) => files.has(f)) || pkgNames.some((d) => ['express', 'fastify', 'koa', 'hono', '@nestjs/core', '@hapi/hapi'].includes(d))],
 ];
 // A CI workflow alone is no fit: libraries, CLIs and plugins have one too, and their work is not deploys.
 const OPS_FIT = ['dev-ops', 'infra files', ({ files }) => ['dockerfile', 'docker-compose.yml', 'compose.yaml'].some((f) => files.has(f)) || [...files].some((f) => f.endsWith('.tf'))];
@@ -686,8 +687,11 @@ function fitRoles(repoDir, owns) {
   const facts = { ...repoFacts(repoDir, typeof owns === 'string' ? owns : undefined), repoDir };
   const fit = ROLE_FIT.filter(([, , has]) => has(facts));
   const want = fit.length ? fit : [OPS_FIT].filter(([, , has]) => has({ ...repoFacts(repoDir), repoDir }));
+  // One entry per role, its why naming each surface that fit it ("a web frontend and a server").
+  const whys = new Map();
+  for (const [name, why] of want) whys.set(name, whys.has(name) ? `${whys.get(name)} and ${why}` : why);
   // Only a role whose plugin is installed and on here, with a skill to invoke; one that cannot be read is left out.
-  return want.flatMap(([name, why]) => quiet(() => [{ ...roleFor(name, repoDir), why }], [])).filter((r) => r.brief?.skills.length);
+  return [...whys].flatMap(([name, why]) => quiet(() => [{ ...roleFor(name, repoDir), why }], [])).filter((r) => r.brief?.skills.length);
 }
 // A catalog item whose triggers match what the repo holds (a root file, a package.json dependency).
 const fitsRepo = (it, { files, deps }) => (it.triggers?.files ?? []).some((f) => files.has(f.toLowerCase())) || (it.triggers?.packages ?? []).some((p) => deps.has(p));
@@ -1283,7 +1287,7 @@ function skippedRoles(w) {
   const own = (r) => (typeof w.session === 'string' && r?.session === w.session) || (typeof r?.transcript === 'string' && r.transcript.split('/').some((p) => folders.has(p)));
   const file = join(D, 'skill-usage.jsonl');
   if (!existsSync(file)) return ` Warning (report-only): ${file} is not there, so whether ${w.name} invoked the role skills its brief named (${named.join(', ')}) is unchecked.`;
-  // A skill called by its bare name (`dev-web`) is the plugin's skill of that name.
+  // A skill called by its bare name (`dev`) is the plugin's skill of that name.
   const used = new Set(transcriptEntries(file).filter(own).flatMap((r) => (typeof r.skill !== 'string' ? [] : r.skill.includes(':') ? [r.skill] : [r.skill, `${r.skill}:${r.skill}`])));
   const missed = named.filter((s) => !used.has(s));
   if (!missed.length) return '';

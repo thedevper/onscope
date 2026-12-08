@@ -163,21 +163,22 @@ test('no --role: the brief has no role part and the entry no role', () => {
 test('no --role: the brief names the installed role that fits the repo as a skill to invoke first, by what the repo holds', () => {
   const fitted = (brief) => brief.split('\n').find((l) => l.startsWith('**Role that fits this repo:**'));
   const s = setup();
-  roles(s, 'dev-app', 'dev-web', 'dev-backend', 'dev-ops');
+  roles(s, 'dev', 'dev-ops');
+  // Each surface fits the one dev role; the brief's why names the surface it found.
   const cases = [
-    ['a Flutter app', { 'pubspec.yaml': 'name: demo_app\n' }, ['dev-app:dev-app']],
-    ['a React Native app', { 'package.json': JSON.stringify({ dependencies: { 'react-native': '0.80.0', react: '19.1.0' } }) }, ['dev-app:dev-app']],
-    ['an Xcode app', { 'Demo.xcodeproj/project.pbxproj': '// !$*UTF8*$!\n' }, ['dev-app:dev-app']],
-    ['a web frontend', { 'package.json': JSON.stringify({ dependencies: { next: '16.0.0', react: '19.2.0', 'react-dom': '19.2.0' } }) }, ['dev-web:dev-web']],
-    ['a Go server', { 'go.mod': 'module example.test/api\n' }, ['dev-backend:dev-backend']],
-    ['an Express server with CI', { 'package.json': JSON.stringify({ dependencies: { express: '5.1.0' } }), '.github/workflows/ci.yml': 'on: push\n' }, ['dev-backend:dev-backend']],
-    ['CI and infra only', { '.github/workflows/ci.yml': 'on: push\n', 'main.tf': 'terraform {}\n' }, ['dev-ops:dev-ops']],
-    // A task that owns files in both stacks (#919: one that owns only one gets only that one's role).
-    ['a monorepo of a web app and a server', { 'apps/web/package.json': JSON.stringify({ dependencies: { vite: '7.0.0' } }), 'services/api/go.mod': 'module example.test/api\n' }, ['dev-web:dev-web', 'dev-backend:dev-backend'], 'apps/web/src/** services/api/**'],
+    ['a Flutter app', { 'pubspec.yaml': 'name: demo_app\n' }, ['dev:dev'], 'a Flutter, React Native or Swift app'],
+    ['a React Native app', { 'package.json': JSON.stringify({ dependencies: { 'react-native': '0.80.0', react: '19.1.0' } }) }, ['dev:dev'], 'a Flutter, React Native or Swift app'],
+    ['an Xcode app', { 'Demo.xcodeproj/project.pbxproj': '// !$*UTF8*$!\n' }, ['dev:dev'], 'a Flutter, React Native or Swift app'],
+    ['a web frontend', { 'package.json': JSON.stringify({ dependencies: { next: '16.0.0', react: '19.2.0', 'react-dom': '19.2.0' } }) }, ['dev:dev'], 'a web frontend'],
+    ['a Go server', { 'go.mod': 'module example.test/api\n' }, ['dev:dev'], 'a server'],
+    ['an Express server with CI', { 'package.json': JSON.stringify({ dependencies: { express: '5.1.0' } }), '.github/workflows/ci.yml': 'on: push\n' }, ['dev:dev'], 'a server'],
+    ['CI and infra only', { '.github/workflows/ci.yml': 'on: push\n', 'main.tf': 'terraform {}\n' }, ['dev-ops:dev-ops'], 'infra files'],
+    // A task that owns files in both stacks gets dev once, both surfaces named (#919: one that owns only one gets only that one).
+    ['a monorepo of a web app and a server', { 'apps/web/package.json': JSON.stringify({ dependencies: { vite: '7.0.0' } }), 'services/api/go.mod': 'module example.test/api\n' }, ['dev:dev'], 'a web frontend and a server', 'apps/web/src/** services/api/**'],
   ];
-  for (const [i, [what, files, skills, owns]] of cases.entries()) {
+  for (const [i, [what, files, skills, why, owns]] of cases.entries()) {
     const t = setup();
-    roles(t, 'dev-app', 'dev-web', 'dev-backend', 'dev-ops');
+    roles(t, 'dev', 'dev-ops');
     for (const [f, text] of Object.entries(files)) {
       mkdirSync(dirname(join(t.repo, f)), { recursive: true });
       writeFileSync(join(t.repo, f), text);
@@ -185,6 +186,7 @@ test('no --role: the brief names the installed role that fits the repo as a skil
     const line = fitted(owns ? JSON.parse(start(t, `fit-${i}`, ['--dry-run', '--owns', owns]).stdout).brief : briefOf(t, `fit-${i}`));
     assert.ok(line, `${what}: no role line`);
     assert.match(line, /\*\*Before your first edit,\*\* invoke /, what);
+    assert.ok(line.includes(`it holds ${why} (`), `${what}: ${line}`);
     assert.deepEqual([...line.matchAll(/`([a-z-]+:[a-z-]+)`/g)].map((m) => m[1]), skills, what);
   }
   // A repo with none of them, a Swift package (a server or a library as often as an app), a CI workflow alone (a
@@ -192,7 +194,7 @@ test('no --role: the brief names the installed role that fits the repo as a skil
   assert.equal(fitted(briefOf(s, 'fit-none')), undefined);
   for (const [i, files] of [{ 'Package.swift': '// swift-tools-version:6.0\n' }, { '.github/workflows/ci.yml': 'on: push\n', 'package.json': '{}' }].entries()) {
     const t = setup();
-    roles(t, 'dev-app', 'dev-ops');
+    roles(t, 'dev', 'dev-ops');
     for (const [f, text] of Object.entries(files)) {
       mkdirSync(dirname(join(t.repo, f)), { recursive: true });
       writeFileSync(join(t.repo, f), text);
@@ -200,14 +202,14 @@ test('no --role: the brief names the installed role that fits the repo as a skil
     assert.equal(fitted(briefOf(t, `fit-not-${i}`)), undefined, Object.keys(files).join(' '));
   }
   const u = setup();
-  roles(u, 'dev-web');
+  roles(u, 'dev-ops');
   writeFileSync(join(u.repo, 'go.mod'), 'module example.test/api\n');
   assert.equal(fitted(briefOf(u, 'fit-missing')), undefined);
   // --rebrief keeps it.
   writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n');
   assert.equal(start(s, 'fit-re', []).code, 0);
   assert.equal(run(s, ['--rebrief', 'fit-re']).code, 0);
-  assert.match(fitted(readFileSync(join(s.data, 'briefs', 'fit-re.md'), 'utf8')), /`dev-backend:dev-backend`/);
+  assert.match(fitted(readFileSync(join(s.data, 'briefs', 'fit-re.md'), 'utf8')), /`dev:dev`/);
 });
 
 // #919: a monorepo fitted every role it held whatever the task owned: a server-only task got dev-web too, and a
@@ -217,29 +219,31 @@ test('no --role: the fit reads the files the task owns; a role whose stack no --
     const res = start(s, name, ['--dry-run', '--owns', owns]);
     assert.equal(res.code, 0, res.stderr);
     const line = JSON.parse(res.stdout).brief.split('\n').find((l) => l.startsWith('**Role that fits this repo:**')) ?? '';
-    return [...line.matchAll(/`([a-z-]+:[a-z-]+)`/g)].map((m) => m[1]);
+    // The skills named, and the surfaces the why names (dev is one role for an app, a web frontend and a server).
+    return [...[...line.matchAll(/`([a-z-]+:[a-z-]+)`/g)].map((m) => m[1]), line.match(/it holds (.*?) \(/)?.[1]];
   };
   const s = setup();
-  roles(s, 'dev-web', 'dev-backend', 'dev-ops');
+  roles(s, 'dev', 'dev-ops');
   for (const [f, text] of [['apps/web/package.json', JSON.stringify({ dependencies: { vite: '7.0.0' } })], ['services/api/pyproject.toml', '[project]\n'], ['services/api/manage.py', ''], ['Dockerfile', 'FROM scratch\n']]) {
     mkdirSync(dirname(join(s.repo, f)), { recursive: true });
     writeFileSync(join(s.repo, f), text);
   }
-  assert.deepEqual(skillsOf(s, 'own-api', 'services/api/resources/*.py'), ['dev-backend:dev-backend']);
-  assert.deepEqual(skillsOf(s, 'own-web', 'apps/web/src/store/*.js'), ['dev-web:dev-web']);
-  assert.deepEqual(skillsOf(s, 'own-both', 'services/api/resources/*.py, apps/web/src/store/*.js'), ['dev-web:dev-web', 'dev-backend:dev-backend']);
+  assert.deepEqual(skillsOf(s, 'own-api', 'services/api/resources/*.py'), ['dev:dev', 'a server']);
+  assert.deepEqual(skillsOf(s, 'own-web', 'apps/web/src/store/*.js'), ['dev:dev', 'a web frontend']);
+  assert.deepEqual(skillsOf(s, 'own-both', 'services/api/resources/*.py, apps/web/src/store/*.js'), ['dev:dev', 'a web frontend and a server']);
   // A glob above the stacks reaches each stack under it.
-  assert.deepEqual(skillsOf(s, 'own-all', '**'), ['dev-web:dev-web', 'dev-backend:dev-backend']);
-  assert.deepEqual(skillsOf(s, 'own-svc', 'services/**'), ['dev-backend:dev-backend']);
+  assert.deepEqual(skillsOf(s, 'own-all', '**'), ['dev:dev', 'a web frontend and a server']);
+  assert.deepEqual(skillsOf(s, 'own-svc', 'services/**'), ['dev:dev', 'a server']);
   // Docs only, or a folder no app, web or server stack holds: none of the three; dev-ops where the repo has infra files.
-  assert.deepEqual(skillsOf(s, 'own-docs', 'docs/**'), ['dev-ops:dev-ops']);
-  assert.deepEqual(skillsOf(s, 'own-md', 'apps/web/README.md, services/api/*.md'), ['dev-ops:dev-ops']);
-  assert.deepEqual(skillsOf(s, 'own-scripts', 'scripts/cleanup.sh'), ['dev-ops:dev-ops']);
+  assert.deepEqual(skillsOf(s, 'own-docs', 'docs/**'), ['dev-ops:dev-ops', 'infra files']);
+  assert.deepEqual(skillsOf(s, 'own-md', 'apps/web/README.md, services/api/*.md'), ['dev-ops:dev-ops', 'infra files']);
+  assert.deepEqual(skillsOf(s, 'own-scripts', 'scripts/cleanup.sh'), ['dev-ops:dev-ops', 'infra files']);
   // --rebrief reads the entry's owns the same way.
   assert.equal(start(s, 'own-re', ['--owns', 'services/api/**', '--thread', 'own-re']).code, 0);
   assert.equal(run(s, ['--rebrief', 'own-re']).code, 0);
   const re = readFileSync(join(s.data, 'briefs', 'own-re.md'), 'utf8').split('\n').find((l) => l.startsWith('**Role that fits this repo:**'));
-  assert.deepEqual([...re.matchAll(/`([a-z-]+:[a-z-]+)`/g)].map((m) => m[1]), ['dev-backend:dev-backend']);
+  assert.deepEqual([...re.matchAll(/`([a-z-]+:[a-z-]+)`/g)].map((m) => m[1]), ['dev:dev']);
+  assert.match(re, /it holds a server \(dev, from the dev plugin\)/);
 });
 
 // #919: workers whose brief named two role skills often invoked one or none. --go warns, never refuses, naming each
@@ -285,35 +289,35 @@ test('--go warns, report-only, of each role skill the brief named that the worke
 // #381: the pick was only in the brief, so the master never saw it. The start line and the dry run name it.
 test('no --role: the start line and the dry run name the role that fits, and how to give it with --role; none fits, nothing', () => {
   const s = setup();
-  roles(s, 'dev-web', 'dev-backend');
+  roles(s, 'dev', 'dev-ops');
   writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', react: '19.2.0', 'react-dom': '19.2.0' } }));
   const dry = start(s, 'web-fit', ['--dry-run']);
   assert.equal(dry.code, 0, dry.stderr);
-  assert.deepEqual(JSON.parse(dry.stdout).fitted, ['dev-web']);
+  assert.deepEqual(JSON.parse(dry.stdout).fitted, ['dev']);
   const res = start(s, 'web-fit', []);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, / Role that fits this repo: dev-web \(a web frontend\); its brief says to invoke dev-web:dev-web before the first edit and gives the role done-check of dev-web\. Its rules and review questions come only with --role dev-web at the start\./);
-  // A monorepo that fits two roles: both named, and --role would keep only one.
+  assert.match(res.stdout, / Role that fits this repo: dev \(a web frontend\); its brief says to invoke dev:dev before the first edit and gives the role done-check of dev\. Its rules and review questions come only with --role dev at the start\./);
+  // A monorepo of a web app and a server: one role, dev, both surfaces named.
   const m = setup();
-  roles(m, 'dev-web', 'dev-backend');
+  roles(m, 'dev', 'dev-ops');
   for (const [f, text] of [['apps/web/package.json', JSON.stringify({ dependencies: { next: '16.0.0' } })], ['services/api/go.mod', 'module example.test/api\n']]) {
     mkdirSync(dirname(join(m.repo, f)), { recursive: true });
     writeFileSync(join(m.repo, f), text);
   }
   const two = start(m, 'mono-fit', ['--owns', 'apps/** services/**']);
   assert.equal(two.code, 0, two.stderr);
-  assert.match(two.stdout, / Roles that fit this repo: dev-web \(a web frontend\), dev-backend \(a server\); its brief says to invoke dev-web:dev-web, dev-backend:dev-backend before the first edit and gives the role done-check of dev-web, dev-backend\. A start with --role keeps one role's skills and drops the others: for each role's rules and review questions, start one worker per role/);
+  assert.match(two.stdout, / Role that fits this repo: dev \(a web frontend and a server\); its brief says to invoke dev:dev before the first edit and gives the role done-check of dev\. Its rules and review questions come only with --role dev at the start\./);
   // An explicit --role takes its place: the start names that role, never a fitted one.
   const r = setup();
-  roles(r, 'dev-web');
+  roles(r, 'dev');
   writeFileSync(join(r.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0' } }));
-  const named = roleStart(r, 'web-named', 'dev-web');
+  const named = roleStart(r, 'web-named', 'dev');
   assert.equal(named.code, 0, named.stderr);
   assert.deepEqual(named.out.fitted, []);
-  assert.equal(named.out.role.name, 'dev-web');
+  assert.equal(named.out.role.name, 'dev');
   // A repo no installed role fits: nothing in the line or the dry run.
   const t = setup();
-  roles(t, 'dev-web', 'dev-backend');
+  roles(t, 'dev', 'dev-ops');
   assert.deepEqual(JSON.parse(start(t, 'plain-fit', ['--dry-run']).stdout).fitted, []);
   const none = start(t, 'plain-fit', []);
   assert.equal(none.code, 0, none.stderr);
@@ -335,7 +339,7 @@ test('a worker\'s own settings turn off other roles and plugins no role or repo 
   hooks('financial-analysis@claude-for-financial-services', {});
   // A domain role whose skills call the finance plugin names it in brief.plugins.
   writeFileSync(join(s.home, 'plugin-cache', 'deal-desk@example-market', 'onscope-role.json'), JSON.stringify({ role: 'deal-desk', brief: { v: 1, skills: ['deal-desk'], plugins: ['financial-analysis'] } }));
-  roles(s, 'dev-web', 'dev-backend');
+  roles(s, 'dev-ops', 'dev');
   const ownSettings = join(s.cfg, 'settings.json');
   const before = existsSync(ownSettings) ? readFileSync(ownSettings, 'utf8') : null;
   const offOf = (name, extra = []) => {
@@ -346,37 +350,37 @@ test('a worker\'s own settings turn off other roles and plugins no role or repo 
     return out.pluginsOff;
   };
   const always = ['onscope@onscope', 'rodu@onscope', 'exa@claude-plugins-official', 'typescript-lsp@claude-plugins-official', 'leak-guard@example-market'];
-  // A Go server, no --role: dev-backend fits and stays; the web role, the domain role, finance, the vault and
-  // frontend-design (no React here) are off.
-  // context7 (onscope's catalog, go.mod) and vercel (dev-web's catalog, vercel.json) stay on where the repo fits them.
+  // A Go server, no --role: dev fits and stays, with the plugins its catalog names (frontend-design too: one catalog
+  // for an app, a web frontend and a server); the ops role, the domain role, finance and the vault are off.
+  // context7 (onscope's catalog, go.mod) and vercel (dev's catalog, vercel.json) stay on where the repo fits them.
   writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n');
   writeFileSync(join(s.repo, 'vercel.json'), '{}\n');
   const go = offOf('plug-go');
-  assert.deepEqual(go, ['deal-desk@example-market', 'dev-web@onscope', 'financial-analysis@claude-for-financial-services', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills']);
-  for (const id of [...always, 'dev-backend@onscope', 'context7@context7-marketplace', 'vercel@claude-plugins-official']) assert.ok(!go.includes(id), id);
-  // --role dev-web: the other role is off, the plugin its catalog names (frontend-design) stays.
-  const web = offOf('plug-web', ['--role', 'dev-web']);
-  assert.deepEqual(web, ['deal-desk@example-market', 'dev-backend@onscope', 'financial-analysis@claude-for-financial-services', 'obsidian@obsidian-skills']);
+  assert.deepEqual(go, ['deal-desk@example-market', 'dev-ops@onscope', 'financial-analysis@claude-for-financial-services', 'obsidian@obsidian-skills']);
+  for (const id of [...always, 'dev@onscope', 'context7@context7-marketplace', 'vercel@claude-plugins-official', 'frontend-design@claude-plugins-official']) assert.ok(!go.includes(id), id);
+  // --role dev: the other role is off, the plugin its catalog names (frontend-design) stays.
+  const web = offOf('plug-web', ['--role', 'dev']);
+  assert.deepEqual(web, ['deal-desk@example-market', 'dev-ops@onscope', 'financial-analysis@claude-for-financial-services', 'obsidian@obsidian-skills']);
   // The domain role keeps the finance plugin it names; both onscope roles are off.
   const deal = offOf('plug-deal', ['--role', 'deal-desk']);
-  assert.deepEqual(deal, ['dev-backend@onscope', 'dev-web@onscope', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills', 'vercel@claude-plugins-official']);
+  assert.deepEqual(deal, ['dev-ops@onscope', 'dev@onscope', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills', 'vercel@claude-plugins-official']);
   // #784: --role <lead>,<helper> keeps both roles' plugins on; the lead's rules stay, the helper's skills are named.
-  const both = start(s, 'plug-both', ['--dry-run', '--role', 'deal-desk, dev-web']);
+  const both = start(s, 'plug-both', ['--dry-run', '--role', 'deal-desk, dev']);
   assert.equal(both.code, 0, both.stderr);
   const bothOut = JSON.parse(both.stdout);
-  assert.deepEqual(bothOut.pluginsOff, ['dev-backend@onscope', 'obsidian@obsidian-skills']);
+  assert.deepEqual(bothOut.pluginsOff, ['dev-ops@onscope', 'obsidian@obsidian-skills']);
   assert.equal(bothOut.entry.role, 'deal-desk');
-  assert.deepEqual(bothOut.entry.helpers, ['dev-web']);
+  assert.deepEqual(bothOut.entry.helpers, ['dev']);
   assert.match(bothOut.brief, /^\*\*Role: deal-desk\*\*/m);
-  assert.match(bothOut.brief, /^\*\*Helper role:\*\* dev-web \(from the dev-web plugin\); the rules, done-check and review questions are the lead role's\. \*\*Before your first edit,\*\* invoke/m);
-  assert.match(start(s, 'plug-twice', ['--dry-run', '--role', 'dev-web,dev-web']).stderr, /names a role twice/);
+  assert.match(bothOut.brief, /^\*\*Helper role:\*\* dev \(from the dev plugin\); the rules, done-check and review questions are the lead role's\. \*\*Before your first edit,\*\* invoke/m);
+  assert.match(start(s, 'plug-twice', ['--dry-run', '--role', 'dev,dev']).stderr, /names a role twice/);
   assert.match(start(s, 'plug-none2', ['--dry-run', '--role', ' , ']).stderr, /--role names no role/);
-  assert.match(start(s, 'plug-gone', ['--dry-run', '--role', 'dev-web,no-such-role']).stderr, /--role no-such-role: /);
+  assert.match(start(s, 'plug-gone', ['--dry-run', '--role', 'dev,no-such-role']).stderr, /--role no-such-role: /);
   // A repo no role fits: every role plugin is off.
   rmSync(join(s.repo, 'go.mod'));
-  assert.deepEqual(offOf('plug-none'), ['context7@context7-marketplace', 'deal-desk@example-market', 'dev-backend@onscope', 'dev-web@onscope', 'financial-analysis@claude-for-financial-services', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills']);
-  // --role dev-web with no go.mod: onscope's context7 no longer fits; dev-web's own catalog keeps vercel and frontend-design.
-  assert.deepEqual(offOf('plug-web2', ['--role', 'dev-web']), ['context7@context7-marketplace', 'deal-desk@example-market', 'dev-backend@onscope', 'financial-analysis@claude-for-financial-services', 'obsidian@obsidian-skills']);
+  assert.deepEqual(offOf('plug-none'), ['context7@context7-marketplace', 'deal-desk@example-market', 'dev-ops@onscope', 'dev@onscope', 'financial-analysis@claude-for-financial-services', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills']);
+  // --role dev with no go.mod: onscope's context7 no longer fits; dev's own catalog keeps vercel and frontend-design.
+  assert.deepEqual(offOf('plug-web2', ['--role', 'dev']), ['context7@context7-marketplace', 'deal-desk@example-market', 'dev-ops@onscope', 'financial-analysis@claude-for-financial-services', 'obsidian@obsidian-skills']);
   // A real start writes them into the worker's own settings file and names them; the owner's settings are untouched.
   writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n');
   // Another worker's file takes this start's hooks and keeps its own plugins off; one from a sandboxed start (before
@@ -396,25 +400,25 @@ test('a worker\'s own settings turn off other roles and plugins no role or repo 
   const written = JSON.parse(readFileSync(join(dir, 'plug-real.json'), 'utf8'));
   assert.equal(written.enabledPlugins['obsidian@obsidian-skills'], false);
   assert.equal(written.enabledPlugins['onscope@onscope'], undefined);
-  assert.match(res.stdout, / Plugins off for it: deal-desk@example-market, dev-web@onscope, financial-analysis@claude-for-financial-services, frontend-design@claude-plugins-official, obsidian@obsidian-skills\./);
+  assert.match(res.stdout, / Plugins off for it: deal-desk@example-market, dev-ops@onscope, financial-analysis@claude-for-financial-services, obsidian@obsidian-skills\./);
   assert.doesNotMatch(res.stdout, /Its destination names/);
   // A lead and helper start, then --rebrief: the helper's plugin stays on in its own settings file.
-  assert.equal(start(s, 'plug-pair', ['--role', 'deal-desk,dev-web', '--thread', 'plug-pair']).code, 0);
+  assert.equal(start(s, 'plug-pair', ['--role', 'deal-desk,dev', '--thread', 'plug-pair']).code, 0);
   assert.equal(run(s, ['--rebrief', 'plug-pair']).code, 0);
   const pair = JSON.parse(readFileSync(join(dir, 'plug-pair.json'), 'utf8')).enabledPlugins ?? {};
-  assert.equal(pair['dev-web@onscope'], undefined, 'the helper role stays on after --rebrief');
-  assert.equal(pair['dev-backend@onscope'], false);
+  assert.equal(pair['dev@onscope'], undefined, 'the helper role stays on after --rebrief');
+  assert.equal(pair['dev-ops@onscope'], false);
   // #784: a destination that names a plugin this start turns off says so, with the way to keep it on.
-  const named = start(s, 'plug-named', ['--destination', 'QA lead: find the bugs, fix them with dev-web', '--thread', 'plug-named']);
+  const named = start(s, 'plug-named', ['--destination', 'Server lead: find the bugs, ship the fix with dev-ops', '--thread', 'plug-named']);
   assert.equal(named.code, 0, named.stderr);
-  assert.match(named.stdout, /Its destination names dev-web@onscope, turned off for it: for a role plugin, start it with --role <lead>,<that role> to keep both on\./);
+  assert.match(named.stdout, /Its destination names dev-ops@onscope, turned off for it: for a role plugin, start it with --role <lead>,<that role> to keep both on\./);
   assert.equal(existsSync(ownSettings) ? readFileSync(ownSettings, 'utf8') : null, before);
-  // --rebrief reads the fit again, and the worker's own file follows it: no role fits now, so dev-backend is off too.
+  // --rebrief reads the fit again, and the worker's own file follows it: no role fits now, so dev is off too.
   rmSync(join(s.repo, 'go.mod'));
   const re = run(s, ['--rebrief', 'plug-real']);
   assert.equal(re.code, 0, re.stderr);
   const after = JSON.parse(readFileSync(join(dir, 'plug-real.json'), 'utf8'));
-  assert.equal(after.enabledPlugins['dev-backend@onscope'], false);
+  assert.equal(after.enabledPlugins['dev@onscope'], false);
   assert.deepEqual(after.hooks, written.hooks);
 });
 
@@ -481,14 +485,14 @@ test('a start keeps rewriting the old shared file while a pre-#580 worker is reg
 test('--rebrief of a role worker keeps the role\'s plugins; an unreadable role leaves the file be', () => {
   const s = setup();
   plugins(s, { 'vercel@claude-plugins-official': [] });
-  roles(s, 'dev-web', 'dev-backend');
+  roles(s, 'dev', 'dev-ops');
   writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n');
   writeFileSync(join(s.repo, 'vercel.json'), '{}\n');
-  assert.equal(start(s, 'be', ['--role', 'dev-backend']).code, 0);
+  assert.equal(start(s, 'be', ['--role', 'dev-ops']).code, 0);
   const file = join(realpathSync(s.data), 'worker-settings', 'be.json');
-  const want = { 'dev-web@onscope': false, 'vercel@claude-plugins-official': false };
+  const want = { 'dev@onscope': false, 'vercel@claude-plugins-official': false };
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).enabledPlugins, want);
-  // go.mod gone: the fit would turn dev-backend off; its --role keeps it. vercel stays off (dev-web's catalog is not read).
+  // go.mod gone: the fit would turn dev-ops off; its --role keeps it. vercel stays off (dev's catalog is not read).
   rmSync(join(s.repo, 'go.mod'));
   let re = run(s, ['--rebrief', 'be']);
   assert.equal(re.code, 0, re.stderr);
@@ -496,7 +500,7 @@ test('--rebrief of a role worker keeps the role\'s plugins; an unreadable role l
   // The role plugin uninstalled: the role cannot be read, the file stays as it was.
   writeFileSync(file, JSON.stringify({ hooks: {}, enabledPlugins: { 'kept@x': false } }));
   const record = JSON.parse(readFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), 'utf8'));
-  delete record.plugins['dev-backend@onscope'];
+  delete record.plugins['dev-ops@onscope'];
   writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify(record));
   re = run(s, ['--rebrief', 'be']);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { hooks: {}, enabledPlugins: { 'kept@x': false } });
@@ -504,10 +508,10 @@ test('--rebrief of a role worker keeps the role\'s plugins; an unreadable role l
 
 test('--role: the brief says to invoke the role\'s skill before the first edit', () => {
   const s = setup();
-  roles(s, 'dev-web');
-  const { code, stderr, out } = roleStart(s, 'web-first', 'dev-web');
+  roles(s, 'dev');
+  const { code, stderr, out } = roleStart(s, 'web-first', 'dev');
   assert.equal(code, 0, stderr);
-  assert.match(out.brief, /^\*\*Before your first edit,\*\* invoke the skill `dev-web:dev-web` with the Skill tool, and work by it\.$/m);
+  assert.match(out.brief, /^\*\*Before your first edit,\*\* invoke the skill `dev:dev` with the Skill tool, and work by it\.$/m);
   assert.doesNotMatch(out.brief, /\*\*Role that fits this repo:\*\*/);
 });
 
@@ -652,22 +656,22 @@ test("--role: the skills line names only the role's own skills, never another ro
   writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', react: '19.2.0', pg: '8.13.0' } }));
   mkdirSync(join(s.repo, 'db', 'migrations'), { recursive: true });
   for (const n of ['react-patterns', 'api-design', 'database-migrations', 'postgres-patterns']) skill(s, n);
-  roles(s, 'dev-backend', 'dev-web');
-  const serverSkills = /api-design|database-migrations|postgres-patterns/;
-  assert.match(fitLine(briefOf(s, 'plain-one')), serverSkills, 'without a role every role catalog is read');
-  const { code, stderr, out } = roleStart(s, 'web-one', 'dev-web');
+  roles(s, 'dev', 'dev-ops');
+  const devSkills = /react-patterns|api-design|database-migrations|postgres-patterns/;
+  assert.match(fitLine(briefOf(s, 'plain-one')), devSkills, 'without a role every role catalog is read');
+  // The ops role reads only onscope's catalog and its own: none of dev's, and no migrations-folder rule.
+  const { code, stderr, out } = roleStart(s, 'ops-one', 'dev-ops');
   assert.equal(code, 0, stderr);
-  const web = fitLine(out.brief);
-  assert.doesNotMatch(web, serverSkills);
-  assert.match(web, /react-patterns/);
-  // The server role still gets its own.
-  const back = roleStart(s, 'back-one', 'dev-backend');
+  assert.doesNotMatch(fitLine(out.brief) ?? '', devSkills);
+  // The dev role gets its own: the web and the server skills of its one catalog.
+  const back = roleStart(s, 'dev-one', 'dev');
   assert.equal(back.code, 0, back.stderr);
+  assert.match(fitLine(back.out.brief), /react-patterns/);
   assert.match(fitLine(back.out.brief), /api-design, database-migrations, postgres-patterns/);
   // --rebrief reads the role again and keeps the limit.
-  assert.equal(start(s, 'web-two', ['--role', 'dev-web']).code, 0);
-  assert.equal(run(s, ['--rebrief', 'web-two']).code, 0);
-  assert.doesNotMatch(fitLine(readFileSync(join(s.data, 'briefs', 'web-two.md'), 'utf8')), serverSkills);
+  assert.equal(start(s, 'ops-two', ['--role', 'dev-ops']).code, 0);
+  assert.equal(run(s, ['--rebrief', 'ops-two']).code, 0);
+  assert.doesNotMatch(fitLine(readFileSync(join(s.data, 'briefs', 'ops-two.md'), 'utf8')) ?? '', devSkills);
 });
 
 // Two workers in one web repo met each other's seed data, port and login rate limit, and one took the other's failing

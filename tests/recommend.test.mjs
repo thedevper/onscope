@@ -8,7 +8,7 @@ import { ROOT, run, tempDir } from './helpers.mjs';
 
 const catalog = JSON.parse(readFileSync(join(ROOT, 'skills/recommend/catalog.json'), 'utf8'));
 // The role plugins this repo ships, each with the catalog its role file's recommend point names.
-const ROLES = ['dev-app', 'dev-backend', 'dev-ops', 'dev-web', 'product'];
+const ROLES = ['dev', 'dev-ops', 'product'];
 const roleCatalog = (r) => JSON.parse(readFileSync(join(ROOT, 'plugins', r, JSON.parse(readFileSync(join(ROOT, 'plugins', r, 'onscope-role.json'), 'utf8')).recommend.catalog), 'utf8'));
 const allItems = [...catalog.items, ...ROLES.flatMap((r) => roleCatalog(r).items)];
 const record = (config, plugins) => {
@@ -589,11 +589,11 @@ const named = (r) => [...r.offer, ...r.candidates].map((o) => o.name);
 test('a role catalog is read while its plugin is installed and enabled, each item says where it is from, and is ignored when turned off', () => {
   const { config, goRepo, match, rec } = sandbox();
   const on = match(goRepo);
-  assert.equal(on.offer.find((o) => o.name === 'golang-samber')?.from, 'dev-backend');
+  assert.equal(on.offer.find((o) => o.name === 'golang-samber')?.from, 'dev');
   assert.equal(on.offer.find((o) => o.name === 'context7')?.from, 'onscope');
-  assert.match(rec('list').stdout, /^- \*\*golang-samber\*\* \(everywhere; from dev-backend\)/m);
-  // Turned off for the user: dev-backend's items are gone, with nothing said.
-  writeFileSync(join(config, 'settings.json'), JSON.stringify({ enabledPlugins: { 'dev-backend@onscope': false } }));
+  assert.match(rec('list').stdout, /^- \*\*golang-samber\*\* \(everywhere; from dev\)/m);
+  // Turned off for the user: dev's items are gone, with nothing said.
+  writeFileSync(join(config, 'settings.json'), JSON.stringify({ enabledPlugins: { 'dev@onscope': false } }));
   const off = rec('match', '--dir', goRepo);
   assert.equal(off.code, 0, off.stderr);
   assert.equal(off.stderr, '');
@@ -602,14 +602,14 @@ test('a role catalog is read while its plugin is installed and enabled, each ite
   // Turned off in the project's own settings only: off there, on outside it.
   writeFileSync(join(config, 'settings.json'), '{}');
   mkdirSync(join(goRepo, '.claude'), { recursive: true });
-  writeFileSync(join(goRepo, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'dev-backend@onscope': false } }));
+  writeFileSync(join(goRepo, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'dev@onscope': false } }));
   assert.ok(!named(match(goRepo)).includes('golang-samber'));
   assert.ok(rec('list').stdout.includes('**golang-samber**'), 'list outside the project still has it');
 });
 
 test('a role plugin installed only for another project adds nothing here', () => {
   const { config, home, goRepo, match } = sandbox();
-  record(config, { 'dev-backend@onscope': [{ scope: 'project', projectPath: join(home, 'elsewhere'), installPath: join(ROOT, 'plugins', 'dev-backend') }] });
+  record(config, { 'dev@onscope': [{ scope: 'project', projectPath: join(home, 'elsewhere'), installPath: join(ROOT, 'plugins', 'dev') }] });
   assert.ok(!named(match(goRepo)).includes('golang-samber'));
 });
 
@@ -638,13 +638,13 @@ test('a malformed or newer role catalog is skipped with one note; the rest still
   ];
   for (const [label, cat, note] of cases) {
     rmSync(join(home, 'plugins'), { recursive: true, force: true });
-    record(config, { ...shipped('dev-backend'), ...rolePlugin(home, 'broken', cat) });
+    record(config, { ...shipped('dev'), ...rolePlugin(home, 'broken', cat) });
     const res = rec('match', '--dir', goRepo);
     assert.equal(res.code, 0, `${label}: ${res.stderr}`);
     assert.equal(res.stderr.trim().split('\n').length, 1, `${label}: ${res.stderr}`);
     assert.match(res.stderr, note, label);
     assert.doesNotMatch(res.stderr, /\n\s+at /, label);
-    assert.ok(JSON.parse(res.stdout).offer.some((o) => o.name === 'golang-samber'), `${label}: dev-backend still read`);
+    assert.ok(JSON.parse(res.stdout).offer.some((o) => o.name === 'golang-samber'), `${label}: dev still read`);
   }
   // A newer recommend point, or one with no version: skipped and named, never fatal.
   for (const [point, note] of [[{ v: 2, catalog: 'recommend.json' }, /recommend is version 2, newer than this onscope reads \(1\): skipped/], [{ catalog: 'recommend.json' }, /recommend needs a version/]]) {
@@ -691,9 +691,8 @@ test("a name in onscope's and a role's catalog: onscope's is used, named once; a
 
 // sha256 of JSON.stringify(item) as skills/recommend/catalog.json held it before the split, first 16 hex.
 const MOVED = {
-  'dev-backend': { 'golang-samber': '4de18ba1aecbf297', 'golang-eduardo': '00f32c6dd8627c75', 'ecc-go': '59396026def849c1', 'ecc-backend': 'fbb1098fa4807548' },
+  dev: { 'golang-samber': '4de18ba1aecbf297', 'golang-eduardo': '00f32c6dd8627c75', 'ecc-go': '59396026def849c1', 'ecc-backend': 'fbb1098fa4807548', 'frontend-design': 'd8519f0314da8db2', 'ecc-web': 'd9b508c2bed94dd5', 'nothing-design': 'c9235d25cd79d2bc', 'ui-ux-pro-max': '75ca56ffd3b3d080', vercel: '6bff991e04015c3f' },
   'dev-ops': { 'ecc-terminal-ops': 'a618687014655b92' },
-  'dev-web': { 'frontend-design': 'd8519f0314da8db2', 'ecc-web': 'd9b508c2bed94dd5', 'nothing-design': 'c9235d25cd79d2bc', 'ui-ux-pro-max': '75ca56ffd3b3d080', vercel: '6bff991e04015c3f' },
   product: { 'pm-product-on-purpose': '90ba6e6c911bbbb6', 'pm-wondelai': '2d126a81df522915', 'map-user-flow': 'db8439b69703e564' },
 };
 // Every moved entry is still in its role catalog, byte for byte, and gone from onscope's. Other entries a role adds are

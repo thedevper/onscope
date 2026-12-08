@@ -87,16 +87,16 @@ async function waitsForTheSlot(t, script, args, label, cwd, bin) {
 
 test('dev-app check waits for a heavy-check slot, then runs', async (t) => {
   const dir = repo({ 'pubspec.yaml': 'name: tasks\ndependencies:\n  flutter:\n    sdk: flutter\n', 'lib/main.dart': 'void main() {}\n', 'test/a_test.dart': 'void main() {}\n' });
-  await waitsForTheSlot(t, 'plugins/dev-app/scripts/app.mjs', ['check'], 'dev-app check', dir, passing('flutter', 'dart'));
+  await waitsForTheSlot(t, 'plugins/dev/scripts/app.mjs', ['check'], 'dev-app check', dir, passing('flutter', 'dart'));
 });
 
 test('dev-backend check waits for a heavy-check slot, then runs', async (t) => {
   const dir = repo({ 'go.mod': 'module example.test/api\n\ngo 1.24\n' });
-  await waitsForTheSlot(t, 'plugins/dev-backend/scripts/backend.mjs', ['check'], 'dev-backend check', dir, passing('go', 'gofmt'));
+  await waitsForTheSlot(t, 'plugins/dev/scripts/backend.mjs', ['check'], 'dev-backend check', dir, passing('go', 'gofmt'));
 });
 
 test('dev-web check waits for a heavy-check slot, then runs', async (t) => {
-  await waitsForTheSlot(t, 'plugins/dev-web/scripts/build.mjs', ['check'], 'dev-web check', webRepo(), passing('npm'));
+  await waitsForTheSlot(t, 'plugins/dev/scripts/build.mjs', ['check'], 'dev-web check', webRepo(), passing('npm'));
 });
 
 test('dev-ops check --trusted (it may build images) waits for a slot; without --trusted it only lints and does not wait', async (t) => {
@@ -116,15 +116,15 @@ test('qa-cli run waits for a heavy-check slot, then runs', async (t) => {
   assert.equal(JSON.parse(out).ok, true, out);
 });
 
-test('the five role plugins carry the same slot.mjs, byte for byte', () => {
+test('the role plugins with a heavy check carry the same slot.mjs, byte for byte', () => {
   const copy = (p) => readFileSync(join(ROOT, 'plugins', p, 'scripts', 'lib', 'slot.mjs'), 'utf8');
-  for (const p of ['dev-backend', 'dev-ops', 'dev-web', 'qa']) assert.equal(copy(p), copy('dev-app'), `plugins/${p}/scripts/lib/slot.mjs differs from dev-app's: copy dev-app's over it`);
+  for (const p of ['dev-ops', 'qa']) assert.equal(copy(p), copy('dev'), `plugins/${p}/scripts/lib/slot.mjs differs from dev's: copy dev's over it`);
 });
 
 // An installed role plugin is a folder of its own (plugins/cache/<marketplace>/dev-web/<version>), outside any clone.
 const installed = () => {
-  const dir = join(tempDir('onscope-slot-roles-cache-'), 'dev-web', '0.1.0');
-  cpSync(join(ROOT, 'plugins', 'dev-web'), dir, { recursive: true });
+  const dir = join(tempDir('onscope-slot-roles-cache-'), 'dev', '0.1.0');
+  cpSync(join(ROOT, 'plugins', 'dev'), dir, { recursive: true });
   return join(dir, 'scripts', 'build.mjs');
 };
 
@@ -132,7 +132,7 @@ test("an installed role plugin takes its slot through the installed onscope's li
   const script = installed();
   const m = fullMachine(t);
   // Claude Code's install record, as it has it: plugins -> "<name>@<marketplace>" -> [{ scope, installPath, ... }].
-  const plugins = { 'dev-web@onscope': [{ scope: 'user', installPath: dirname(dirname(script)) }], 'onscope@onscope': [{ scope: 'user', installPath: ROOT }] };
+  const plugins = { 'dev@onscope': [{ scope: 'user', installPath: dirname(dirname(script)) }], 'onscope@onscope': [{ scope: 'user', installPath: ROOT }] };
   mkdirSync(join(m.home, '.claude', 'plugins'), { recursive: true });
   writeFileSync(join(m.home, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins }));
   const k = start(t, script, ['check'], webRepo(), passing('npm'), m.home);
@@ -144,7 +144,7 @@ test("an installed role plugin takes its slot through the installed onscope's li
 
 test('a slot library that throws (a bad ONSCOPE_HEAVY_SLOTS) costs the check no result: it runs without a slot and says why', async (t) => {
   const m = fullMachine(t);
-  const k = start(t, 'plugins/dev-web/scripts/build.mjs', ['check'], webRepo(), passing('npm'), m.home, { ONSCOPE_HEAVY_SLOTS: 'many' });
+  const k = start(t, 'plugins/dev/scripts/build.mjs', ['check'], webRepo(), passing('npm'), m.home, { ONSCOPE_HEAVY_SLOTS: 'many' });
   assert.equal(await k.done, 0, k.err);
   assert.match(k.err, /^dev-web check: runs without a heavy-check slot \(ONSCOPE_HEAVY_SLOTS must be a whole number from 0 to 64; got "many"\)$/m);
   assert.equal(typeof JSON.parse(k.out), 'object', k.out + k.err);

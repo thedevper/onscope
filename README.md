@@ -22,7 +22,7 @@ Every change and every release is judged against these five (set by the owner, 2
 - **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away.
 - **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits and plain pushes run freely (say "ask me again before push" to have pushes ask), money and production need your own words, and a plain `rm` is denied, so files go to the Trash with `trash` instead.
 - **Memory that follows the work.** Each domain (a system, a business) keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits.
-- **Role plugins, each usable alone.** qa (web, backend, app and cli QA in one), dev-web, dev-backend, dev-app, dev-ops and product are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations. The optional invest plugin (personal investing analysis with scored calls, never orders) is there too and works with `--role invest`. The optional media plugin (images and short videos through provider APIs, each paid batch behind the owner's yes and a budget cap) works with `--role media`.
+- **Role plugins, each usable alone.** qa (web, backend, app and cli QA in one), dev (web, backend and app in one), dev-ops and product are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations. The optional invest plugin (personal investing analysis with scored calls, never orders) is there too and works with `--role invest`. The optional media plugin (images and short videos through provider APIs, each paid batch behind the owner's yes and a budget cap) works with `--role media`.
 - **Quiet tool calls.** In the terminal each tool call is one dim line (`⏺ Bash · Run the cart tests`) with its output hidden; a call that was refused, failed or did not run is one line too, with what became of it (`⏺ Bash · Deploy the shop · refused: <reason>`, `· failed (exit 1)`, `· not run`); tool rows, call groups, other sessions' messages and task notices sit on one line each with no blank row between them; ctrl+o shows everything. Type `/compact-tools off` to get the full rows back (a slash command: Claude cannot run it for you).
 - **Review that tunes itself.** The `review` skill picks a depth from the diff, fixes real findings in your own change, and logs every outcome so checks that never catch anything get cut.
 
@@ -110,22 +110,30 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [mattpocock-retro](https://github.com/mattpocock/skills) (MIT, everywhere): Turns what went wrong in a session into checks and leaner steering files (with writing-for-agents, which it calls).
 - [mattpocock-teach](https://github.com/mattpocock/skills) (MIT, everywhere): Stateful tutoring: a mission, resources, learning records and short HTML lessons.
 - [exa](https://github.com/exa-labs/exa-mcp-server) (MIT, everywhere): Exa web search, page reading and multi-step deep research, used by the research skill when present.
-- [expo](https://github.com/expo/skills) (MIT, per project, with the dev-app role): Expo's own skills: Expo Router, native UI, data fetching, EAS builds, updates and store submission.
-- [react-native-best-practices](https://github.com/callstackincubator/agent-skills) (MIT, per project, with the dev-app role): React Native performance (frame rate, startup, bundle, memory) and React Navigation, from Callstack.
-- [flutter-ai-rules](https://github.com/evanca/flutter-ai-rules) (MIT, per project, with the dev-app role): Flutter widget, unit and integration testing and accessibility skills.
-- [swiftui-pro](https://github.com/twostraws/SwiftUI-Agent-Skill) (MIT, per project, with the dev-app role): Paul Hudson's SwiftUI review skill: current APIs, data flow, navigation, accessibility, performance.
-- [android-skills](https://github.com/android/skills) (Apache-2.0, per project, with the dev-app role): Google's Android skills: test setup, permissions and security, Play policy, edge-to-edge.
-- [asc-cli-skills](https://github.com/rorkai/app-store-connect-cli-skills) (MIT, per project, with the dev-app role): App Store Connect from the command line: TestFlight groups and builds, a submission health check.
-- [firebase](https://github.com/firebase/firebase-tools) (MIT, per project, with the dev-app role): Firebase's MCP server: projects, Auth, Firestore, security rules, Cloud Messaging.
-- [golang-samber](https://github.com/samber/cc-skills-golang) (MIT, everywhere, with the dev-backend role): Go concurrency and testing patterns (golang-concurrency, golang-testing).
-- [golang-eduardo](https://github.com/eduardo-sl/go-agent-skills) (MIT, everywhere, with the dev-backend role): Go error handling and observability (go-error-handling, go-observability).
-- [ecc-go](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-backend role): Idiomatic Go structure and conventions (golang-patterns).
-- [ecc-backend](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-backend role): REST API design, safe database migrations and Postgres patterns.
-- [supabase-postgres](https://github.com/supabase/agent-skills) (MIT, per project, with the dev-backend role): Postgres performance and security rules from Supabase: indexes, RLS, connections, locking.
-- [supabase](https://github.com/supabase/agent-skills) (MIT, per project, with the dev-backend role): Supabase products: Auth, RLS, Storage, Edge Functions and the supabase-js and ssr clients.
-- [addy-api-security](https://github.com/addyosmani/agent-skills) (MIT, everywhere, with the dev-backend role): Interface design and security hardening checklists for a service.
-- [pg-aiguide](https://github.com/timescale/pg-aiguide) (Apache-2.0, everywhere, with the dev-backend role): Searchable PostgreSQL docs by version, plus Postgres skills, through an MCP.
-- [stripe-best-practices](https://github.com/stripe/ai) (MIT, per project, with the dev-backend role): Stripe's own rules for payments, webhooks and API versions.
+- [frontend-design](https://github.com/anthropics/claude-plugins-official) (Apache-2.0, everywhere, with the dev role): Distinctive, production-grade web UI instead of generic layouts.
+- [ecc-web](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev role): React and Next.js patterns (react-patterns, nextjs-turbopack).
+- [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere, with the dev role): Monochrome, typographic UI in the Nothing design language.
+- [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (MIT, per project, with the dev role): UI design systems: styles, palettes, font pairings, UX checks.
+- [vercel](https://github.com/vercel/vercel-plugin) (Apache-2.0, per project, with the dev role): Deploying and configuring apps on Vercel.
+- [web-quality-skills](https://github.com/addyosmani/web-quality-skills) (MIT, everywhere, with the dev role): Lighthouse-style audits: performance, Core Web Vitals, accessibility, SEO, best practices.
+- [modern-web-guidance](https://github.com/GoogleChrome/modern-web-guidance) (Apache-2.0, everywhere, with the dev role): Google Chrome's current web platform guidance: Baseline features, forms, legacy-code scan.
+- [svelte](https://github.com/sveltejs/ai-tools) (MIT, per project, with the dev role): Svelte 5 and SvelteKit: official docs and the svelte-autofixer from the Svelte team.
+- [golang-samber](https://github.com/samber/cc-skills-golang) (MIT, everywhere, with the dev role): Go concurrency and testing patterns (golang-concurrency, golang-testing).
+- [golang-eduardo](https://github.com/eduardo-sl/go-agent-skills) (MIT, everywhere, with the dev role): Go error handling and observability (go-error-handling, go-observability).
+- [ecc-go](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev role): Idiomatic Go structure and conventions (golang-patterns).
+- [ecc-backend](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev role): REST API design, safe database migrations and Postgres patterns.
+- [supabase-postgres](https://github.com/supabase/agent-skills) (MIT, per project, with the dev role): Postgres performance and security rules from Supabase: indexes, RLS, connections, locking.
+- [supabase](https://github.com/supabase/agent-skills) (MIT, per project, with the dev role): Supabase products: Auth, RLS, Storage, Edge Functions and the supabase-js and ssr clients.
+- [addy-api-security](https://github.com/addyosmani/agent-skills) (MIT, everywhere, with the dev role): Interface design and security hardening checklists for a service.
+- [pg-aiguide](https://github.com/timescale/pg-aiguide) (Apache-2.0, everywhere, with the dev role): Searchable PostgreSQL docs by version, plus Postgres skills, through an MCP.
+- [stripe-best-practices](https://github.com/stripe/ai) (MIT, per project, with the dev role): Stripe's own rules for payments, webhooks and API versions.
+- [expo](https://github.com/expo/skills) (MIT, per project, with the dev role): Expo's own skills: Expo Router, native UI, data fetching, EAS builds, updates and store submission.
+- [react-native-best-practices](https://github.com/callstackincubator/agent-skills) (MIT, per project, with the dev role): React Native performance (frame rate, startup, bundle, memory) and React Navigation, from Callstack.
+- [flutter-ai-rules](https://github.com/evanca/flutter-ai-rules) (MIT, per project, with the dev role): Flutter widget, unit and integration testing and accessibility skills.
+- [swiftui-pro](https://github.com/twostraws/SwiftUI-Agent-Skill) (MIT, per project, with the dev role): Paul Hudson's SwiftUI review skill: current APIs, data flow, navigation, accessibility, performance.
+- [android-skills](https://github.com/android/skills) (Apache-2.0, per project, with the dev role): Google's Android skills: test setup, permissions and security, Play policy, edge-to-edge.
+- [asc-cli-skills](https://github.com/rorkai/app-store-connect-cli-skills) (MIT, per project, with the dev role): App Store Connect from the command line: TestFlight groups and builds, a submission health check.
+- [firebase](https://github.com/firebase/firebase-tools) (MIT, per project, with the dev role): Firebase's MCP server: projects, Auth, Firestore, security rules, Cloud Messaging.
 - [ecc-terminal-ops](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-ops role): Running commands and fixing CI failures with proof of what ran.
 - [terraform-skill](https://github.com/antonbabenko/terraform-skill) (Apache-2.0, per project, with the dev-ops role): Terraform and OpenTofu module, testing, CI and security practice, read before writing or reviewing IaC.
 - [aws-core](https://github.com/aws/agent-toolkit-for-aws) (Apache-2.0, per project, with the dev-ops role): AWS docs, IaC authoring and read-only account views from AWS's own agent toolkit.
@@ -138,14 +146,6 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [honeycomb](https://github.com/honeycombio/agent-skill) (MIT, per project, with the dev-ops role): Honeycomb queries, traces and SLOs for production investigation.
 - [dynatrace](https://github.com/Dynatrace/dynatrace-for-ai) (Apache-2.0, per project, with the dev-ops role): Dynatrace DQL queries and application and infrastructure monitoring views.
 - [github](https://github.com/github/github-mcp-server) (MIT, everywhere, with the dev-ops role): GitHub issues, pull requests, Actions runs and logs through GitHub's official MCP server.
-- [frontend-design](https://github.com/anthropics/claude-plugins-official) (Apache-2.0, everywhere, with the dev-web role): Distinctive, production-grade web UI instead of generic layouts.
-- [ecc-web](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-web role): React and Next.js patterns (react-patterns, nextjs-turbopack).
-- [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere, with the dev-web role): Monochrome, typographic UI in the Nothing design language.
-- [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (MIT, per project, with the dev-web role): UI design systems: styles, palettes, font pairings, UX checks.
-- [vercel](https://github.com/vercel/vercel-plugin) (Apache-2.0, per project, with the dev-web role): Deploying and configuring apps on Vercel.
-- [web-quality-skills](https://github.com/addyosmani/web-quality-skills) (MIT, everywhere, with the dev-web role): Lighthouse-style audits: performance, Core Web Vitals, accessibility, SEO, best practices.
-- [modern-web-guidance](https://github.com/GoogleChrome/modern-web-guidance) (Apache-2.0, everywhere, with the dev-web role): Google Chrome's current web platform guidance: Baseline features, forms, legacy-code scan.
-- [svelte](https://github.com/sveltejs/ai-tools) (MIT, per project, with the dev-web role): Svelte 5 and SvelteKit: official docs and the svelte-autofixer from the Svelte team.
 - [pm-product-on-purpose](https://github.com/product-on-purpose/pm-skills) (Apache-2.0, per project, with the product role): PRDs, experiment design, OKRs and lean canvas.
 - [pm-wondelai](https://github.com/wondelai/skills) (MIT, per project, with the product role): Customer discovery: Mom Test, jobs to be done, continuous discovery, pricing.
 - [map-user-flow](https://github.com/forsvn-labs/meta-skills) (MIT, per project, with the product role): Mapping user flows screen by screen.

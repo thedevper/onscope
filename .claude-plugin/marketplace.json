@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, its role plugins (qa, dev-web, dev-backend, dev-app, dev-ops, product, invest, media), and rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa, dev, dev-ops, product, invest, media), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
@@ -14,24 +14,14 @@
       "description": "QA against the requirements, never the code, for web apps (Playwright regression, screenshots and accessibility at mobile and desktop sizes), servers and APIs (a Hurl suite, contract checks, authorization probes), mobile apps (Maestro on the iOS Simulator) and command-line tools or Claude Code plugins (each scenario in a throwaway sandbox): a regression test with each bug, a judge that tries to refute it, one PR comment that never blocks. Replaces qa-web, qa-backend, qa-app and qa-cli."
     },
     {
-      "name": "dev-web",
-      "source": "./plugins/dev-web",
-      "description": "Builds the browser side of web apps from the acceptance criteria qa-web tests against: test first, one vertical slice at a time, fixes qa-web's bug reports, finishes on the repo's own lint, typecheck, build and tests."
+      "name": "dev",
+      "source": "./plugins/dev",
+      "description": "Builds apps from the acceptance criteria QA tests against, on each surface the work touches: the browser side of web apps, the server side in any language (the API contract first, safe reversible migrations), and mobile and desktop apps (Flutter, React Native and Expo, SwiftUI, Compose: secure tokens, sign-in, accessibility, store readiness). Test first, one vertical slice at a time; fixes QA's bug reports and finishes on the repo's own checks. Replaces dev-web, dev-backend and dev-app."
     },
     {
       "name": "dev-ops",
       "source": "./plugins/dev-ops",
       "description": "Builds, ships, runs and keeps a service reliable: CI/CD, containers, IaC, deploy and rollback, observability, SLOs with error budgets and burn-rate alerts, incidents and postmortems, backup and DR. Never touches production or spends money without the owner's yes."
-    },
-    {
-      "name": "dev-backend",
-      "source": "./plugins/dev-backend",
-      "description": "Builds the server side in any language from the acceptance criteria qa-web tests against: the API contract first, test first, one vertical slice at a time, safe reversible migrations, fixes QA's bug reports, finishes on the repo's own lint, typecheck, build and tests."
-    },
-    {
-      "name": "dev-app",
-      "source": "./plugins/dev-app",
-      "description": "Builds the client side of mobile and desktop apps (Flutter, React Native and Expo, SwiftUI, Jetpack Compose) from the acceptance criteria qa-web tests against: test first, one screen at a time, secure tokens, sign-in, permissions, accessibility and large text, store readiness; fixes QA's bug reports, finishes on the repo's own format, analyze and tests."
     },
     {
       "name": "product",

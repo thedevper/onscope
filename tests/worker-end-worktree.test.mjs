@@ -456,7 +456,7 @@ test('a Go repo: the brief names the installed Go skills and the docs line, neve
   skill(s, 'go-error-handling');
   skill(s, 'react-patterns'); // installed, but nothing in the repo points to it
   plugins(s, { 'context7@context7-marketplace': [] });
-  roles(s, 'dev-backend');
+  roles(s, 'dev');
   const brief = briefOf(s, 'go-one');
   assert.equal(fitLine(brief), '**Skills that fit this repo:** go-error-handling, golang-patterns. Use each where it fits.');
   assert.match(brief, /^\*\*An API you are unsure of\*\* is read from the library's docs \(context7 if it is connected\) or looked up with the research skill first \(rule 6b\), never guessed\.$/m);
@@ -467,13 +467,13 @@ test('a Go repo: the brief names the installed Go skills and the docs line, neve
   assert.doesNotMatch(brief, /golang-concurrency|golang-testing|react-patterns/);
 });
 
-test('a Go repo without dev-backend loading gets no Go names: its catalog counts only while the role plugin is installed and enabled', () => {
+test('a Go repo without dev loading gets no Go names: its catalog counts only while the role plugin is installed and enabled', () => {
   const s = setup();
   writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n');
   skill(s, 'golang-patterns');
   assert.equal(fitLine(briefOf(s, 'go-none')), undefined, 'not installed');
-  roles(s, 'dev-backend');
-  writeFileSync(join(s.cfg, 'settings.json'), JSON.stringify({ enabledPlugins: { 'dev-backend@onscope': false } }));
+  roles(s, 'dev');
+  writeFileSync(join(s.cfg, 'settings.json'), JSON.stringify({ enabledPlugins: { 'dev@onscope': false } }));
   assert.equal(fitLine(briefOf(s, 'go-off')), undefined, 'turned off');
   writeFileSync(join(s.cfg, 'settings.json'), '{}');
   assert.equal(fitLine(briefOf(s, 'go-on')), '**Skills that fit this repo:** golang-patterns. Use each where it fits.');
@@ -484,7 +484,7 @@ test('a Nuxt repo with Playwright: the installed web skill is named, by nuxt sta
   writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { nuxt: '^3.15.0' }, devDependencies: { '@playwright/test': '^1.49.0' } }));
   writeFileSync(join(s.repo, 'playwright.config.ts'), 'export default {};\n');
   plugins(s, { 'frontend-design@claude-plugins-official': ['frontend-design'] });
-  roles(s, 'dev-web');
+  roles(s, 'dev');
   const brief = briefOf(s, 'nuxt-one');
   assert.equal(fitLine(brief), '**Skills that fit this repo:** frontend-design, run. Use each where it fits.');
   // context7 matches package.json but is not installed here: no "(context7)".
@@ -517,11 +517,11 @@ test('a monorepo with nothing at its root: the stacks one level down are read an
   skill(s, 'golang-patterns');
   skill(s, 'api-design'); // ecc-backend: express in node_modules is never read
   writeFileSync(join(s.repo, 'node_modules', 'next', 'package.json'), JSON.stringify({ dependencies: { express: '5.0.0' } }));
-  roles(s, 'dev-backend', 'dev-web');
-  assert.equal(fitLine(briefOf(s, 'mono-one')), '**Skills that fit this repo:** golang-patterns, react-patterns, run. Use each where it fits.');
+  roles(s, 'dev');
+  assert.equal(fitLine(briefOf(s, 'mono-one')), '**Skills that fit this repo:** react-patterns, golang-patterns, run. Use each where it fits.');
   // A first-level folder that holds a manifest counts too, outside apps/, packages/ and services/.
   writeFileSync(join(s.repo, 'server', 'package.json'), JSON.stringify({ dependencies: { express: '5.0.0' } }));
-  assert.equal(fitLine(briefOf(s, 'mono-two')), '**Skills that fit this repo:** golang-patterns, api-design, react-patterns, run. Use each where it fits.');
+  assert.equal(fitLine(briefOf(s, 'mono-two')), '**Skills that fit this repo:** react-patterns, golang-patterns, api-design, run. Use each where it fits.');
 });
 
 test('context7 alone gives the docs line only; a folder named like a package matches nothing; a plugin turned off is not named', () => {
@@ -546,7 +546,7 @@ test('each stack name the catalog does not list, and each app sign for run, reac
   const s = setup();
   skill(s, 'react-patterns');
   skill(s, 'database-migrations');
-  roles(s, 'dev-backend', 'dev-web');
+  roles(s, 'dev');
   const cases = [
     [{ deps: { expo: '52.0.0' } }, 'react-patterns, run'],
     [{ deps: { 'react-native': '0.76.0' } }, 'react-patterns, run'],
