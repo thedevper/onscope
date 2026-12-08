@@ -120,7 +120,9 @@ function fullscreenNote() {
 // prompt is ended too; the prompt is kept in its conversation).
 const IDLE = new Set(['idle', 'waiting']);
 // The waiter ends one only once its turn has ended: idle, or waiting for the owner's next input. A permission prompt
-// mid-turn ("waitingFor": "permission prompt") is a turn under way, never cut off.
+// mid-turn ("waitingFor": "permission prompt") is a turn under way, never cut off. Status shell (a background shell of
+// it still runs, #1051) is waited for too: worker.mjs turnEnded passes shell only when the session's job file
+// (<config>/jobs/<jobId>/state.json) lists no task still running, and an interactive master has no job.
 const turnEnded = (s) => s?.status === 'idle' || (s?.status === 'waiting' && s.waitingFor === 'input needed');
 // How often, and how long, the waiter reads a busy older master's session file.
 const WAIT_EVERY_MS = 1000;

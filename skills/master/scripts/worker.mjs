@@ -1208,7 +1208,26 @@ function pendingOf(w, all = queued(D)) {
 // listed (--pending), its inbox holds unread messages, or its thread has no handoff note from its own session (an
 // earlier run's never counts). The start gets the entry's arguments, the thread's domain and its latest destination
 // (the brief's at its start when the thread has none) plus "Resume from the handoff in <thread>.", once.
-const turnEnded = (s) => s?.status === 'idle' || (s?.status === 'waiting' && s.waitingFor === 'input needed');
+// Kept in step with master-start.mjs turnEnded. Status shell (#1051, Claude Code 2.1.339, measured): the turn ended while
+// a background task of the session (a Bash, a Monitor) still runs, and Claude Code can leave the file at shell after the
+// last one ended. Its job's <config>/jobs/<jobId>/state.json lists each task in `fan`, `doneAt` set once it ended
+// (claude agents --json `state` is no such signal: blocked or working with a shell alive, 2.1.319 and 2.1.339). Shell
+// counts as ended only when that file was read (`tasks`) and lists none still running.
+const turnEnded = (s, tasks) => s?.status === 'idle' || (s?.status === 'waiting' && s.waitingFor === 'input needed') || (s?.status === 'shell' && tasks?.length === 0);
+// The tasks a session's job still runs, from its state.json; undefined when it cannot be read.
+const runningTasks = (s) => {
+  const id = s?.jobId || s?.sessionId?.slice(0, 8);
+  if (!/^[0-9a-f]{8}$/.test(id ?? '')) return undefined;
+  const job = quiet(() => readJson(join(CFG, 'jobs', id, 'state.json')), undefined);
+  if (!job || typeof job !== 'object') return undefined;
+  // A task or message its inFlight still counts is running work, whatever fan says.
+  if ((job.inFlight?.tasks ?? 0) !== 0 || (job.inFlight?.queued ?? 0) !== 0) {
+    const open = Array.isArray(job.fan) ? job.fan.filter((t) => t?.doneAt == null) : [];
+    return open.length ? open : undefined; // undefined: refused, with no task to name
+  }
+  if (job.fan == null) return []; // no task was started (measured: an idle job without the key)
+  return Array.isArray(job.fan) ? job.fan.filter((t) => !t || typeof t !== 'object' || t.doneAt == null) : undefined;
+};
 async function fresh(name) {
   const reg = readRegistry().workers ?? [];
   const w = reg.find((x) => x.name === name);
@@ -1222,7 +1241,13 @@ async function fresh(name) {
   const s = live.of(w);
   // One open in the owner's terminal (claude --resume) stays open through --end, and would hold the thread.
   if (s && s.kind !== 'bg') no(`its session ${s.sessionId} is open as ${s.kind}, which --end leaves running: it is restarted once that session is closed`);
-  if (s && !turnEnded(s)) no(`its session ${s.sessionId} is ${s.status ?? 'running'}${s.waitingFor ? ` (${s.waitingFor})` : ''}, mid-command: run --fresh ${name} again once its turn has ended`);
+  const tasks = s?.status === 'shell' ? runningTasks(s) : undefined;
+  if (s && !turnEnded(s, tasks)) {
+    // A wait loop whose condition never holds (#1051: `until grep -q "^# fail" <output>` on a runner that prints no such
+    // line) runs for good: named, so the master can have the worker stop it.
+    const what = !tasks ? '' : ` (still running: ${tasks.map((t) => `${t?.kind ?? 'task'} ${t?.id ?? '?'} "${String(t?.label ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, 80)}"`).join(', ')}; a wait loop may never end: tell ${name} to stop what it no longer needs with TaskStop)`;
+    no(`its session ${s.sessionId} is ${s.status ?? 'running'}${s.waitingFor ? ` (${s.waitingFor})` : ''}${what}, mid-command: run --fresh ${name} again once its turn has ended`);
+  }
   // An answer the owner gave that the worker never used is no open approval: its question waits in the thread for the new session.
   const pending = pendingOf(w).filter((l) => !/^\S+ \S+ answered .*, expired unused: /.test(l));
   if (pending.length) no(`it has approvals listed by --pending:\n${pending.join('\n')}\nRun --fresh ${name} again once none is listed`);

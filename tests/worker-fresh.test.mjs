@@ -104,6 +104,43 @@ test('--fresh refuses, changing nothing, while the worker is mid-command, then g
   assert.equal(bgStarts(s).length, 2);
 });
 
+// #1051: Claude Code 2.1.339 writes status shell when a turn ends while a background task of the session still runs,
+// and can leave it there after the last one ended. Its job's CFG/jobs/<jobId>/state.json lists each task in `fan`,
+// `doneAt` set once it ended (measured on probe sessions). `job` is that file, or undefined for none.
+function atShell(job) {
+  const { s, w } = started();
+  const jobId = w.session.slice(0, 8);
+  s.session(process.pid, { sessionId: w.session, jobId, kind: 'bg', name: 'refund', cwd: w.worktree, status: 'shell' });
+  if (job) {
+    mkdirSync(join(s.cfg, 'jobs', jobId), { recursive: true });
+    writeFileSync(join(s.cfg, 'jobs', jobId, 'state.json'), JSON.stringify(job));
+  }
+  return { s, w, res: run(s, ['--fresh', 'refund']) };
+}
+const shellTask = (over) => ({ id: 'b00000001', kind: 'shell', label: 'sleep 400', startedAt: Date.now() - 5000, ...over });
+
+test('--fresh refuses a worker at shell whose background task still runs, naming it, or whose job file cannot be read', () => {
+  const multiLine = shellTask({ id: 'b00000002', label: 'sleep\n400' });
+  for (const [job, named] of [[{ state: 'done', fan: [shellTask({ doneAt: Date.now() - 4000 }), multiLine] }, true], [undefined, false], [{ fan: 'garbled' }, false], [{ state: 'blocked', inFlight: { tasks: 2, queued: 0 } }, false], [{ fan: [shellTask({ doneAt: Date.now() - 4000 })], inFlight: { tasks: 0, queued: 1 } }, false], [{ fan: [null] }, true]]) {
+    const { s, w, res } = atShell(job);
+    assert.equal(res.code, 1, JSON.stringify(job));
+    assert.match(res.stderr, /refund was not restarted: its session \S+ is shell.*, mid-command: run --fresh refund again once its turn has ended\. Nothing was changed/);
+    if (named === true && job.fan[0] === null) assert.match(res.stderr, /still running: task \? ""; a wait loop/);
+    else if (named) assert.match(res.stderr, /still running: shell b00000002 "sleep 400"; a wait loop may never end: tell refund to stop what it no longer needs with TaskStop\)/);
+    else assert.doesNotMatch(res.stderr, /still running/);
+    assert.deepEqual(workers(s), [w]);
+    assert.equal(bgStarts(s).length, 1);
+  }
+});
+
+test('--fresh restarts a worker whose session file stays at shell after every task of its job ended', () => {
+  for (const job of [{ state: 'done', fan: [shellTask({ doneAt: Date.now() - 4000 })] }, { state: 'done', inFlight: { tasks: 0 } }]) {
+    const { s, res } = atShell(job);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(bgStarts(s).length, 2);
+  }
+});
+
 test('--fresh whose --end fails leaves the worker registered with its reported mark', () => {
   const { s, w } = started();
   assert.equal(run(s, ['--reported', 'refund']).code, 0);
