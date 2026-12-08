@@ -1,4 +1,4 @@
-// The role done-checks (dev-app, dev-backend, dev-web check; dev-ops check --trusted, which builds images; qa-cli run) wait for a
+// The role done-checks (dev's app, backend and web check; dev-ops check --trusted, which builds images; qa's cli run) wait for a
 // heavy-check slot like a whole npm test does (#481), through each plugin's scripts/lib/slot.mjs.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -121,7 +121,7 @@ test('the role plugins with a heavy check carry the same slot.mjs, byte for byte
   for (const p of ['dev-ops', 'qa']) assert.equal(copy(p), copy('dev'), `plugins/${p}/scripts/lib/slot.mjs differs from dev's: copy dev's over it`);
 });
 
-// An installed role plugin is a folder of its own (plugins/cache/<marketplace>/dev-web/<version>), outside any clone.
+// An installed role plugin is a folder of its own (plugins/cache/<marketplace>/dev/<version>), outside any clone.
 const installed = () => {
   const dir = join(tempDir('onscope-slot-roles-cache-'), 'dev', '0.1.0');
   cpSync(join(ROOT, 'plugins', 'dev'), dir, { recursive: true });

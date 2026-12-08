@@ -170,19 +170,19 @@ test('--inbox master names --fresh under a verified report that asks for a fresh
 });
 
 // #996 (surviving mutants): a worker started with --role a,b is started again with both roles, not the first alone.
-test('--fresh starts the worker again with its helper roles: --role keeps every role', () => {
+test('--fresh starts the worker again with its helper roles and surfaces: --role keeps every role', () => {
   const s = setup();
-  roles(s, 'dev', 'dev-ops');
-  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...NO_THREAD, '--role', 'dev,dev-ops']);
+  roles(s, 'dev', 'product');
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...NO_THREAD, '--role', 'dev-web,product']);
   assert.equal(res.code, 0, res.stderr);
   const [w] = workers(s);
-  assert.deepEqual([w.role, w.helpers], ['dev', ['dev-ops']]);
+  assert.deepEqual([w.role, w.surfaces, w.helpers], ['dev', ['web'], ['product']]);
   mkdirSync(join(s.data, 'domains', 'shop-demo', 'threads'), { recursive: true });
   writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: in-progress\nowner: ${w.session}\nwaiting_on_owner: null\n---\n# refund\n**Destination:** refunds also reach the ledger\n**Check:** ⏳\n\n## Notes\n- 2026-12-05 10:00 ${w.session}: handoff: the endpoint is done\n`);
   const again = run(s, ['--fresh', 'refund']);
   assert.equal(again.code, 0, again.stderr);
   const [n] = workers(s);
-  assert.deepEqual([n.role, n.helpers], ['dev', ['dev-ops']]);
+  assert.deepEqual([n.role, n.surfaces, n.helpers], ['dev', ['web'], ['product']], 'the surface comes back through its old name');
 });
 
 test('--fresh fails closed when claude agents --json cannot be read: no worker is ended', () => {

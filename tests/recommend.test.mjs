@@ -689,7 +689,8 @@ test("a name in onscope's and a role's catalog: onscope's is used, named once; a
   assert.equal(offer.find((o) => o.name === 'extra-go').from, 'extra');
 });
 
-// sha256 of JSON.stringify(item) as skills/recommend/catalog.json held it before the split, first 16 hex.
+// sha256 of JSON.stringify(item) as skills/recommend/catalog.json held it before the split, first 16 hex. The role
+// plugins merged on 2026-12-08: dev-backend's and dev-web's entries are dev's, po-pm's are product's.
 const MOVED = {
   dev: { 'golang-samber': '4de18ba1aecbf297', 'golang-eduardo': '00f32c6dd8627c75', 'ecc-go': '59396026def849c1', 'ecc-backend': 'fbb1098fa4807548', 'frontend-design': 'd8519f0314da8db2', 'ecc-web': 'd9b508c2bed94dd5', 'nothing-design': 'c9235d25cd79d2bc', 'ui-ux-pro-max': '75ca56ffd3b3d080', vercel: '6bff991e04015c3f' },
   'dev-ops': { 'ecc-terminal-ops': 'a618687014655b92' },

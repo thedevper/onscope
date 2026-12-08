@@ -33,6 +33,20 @@ const line = (v, what) => {
   return v.trim();
 };
 
+// The role plugins merged on 2026-12-08: an old name given to --role is read as the new role, the surface it named kept
+// for the brief, so old habits keep working; each start or --rebrief that reads an old name says so.
+export const RENAMED = {
+  'qa-web': ['qa', 'web'], 'qa-backend': ['qa', 'backend'], 'qa-app': ['qa', 'app'], 'qa-cli': ['qa', 'cli'],
+  'dev-web': ['dev', 'web'], 'dev-backend': ['dev', 'backend'], 'dev-app': ['dev', 'app'],
+  'po-pm': ['product', 'product'], 'ux-ui': ['product', 'design'],
+};
+// { role, surface, note } for a role name: the new role for an old name (with a note), else the name as given.
+export function renamedRole(name) {
+  if (!Object.hasOwn(RENAMED, name)) return { role: name };
+  const [role, surface] = RENAMED[name];
+  return { role, surface, note: `role ${name} is now role ${role} (surface ${surface}): read from the ${role} plugin; uninstall ${name}@onscope and install ${role}@onscope if it is missing` };
+}
+
 // The plugins installed for this user (or this repo) and not turned off, that hold a role file for `role`.
 // `plugins` is installed_plugins.json's map; `on(id)` returns the entry that loads here, or nothing.
 export function findRole(role, plugins, on) {
@@ -307,15 +321,17 @@ export function reachedStacks(stacks, owns, repo = '') {
 }
 // The brief's role part for a start without --role: each installed role that fits the repo, `{...readRole(), why}`
 // (worker.mjs fitRoles), named as skills to invoke first. Empty when none fits or none is installed.
-// #933: a fitted role's done-check is in its brief the same way a --role one's is: without it, 2 of 4 fitted dev-web
+// #933: a fitted role's done-check is in its brief the same way a --role one's is: without it, 2 of 4 fitted web dev
 // workers never ran it.
 export function fittedRoleBrief(roles) {
   const skills = roles.flatMap((r) => r.brief?.skills ?? []);
   if (!skills.length) return '';
   const fit = roles.filter((r) => r.brief?.skills?.length);
-  const what = fit.map((r) => `${r.why} (${r.role}, from the ${r.plugin} plugin)`).join(', ');
+  const what = fit.map((r) => `${r.why} (${r.role}, from the ${r.plugin} plugin${surfacesOf(r)})`).join(', ');
   return [`**Role that fits this repo:** it holds ${what}. ${invokeLine(skills)}`, ...fit.map(doneCheckLine).filter(Boolean)].join('\n');
 }
+// The surfaces in play (web, backend, app, cli) a merged role's skill loads the references of, '' when none is known.
+const surfacesOf = (r) => (r.surfaces?.length ? `; surface${r.surfaces.length > 1 ? 's' : ''} in play: ${r.surfaces.join(', ')}` : '');
 // The role's done-check line, '' when it has none.
 function doneCheckLine(r) {
   const d = r.doneCheck;
@@ -335,7 +351,7 @@ function doneCheckLine(r) {
 export function roleBrief(r) {
   if (!r) return '';
   const from = `the ${r.plugin} plugin${r.version ? ` ${r.version}` : ''}`;
-  const out = [`**Role: ${r.role}** (from ${from}).${r.brief?.skills.length ? ` Use its skills: ${r.brief.skills.join(', ')}.` : ''}`];
+  const out = [`**Role: ${r.role}** (from ${from}${surfacesOf(r)}).${r.brief?.skills.length ? ` Use its skills: ${r.brief.skills.join(', ')}.` : ''}`];
   // A role only named was not followed (2026-11-19): the Skill tool call comes before the first edit.
   if (r.brief?.skills.length) out.push(invokeLine(r.brief.skills));
   if (r.brief?.rules) out.push(r.brief.rules);

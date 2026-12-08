@@ -107,7 +107,7 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
-import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
+import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 import { effective, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
@@ -620,9 +620,60 @@ function pluginsFor(repoDir) {
   return { plugins, on };
 }
 // A role's connection points (lib/role.mjs) for a worker in repoDir; throws with the reason when none can be read.
-function roleFor(role, repoDir) {
+// An old role name (qa-web, dev-app, po-pm…; an entry started before the merge too) is read as its merged role, with
+// the surface it named and a note (lib/role.mjs RENAMED); `surfaces` adds to it (--rebrief keeps an entry's).
+// A machine with only the old plugin still installed (not yet moved) reads that one, with a note to move.
+function roleFor(role, repoDir, surfaces = []) {
   const { plugins, on } = pluginsFor(repoDir);
-  return readRole(findRole(role, plugins, on), repoDir);
+  const n = renamedRole(role);
+  let found;
+  try {
+    found = findRole(n.role, plugins, on);
+  } catch (err) {
+    if (!n.note) throw err;
+    try {
+      found = findRole(role, plugins, on);
+    } catch {
+      throw err;
+    }
+    const old = readRole(found, repoDir);
+    return { ...old, surfaces: [], notes: [`role ${role} is now role ${n.role}: read from the old ${role} plugin still installed; install ${n.role}@onscope and uninstall ${role}@onscope`, ...old.notes] };
+  }
+  const r = readRole(found, repoDir);
+  return { ...r, surfaces: [...new Set([...surfaces, ...(n.surface ? [n.surface] : [])])], notes: n.note ? [n.note, ...r.notes] : r.notes };
+}
+// Role names in order (the lead first), old names of one merged role read once as one role with each surface (--role
+// qa-web,qa-cli; a pre-merge entry's qa-web lead and qa-cli helper); `leadSurfaces` join the lead's. A group read from
+// an old plugin still installed (roleFor's fallback) reads its other names as their own roles. `bad(name, err)` gives
+// what a name that cannot be read becomes: it fails or throws, or returns null to leave the name out.
+function readRoles(names, repoDir, leadSurfaces, bad) {
+  const groups = new Map();
+  for (const name of names) {
+    const n = renamedRole(name);
+    const g = groups.get(n.role) ?? { names: [], surfaces: groups.size ? [] : [...leadSurfaces], notes: [] };
+    g.names.push(name);
+    if (n.surface) g.surfaces.push(n.surface);
+    if (n.note) g.notes.push(n.note);
+    groups.set(n.role, g);
+  }
+  const one = (name, surfaces) => {
+    try {
+      return roleFor(name, repoDir, surfaces);
+    } catch (err) {
+      return bad(name, err);
+    }
+  };
+  return [...groups].flatMap(([r, g]) => {
+    // A name left out (bad gave null) passes the group to its next name: with only dev-backend's old plugin installed,
+    // a fit of app and backend still reads dev-backend.
+    let read = null;
+    let i = 0;
+    while (!read && i < g.names.length) read = one(g.names[i++], g.surfaces);
+    if (!read) return [];
+    // Read from the merged plugin: each old name's note once; from an old plugin still installed, its own note.
+    if (read.role === r) return [{ ...read, notes: [...new Set([...g.notes, ...read.notes])] }];
+    return [read, ...g.names.slice(i).flatMap((n) => one(n, []) ?? [])];
+  });
 }
 // What the start says of a role: the plugin, the points it took and the notes (a point skipped as newer, a skill left out).
 const rolePoints = (r) => Object.keys(POINTS).filter((k) => r[k]);
@@ -670,13 +721,13 @@ function repoFacts(repoDir, owns) {
 }
 // The roles that fit a repo by what it holds, in this order (onscope 2026-11-19): briefs that only named a role were
 // never followed (its skill invoked 0 times in 16 briefs), so a start without --role names the installed role that
-// fits as a skill to invoke first. An app, a web frontend and a server are one role, dev (one plugin since 0.4.27):
-// each surface that fits is named in its why; CI or infra files make dev-ops the role only where no surface fits,
-// since most repos have CI.
+// fits as a skill to invoke first. An app, a web frontend and a server can share one monorepo, so each that fits is
+// named; CI or infra files make dev-ops the role only where none of the three fits, since most repos have CI.
+// 2026-12-08: the three are surfaces of one dev role; each that fits is named as a surface in play in its brief line.
 const ROLE_FIT = [
-  ['dev', 'a Flutter, React Native or Swift app', ({ files, pkgNames }) => files.has('pubspec.yaml') || [...files].some((f) => f.endsWith('.xcodeproj') || f.endsWith('.xcworkspace')) || pkgNames.some((d) => d === 'react-native' || d === 'expo')],
-  ['dev', 'a web frontend', ({ pkgNames }) => pkgNames.some((d) => ['next', 'nuxt', 'vue', 'svelte', '@sveltejs/kit', 'astro', 'vite', '@angular/core', 'solid-js', 'react-dom', '@remix-run/react'].includes(d))],
-  ['dev', 'a server', ({ files, pkgNames }) => ['go.mod', 'manage.py', 'composer.json', 'gemfile'].some((f) => files.has(f)) || pkgNames.some((d) => ['express', 'fastify', 'koa', 'hono', '@nestjs/core', '@hapi/hapi'].includes(d))],
+  ['app', 'a Flutter, React Native or Swift app', ({ files, pkgNames }) => files.has('pubspec.yaml') || [...files].some((f) => f.endsWith('.xcodeproj') || f.endsWith('.xcworkspace')) || pkgNames.some((d) => d === 'react-native' || d === 'expo')],
+  ['web', 'a web frontend', ({ pkgNames }) => pkgNames.some((d) => ['next', 'nuxt', 'vue', 'svelte', '@sveltejs/kit', 'astro', 'vite', '@angular/core', 'solid-js', 'react-dom', '@remix-run/react'].includes(d))],
+  ['backend', 'a server', ({ files, pkgNames }) => ['go.mod', 'manage.py', 'composer.json', 'gemfile'].some((f) => files.has(f)) || pkgNames.some((d) => ['express', 'fastify', 'koa', 'hono', '@nestjs/core', '@hapi/hapi'].includes(d))],
 ];
 // A CI workflow alone is no fit: libraries, CLIs and plugins have one too, and their work is not deploys.
 const OPS_FIT = ['dev-ops', 'infra files', ({ files }) => ['dockerfile', 'docker-compose.yml', 'compose.yaml'].some((f) => files.has(f)) || [...files].some((f) => f.endsWith('.tf'))];
@@ -686,12 +737,16 @@ function fitRoles(repoDir, owns) {
   if (typeof repoDir !== 'string') return [];
   const facts = { ...repoFacts(repoDir, typeof owns === 'string' ? owns : undefined), repoDir };
   const fit = ROLE_FIT.filter(([, , has]) => has(facts));
-  const want = fit.length ? fit : [OPS_FIT].filter(([, , has]) => has({ ...repoFacts(repoDir), repoDir }));
-  // One entry per role, its why naming each surface that fit it ("a web frontend and a server").
-  const whys = new Map();
-  for (const [name, why] of want) whys.set(name, whys.has(name) ? `${whys.get(name)} and ${why}` : why);
   // Only a role whose plugin is installed and on here, with a skill to invoke; one that cannot be read is left out.
-  return [...whys].flatMap(([name, why]) => quiet(() => [{ ...roleFor(name, repoDir), why }], [])).filter((r) => r.brief?.skills.length);
+  const got = (name, why, surfaces) => quiet(() => [{ ...roleFor(name, repoDir, surfaces), why }], []).filter((r) => r.brief?.skills.length);
+  // Each surface that fits is read by its old name (dev-web…), so a machine with only the old dev plugins still fits
+  // them (roleFor's fallback); with dev installed they read as one dev role with each surface.
+  if (fit.length) {
+    const old = (surface) => Object.keys(RENAMED).find((k) => RENAMED[k][0] === 'dev' && RENAMED[k][1] === surface);
+    const why = (r) => (r.role === 'dev' ? fit : fit.filter(([s]) => old(s) === r.role)).map(([, w]) => w).join(' and ');
+    return readRoles(fit.map(([s]) => old(s)), repoDir, [], () => null).filter((r) => r.brief?.skills.length).map((r) => ({ ...r, why: why(r) }));
+  }
+  return [OPS_FIT].filter(([, , has]) => has({ ...repoFacts(repoDir), repoDir })).flatMap(([name, why]) => got(name, why));
 }
 // A catalog item whose triggers match what the repo holds (a root file, a package.json dependency).
 const fitsRepo = (it, { files, deps }) => (it.triggers?.files ?? []).some((f) => files.has(f.toLowerCase())) || (it.triggers?.packages ?? []).some((p) => deps.has(p));
@@ -1186,7 +1241,12 @@ async function fresh(name) {
   const said = (/^\*\*Destination:\*\*[ \t]*(\S.*)$/m.exec(text)?.[1] ?? briefSaid)?.trim();
   if (!said) no(`neither its thread ${w.thread} nor its brief holds a destination`);
   const destination = said.includes(tail) ? said : `${said} ${tail}`;
-  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [w.role, ...(w.helpers ?? [])].join(',')], ['--model', w.model], ['--master', w.master]];
+  // A merged role's surfaces go back as the old names that stood for them (qa + web, cli -> qa-web,qa-cli), so the
+  // new start keeps them (lib/role.mjs RENAMED); a surface no old name has keeps the role's own name.
+  const surfaces = Array.isArray(w.surfaces) ? w.surfaces : [];
+  const olds = Object.keys(RENAMED).filter((k) => RENAMED[k][0] === w.role && surfaces.includes(RENAMED[k][1]));
+  const lead = olds.length && olds.length === surfaces.length ? olds : [w.role];
+  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', w.model], ['--master', w.master]];
   // --flag=value: a value starting with - (a destination "- refunds …") is no option to parseArgs then.
   const args = [['--repo', w.repoPath], ['--name', name], ['--domain', domain], ['--thread', w.thread], ['--destination', destination], ['--type', type[1]], ['--owns', w.owns], ...given].flatMap(([f, v]) => (v ? [`${f}=${v}`] : []));
   // A `reported` mark would let --end mark its thread done (closeEndedThread): the work goes on in the new session. It
@@ -2050,13 +2110,19 @@ try {
       if (typeof w.role === 'string') {
         roleId = '';
         try {
-          const r = roleFor(w.role, w.repoPath);
+          // The lead that cannot be read throws to the catch below; a helper that cannot be read is left out and said.
+          let missed = 0;
+          const [r, ...hs] = readRoles([w.role, ...(Array.isArray(w.helpers) ? w.helpers : [])], w.repoPath, Array.isArray(w.surfaces) ? w.surfaces : [], (name, err) => {
+            if (name === w.role) throw err;
+            missed += 1;
+            return null;
+          });
           roleId = r.id;
           roleObj = r;
-          helperObjs = (Array.isArray(w.helpers) ? w.helpers : []).flatMap((h) => quiet(() => [roleFor(h, w.repoPath)], []));
+          helperObjs = hs;
           roleText = `${roleBrief(r)}${helperBrief(helperObjs)}`;
           roleNote = roleLine(r);
-          if (helperObjs.length < (w.helpers?.length ?? 0)) roleNote += ` A helper role of it could not be read, so the brief leaves it out.`;
+          if (missed) roleNote += ` A helper role of it could not be read, so the brief leaves it out.`;
         } catch (err) {
           roleNote = ` Its role ${w.role} could not be read (${err.message.split('\n')[0].slice(0, 200)}), so the brief has no role part now.`;
         }
@@ -2223,17 +2289,10 @@ let role = null;
 // plugin stays on and whose skills the brief names, so a QA-led task keeps the dev role's fixing skills too.
 let helpers = [];
 if (o.role !== undefined) {
-  const names = o.role.split(',').map((x) => x.trim()).filter(Boolean);
-  if (!names.length) fail('--role names no role: give one, or several as --role <lead>,<helper>');
-  if (new Set(names).size !== names.length) fail(`--role ${o.role.trim()} names a role twice`);
-  const read = (name) => {
-    try {
-      return roleFor(name, repo);
-    } catch (err) {
-      return fail(`--role ${name}: ${err.message}`);
-    }
-  };
-  [role, ...helpers] = names.map(read);
+  const given = o.role.split(',').map((x) => x.trim()).filter(Boolean);
+  if (!given.length) fail('--role names no role: give one, or several as --role <lead>,<helper>');
+  if (new Set(given).size !== given.length) fail(`--role ${o.role.trim()} names a role twice`);
+  [role, ...helpers] = readRoles(given, repo, [], (name, err) => fail(`--role ${name}: ${err.message}`));
 }
 function helperBrief(hs) {
   return (hs.length ? `\n**Helper role${hs.length > 1 ? 's' : ''}:** ${hs.map((r) => `${r.role} (from the ${r.plugin} plugin)`).join(', ')}; the rules, done-check and review questions are the lead role's.${hs.some((r) => r.brief?.skills.length) ? ` ${invokeLine(hs.flatMap((r) => r.brief?.skills ?? []))}` : ''}` : '');
@@ -2304,8 +2363,11 @@ function pluginsOff(repoDir, roles, given) {
   }));
   const ours = Object.fromEntries(roleIds.filter((id) => plugins[id]).map((id) => [id, plugins[id]]));
   const facts = repoFacts(repoDir);
-  // The kept roles' catalogs: every plugin they name. onscope's, and without --role every role's: those that fit the repo.
-  for (const it of quiet(() => catalogItems(ROOT, ours, on).items, [])) if (it.install?.plugin && (it.from !== 'onscope' || fitsRepo(it, facts))) keep.add(it.install.plugin);
+  // The kept roles' catalogs: every plugin a --role names; a fitted role's that fit the repo or name no trigger (since
+  // the merge one dev role's catalog holds web, server and app plugins alike); onscope's, and without --role every
+  // role's, those that fit the repo.
+  const untriggered = (it) => !(it.triggers?.files?.length || it.triggers?.packages?.length);
+  for (const it of quiet(() => catalogItems(ROOT, ours, on).items, [])) if (it.install?.plugin && ((it.from !== 'onscope' && (given || untriggered(it))) || fitsRepo(it, facts))) keep.add(it.install.plugin);
   if (!given) for (const it of quiet(() => catalogItems(ROOT, plugins, on).items, [])) if (it.install?.plugin && fitsRepo(it, facts)) keep.add(it.install.plugin);
   const uses = roles.flatMap((r) => r.brief?.plugins ?? []);
   for (const id of loaded) if (uses.includes(id.split('@')[0])) keep.add(id);
@@ -2359,7 +2421,7 @@ const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', 
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}), ...(o.model ? { model: o.model } : {}) };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}), ...(o.model ? { model: o.model } : {}) };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -2786,7 +2848,7 @@ async function adopt(s) {
   if (existsSync(tree)) fail(`${tree} already exists: nothing adopted. Adopt it under another --name, or ask the owner about that folder`);
   const adoptIn = `your own git worktree ${tree} of ${repo}, made when the master adopted the owner's own open session ${who} as this worker. That session opened in the owner's checkout ${top}: never edit, commit, stash or switch branches there. Enter your worktree first (the EnterWorktree tool with path ${tree}) and work only in it. ${WORKTREE_GUARD(repo)}`;
   let { fill, peers, brief, briefFile, fitted } = briefFor(adoptIn, 'adopted');
-  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}) };
+  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}) };
   const to = sendTo(s);
   // Before the name is reserved: a fetch cut off (a timeout, a killed Bash) leaves no entry behind.
   let base;

@@ -95,7 +95,7 @@ test('the brief and the go line merge by the target repo\'s own rule, and the br
   assert.doesNotMatch(skill, /it merges locally by onscope's merge rule, never `gh pr merge`/);
 });
 
-// #432: over five days about 260 workers loaded dev-backend 4 times, dev-ops 0 times, and no frontend PR got a qa-web
+// #432: over five days about 260 workers loaded the server role 4 times, dev-ops 0 times, and no frontend PR got a QA
 // run, because the brief only listed skills. The brief names which role skill to load first by the repo and the files
 // the task owns, and the master picks --role the same way.
 test('the brief names the role skill to load first from the repo and the files the task owns', () => {
@@ -103,14 +103,16 @@ test('the brief names the role skill to load first from the repo and the files t
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const line = brief.split('\n').find((l) => l.startsWith('**Skills to load first:**'));
   assert.ok(line, 'the brief has a Skills to load first line');
-  for (const s of ['`dev-backend:dev-backend`', '`dev-web:dev-web` and `ux-ui:ux-ui`', '`dev-app:dev-app`', '`dev-ops:dev-ops`']) assert.ok(line.includes(s), s);
+  // The merged roles (2026-12-08): one dev skill on the surface in play, product for layout and flows, dev-ops.
+  for (const s of ['`dev:dev`, on the surface in play (backend, web, app)', 'a user flow `product:product` too', '`dev-ops:dev-ops`']) assert.ok(line.includes(s), s);
+  assert.doesNotMatch(line, /qa-web|dev-web|dev-backend|dev-app|ux-ui|po-pm/);
   // A role worker keeps its own role's skills only (SKILL.md "never another role's"), and QA stays a separate worker.
   assert.match(line, /a `Role:` or `Role that fits` line above names your skills: invoke only those/);
   assert.match(line, /before your first edit/);
-  assert.match(line, /separate `qa-web:qa-web` worker the master starts before its review; never run it on your own change/);
+  assert.match(line, /separate `qa:qa` worker the master starts before its review; never run it on your own change/);
   assert.match(line, /Name each skill you invoked, or why none applied, in your report/);
   assert.match(skill, /pick `--role` by the files the task owns as well as by the repo, by the list in the brief's "Skills to load first" line/);
-  assert.match(skill, /for a web frontend PR start a `--role qa-web` worker/);
+  assert.match(skill, /for a web frontend PR start a `--role qa` worker/);
 });
 
 // #481: a worker tells a check waiting for a heavy-check slot from a hung one by the line it prints; the brief's default

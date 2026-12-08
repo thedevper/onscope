@@ -16,7 +16,7 @@ function setup() {
   mkdirSync(join(plugin, 'skills', 'review'), { recursive: true });
   writeFileSync(join(plugin, 'skills', 'review', 'SKILL.md'), '---\nname: review\n---\n');
   mkdirSync(join(cfg, 'plugins'), { recursive: true });
-  writeFileSync(join(cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'dev-web@onscope': [{ scope: 'user', version: '1.2.3' }, { scope: 'project', projectPath: join(home, 'work', 'pinned-app'), version: '0.9.0' }] } }));
+  writeFileSync(join(cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'dev@onscope': [{ scope: 'user', version: '1.2.3' }, { scope: 'project', projectPath: join(home, 'work', 'pinned-app'), version: '0.9.0' }] } }));
   // A main clone and a linked worktree of it, so both name the repo `example-app`.
   const repo = join(home, 'work', 'example-app');
   mkdirSync(join(repo, '.git', 'worktrees', 'wt'), { recursive: true });
@@ -45,11 +45,11 @@ const jsonl = (lines) => lines.map((l) => JSON.stringify(l)).join('\n') + '\n';
 test('the hook logs one run with time, session, skill, plugin version and repo folder', () => {
   const { env, file, wt, repo, home } = setup();
   assert.equal(hook(env, skillCall('onscope:review', 't1', { cwd: wt, transcript_path: '/x.jsonl' })).code, 0);
-  assert.equal(hook(env, skillCall('dev-web:dev-web', 't2', { cwd: repo })).code, 0);
+  assert.equal(hook(env, skillCall('dev:dev', 't2', { cwd: repo })).code, 0);
   assert.equal(hook(env, skillCall('simplify', 't3', { cwd: repo })).code, 0);
   // A project's own install wins over the user's, from a subfolder too; a subagent's run points at its own transcript.
   mkdirSync(join(home, 'work', 'pinned-app', 'src'), { recursive: true });
-  assert.equal(hook(env, skillCall('dev-web:dev-web', 't4', { cwd: join(home, 'work', 'pinned-app', 'src'), agent_id: 'a1', transcript_path: '/p/s1.jsonl' })).code, 0);
+  assert.equal(hook(env, skillCall('dev:dev', 't4', { cwd: join(home, 'work', 'pinned-app', 'src'), agent_id: 'a1', transcript_path: '/p/s1.jsonl' })).code, 0);
   const [a, b, c, d] = rows(file);
   assert.deepEqual(Object.keys(a).sort(), ['at', 'id', 'repo', 'session', 'skill', 'source', 'transcript', 'version']);
   assert.ok(!Number.isNaN(Date.parse(a.at)));
@@ -64,38 +64,38 @@ test('the hook logs one run with time, session, skill, plugin version and repo f
 // plugin's name must not take that plugin's version: a `name:skill` is a plugin's only when the plugin ships it.
 test('the hook tells a plugin skill from an MCP server skill (server:skill) and a local one', () => {
   const { env, file, repo, home } = setup();
-  const at = join(home, 'cfg', 'plugins', 'cache', 'onscope', 'dev-web', '1.2.3');
-  for (const f of ['skills/dev-web/SKILL.md', 'skills/folder/SKILL.md', 'skills/plain/SKILL.md', 'commands/ship.md', 'extra/tune/SKILL.md', 'custom/special.md', 'tools/deploy/SKILL.md']) {
+  const at = join(home, 'cfg', 'plugins', 'cache', 'onscope', 'dev', '1.2.3');
+  for (const f of ['skills/dev/SKILL.md', 'skills/folder/SKILL.md', 'skills/plain/SKILL.md', 'commands/ship.md', 'extra/tune/SKILL.md', 'custom/special.md', 'tools/deploy/SKILL.md']) {
     mkdirSync(join(at, f, '..'), { recursive: true });
     // skills/plain has no frontmatter: its body line `name: fake` is not a skill name.
     writeFileSync(join(at, f), { 'skills/folder/SKILL.md': '---\nname: renamed\ndescription: x\n---\nbody\n', 'skills/plain/SKILL.md': 'no frontmatter\n\nname: fake\n', 'tools/deploy/SKILL.md': '---\nname: release\n---\n' }[f] ?? 'x\n');
   }
   mkdirSync(join(at, '.claude-plugin'), { recursive: true });
-  writeFileSync(join(at, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'dev-web', skills: ['./extra', './tools/deploy'], commands: ['./custom/special.md'] }));
-  writeFileSync(join(home, 'cfg', 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'dev-web@onscope': [{ scope: 'user', installPath: at, version: '1.2.3' }] } }));
-  const calls = ['dev-web:dev-web', 'dev-web:renamed', 'dev-web:ship', 'dev-web:tune', 'dev-web:review', 'example-server:review', 'onscope:review', 'onscope:other', 'apps/web:deploy', 'simplify', 'dev-web:..:skills:dev-web', 'dev-web:fake', 'dev-web:special', 'dev-web:release', 'dev-web:.', 'dev-web:custom:special'];
+  writeFileSync(join(at, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'dev', skills: ['./extra', './tools/deploy'], commands: ['./custom/special.md'] }));
+  writeFileSync(join(home, 'cfg', 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'dev@onscope': [{ scope: 'user', installPath: at, version: '1.2.3' }] } }));
+  const calls = ['dev:dev', 'dev:renamed', 'dev:ship', 'dev:tune', 'dev:review', 'example-server:review', 'onscope:review', 'onscope:other', 'apps/web:deploy', 'simplify', 'dev:..:skills:dev', 'dev:fake', 'dev:special', 'dev:release', 'dev:.', 'dev:custom:special'];
   calls.forEach((s, n) => assert.equal(hook(env, skillCall(s, `t${n}`, { cwd: repo })).code, 0));
   assert.deepEqual(rows(file).map((r) => [r.skill, r.source, r.version]), [
-    ['dev-web:dev-web', 'plugin', '1.2.3'],
-    ['dev-web:renamed', 'plugin', '1.2.3'],
+    ['dev:dev', 'plugin', '1.2.3'],
+    ['dev:renamed', 'plugin', '1.2.3'],
     // plugin.json sets `commands`, which replaces the default commands/ folder (#852), so commands/ship.md is not loaded.
-    ['dev-web:ship', 'mcp', null],
-    ['dev-web:tune', 'plugin', '1.2.3'],
-    ['dev-web:review', 'mcp', null],
+    ['dev:ship', 'mcp', null],
+    ['dev:tune', 'plugin', '1.2.3'],
+    ['dev:review', 'mcp', null],
     ['example-server:review', 'unknown', null],
     ['onscope:review', 'plugin', '9.9.9'],
     ['onscope:other', 'mcp', null],
     ['apps/web:deploy', 'local', null],
     ['simplify', 'local', null],
-    ['dev-web:..:skills:dev-web', 'mcp', null],
-    ['dev-web:fake', 'mcp', null],
-    ['dev-web:special', 'plugin', '1.2.3'],
-    ['dev-web:release', 'plugin', '1.2.3'],
-    ['dev-web:.', 'mcp', null],
-    ['dev-web:custom:special', 'mcp', null],
+    ['dev:..:skills:dev', 'mcp', null],
+    ['dev:fake', 'mcp', null],
+    ['dev:special', 'plugin', '1.2.3'],
+    ['dev:release', 'plugin', '1.2.3'],
+    ['dev:.', 'mcp', null],
+    ['dev:custom:special', 'mcp', null],
   ]);
   const sum = summarize(env).skills;
-  assert.deepEqual([sum['example-server:review'].source, sum['dev-web:dev-web'].source, sum.simplify.source], ['unknown', 'plugin', 'local']);
+  assert.deepEqual([sum['example-server:review'].source, sum['dev:dev'].source, sum.simplify.source], ['unknown', 'plugin', 'local']);
 });
 
 // #852 items 1, 6 and 7: the plugin layouts the plugins reference documents (read 2026-12-03): an object map of
@@ -118,7 +118,7 @@ test('the hook reads object-map commands, a root SKILL.md, a replaced commands f
   const objcmd = make('objcmd', { commands: { status: { source: './commands/status.md' }, about: { content: 'Explain it.' } } }, { 'commands/status.md': 'x\n', 'commands/old.md': 'x\n' });
   const rootskill = make('rootskill', {}, { 'SKILL.md': '---\ndescription: one skill at the root\n---\n' });
   const named = make('named', {}, { 'SKILL.md': '---\nname: inner\n---\n' });
-  const listed = make('listed', { commands: ['./extra/'] }, { 'extra/go.md': 'x\n', 'commands/old.md': 'x\n', 'skills/dev-web/SKILL.md': `---\ndescription: ${'d'.repeat(2500)}\nname: late\n---\n` });
+  const listed = make('listed', { commands: ['./extra/'] }, { 'extra/go.md': 'x\n', 'commands/old.md': 'x\n', 'skills/dev/SKILL.md': `---\ndescription: ${'d'.repeat(2500)}\nname: late\n---\n` });
   const noversion = make('noversion', {}, { 'skills/one/SKILL.md': 'x\n' });
   // No plugin.json: the root skill is named for the installed id. `commands: null` keeps commands/.
   const solo = make('solo', {}, { 'SKILL.md': '---\ndescription: x\n---\n' });
@@ -139,8 +139,8 @@ test('the hook reads object-map commands, a root SKILL.md, a replaced commands f
     ['named:inner', 'plugin', '3.0.0'],
     ['listed:go', 'plugin', '4.0.0'],
     ['listed:old', 'mcp', null],
-    ['listed:dev-web', 'plugin', '4.0.0'],
-    ['listed:DEV-WEB', 'mcp', null],
+    ['listed:dev', 'plugin', '4.0.0'],
+    ['listed:DEV', 'mcp', null],
     ['listed:late', 'plugin', '4.0.0'],
     ['noversion:one', 'plugin', null],
     ['solo:solo', 'plugin', '5.0.0'],

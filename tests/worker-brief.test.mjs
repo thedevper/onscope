@@ -124,7 +124,7 @@ test('a fitted role brings its done-check into the brief; only a release worker 
   fx.roles(s, 'dev');
   writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', 'react-dom': '19.2.0' } }));
   const fitted = fx.briefOf(s, 'web-fit');
-  assert.match(fitted, /^\*\*Role that fits this repo:\*\* .*`dev:dev`.*\n\*\*Role done-check \(dev\):\*\* `node .*scripts\/check\.mjs`, on the PR head\..* It is part of done/m);
+  assert.match(fitted, /^\*\*Role that fits this repo:\*\* .*surface in play: web.*`dev:dev`.*\n\*\*Role done-check \(dev\):\*\* `node .*scripts\/check\.mjs`, on the PR head\..* It is part of done/m);
   const skillsLine = (b) => b.split('\n').find((l) => l.startsWith('**Skills to load first:**'));
   assert.doesNotMatch(fitted, /onscope:git/);
   assert.doesNotMatch(JSON.parse(fx.start(s, 'plain', ['--type', 'fix', '--dry-run']).stdout).brief, /onscope:git/);

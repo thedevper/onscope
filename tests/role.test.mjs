@@ -1,25 +1,26 @@
-// qa-web's role file against this onscope (skills/master/scripts/lib/role.mjs), and qa-web without onscope.
+// qa's role file against this onscope (skills/master/scripts/lib/role.mjs), and qa without onscope. qa merged qa-web,
+// qa-backend, qa-app and qa-cli on 2026-12-08: scripts/qa.mjs runs each surface's <surface>/scripts/qa.mjs.
 import assert from 'node:assert/strict';
 import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
-import { fittedRoleBrief, invokeLine, namedRoleSkills, POINTS, reachedStacks, readRole, ROLE_FILE, roleBrief } from '../skills/master/scripts/lib/role.mjs';
+import { fittedRoleBrief, invokeLine, namedRoleSkills, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief } from '../skills/master/scripts/lib/role.mjs';
 
-const QA_WEB = join(ROOT, 'plugins', 'qa');
-const file = JSON.parse(readFileSync(join(QA_WEB, ROLE_FILE), 'utf8'));
+const QA = join(ROOT, 'plugins', 'qa');
+const file = JSON.parse(readFileSync(join(QA, ROLE_FILE), 'utf8'));
 
-test('qa-web declares all three points at versions this onscope reads, and they read with no note', () => {
+test('qa declares all three points at versions this onscope reads, and they read with no note', () => {
   for (const k of ['brief', 'doneCheck', 'review']) assert.ok(file[k]?.v <= POINTS[k], `${k} v${file[k]?.v}`);
-  const r = readRole({ id: 'qa@onscope', dir: QA_WEB, version: '0.1.0', file });
+  const r = readRole({ id: 'qa@onscope', dir: QA, version: '0.1.0', file });
   assert.deepEqual(r.notes, []);
   assert.deepEqual(r.brief.skills, ['qa:qa']);
   assert.equal(r.doneCheck.blocks, false, 'a failing QA comments on the PR and does not block the merge (owner 2026-11-16)');
 });
 
 test("qa's done-check names commands its entry script runs on every surface, and options each surface has", () => {
-  const entry = readFileSync(join(QA_WEB, 'scripts', 'qa.mjs'), 'utf8');
-  const surfaces = ['web', 'backend', 'app', 'cli'].map((s) => readFileSync(join(QA_WEB, s, 'scripts', 'qa.mjs'), 'utf8'));
+  const entry = readFileSync(join(QA, 'scripts', 'qa.mjs'), 'utf8');
+  const surfaces = ['web', 'backend', 'app', 'cli'].map((s) => readFileSync(join(QA, s, 'scripts', 'qa.mjs'), 'utf8'));
   assert.match(entry, /\['run', 'report', 'surfaces'\]\.includes/, 'the entry script takes run and report');
   for (const text of [file.doneCheck.run, file.doneCheck.onFail]) {
     for (const [, cmd] of text.matchAll(/qa\.mjs (\w+)/g)) {
@@ -29,32 +30,40 @@ test("qa's done-check names commands its entry script runs on every surface, and
     }
     for (const [, flag] of text.matchAll(/qa\.mjs \w+ --(\w[\w-]*)/g)) for (const qa of surfaces) assert.match(qa, new RegExp(`'?${flag}'?: \\{ type:`), flag);
   }
-  // It reads the run's summary key it names, which qa.mjs run prints (report.mjs count).
+  // It reads the run's summary key it names, which qa.mjs run prints (summed over the surfaces; web's report.mjs count).
   assert.match(file.doneCheck.pass, /failed 0/);
-  assert.match(readFileSync(join(QA_WEB, 'web', 'scripts', 'lib', 'report.mjs'), 'utf8'), /STATUS_WORD = \{ passed: [^}]*failed:/);
+  assert.match(readFileSync(join(QA, 'web', 'scripts', 'lib', 'report.mjs'), 'utf8'), /STATUS_WORD = \{ passed: [^}]*failed:/);
 });
 
-test('qa-web works alone: none of its files reads the role file or imports from outside the plugin', () => {
+test('qa works alone: none of its files reads the role file or imports from outside the plugin', () => {
   const walk = (d) => readdirSync(d).flatMap((n) => (statSync(join(d, n)).isDirectory() ? walk(join(d, n)) : [join(d, n)]));
-  const code = walk(QA_WEB).filter((f) => /\.(m?js|ts)$/.test(f));
+  const code = walk(QA).filter((f) => /\.(m?js|ts)$/.test(f));
   assert.ok(code.length > 3);
   for (const f of code) {
     const text = readFileSync(f, 'utf8');
     assert.doesNotMatch(text, /onscope-role/, relative(ROOT, f));
     for (const [, spec] of text.matchAll(/(?:from|import\()\s*['"](\.[^'"]+)['"]/g)) {
-      assert.ok(!relative(QA_WEB, resolve(dirname(f), spec)).startsWith('..'), `${relative(ROOT, f)} imports ${spec}`);
+      assert.ok(!relative(QA, resolve(dirname(f), spec)).startsWith('..'), `${relative(ROOT, f)} imports ${spec}`);
     }
   }
 });
 
 test('each shipped role with a recommend point reads it with no note, and counts its catalog items', () => {
-  for (const name of ['dev', 'dev-ops', 'product']) {
+  for (const name of ['dev', 'dev-ops', 'product', 'qa']) {
     const dir = join(ROOT, 'plugins', name);
     const role = JSON.parse(readFileSync(join(dir, ROLE_FILE), 'utf8'));
     const r = readRole({ id: `${name}@onscope`, dir, version: '0.1.0', file: role });
     assert.deepEqual(r.notes, [], name);
     assert.equal(r.recommend.items, JSON.parse(readFileSync(join(dir, role.recommend.catalog), 'utf8')).items.length, name);
   }
+});
+
+// The role plugins merged on 2026-12-08: every old name maps to a shipped merged role, the surface it named kept.
+test('renamedRole: each old role name is a shipped merged role with its surface and one note; any other name is as given', () => {
+  assert.deepEqual(Object.keys(RENAMED).sort(), ['dev-app', 'dev-backend', 'dev-web', 'po-pm', 'qa-app', 'qa-backend', 'qa-cli', 'qa-web', 'ux-ui']);
+  for (const [old, [role]] of Object.entries(RENAMED)) assert.equal(JSON.parse(readFileSync(join(ROOT, 'plugins', role, ROLE_FILE), 'utf8')).role, role, old);
+  assert.deepEqual(renamedRole('dev-app'), { role: 'dev', surface: 'app', note: 'role dev-app is now role dev (surface app): read from the dev plugin; uninstall dev-app@onscope and install dev@onscope if it is missing' });
+  for (const name of ['qa', 'dev', 'product', 'dev-ops', 'deal-desk', 'constructor', 'toString']) assert.deepEqual(renamedRole(name), { role: name }, name);
 });
 
 test('a recommend point that cannot be read is skipped with a note, never fatal, and the other points still read', () => {
@@ -89,7 +98,7 @@ test('brief.plugins: the plugin names a role\'s skills call are read; anything b
 });
 
 test("qa-web's done-check: not applicable in a repo with none of its markers, kept in one with any, and kept when the repo folder is gone (#311)", () => {
-  const read = (repo) => readRole({ id: 'qa@onscope', dir: QA_WEB, version: '', file }, repo).doneCheck;
+  const read = (repo) => readRole({ id: 'qa@onscope', dir: QA, version: '', file }, repo).doneCheck;
   const lib = tempDir();
   writeFileSync(join(lib, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
   assert.match(read(lib).notApplicable, /^a file matching `qa\/\*`, a `dev` script/);
@@ -102,7 +111,7 @@ test("qa-web's done-check: not applicable in a repo with none of its markers, ke
 });
 
 test('appliesWhen globs and dep:<package> markers: a glob matches from the repo root, a dep: names a dependency in package.json, pubspec.yaml, go.mod or pyproject.toml', () => {
-  const read = (appliesWhen, repo) => readRole({ id: 'probe@onscope', dir: QA_WEB, version: '', file: { role: 'probe', doneCheck: { v: 1, run: 'x', blocks: false, appliesWhen } } }, repo).doneCheck.notApplicable;
+  const read = (appliesWhen, repo) => readRole({ id: 'probe@onscope', dir: QA, version: '', file: { role: 'probe', doneCheck: { v: 1, run: 'x', blocks: false, appliesWhen } } }, repo).doneCheck.notApplicable;
   const repo = (files) => {
     const d = tempDir();
     for (const [f, text] of Object.entries(files)) {
@@ -149,33 +158,33 @@ test('appliesWhen globs and dep:<package> markers: a glob matches from the repo 
 // #919: a brief naming two role skills was followed for one or none. Each is said to be invoked, and the done report
 // names any skipped, with why; one skill keeps the plain line.
 test('a brief naming two or more role skills says each is invoked before the first edit and a skipped one is named in the report', () => {
-  const two = invokeLine(['dev-web:dev-web', 'dev-backend:dev-backend']);
-  assert.match(two, /invoke each of these skills `dev-web:dev-web`, `dev-backend:dev-backend` with the Skill tool/);
+  const two = invokeLine(['dev:dev', 'product:product']);
+  assert.match(two, /invoke each of these skills `dev:dev`, `product:product` with the Skill tool/);
   assert.match(two, /every one of them, not only the first/);
   assert.match(two, /your done report names each one you did not invoke and why/);
-  const one = invokeLine(['dev-web:dev-web']);
-  assert.equal(one, '**Before your first edit,** invoke the skill `dev-web:dev-web` with the Skill tool, and work by it.');
+  const one = invokeLine(['dev:dev']);
+  assert.equal(one, '**Before your first edit,** invoke the skill `dev:dev` with the Skill tool, and work by it.');
   // The skills a brief named, as --go reads them back.
-  const brief = `x\n${fittedRoleBrief([{ role: 'dev-web', plugin: 'dev-web', why: 'a web frontend', brief: { skills: ['dev-web:dev-web'] } }, { role: 'dev-backend', plugin: 'dev-backend', why: 'a server', brief: { skills: ['dev-backend:dev-backend'] } }])}\n**Helper role:** x. ${one}\n\`not:named\`\n`;
-  assert.deepEqual(namedRoleSkills(brief), ['dev-web:dev-web', 'dev-backend:dev-backend']);
+  const brief = `x\n${fittedRoleBrief([{ role: 'dev', plugin: 'dev', why: 'a web frontend', brief: { skills: ['dev:dev'] } }, { role: 'product', plugin: 'product', why: 'stories', brief: { skills: ['product:product'] } }])}\n**Helper role:** x. ${one}\n\`not:named\`\n`;
+  assert.deepEqual(namedRoleSkills(brief), ['dev:dev', 'product:product']);
 });
 
-// #933: 2 of 4 fitted dev-web workers never ran the role's done-check: a fitted role's brief had only the skill line.
+// #933: 2 of 4 fitted web dev workers never ran the role's done-check: a fitted role's brief had only the skill line.
 // It now has the same done-check line a --role brief has, the not-applicable one too; a role with none adds nothing.
 test('a fitted role brief has the same Role done-check line as a --role brief, the not-applicable variant too', () => {
   const check = (r) => roleBrief(r).split('\n').find((l) => l.startsWith('**Role done-check'));
-  const web = { role: 'dev-web', plugin: 'dev-web', why: 'a web frontend', brief: { skills: ['dev-web:dev-web'] }, doneCheck: { run: 'node x/build.mjs check', pass: 'it exits 0', onFail: 'fix it', blocks: true } };
-  const qa = { role: 'qa-web', plugin: 'qa-web', why: 'a web frontend', brief: { skills: ['qa-web:qa-web'] }, doneCheck: { run: 'node y/qa.mjs', blocks: false, notApplicable: 'package.json' } };
-  const api = { role: 'dev-backend', plugin: 'dev-backend', why: 'a server', brief: { skills: ['dev-backend:dev-backend'] } };
+  const web = { role: 'dev', plugin: 'dev', why: 'a web frontend', surfaces: ['web'], brief: { skills: ['dev:dev'] }, doneCheck: { run: 'node x/build.mjs check', pass: 'it exits 0', onFail: 'fix it', blocks: true } };
+  const qa = { role: 'qa', plugin: 'qa', why: 'a web frontend', brief: { skills: ['qa:qa'] }, doneCheck: { run: 'node y/qa.mjs', blocks: false, notApplicable: 'package.json' } };
+  const api = { role: 'product', plugin: 'product', why: 'stories', brief: { skills: ['product:product'] } };
   const lines = fittedRoleBrief([web, qa, api]).split('\n');
   assert.equal(lines.length, 3, lines.join('\n'));
-  assert.match(lines[0], /^\*\*Role that fits this repo:\*\*/);
+  assert.match(lines[0], /^\*\*Role that fits this repo:\*\* it holds a web frontend \(dev, from the dev plugin; surface in play: web\), a web frontend \(qa, from the qa plugin\), stories \(product, from the product plugin\)\./);
   assert.equal(lines[1], check(web));
-  assert.match(lines[1], /^\*\*Role done-check \(dev-web\):\*\* `node x\/build\.mjs check`, on the PR head\. It passes when it exits 0\. On a failure: fix it\. It is part of done/);
+  assert.match(lines[1], /^\*\*Role done-check \(dev\):\*\* `node x\/build\.mjs check`, on the PR head\. It passes when it exits 0\. On a failure: fix it\. It is part of done/);
   assert.equal(lines[2], check(qa));
   assert.match(lines[2], /not applicable in this repo: it has none of package\.json/);
   // The skills --go reads back stay the role skills only.
-  assert.deepEqual(namedRoleSkills(lines.join('\n')), ['dev-web:dev-web', 'qa-web:qa-web', 'dev-backend:dev-backend']);
+  assert.deepEqual(namedRoleSkills(lines.join('\n')), ['dev:dev', 'qa:qa', 'product:product']);
   assert.equal(fittedRoleBrief([api]).split('\n').length, 1, 'no done-check, no line');
 });
 

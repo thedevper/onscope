@@ -1,4 +1,4 @@
-// The role done-checks (dev-app app.mjs, dev-backend backend.mjs, dev-web build.mjs): a step that hit its timeout is
+// The dev role's done-checks (its app.mjs, backend.mjs and build.mjs, one per surface): a step that hit its timeout is
 // failed, never passed, even when the runner exits 0 on the timeout's SIGTERM, as a shell wrapper such as flutter can
 // (#479). dev-ops ops.mjs already fails a timed-out tool on r.error: tests/dev-ops/ops.test.mjs ("a hung tool ...").
 import assert from 'node:assert/strict';
@@ -61,7 +61,7 @@ const timedOut = (r, steps) => {
   }
 };
 
-test('dev-app check: a flutter step that times out and exits 0 on SIGTERM is failed, not passed', () => {
+test('dev app check: a flutter step that times out and exits 0 on SIGTERM is failed, not passed', () => {
   const bin = hanging('flutter', 'dart');
   const dir = repo({ 'pubspec.yaml': 'name: tasks\ndependencies:\n  flutter:\n    sdk: flutter\n', 'lib/main.dart': 'void main() {}\n', 'test/a_test.dart': 'void main() {}\n' });
   const r = check('plugins/dev/scripts/app.mjs', dir, bin);
@@ -69,14 +69,14 @@ test('dev-app check: a flutter step that times out and exits 0 on SIGTERM is fai
   assert.ok(r.json.steps.every((s) => s.tests === undefined), 'a timed-out step is no "no tests" step');
 });
 
-test('dev-backend check: a go step that times out and exits 0 on SIGTERM is failed, not passed', () => {
+test('dev backend check: a go step that times out and exits 0 on SIGTERM is failed, not passed', () => {
   const bin = hanging('go');
   const dir = repo({ 'go.mod': 'module example.test/api\n\ngo 1.24\n' });
   const r = check('plugins/dev/scripts/backend.mjs', dir, bin, (json) => json.steps.filter((s) => s.ecosystem === 'go' && s.command));
   timedOut(r, r.steps);
 });
 
-test('dev-web check: a test script that times out and exits 0 on SIGTERM is failed, not passed', () => {
+test('dev web check: a test script that times out and exits 0 on SIGTERM is failed, not passed', () => {
   const bin = hanging('npm');
   const dir = repo({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }) });
   const r = check('plugins/dev/scripts/build.mjs', dir, bin, (json) => json.steps.filter((s) => s.script));
