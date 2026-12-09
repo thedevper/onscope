@@ -39,6 +39,7 @@ D/
   morning-report.json      `{lastAt}`: when the last morning report was written; the next one starts there (the last day when missing); not moved when the merged, denied or learn read failed. The report's worktree judge runs `git fetch origin` per registered repo, as `worker.mjs --sweep` does
   missed-answers.jsonl     the owner's presses on the pane's re-offer rows, and the broker's use of each allow (Timeout below); 0600
   scope-events.jsonl       one line per `worker.mjs --scope` that changed a worker's `owns` or `shares` after its start (Worker registry below); 0600
+  worker-numbers.jsonl     one line per worker report the master reads and per `--fresh` restart: the worker's context then and its fresh restarts so far (Worker numbers below, #1048); 0600
   pane-deliveries.jsonl    each answer the master pane delivered into a session as a prompt (safety-confirm reads it); 0600
   pane-presses.jsonl       each [อนุมัติ] press the master pane holds for a busy worker, and its withdraw (Pane press record below); 0600
   fullscreen-noted.json    `{at}`: the fullscreenAutoDisabled `at` master start last told the master about (#787); 0600
@@ -392,6 +393,15 @@ Messages between the master and a worker (#572) wait in a file until a session r
 
 ## The owner's open decisions: owner-decisions.md
 `D/owner-decisions.md` (#545) holds the decisions waiting on the owner that are no worker's question or approval (a merge order, a release, a plan choice), so the master names one in chat only when it is added or answered. Only the master writes it, whole, with the Write tool (skills/master/SKILL.md, Messages). Each line that starts with `- ` or `* ` is one decision; any other line is not drawn. The master pane reads it at each poll (`mods/lib/decisions.ts`) and draws its รอคุณตัดสิน box under รอคุณ, read only: hidden and control characters removed, each cut at 300 characters, at most 20 drawn and the rest counted. No file, or no decision line, draws no box; a file that is there but cannot be read is a problem line (`อ่าน owner-decisions.md ไม่ได้`), never an empty list.
+
+## Worker numbers: worker-numbers.jsonl
+`D/worker-numbers.jsonl` (#1048, measure only: no rule reads it yet) gets one line per report of a registered worker that `worker.mjs --inbox master` hands the master, written after the batch is marked read, and one per `worker.mjs --fresh <worker>` once its `--end` ended the worker's session, written before the start again, so a start that fails still counts (a refused `--fresh` writes none). The count is read from the whole file; a file that cannot be read writes no line. Appended, file 0600; a line that cannot be written is a stderr warning, and the read or the restart goes on.
+```json
+{"at":"2026-12-09T10:00:00.000Z","worker":"refund","thread":"thread:refund","event":"report","session":"<session id>","context":121003,"fresh":0}
+```
+- `event`: `report` or `fresh`. `session`: the session whose context was read: the one that wrote the report, or for `fresh` the session the worker left (its transcript stays after `--end`); null for an unverified report.
+- `context`: that session's context then, as `worker.mjs --context` reads it (cost.mjs contextOf: the last real call's input + cache write + cache read). When it cannot be read it is `null` and `reason` says why (no transcript, no usage line read, no session id, or the unverified report's note); never 0. `reason` is there only when `context` is null.
+- `fresh`: the worker's fresh restarts so far on that `thread` (by `worker` and `thread`, so a name reused for another task starts at 0), counting this line when it is a `fresh` one.
 
 ## Pane delivery record: pane-deliveries.jsonl
 The master pane delivers the owner's answer into an adopted or loose session with `$.prompt.submit({asUser: true})`, from that session's onscope once it has taken the pane's handover record (`<data>/deliveries/<nonce>.json`, naming that session and under 60 s old). No sender is checked: the trust is same-user access to the onscope data folder. The transcript writes such a prompt as `origin: {kind: "plugin", name: "onscope", asUser: true}` with `promptSource: "system"` (read from a probe plugin's real transcript, 2026-11-16), not a human's, so `scripts/safety-confirm.mjs` counts it as the owner's yes only with a matching line here. Written by `takeAnswer` in mods/master-pane.tsx (the line built by mods/lib/pane-delivery.mjs), in the receiving session, one line per delivery, just before the submit; appended, file 0600. `worker` is that session's entry in workers.json:

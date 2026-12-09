@@ -1063,7 +1063,47 @@ function writeAll(text) {
     }
   }
 }
-function readInbox(name) {
+// #1048, measure only: one line per worker report the master reads and per --fresh restart, in D/worker-numbers.jsonl
+// (docs/formats.md): the worker's context then (cost.mjs contextOf, null with the reason when it cannot be read, never
+// 0) and its fresh restarts so far on that thread. A line that cannot be written is a stderr warning, never a failure.
+const NUMBERS_FILE = 'worker-numbers.jsonl';
+function numbersLine(w, event, session, { why, prior = 0, at = new Date().toISOString(), read } = {}) {
+  let context = null;
+  let reason = why ?? (session ? null : 'no session id to read');
+  if (!reason) {
+    try {
+      context = read(session);
+      if (context === null) reason = 'no usage line read';
+    } catch (err) {
+      reason = String(err.message).split('\n')[0].slice(0, 200);
+    }
+  }
+  return { at, worker: w.name, thread: w.thread ?? null, event, session: session ?? null, context, ...(context === null ? { reason } : {}), fresh: prior + (event === 'fresh' ? 1 : 0) };
+}
+async function logNumbers(entries) {
+  if (!entries.length) return;
+  try {
+    const file = join(D, NUMBERS_FILE);
+    const { contextOf } = await import('./cost.mjs');
+    // The whole file, never a tail: a fresh count read short would be wrong with no warning. Only a missing file is
+    // empty; any other read error lands in the catch below, and no line is written.
+    let text = '';
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    const had = text.split('\n').flatMap((l) => quiet(() => [JSON.parse(l)], []));
+    const out = entries.map(({ w, event, session, why }) => {
+      const prior = had.filter((x) => x?.event === 'fresh' && x.worker === w.name && x.thread === (w.thread ?? null)).length;
+      return JSON.stringify(numbersLine(w, event, session, { why, prior, read: (id) => contextOf(id) }));
+    });
+    if (out.length) appendFileSync(file, `${out.join('\n')}\n`, { mode: 0o600 });
+  } catch (err) {
+    process.stderr.write(`worker-numbers.jsonl not written: ${String(err.message).split('\n')[0].slice(0, 200)}\n`);
+  }
+}
+async function readInbox(name) {
   const reg = readRegistry().workers ?? [];
   if (name !== MASTER_BOX && !reg.some((x) => x.name === name)) fail(`no worker named ${name}`);
   if (name !== MASTER_BOX) notAnothers(reg, name, 'inbox');
@@ -1080,12 +1120,19 @@ function readInbox(name) {
     // A verified report that asks for a fresh restart (brief.md) names the command that does it.
     const asks = moved ? [...new Set(batch.filter((x) => !x.note && /restart me fresh/i.test(x.text)).map((x) => x.from))] : [];
     writeAll(batchText(batch, name) + asks.map((n) => `${n} asks to restart fresh: run --fresh ${n}; it checks first that ${n} is not mid-command, has no approval open, has read its inbox and wrote its handoff\n`).join(''));
+    // #1048: each report of a registered worker, logged once the batch is marked read (outside the inbox lock).
+    if (moved) for (const x of batch) {
+      const w = reg.find((y) => y.name === x.from);
+      if (w) read.push({ w, event: 'report', session: x.note ? null : x.session, why: x.note });
+    }
   };
+  const read = [];
   try {
     takeInbox(D, name, { session: ownSession().sid || undefined, deliver });
   } catch (err) {
     fail(`could not read ${name === MASTER_BOX ? "the master's" : `${name}'s`} inbox: ${String(err.message).split('\n')[0].slice(0, 200)}; nothing was marked read, run it again`);
   }
+  await logNumbers(read);
   process.exit(0);
 }
 // --report <worker> "<report>", or - to read it from stdin: a worker's report into the master's inbox, where it waits
@@ -1282,6 +1329,8 @@ async function fresh(name) {
     return reported ? { ...rest, reported } : rest;
   }));
   mark(undefined);
+  // #1048: the session it leaves, named before --end (the pane may move its last live id once a new one starts).
+  const left = s?.sessionId ?? lastLive(lastLiveIds(), w) ?? w.session;
   const child = (a, ms) => spawnSync(process.execPath, [SELF, ...a], { encoding: 'utf8', env: process.env, cwd: CWD, timeout: ms, maxBuffer: 10e6 });
   // Each child's stdout, and its stderr (--end's "stop … by hand" warnings), passed on whether it worked or not.
   const pass = (r) => {
@@ -1295,6 +1344,8 @@ async function fresh(name) {
     if (stays && w.reported) mark(w.reported);
     fail(stays ? `${name} was not restarted: --end ${name} failed (${firstLine(end)}); it stays registered` : `${name} was not restarted: --end ${name} did not finish (${firstLine(end) || `exit ${end.status ?? end.signal}`}) but removed it from the registry; start it with: node ${WORKER_CMD} ${args.map(quote).join(' ')}`);
   }
+  // #1048: logged once its session ended, so a start again that fails still counts the restart (its transcript stays).
+  await logNumbers([{ w, event: 'fresh', session: left }]);
   const again = child(args, 600e3);
   pass(again);
   if (again.status !== 0) fail(`${name} was ended, but its start again failed (${firstLine(again)}). Its worktree and branch stay; start it with: node ${WORKER_CMD} ${args.map(quote).join(' ')}`);
@@ -2105,7 +2156,7 @@ try {
   if (o.wake !== undefined) await wakeWorker(o.wake, positionals);
   if (o.nudge !== undefined) await wakeWorker(o.nudge, [], { record: false });
   if (o['respawn-all']) await respawnAll();
-  if (o.inbox !== undefined) readInbox(o.inbox);
+  if (o.inbox !== undefined) await readInbox(o.inbox);
   if (o.report !== undefined) await report(o.report, positionals);
   if (o.approved !== undefined) approvedCheck(o.approved, positionals);
   if (o.pending) pendingList();
