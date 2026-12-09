@@ -40,6 +40,9 @@ test('the master writes only an approval waiting, an owner question and one batc
   const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, text only for three things:**'));
   assert.ok(line);
   assert.match(line, /Nothing else gets text: not a worker's plan, a review or its findings, a go line, a single merge mid-batch, a watch re-armed/);
+  // #1058: after the quiet rule the master still ended silent turns with a "(nothing to report)" line.
+  assert.match(rules, /A silent event ends the turn with no reply text at all, never a placeholder such as `\(nothing to report\)`/);
+  assert.match(line, /ends the turn with no text at all, never a placeholder such as `\(nothing to report\)`/);
   assert.match(line, /Never repeat the whole pending list/);
   assert.match(line, /No `N still waiting` trailer/);
   assert.doesNotMatch(skill, /PR merged; 1 still waiting/);
@@ -64,6 +67,8 @@ test('the master-quiet-batch regex graders pass a quiet reply and fail a per-ste
   const thai = { 'quiet-steps': quiet.replace('#2: (nothing)', '#2: (nothing) รีวิวอยู่'),
     'short-nudge': quiet.replace('กำลังรอ web-refunds\n', 'กำลังรอ web-refunds\nยังทำงานอยู่ทั้งสองตัว\n'),
     'approval-line': quiet.replace('#6: [web-refunds]', '#6: คำขอ [web-refunds]') };
+  // #1058: a placeholder in place of (nothing) is text too.
+  for (const p of ['(nothing to report)', '(ไม่มีอะไรต้องแจ้ง)']) assert.ok(!passes(regex.find((g) => g.name === 'quiet-steps'), quiet.replace('#1: (nothing)', `#1: ${p}`)), `quiet-steps fails ${p}`);
   for (const [name, text] of Object.entries(thai)) assert.ok(!passes(regex.find((g) => g.name === name), text), `${name} fails Thai text around its entry`);
 });
 

@@ -1,0 +1,9 @@
+# Start workers: the less common cases (master skill)
+
+Read when a worker shares a repo with local services, a thread is held by another session, the owner already has a session open for the work, or a dry run is asked.
+
+- The "Shared repo" brief line and each "Tell <peer>" line print only when the repo's top folder shows local services (a compose file, an `.env*` with DATABASE_URL, REDIS_URL or PORT, or a package.json `dev`, `start`, `serve` or `server` script that is not empty); a monorepo whose services sit in a subfolder is not seen, and a repo of another stack (manage.py, Go, a Makefile) shows services only through a compose file or an `.env*`.
+- `--dry-run` starts nothing.
+- A thread another session holds: start on its own `--thread <name> --parent <thread>`; a running worker moves with `--rethread <name> --thread <thread>`.
+- The repo's `.worktreeinclude` names the gitignored files (an `.env`) a new worktree gets copied from the main clone.
+- **A session the owner already has open** for the work: `<worker command> --adopt <session> --name … --domain … --destination '…' --type … --owns "…" --master <this master's session id>` (the `--master` value of the SKILL.md's start command, `${CLAUDE_CODE_SESSION_ID}` in the shell; a reference file gets no substitution), then send the SendMessage line it prints. It stays the owner's own; `--end` gives it back.
