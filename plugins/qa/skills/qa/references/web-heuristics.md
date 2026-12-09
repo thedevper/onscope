@@ -24,6 +24,17 @@ Read this when exploring a criterion past its happy path, or when something look
 - **Claims:** what the site says about itself (a help text, a button label, a confirmation message) is a promise to check. [R-heur-1]
 - **People:** use the site as a new user, a hurried expert, someone trying to break it, someone on a keyboard or a screen reader, someone with years of data. [R-agent-5]
 
+## Generic-looking screens: questions to ask
+Pages made by a model and never edited share tells. Ask these while looking at a screen, as questions, never a blocking check: some are taste, so an answer is a proposal (`.qa-web/proposed.md`) with the oracle named after each question, not a bug. The test for every element: does it help the user orient, read a state or act? If not, say so.
+- Is a small uppercase monospace label placed over a heading that says the same thing? (Explainable) [R-heur-2]
+- Does a LIVE, ACTIVE or pulsing badge show on something that is static, so the pulse tells the user nothing? (Explainable) [R-heur-2]
+- Are the buttons the default violet and the background a gradient, with nothing in the product's own look that asks for it? (Product) [R-heur-2]
+- Is a card nested in a card? (Purpose) [R-heur-2]
+- Does each heading start with an emoji? (Explainable) [R-heur-2]
+- Does the text describe the stack or the prompt that made the page, instead of what the user can do? (Purpose) [R-heur-2]
+- Are the headings and buttons marketing verbs where the action could be named plainly? (Users' desires) [R-heur-2]
+- Does a hint under a button or field repeat what its label already says? (Explainable) [R-heur-2]
+
 ## When something looks wrong and no criterion says
 A finding tied to no criterion is a proposal (`.qa-web/proposed.md`), not a bug, until the requirements hold it. Name the oracle behind it, the reason it looks wrong, as one of these: [R-heur-2]
 - **Familiar:** it is a kind of problem users meet often (lost input, a dead link, a spinner that never ends). [R-heur-2]

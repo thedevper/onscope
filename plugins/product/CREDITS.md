@@ -53,6 +53,7 @@ The design part (from ux-ui). Checked 2026-11-17. No code or text is copied; eve
 | [ux-writing-skill](https://github.com/content-designer/ux-writing-skill) | content-designer | MIT | four standards for interface text; a voice chart; error, empty and onboarding patterns |
 | [Web Interface Guidelines](https://github.com/vercel-labs/web-interface-guidelines) | Vercel | MIT | loading labels with "…", reduced motion, transform and opacity only, spinner timing, URL state, 16 px inputs |
 | [Claude-Code-Game-Studios](https://github.com/Donchitos/Claude-Code-Game-Studios) | Donchitos | MIT | a game UX spec per screen, flow or HUD section |
+| "LLM UI Smells" checklist (public, 2026-12-07; author and link not recorded, see issue #1049) | unknown | no license: ideas only | review questions about model-made UI (decorative labels, pulsing badges, default violet, nested cards, emoji headings, stack copy, marketing verbs, repeated hints), in our own words |
 | [Nielsen Norman Group](https://www.nngroup.com/) articles | NN/g | ideas only | the ten heuristics, five users per round, research methods by phase, service blueprints |
 | [Laws of UX](https://lawsofux.com/) | Jon Yablonski | ideas only | the laws as reasons in a critique |
 | [GOV.UK content design](https://www.gov.uk/guidance/content-design) and [Design System](https://design-system.service.gov.uk/) | Government Digital Service | OGL / MIT, ideas only | start from the user need; proven patterns for common tasks |

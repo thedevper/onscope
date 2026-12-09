@@ -18,6 +18,7 @@ What qa-web takes from others. Checked 2026-11-17. No text is copied; every idea
 | [Lighthouse CI](https://github.com/GoogleChrome/lighthouse-ci) | Google | Apache-2.0, ideas only | several Lighthouse runs, since one varies |
 | Deque, GDS and DWP accessibility studies (see research.md) | Deque; UK Government Digital Service; UK DWP | ideas only | automated accessibility checks find only part of the faults |
 | [pstack](https://github.com/cursor/plugins/tree/main/pstack) (cursor/plugins) | Lauren Tan | MIT, ideas only | a feature map in the app's repo, read before testing and kept true by whoever walks it; a path that no longer reaches its feature reported as a finding of its own |
+| "LLM UI Smells" checklist (public, 2026-12-07; author and link not recorded, see issue #1049) | unknown | no license: ideas only | questions about screens that look model-made (decorative labels, pulsing badges, default violet, nested cards, emoji headings, stack copy, marketing verbs, repeated hints), in our own words |
 
 ## Used, not bundled
 Playwright and playwright-cli (Apache-2.0, Microsoft), axe-core and `@axe-core/playwright` (MPL-2.0, Deque) and Lighthouse (Apache-2.0, Google) are used from the web app's own install. None is bundled or linked.
