@@ -82,6 +82,22 @@ test('python: ruff, mypy and pytest from pyproject, through uv when uv.lock is t
   assert.deepEqual(findEcosystems(django)[0].steps.map((s) => s.command?.join(' ') ?? null), [null, null, 'python manage.py test']);
 });
 
+test('python: requirements.txt plus a pytest marker (pytest.ini, conftest.py, tests folder) is a service and runs pytest; requirements.txt alone is not', () => {
+  const { bin, log } = fakes('pytest', 'python');
+  const jobs = repo({ 'services/jobs-py/requirements.txt': 'requests\n', 'services/jobs-py/pytest.ini': '[pytest]\n', 'services/jobs-py/unit_tests/test_x.py': 'def test_x():\n    assert True\n' });
+  const r = backend(jobs, ['check', '--root', join(jobs, 'services/jobs-py')], {}, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.deepEqual(log(), ['pytest']);
+  for (const marker of ['pytest.ini', 'conftest.py', 'tests/test_x.py']) {
+    const d = repo({ 'requirements.txt': 'requests\n', [marker]: '' });
+    assert.deepEqual(findEcosystems(d)[0]?.steps.map((s) => s.command?.join(' ') ?? null), [null, null, 'pytest'], marker);
+  }
+  assert.deepEqual(findEcosystems(repo({ 'requirements.txt': 'requests\n' })), [], 'a requirements.txt alone says nothing about tests');
+  const node = findEcosystems(repo({ 'package.json': '{}', 'requirements.txt': 'mkdocs\n', 'tests/e2e.spec.ts': '' }));
+  assert.deepEqual(node.map((e) => e.ecosystem), ['node'], 'a tests folder with no .py file does not make a Node repo Python');
+  assert.deepEqual(findEcosystems(repo({ 'requirements.txt': 'requests\n', test: '#!/bin/sh\n' })), [], 'a file named test is no folder');
+});
+
 test('php: composer scripts by name, a missing step named; rust: clippy with warnings as errors, build, test', () => {
   const { bin, log } = fakes('composer', 'cargo');
   const dir = repo({ 'composer.json': JSON.stringify({ scripts: { lint: 'pint --test', test: 'pest' } }), 'Cargo.toml': '[package]\nname = "api"\n' });

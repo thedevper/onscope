@@ -76,8 +76,10 @@ export function findEcosystems(root, configDirs = [root]) {
       { step: 'test', command: ['go', 'test', './...'], failures: goFailures, ranNone: (out) => /\[no (?:test files|tests to run)\]/.test(out) && !out.split('\n').some((l) => /^ok\s/.test(l) && !/\[no tests to run\]/.test(l)) },
     ] });
   }
-  // A Django app often has only requirements.txt beside manage.py.
-  if (has(root, 'pyproject.toml', 'setup.py', 'setup.cfg') || (has(root, 'requirements.txt') && has(root, 'manage.py'))) {
+  // A Django app often has only requirements.txt beside manage.py; a plain service has it beside a pytest marker.
+  // A tests folder counts only with a .py file in it: a Node repo keeps requirements.txt for docs tooling and tests/ for Playwright.
+  const pyTests = ['tests', 'test'].some((d) => { try { return readdirSync(join(root, d)).some((f) => f.endsWith('.py')); } catch { return false; } });
+  if (has(root, 'pyproject.toml', 'setup.py', 'setup.cfg') || (has(root, 'requirements.txt') && (has(root, 'manage.py', 'pytest.ini', 'conftest.py') || pyTests))) {
     const cfg = ['pyproject.toml', 'setup.cfg', 'tox.ini'].map((f) => read(join(root, f))).join('\n');
     const lint = /^\[tool\.ruff\b/m.test(cfg) || has(root, 'ruff.toml', '.ruff.toml') ? pyRun(root, 'ruff').concat('check', '.')
       : /^\[flake8\]/m.test(cfg) || has(root, '.flake8') ? pyRun(root, 'flake8') : null;
