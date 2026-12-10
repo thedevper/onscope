@@ -11,7 +11,7 @@
   "doneCheck": {
     "v": 1,
     "run": "node {{plugin}}/scripts/check.mjs",
-    "pass": "it exits 0: each changed qa/requirements.md reads clean with qa's parser (ids unique, every requirement with a live criterion), no new or reworded criterion has an untestable word, no old id is gone; and where the branch touched design/ or docs/design/ or a contract exists, its five files exist, tokens parse as DTCG 2025.10, every component has every state, every contrast pair passes WCAG 2.2 AA",
+    "pass": "it exits 0: changed qa/requirements.md reads clean with qa's parser, no new or reworded criterion has an untestable word, no old id is gone; and where design/ or docs/design/ was touched or a contract exists, its five files exist, tokens parse as DTCG 2025.10, every component has every state, every contrast pair passes WCAG 2.2 AA, DESIGN.md's colours match the tokens",
     "blocks": true,
     "onFail": "fix each listed problem where it is: reword a vague criterion to what a person sees or does, with a number (a UI label goes in \"quotes\" or `backticks`); strike a dropped criterion, never delete an id; never drop a state or a contrast pair in design/ to pass. \"no requirements file changed\" passes only when the task wrote no stories; a critique with no contract says so in its report"
   },

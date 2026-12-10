@@ -160,6 +160,21 @@ test('qa.mjs: a surface runs as its own script; run with no surface set up exits
   }
   writeFileSync(join(py, 'pyproject.toml'), '[project]\ndependencies = [\n  "django>=5",\n]\n');
   assert.deepEqual(surfaces(py).fits, ['backend']);
+  // PEP 621 deps on one line, the framework first or after another dependency; a look-alike name does not fit.
+  for (const dep of ['["fastapi>=0.115", "uvicorn"]', '["httpx", "django>=5"]', "['uvicorn',\"FastAPI\"]"]) {
+    writeFileSync(join(py, 'pyproject.toml'), `[project]\ndependencies = ${dep}\n`);
+    assert.deepEqual(surfaces(py).fits, ['backend'], dep);
+  }
+  for (const dep of ['["django-environ>=0.11", "httpx"]', '["httpx", "fastapi_utils"]']) {
+    writeFileSync(join(py, 'pyproject.toml'), `[project]\ndependencies = ${dep}\n`);
+    assert.deepEqual(surfaces(py).fits, [], dep);
+  }
+  // A framework named in another list (keywords) is no dependency.
+  writeFileSync(join(py, 'pyproject.toml'), '[project]\nkeywords = ["httpx", "django"]\ndependencies = ["httpx"]\n');
+  assert.deepEqual(surfaces(py).fits, []);
+  // optional-dependencies (extras) are no dependency of the app either.
+  writeFileSync(join(py, 'pyproject.toml'), '[project]\noptional-dependencies = ["django"]\n');
+  assert.deepEqual(surfaces(py).fits, []);
   // Two fit (an Expo app with a web build): none is guessed; exit 2 names both.
   const expoWeb = tempDir();
   writeFileSync(join(expoWeb, 'package.json'), JSON.stringify({ dependencies: { expo: '^52', 'react-dom': '^19' } }));
@@ -250,6 +265,11 @@ test("qa.mjs: with several surfaces, the app's failed counts, not run is no pass
   assert.equal(nul.code, 1);
   assert.deepEqual(nul.out.surfaces.web, { ok: false, stdout: 'null' });
   assert.deepEqual(nul.out.summary.notRun, ['web']);
+  // A surface whose summary is null (typeof null is 'object') is counted by its own failed, never a TypeError.
+  fake({ web: [{ ok: false, summary: null, failed: 2 }, 1], app: [{ ok: false, summary: null }, 1], backend: [{ ok: true, summary: { failed: 0 } }, 0], cli: [{ ok: true, summary: { failed: 0 } }, 0] });
+  const nullSummary = run();
+  assert.equal(nullSummary.code, 1);
+  assert.deepEqual(nullSummary.out.summary, { failed: 2, notRun: ['app'] });
   fake({ web: [{ ok: false, summary: { failed: 1 } }, 1], app: [{ ok: true, ran: true, summary: 'passed 3, failed 2; bug flows: 0 still failing, 0 passing', failed: 2 }, 0], backend: [{ ok: false, ran: false, summary: 'not run: no Hurl' }, 3], cli: [{ ok: true, summary: { failed: 0 } }, 0] });
   const all = run();
   assert.equal(all.code, 1, 'the first non-zero code, in run order (cli, then web)');

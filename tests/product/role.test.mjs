@@ -26,8 +26,8 @@ test('product declares all its points at versions this onscope reads, and they r
 
 test("product's done-check runs check.mjs: pm.mjs check always, contract.mjs check only where design/ or docs/design/ holds a contract", () => {
   assert.equal(file.doneCheck.run, 'node {{plugin}}/scripts/check.mjs');
-  assert.match(readFileSync(join(PLUGIN, 'scripts', 'pm.mjs'), 'utf8'), /positionals\[0\] === 'check'/);
-  assert.match(readFileSync(join(PLUGIN, 'scripts', 'contract.mjs'), 'utf8'), /cmd === 'check'/);
+  // Every check the contract script runs is named in the done-check's pass line the worker is shown.
+  assert.match(file.doneCheck.pass, /DESIGN\.md's colours match the tokens/);
   const repo = tempDir();
   const git = (...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd: repo, encoding: 'utf8' });
   git('init', '-q', '-b', 'main');

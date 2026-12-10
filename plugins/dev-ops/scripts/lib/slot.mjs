@@ -2,7 +2,7 @@
 // the machine; the rest wait in one queue and say so. The role plugin installs on its own, so it borrows onscope's
 // slot library (one file and lock format for every taker): the onscope clone's copy when this plugin runs from one,
 // else the installed onscope's. Without either the check runs without a slot and says so.
-// dev-app, dev-backend, dev-ops and dev-web carry this file byte for byte (tests/heavy-slot-roles.test.mjs).
+// The dev, dev-ops and qa plugins carry this file byte for byte (tests/heavy-slot-roles.test.mjs).
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';

@@ -38,7 +38,7 @@ const OPTIONS = {
 // cli surface needs qa/cli/ (its init), so it never fits by itself.
 const FITS = {
   web: { files: ['index.html', 'playwright.config.ts', 'playwright.config.js', 'playwright.config.mjs', 'next.config.js', 'next.config.mjs', 'next.config.ts', 'vite.config.ts', 'vite.config.js', 'vite.config.mjs', 'angular.json', 'svelte.config.js', 'nuxt.config.ts', 'astro.config.mjs'], deps: ['react-dom', 'react-scripts', 'next', 'vue', 'svelte', '@angular/core', 'vite', 'nuxt', 'astro'] },
-  backend: { files: ['openapi.yaml', 'openapi.json', 'schema.graphql', 'go.mod', 'manage.py'], deps: ['express', 'fastify', '@nestjs/core', 'koa', 'hono'], python: /^\s*["']?(fastapi|django)(?=\s*([=<>~!;[,"']|$))/im },
+  backend: { files: ['openapi.yaml', 'openapi.json', 'schema.graphql', 'go.mod', 'manage.py'], deps: ['express', 'fastify', '@nestjs/core', 'koa', 'hono'], python: /(?:^|(?<![\w-])dependencies\s*=\s*\[(?:[^\]\n]*,)?)\s*["']?(fastapi|django)(?=\s*([=<>~!;[,"']|$))/im },
   // No bare ios/ folder: Capacitor and Tauri web apps keep one beside their front end.
   app: { files: ['pubspec.yaml'], deps: ['react-native', 'expo'], ext: '.xcodeproj' },
   cli: { files: [], deps: [] },
@@ -111,7 +111,7 @@ if (runs.length === 1) {
   process.exit(r.status ?? 1);
 }
 // A surface's failed count: its summary's, or the app surface's own `failed` (its summary is a sentence).
-const failedOf = (o) => Number((typeof o?.summary === 'object' ? o.summary.failed : o?.failed) ?? 0);
+const failedOf = (o) => Number((o?.summary !== null && typeof o?.summary === 'object' ? o.summary.failed : o?.failed) ?? 0);
 const surfaces = {};
 const exits = {};
 // The cli surface first: its spend gate (exit 4) stops the pass before the others run, so the rerun after the

@@ -287,7 +287,8 @@ const withoutTrace = (tests, untraced, which) => tests.map((t) => {
 // Playwright reads each file argument as a regular expression on the file's absolute path (forceRegExp in its
 // createFiltersFromArguments), so a path holding ( ) + [ ] would not match itself (#880): each is passed escaped, from
 // a folder boundary to the end of the path.
-const fileArg = (f) => `(?:^|[\\\\/])${f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`;
+const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const fileArg = (f) => `(?:^|[\\\\/])${reEscape(f)}$`;
 // Playwright saves a test's trace inside each context close, and a save that fails there (#871: a trace file still
 // growing under load) throws from the test's own close(). Each test of `r` that failed so is run again with no trace:
 // that result is its own (after the other tests' writes, like any rerun), and its trace is named lost. A rerun that
@@ -296,7 +297,9 @@ const fileArg = (f) => `(?:^|[\\\\/])${f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}
 function retrace(ctx, r, { phase, name, which, args = [], serverFile }) {
   const lost = !r ? [] : r.tests.filter((t) => which(t) && traceSaveFailure(t));
   if (!lost.length) return { again: null, traceLost: [] };
-  const again = playwright(ctx, { phase, name, args: ['--trace', 'off', ...new Set(lost.map((t) => fileArg(t.file))), ...args], optional: true, ...(serverFile && { serverFile }) });
+  // Only the lost tests run again, not every test of their files: --grep matches the end of each one's title, which Playwright follows with the test's tags (@a @b) in its grep text.
+  const titles = [...new Set(lost.map((t) => reEscape(t.title)))];
+  const again = playwright(ctx, { phase, name, args: ['--trace', 'off', ...new Set(lost.map((t) => fileArg(t.file))), '--grep', `(?:^|\\s)(?:${titles.join('|')})(?:\\s@\\S+)*$`, ...args], optional: true, ...(serverFile && { serverFile }) });
   const traced = r.tests;
   r.tests = withoutTrace(traced, again?.tests ?? [], which);
   const traceLost = lost.map((t) => {

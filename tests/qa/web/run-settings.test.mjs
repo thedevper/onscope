@@ -427,7 +427,7 @@ const specs = qa.phase !== 'bugs' ? [] : [
   t('sign in', false, LOST, [], 'qa-web-auth'),
   t('BUG-1 a', !traced, LOST),
   t('BUG-2 b', false, 'Error: expect(received).toBe(expected)\\n\\nReceived: "End of central directory record signature not found"', CHECK),
-  t('BUG-4 d', !traced, 'Error: End of central directory record signature not found. Either not a zip file, or file is truncated.'),
+  t('BUG-4 d (v2)', !traced, 'Error: End of central directory record signature not found. Either not a zip file, or file is truncated.'),
 ];
 const suites = qa.phase !== 'bugs' ? [] : [
   { title: 'as owner', file: 'qa/bugs/x.qa.ts', specs: [t('BUG-3 c', true)] },
@@ -446,10 +446,15 @@ writeFileSync(qa.results, JSON.stringify({ suites: [{ title: 'x.qa.ts', file: 'q
   const lostOf = (r) => r.run.traceLost.map((l) => [l.title, l.status]);
   const r = qaRun();
   const runs = readFileSync(join(dir, 'bug-runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepEqual(runs, [['--pass-with-no-tests'], ['--trace', 'off', '(?:^|[\\\\/])qa/bugs/x\\.qa\\.ts$']], 'one more bug run, with no trace, of the file that lost one');
+  assert.deepEqual(runs, [['--pass-with-no-tests'], ['--trace', 'off', '(?:^|[\\\\/])qa/bugs/x\\.qa\\.ts$', '--grep', '(?:^|\\s)(?:BUG-1 a|BUG-4 d \\(v2\\)|BUG-3 c)(?:\\s@\\S+)*$']], 'one more bug run, with no trace, of the tests that lost one only (their titles, regex characters escaped), not the whole file');
+  // The pattern against Playwright's grep text (project, file, describes, title, then the test's tags): it finds the
+  // lost tests, tagged or not, and not a test whose title only ends the same way.
+  const grep = new RegExp(runs[1][4]);
+  for (const text of ['qa-web-bugs qa/bugs/x.qa.ts BUG-1 a', 'qa-web-bugs qa/bugs/x.qa.ts as guest BUG-3 c @slow @a', 'qa-web-bugs qa/bugs/x.qa.ts BUG-4 d (v2)']) assert.ok(grep.test(text), text);
+  for (const text of ['qa-web-bugs qa/bugs/x.qa.ts xBUG-1 a', 'qa-web-bugs qa/bugs/x.qa.ts BUG-4 d v2', 'qa-web-bugs qa/bugs/x.qa.ts BUG-1 a more']) assert.ok(!grep.test(text), text);
   // The guest twin keeps its own failure, never the owner twin's pass; the check that quotes the phrase and the sign-in
   // are no trace loss.
-  assert.deepEqual(lostOf(r), [['BUG-1 a', 'passed'], ['BUG-4 d', 'passed'], ['as guest › BUG-3 c', 'failed']]);
+  assert.deepEqual(lostOf(r), [['BUG-1 a', 'passed'], ['BUG-4 d (v2)', 'passed'], ['as guest › BUG-3 c', 'failed']]);
   assert.match(r.run.traceLost[0].error, /file data stream has unexpected number of bytes/);
   assert.deepEqual(r.traces.map((t) => t.title), ['BUG-2 b'], 'the real failure keeps its trace');
   assert.equal(r.summary.failed, 2, 'BUG-2 and the guest twin fail; BUG-1 and BUG-4 do not');
@@ -460,10 +465,10 @@ writeFileSync(qa.results, JSON.stringify({ suites: [{ title: 'x.qa.ts', file: 'q
   assert.doesNotMatch(report.json.body, /BUG-2 b.*could not save/);
   // A rerun with two results for one title path cannot say which is this test's: the traced failure stays, not run.
   const dup = qaRun({ DUP: '1' });
-  assert.deepEqual(lostOf(dup), [['BUG-1 a', 'passed'], ['BUG-4 d', 'passed'], ['as guest › BUG-3 c', 'not run']]);
+  assert.deepEqual(lostOf(dup), [['BUG-1 a', 'passed'], ['BUG-4 d (v2)', 'passed'], ['as guest › BUG-3 c', 'not run']]);
   // A rerun that writes no results (a Playwright with no --trace) never stops the run: the failures stand, named so.
   const old = qaRun({ NO_TRACE_FLAG: '1' });
-  assert.deepEqual(lostOf(old), [['BUG-1 a', 'not run'], ['BUG-4 d', 'not run'], ['as guest › BUG-3 c', 'not run']]);
+  assert.deepEqual(lostOf(old), [['BUG-1 a', 'not run'], ['BUG-4 d (v2)', 'not run'], ['as guest › BUG-3 c', 'not run']]);
   assert.equal(old.summary.failed, 4, 'every failure stays');
   assert.match(cli(dir, 'report').json.body, /BUG-1 a.*so the trace is lost; it could not be run again with no trace, so its failure above may be only that\./);
 });
