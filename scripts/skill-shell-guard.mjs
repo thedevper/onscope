@@ -11,8 +11,8 @@
 // - A commit, a push or a hidden git step (eval, sh -c; secret-scan's gitActions) is refused outright, never scanned:
 //   Claude Code collects every hook answer of a skill before its first command runs, so a commit after a separate
 //   `git add` in the same skill would be scanned before the add staged anything (master review of #848).
-// rm is not read here: the rm-trash mod is being removed (#702), and a permission deny rule on rm aborts an injected
-// rm natively. The push ask rule needs nothing here either: Claude Code checks injected commands against the
+// rm is not read here: the rm-trash mod was removed (#702, onscope 0.4.23), and a permission deny rule on rm aborts an
+// injected rm natively. The push ask rule needs nothing here either: Claude Code checks injected commands against the
 // permission rules first, and an ask or deny rule aborts the skill (skills docs, "Permission checks on injected commands").
 // hooks.json matches Bash alone: the guards read POSIX shell only.
 // With no node the sh wrapper refuses a line any guard would read for (commit, push, pkill, killall, <<), as the
@@ -26,12 +26,13 @@ import { pluginRoot, real } from './lib/paths.mjs';
 
 // Each guard with the gate its PreToolUse sh wrapper uses (hooks/hooks.json), read on the command with quotes,
 // backslashes and line breaks taken out (the shell joins a word split by a backslash-newline), so a command no guard
-// reads starts no guard: the kill guard for pkill or killall; the here-document guard for <<. The input is
+// reads starts no guard: the kill guard for pkill, killall or a kill word (its plain kill reads pids, #1025; #1033);
+// the here-document guard for <<. The input is
 // already JSON decoded here, so a \uXXXX escape the sh gates match on is read as its character.
 // The secret scan is not run here (#856 1): it answers only on a line whose gitActions holds a step, and decide()
 // refuses every such line before any guard runs, so its run could change no answer.
 const GUARDS = [
-  ['kill-guard.mjs', /pkill|killall/i],
+  ['kill-guard.mjs', /pkill|killall|\bkill\b/i],
   ['heredoc-guard.mjs', /<</],
 ];
 // Each guard gets at least the 15 s its own PreToolUse entry has, and answers well inside this hook's 60 s, so a slow
@@ -101,7 +102,9 @@ async function decide(text, root = pluginRoot()) {
     git = true; // a line the scan cannot read is refused like one it reads as a commit
   }
   if (git) return deny(`onscope: a skill's injected git commit or push is not run, since the secret scan reads it before the skill's earlier commands (a git add) have run.\nonscope blocked this injected shell command${where}; Claude can run it as its own Bash call, where the usual checks apply.`);
-  const bare = command.replace(/[\\"'\r\n]/g, '');
+  // As the shell joins words: a backslash-newline goes, quotes and backslashes go, and a line break stays a break (so a
+  // kill on its own line after another command, echo a\nkill 1, is a word).
+  const bare = command.replace(/\\\r?\n/g, '').replace(/[\\"']/g, '').replace(/[\r\n]/g, ' ');
   // The guards get the input without its session id, so none keys anything to the session; a session-keyed approval
   // one would look up is then not found, which refuses: the safe side.
   const forwarded = JSON.stringify({ ...input, session_id: undefined });

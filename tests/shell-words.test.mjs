@@ -30,6 +30,26 @@ test('an unquoted expansion after the = splits the word, a quoted one does not (
   assert.equal(sh("env A=\"$(echo ' echo ran')\" sh -c 'echo \"[$A]\"'"), '[ echo ran]');
 });
 
+// #1033: bash and zsh end $'…' at a quote right after \c; \c\' keeps the string open. Each line's words are as the shell
+// prints them; the control character \c\\ makes (0x1c) is left out of the comparison.
+test("an ANSI-C string ends where the shell ends it after \\c, and a backslash-newline joins $ to ( (#1034)", () => {
+  const bash = (line) => spawnSync('bash', ['-c', line], { encoding: 'utf8' }).stdout;
+  const strip = (s) => s.replace(/\x1c/g, '');
+  // Where the string ends is what the guard reads: the words after it. What \c decodes to differs between bash 3.2
+  // and 5.3 (x\ or x\c, measured; CI's macOS runner has a newer bash), so only the words after it are compared.
+  for (const line of ["printf '[%s]' $'x\\c' y", "printf '[%s]' $'a\\c\\'b' y", "printf '[%s]' $'a\\c\\\\b' y"]) {
+    const shell = [...bash(line).matchAll(/\[([^\]]*)\]/g)].map((m) => strip(m[1]));
+    const ours = shellWords(line).at(-1).w.slice(2).map((x) => strip(x.t));
+    assert.equal(ours.length, shell.length, line);
+    assert.deepEqual(ours.slice(1), shell.slice(1), line);
+  }
+  // The substitution is read as its own command, in double quotes and out of them.
+  for (const line of ['echo "$\\\n(pkill -f x)"', 'echo $\\\n(pkill -f x)', 'echo "$\\\n\\\n( pkill -f x )"']) {
+    assert.deepEqual(shellWords(line)[0].w.map((x) => x.t), ['pkill', '-f', 'x'], line);
+    assert.equal(bash(line.replace('pkill -f x', 'echo ran')).trim(), 'ran', line);
+  }
+});
+
 test('each word keeps its source text, quotes and substitutions included (#323)', () => {
   assert.deepEqual(shellWords("env -S'-i' $(echo rm -rf /w/x)X=1 \"a b\"").at(-1).w.map((x) => x.src), ['env', "-S'-i'", '$(echo rm -rf /w/x)X=1', '"a b"']);
 });

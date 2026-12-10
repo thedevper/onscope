@@ -9,7 +9,7 @@ import { copyFileSync, linkSync, mkdirSync, readFileSync, symlinkSync, writeFile
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
-import { isClaudeExe, killCommands, outside, pgrepArgs, processTable } from '../scripts/kill-guard.mjs';
+import { exeLink, isClaudeExe, killCommands, outside, pgrepArgs, processTable } from '../scripts/kill-guard.mjs';
 import { dataDir } from '../scripts/lib/paths.mjs';
 
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
@@ -140,6 +140,10 @@ test("on Linux a claude's executable marks it as claude, and its kernel name sta
   for (const exe of ['/x/claude/versions/9.9.9/bin', '/x/claude-code/bin/claude.exe.bak', '/x/claude.exe', '']) assert.equal(isClaudeExe(exe), false, exe);
   // macOS reads no executable.
   assert.equal(processTable({ platform: 'darwin', exeOf: () => assert.fail('read on macOS') }).get(outsider.pid).exe, undefined);
+  // An executable that cannot be read (a pid gone, another user's, no /proc) reads as none, never a throw (#1033 K4).
+  assert.equal(exeLink(spawnSync('true').pid), '');
+  assert.equal(exeLink(-1), '');
+  if (process.platform === 'linux') assert.notEqual(exeLink(process.pid), '');
 });
 
 test('the hook reads a command written with JSON \\u escapes (\\u0070kill)', () => {
@@ -409,6 +413,12 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
     `echo $(( $(K=1 pkill -f ${OUT}) ))`,
     `echo $(( $(true && pkill -f ${OUT}) ))`,
     `echo "$(( \`K=1 pkill -f ${OUT}\` ))"`,
+    // #1033: an ANSI-C string ending in \c ends at its quote, so a backquote after it runs; a backslash-newline joins
+    // $ to ( in double quotes and out of them (#1034).
+    `echo $'x\\c' "\`pkill -f ${OUT}\`"`,
+    `echo $'a\\c\\\\' "\`pkill -f ${OUT}\`"`,
+    `echo "$\\\n( pkill -f ${OUT} )"`,
+    `echo $\\\n\\\n(pkill -f ${OUT})`,
   ];
   const res = guard(bad);
   bad.forEach((c, i) => {

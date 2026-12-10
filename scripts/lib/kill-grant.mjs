@@ -33,6 +33,8 @@ export function processOf(pid) {
   if (!m) throw new Error(`ps gave a line this reader cannot read: ${a.stdout.slice(0, 80)}`);
   // The name decides launchd and claude: a failed read refuses rather than judge by the command text.
   const c = ps('comm=');
+  // Ended between the two reads: gone, as the first read says of a pid no process holds (#1033).
+  if (c.status === 1 && !c.stdout.trim() && !c.stderr.trim()) return null;
   if (c.status !== 0) throw new Error(`ps failed: ${c.error?.message ?? c.stderr.trim()}`);
   return { pid, uid: +m[1], start: m[2].replace(/ +/g, ' '), command: m[3].trim(), comm: c.stdout.trim() };
 }

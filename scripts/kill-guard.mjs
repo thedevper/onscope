@@ -47,7 +47,7 @@ const isClaude = (comm) => /(^|\/)claude( |$)/i.test(comm) || /\/claude\/version
 // " (deleted)" after it once an update has replaced the file (#938). It only marks the process as a claude: kill-all
 // matches the kernel's name (comm), as killall does.
 export { isClaudeExe };
-function exeLink(pid) {
+export function exeLink(pid) {
   try {
     return readlinkSync(`/proc/${pid}/exe`);
   } catch {
@@ -134,11 +134,12 @@ const READERS = new Set(['cat', 'grep', 'egrep', 'fgrep', 'wc', 'head', 'tail', 
 const XARGS_SAFE = new Set(['grep', 'egrep', 'fgrep', 'cat', 'head', 'tail', 'wc', 'ls', 'echo', 'printf', 'cp', 'mv', 'rm', 'trash', 'stat', 'file', 'touch', 'du', 'mkdir', 'basename', 'dirname']);
 // sort runs --compress-program (any start of the name); find runs -exec, -execdir, -ok, -okdir (and -delete deletes):
 // a program from XARGS_SAFE there runs nothing of the line's own (find -exec grep -l pkill {} +, #826).
+const FIND_EXEC = /^-(exec|execdir|ok|okdir)$/;
 const FORMS = {
   sort: (a) => !a.some((x) => /^--[^=]/.test(x) && 'compress-program'.startsWith(x.slice(2).split('=')[0])),
   less: (a) => !a.some((x) => /^\+/.test(x)),
   more: (a) => !a.some((x) => /^\+/.test(x)),
-  find: (a) => !a.includes('-delete') && a.every((x, i) => !/^-(exec|execdir|ok|okdir)$/.test(x) || XARGS_SAFE.has(basename(a[i + 1] ?? ''))),
+  find: (a) => !a.includes('-delete') && a.every((x, i) => !FIND_EXEC.test(x) || XARGS_SAFE.has(basename(a[i + 1] ?? ''))),
 };
 // A sed script read as sed reads it: true when s///e (any delimiter) runs its replacement, false when it runs nothing,
 // null when this reader cannot follow it (the e command among those: sedReads refuses a null script holding an e).
@@ -340,10 +341,10 @@ function says(c, name, before = '') {
   const prose = (x, i) => {
     if (!own || i <= file || argWords.slice(file + 1, i).some(runsNext)) return false;
     // A word whose text runs a command anywhere ($( … ), a backquote, <( or >(, also inside $(( ))) is no prose: shell-words
-    // marks it sub (its command is read on its own) or dyn ($(( )) keeps its text in the word, read below with runsTool).
-    // The same signs in quoted text run nothing (#985: a review quoting `pkill -f x` in single quotes), so the word's
-    // source is not searched for them.
-    if (a[i].sub || a[i].dyn) return false;
+    // marks it dyn (a substitution's command is read on its own and sets sub beside dyn; $(( )) keeps its text in the
+    // word, read below with runsTool). The same signs in quoted text run nothing (#985: a review quoting `pkill -f x` in
+    // single quotes), so the word's source is not searched for them.
+    if (a[i].dyn) return false;
     // After a bare --, the words are prose only when the first is quoted text (it holds a space): a bare word there is a
     // program, whose words are a command line (-- ssh localhost "a; pkill …", -- make CMD="…", review round 3).
     const dd = argWords.indexOf('--', file + 1);
@@ -543,15 +544,71 @@ export function check(command) {
   return '';
 }
 
-// #1025: the literal pids of each plain kill on the line (kill, /bin/kill, after a wrapper), as numbers; a pid not
-// written as a number ($PID, %1, $(pgrep …)) is not read. kill -l and -L list signals and kill nothing.
-export function killPids(line) {
+// The text a command runs as a command line of its own, read for a kill as the line is (#1033): a shell's -c text,
+// eval's words, trap's action, what xargs, watch or parallel run, find's -exec … ;, and a program that runs its argument
+// text (RUNS_TEXT: su -c, tmux, flock -c, setsid, …), each of its words and its words after its leading flags (a kill
+// later among another program's words is that program's: flock f npm test -- kill 1). A reader's words stay text
+// (echo kill 1, git commit -m "kill 1").
+function runText(w) {
+  const name = basename(w[0].t).toLowerCase();
+  const a = w.slice(1);
+  // eval, watch and parallel join their words into a shell line; xargs and find -exec run them as argv, so each word
+  // stays one word there (xargs sh -c 'kill 1').
+  const text = (ws) => ws.map((x) => x.t).join(' ');
+  const argv = (ws) => ws.map((x) => `'${x.t.replace(/'/g, "'\\''")}'`).join(' ');
+  if (SHELLS.test(name)) {
+    // A body with an expansion is read too: killPids reads only its literal pids (sh -c "kill 123 $X").
+    const b = shellBody(w);
+    return b ? [b.t] : [];
+  }
+  if (name === 'eval') return [text(a[0]?.t === '--' ? a.slice(1) : a)];
+  // flock [options] <file> <command …> or <file> -c '<command>'; -w and -E take a value.
+  if (name === 'flock') {
+    while (a[0]?.t.startsWith('-')) if (/^(-[wE]|--(timeout|wait|conflict-exit-code))$/.test(a.shift().t)) a.shift();
+    const rest = a.slice(1);
+    return /^(-c|--command)$/.test(rest[0]?.t ?? '') ? [rest[1]?.t ?? ''] : [argv(rest)];
+  }
+  if (name === 'trap') return a.filter((x) => x.t !== '--').slice(0, 1).map((x) => x.t);
+  if (name === 'xargs' || name === 'watch' || name === 'parallel') {
+    // A flag it does not know is passed over too, never read as the program (xargs --null -n 1 kill 1).
+    while (a[0]?.t.startsWith('-')) wrapperFlag(name, a.shift(), a);
+    return [name === 'xargs' ? argv(a) : text(a)];
+  }
+  if (name === 'find') {
+    const out = [];
+    a.forEach((x, i) => {
+      if (!FIND_EXEC.test(x.t)) return;
+      const e = a.findIndex((y, j) => j > i && /^[;+]$/.test(y.t));
+      out.push(argv(a.slice(i + 1, e < 0 ? a.length : e)));
+    });
+    return out;
+  }
+  if (RUNS_TEXT.test(name)) {
+    const i = a.findIndex((x) => !x.t.startsWith('-'));
+    return [...new Set([...a.map((x) => x.t), ...(i < 0 ? [] : [text(a.slice(i))])])];
+  }
+  return [];
+}
+
+// The word kill as the shell may join it: k'i'll, k\ill and k\<newline>ill are kill.
+const mayKill = (s) => /kill/i.test(s.replace(/\\\n|[\\'"]/g, ''));
+
+// #1025: the literal pids of each plain kill on the line (kill, /bin/kill, after a wrapper, in the text a runner runs),
+// as numbers; a pid not written as a number ($PID, %1, $(pgrep …)) is not read. kill -l and -L list signals and kill
+// nothing.
+export function killPids(line, depth = 0) {
   const out = [];
+  // A text a runner runs is read only when it may hold a kill, and to a fixed depth.
+  if (depth && (depth > 8 || !mayKill(line))) return out;
   for (const c of shellWords(line)) {
     const r = skipWrapper(c.w, () => true);
     const w = r.uncertain ? undefined : r.w;
+    if (!w?.length || w[0].dyn) continue;
+    for (const t of runText(w)) out.push(...killPids(t, depth + 1));
+    // A shell's here-document or here-string is its script (sh <<EOF … kill 1 … EOF).
+    if (c.body && SHELLS.test(basename(w[0].t).toLowerCase())) out.push(...killPids(c.body, depth + 1));
     // macOS finds /bin/KILL on its case-blind disk, as it finds PKILL.
-    if (!w?.length || w[0].dyn || basename(w[0].t).toLowerCase() !== 'kill') continue;
+    if (basename(w[0].t).toLowerCase() !== 'kill') continue;
     const a = w.slice(1);
     let i = 0;
     if (/^-[lL]$/.test(a[0]?.t ?? '')) continue;
@@ -573,12 +630,13 @@ const GRANTED_FORM = /^\s*kill(?:\s+-[A-Za-z0-9]+)?\s+([1-9]\d*)\s*$/;
 // user's) or of a granted pid now held by another process (pid reuse); { allow, grant } for the master's one kill a live
 // grant names; null for any other kill, which runs as before. D: the onscope data folder; session: the hook's session.
 export function killPid(command, { session, D = dataDir(), uid = process.getuid() } = {}) {
-  // As the shell reads it: k'i'll and k\ill are kill.
-  if (!/\bkill\b/i.test(command.replace(/[\\'"]/g, ''))) return null;
+  if (!mayKill(command)) return null;
   const pids = [...new Set(killPids(command))];
   if (!pids.length) return null;
   if (pids.includes(-1)) return { deny: 'kill -1 reaches every process of this user, the claude ones too' };
   if (pids.includes(0)) return { deny: 'kill 0 reaches every process in the shell\'s process group, which may hold claude' };
+  // Before any read: a ps that reads pid 1 as gone must not let its kill through.
+  if (pids.includes(1)) return { deny: "kill would reach pid 1, the system's first process: never killed from a session, grant or not" };
   // A process group (-<pgid>) is read by its leader, the process whose pid is the group's id.
   let procs;
   try {
@@ -594,7 +652,7 @@ export function killPid(command, { session, D = dataDir(), uid = process.getuid(
   // A pid with live grants none of which names its process now (an older grant of a process since ended may stand
   // beside a new one).
   for (const [pid, p] of procs) {
-    const gs = live.filter((x) => x.pid === pid);
+    const gs = live.filter((x) => x.pid === Math.abs(pid)); // kill -- -<pid>: the group its leader leads
     const g = gs[0];
     // A new ask and the owner's yes for the process the pid holds now can lift this one.
     if (g && !gs.some((x) => sameProcess(x, p))) return { deny: `pid ${pid} is no longer the process kill grant ${g.id} named (${p ? 'another start time or command: the pid was reused' : 'it has ended'})`, grantable: true };

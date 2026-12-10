@@ -53,6 +53,17 @@ test("the kill guard's and the here-document guard's deny refuse a skill command
   }
 });
 
+test('a plain kill of a pid never killed is refused in a skill command too, on its own line or after a backslash-newline (#1033)', () => {
+  for (const command of ['kill 1', 'echo a\nkill 1', 'echo a; kill\\\n 1', "sh -c 'kill -9 1'"]) {
+    const res = load(command);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.decision, 'deny', command);
+    assert.match(res.reason, /pid 1/, command);
+  }
+  // A look-alike runs: the word in a name, or a kill of a pid of the user's own.
+  for (const command of ['ls skills/killer', `kill -0 ${process.pid}`]) assert.equal(load(command).decision, undefined, command);
+});
+
 test("a skill's git commit or push is refused outright in every mode, even after a separate git add (hook answers come first)", () => {
   const { repo, env } = sandbox();
   writeFileSync(join(repo, 'loose.js'), `export const key = "${GH}";\n`);

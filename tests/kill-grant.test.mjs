@@ -95,6 +95,30 @@ test('a plain kill reads its literal pids', () => {
   assert.deepEqual(killPids('echo kill 690; git commit -m "kill 1"'), []);
 });
 
+// #1033 K7: a kill in the text a shell, eval, trap, xargs, watch, parallel, find -exec or a runner of command lines runs.
+test('a plain kill is read in the words a program runs as a command; a reader\'s words stay text', () => {
+  for (const line of ["sh -c 'kill 690'", 'bash -c "echo a; kill -9 690"', 'eval kill 690', "trap 'kill 690' EXIT", 'trap -- "kill 690" INT',
+    'xargs kill 690', 'xargs -n 1 kill -TERM 690', 'echo | xargs -I{} kill 690', 'watch kill 690', 'watch -n 1 kill 690', 'parallel kill ::: 690',
+    'find . -exec kill 690 \\;', 'find . -name x -execdir kill 690 +', "su -c 'kill 690'", "tmux new-session -d 'kill 690'", "flock /tmp/l -c 'kill 690'", 'setsid kill 690',
+    "sh -c \"sh -c 'kill 690'\"", 'nohup sh -c "kill 690" &',
+    // A body with an expansion, a nested shell's words kept whole, a flag xargs does not know (code review of #1073).
+    'sh -c "kill 690 $X"', "xargs sh -c 'kill 690'", 'find . -exec sh -c "kill 690" \\;', 'xargs --null -n 1 kill 690',
+    // eval's -- and flock's command after its lock file (the master's review of #1073).
+    'eval -- kill 690', 'flock /tmp/l kill 690', 'flock -w 5 /tmp/l kill -9 690'])
+    assert.deepEqual(killPids(line), [690], line);
+  for (const line of ["echo 'kill 690'", 'grep "kill 690" notes.txt', 'git commit -m "sh -c kill 690"', 'find . -name kill -print', "sh -c 'echo kill 690'", 'watch -n 1 date', 'flock /tmp/l npm test -- kill 690', 'flock -n 9',"tmux send-keys 'echo kill 690' Enter"])
+    assert.deepEqual(killPids(line), [], line);
+  const s = setup();
+  // Runner text is read 8 levels deep and no deeper (the cap pinned: eight evals around a kill are read, nine are not).
+  assert.deepEqual(killPids(`${'eval '.repeat(8)}kill 690`), [690]);
+  assert.deepEqual(killPids(`${'eval '.repeat(9)}kill 690`), []);
+  // A shell's here-document is its script; a backslash-newline inside the word joins it (k\<newline>ill).
+  assert.deepEqual(killPids("bash <<'EOF'\nkill 690\nEOF"), [690]);
+  assert.deepEqual(killPids('cat <<EOF\nkill 690\nEOF'), []);
+  for (const line of ['sh -c "kill 1"', 'xargs kill 1', 'find . -exec kill 1 \\;', "trap 'kill 1' EXIT", 'watch kill 1', 'eval kill -9 -1', 'sh <<EOF\nkill 1\nEOF', 'k\\\nill 1'])
+    assert.ok(killPid(line, { session: MASTER, D: s.data, uid: UID })?.deny, line);
+});
+
 test('kill-grant.mjs --ask names the live process and prints an id; never for a process never killed', () => {
   const s = setup();
   const p = live(helper.pid);
@@ -160,6 +184,20 @@ test('--grant records the grant only on the owner\'s own typed yes, after the as
   assert.match(cli(s, ['--list']).stdout, new RegExp(`${id} granted at`));
 });
 
+// #1033 K10: the other open kill-grant asks are in --grant's others list, so a yes that names this id beside another
+// waiting ask grants this one; read as a stray id, that other id would refuse it.
+test('--grant reads another open kill-grant ask as waiting, not as a stray id', () => {
+  const s = setup();
+  const id = idOf(cli(s, ['--ask', String(helper.pid)]).stdout);
+  const other = { pid: 4242, uid: UID, start: 'Mon Dec 7 10:00:00 2026', command: '/usr/libexec/exampled' };
+  const otherAsk = { at: ago(0), kind: 'ask', id: killGrantId(other), ...other };
+  writeFileSync(join(s.data, 'kill-grants.jsonl'), `${readFileSync(join(s.data, 'kill-grants.jsonl'), 'utf8')}${JSON.stringify(otherAsk)}\n`);
+  said(s, reply(`${id} kill grant, and ${otherAsk.id} kill grant`), typed(`yes ${id} and ${otherAsk.id}`));
+  const r = cli(s, ['--grant', id]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(records(s).filter((x) => x.kind === 'grant').map((x) => x.id), [id]);
+});
+
 test('--grant refuses when the pid asked for is now another process (pid reuse)', () => {
   const p = live(helper.pid);
   const was = { ...p, start: 'Mon Dec 7 09:00:00 2026' };
@@ -189,7 +227,7 @@ test('the master\'s one kill of the granted process passes once; then it meets t
   // A worker's or another session's kill of it gets no allow (and no new refusal: an own-user kill runs as before).
   assert.equal(killPid(`kill ${p.pid}`, { ...opts, session: 'session-worker-1' }), null);
   // Only the one command alone: with another step, a second pid, or as pkill or killall, no allow.
-  for (const line of [`kill ${p.pid}; echo done`, `kill ${p.pid} ${spawnSync('true').pid}`, `sh -c 'kill ${p.pid}'`, `pkill -f exampled`, `killall node`]) assert.equal(killPid(line, opts), null, line);
+  for (const line of [`kill ${p.pid}; echo done`, `echo x; kill ${p.pid}`, `true && kill ${p.pid}`, `kill ${p.pid} ${spawnSync('true').pid}`, `sh -c 'kill ${p.pid}'`, `pkill -f exampled`, `killall node`]) assert.equal(killPid(line, opts), null, line);
   const ok = killPid(`kill -TERM ${p.pid}`, opts);
   assert.equal(ok.grant, killGrantId(p));
   assert.match(ok.allow, /now used/);
@@ -215,15 +253,32 @@ test('a grant older than 10 minutes passes nothing', () => {
 
 test('pid reuse: a granted pid now held by another start time or command is refused, for every session', () => {
   const p = live(helper.pid);
-  for (const o of [{ start: 'Mon Jan 1 00:00:00 2024' }, { command: '/usr/libexec/exampled' }]) {
+  // Another uid under the same pid, start and command is another process too (#1033 K10).
+  for (const o of [{ start: 'Mon Jan 1 00:00:00 2024' }, { command: '/usr/libexec/exampled' }, { uid: UID + 1 }]) {
     // A grant for an earlier process under the same pid: its id hashes that process's fields.
     const s = setup({ grants: [grantOf({ ...p, ...o })] });
     for (const session of [MASTER, 'session-worker-1']) {
-      const r = killPid(`kill ${p.pid}`, { session, D: s.data, uid: UID });
-      assert.match(r?.deny ?? '', /no longer the process .* pid was reused/);
-      assert.equal(r.grantable, true);
+      // Its process group, named by the granted pid as its leader, too (#1033 K5).
+      for (const line of [`kill ${p.pid}`, `kill -- -${p.pid}`, `kill -9 -${p.pid}`]) {
+        const r = killPid(line, { session, D: s.data, uid: UID });
+        assert.match(r?.deny ?? '', /no longer the process .* pid was reused/, `${line} ${JSON.stringify(o)}`);
+        assert.equal(r.grantable, true);
+      }
     }
   }
+});
+
+test('ps reads the whole command line, however long, so a grant names the process exactly (#1033 K10)', async (t) => {
+  const tail = `${'x'.repeat(400)}-end`;
+  const long = spawn(process.execPath, ['-e', keep, tail], { stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => endChild(long));
+  // procps ps cuts its line to COLUMNS without -ww (Linux, as CI runs it); macOS ps cuts nothing off a terminal, so
+  // there this pins only the reading.
+  const cols = process.env.COLUMNS;
+  process.env.COLUMNS = '80';
+  t.after(() => (cols === undefined ? delete process.env.COLUMNS : (process.env.COLUMNS = cols)));
+  const p = live(long.pid);
+  assert.ok(p.command.endsWith(tail), p.command.slice(-60));
 });
 
 test('never killed, grant or not: pid 1, -1, a claude process, another user\'s process', () => {
@@ -265,6 +320,11 @@ test('a ps that fails refuses the kill; a pid with no process is gone', () => {
   fake('case "$*" in *comm=*) echo "ps: Operation not permitted" >&2; exit 1 ;; esac\nexec /bin/ps "$@"');
   assert.equal(decision(run('kill 1')), 'deny');
   assert.match(run(`kill ${helper.pid}`).stdout, /could not read the process/);
+  // The process ends between the two reads: the name read finds none (exit 1, nothing on stderr). It is gone, so the
+  // kill meets the guard as before, not as a failed read; pid 1 is refused before any read (#1033 K6).
+  fake('case "$*" in *comm=*) exit 1 ;; esac\nexec /bin/ps "$@"');
+  assert.equal(decision(run(`kill ${helper.pid}`)), 'none');
+  assert.match(run('kill 1').stdout, /pid 1, the system's first process/);
   // A real ps on a pid no process holds: exit 1, nothing on stderr; the kill meets the guard as before. (macOS ps
   // writes an error for a pid past its range, 999999, so such a kill is refused as a failed read.)
   fake('exec /bin/ps "$@"');
@@ -299,6 +359,8 @@ test('the hook allows the master\'s granted kill once, refuses pid 1, and leaves
   assert.match(why, /No kill grant lifts this/);
   assert.doesNotMatch(why, /--ask/);
   assert.equal(decision(hook(s, 'echo a\nkill 1', MASTER)), 'deny');
+  // The prefilter reads a backslash-newline after kill as the JSON spells it (\\\n), and a wrapped kill (#1033 K7, K9).
+  for (const line of ['echo a; kill\\\n 1', 'echo a\nkill\\\n -9 1','sh -c "kill 1"', 'find . -exec kill 1 \\;']) assert.equal(decision(hook(s, line, MASTER)), 'deny', line);
   // A tab is a space to the shell; the prefilter reads the JSON, where it is \t.
   assert.equal(decision(hook(s, 'kill\t1', MASTER)), 'deny');
   assert.equal(decision(hook(s, 'ls;\tkill 1', MASTER)), 'deny');

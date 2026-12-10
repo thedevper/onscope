@@ -41,8 +41,11 @@ function ansiC(line, k) {
       t += String.fromCharCode(parseInt(m, 8) & 0xff);
       k += m.length - 1;
       continue;
-    } else if (c === 'c' && line[k + 1]) {
+    } else if (c === 'c' && line[k + 1] && line[k + 1] !== "'") {
+      // \cX is control-X. Before the closing quote \c is text and the quote ends the string; \c\ takes the escaped
+      // character after it along (\c\\, \c\'), so a quote escaped there ends nothing (bash 3.2 and zsh, measured; #1033).
       t += String.fromCharCode(line[++k].charCodeAt(0) & 0x1f);
+      if (line[k] === '\\' && /['\\]/.test(line[k + 1] ?? '') && line[++k] === "'") t += "'";
       continue;
     } else {
       t += Object.hasOwn(C_ESC, c) ? C_ESC[c] : `\\${c}`;
@@ -351,9 +354,11 @@ export function subEnd(line, i, close) {
 // index where the command of the one at k starts, or -1: backslash-newlines inside ${ are joined first, as the shell joins
 // them ($\<newline>{ cmd; } is one too, master review). shellWords reads the command as its own, like $( ), and marks the
 // command holding it unsure, since the shells that do not run it read other ends there.
+// The index after the backslash-newlines at j, which the shell joins away. In a ` ` substitution's text \\ is one \ when
+// it runs, so \\<newline> joins there too (Gemini review).
+const joined = (line, j, tick) => (line.startsWith('\\\n', j) ? joined(line, j + 2, tick) : tick && line.startsWith('\\\\\n', j) ? joined(line, j + 3, tick) : j);
 export function funsub(line, k, tick = false) {
-  // In a ` ` substitution's text \\ is one \ when it runs, so \\<newline> joins there too (Gemini review).
-  const skip = (j) => (line.startsWith('\\\n', j) ? skip(j + 2) : tick && line.startsWith('\\\\\n', j) ? skip(j + 3) : j);
+  const skip = (j) => joined(line, j, tick);
   if (line[k] !== '$' || line[skip(k + 1)] !== '{') return -1;
   const j = skip(skip(k + 1) + 1);
   return /[\s|]/.test(line[j]) ? j + (line[j] === '|') : -1;
@@ -464,6 +469,12 @@ export function shellWords(line, depth = 0, offset = 0, tick = false, seen = new
   open(false);
   for (; k < line.length; k++) {
     const c = line[k];
+    // A backslash-newline between $ and ( joins them, in double quotes too, as the shell reads it: $\<newline>( is $(
+    // (#1034). Read on from the last newline, so the substitution below sees its ( next.
+    if (c === '$' && q !== "'") {
+      const j = joined(line, k + 1, tick);
+      if (j > k + 1 && line[j] === '(') k = j - 1;
+    }
     const two = line.slice(k, k + 2);
     // A funsub runs its command as its own, as a $( ) does, so that is read too; the text around it, and every end, is
     // read as without it, so where the shells end it elsewhere ("${ x" ; cmd) nothing is hidden (Gemini review). In a ` `
