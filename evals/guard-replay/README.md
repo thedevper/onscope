@@ -1,6 +1,6 @@
 # Guard replay
 
-Before a release that changes a guard (secret-scan, rm-trash, or the safety checks of the
+Before a release that changes a guard (secret-scan, or the safety checks of the
 safety-confirm flow), the master replays the real Bash commands of the last 7 days through the new
 guards and reads what they would block. A guard that blocks a read-only command is a release stopper.
 
@@ -26,9 +26,10 @@ commands ran in; it only reads them.
 ## What it prints
 
 - One line per guard, answer and reason, with its count. The answers: `block` (a deny, or the hook
-  exiting 2), `ask` (a permission prompt), `warn` (a message only, as in bypassPermissions),
-  `rewrite` (rm-trash moved a plain `rm` to the Trash; the command still ran) and `error` (the hook
-  itself failed, counted as a block). Paths, numbers and quoted text are taken out of a reason so
+  exiting 2), `ask` (a permission prompt), `warn` (a message only, as in bypassPermissions)
+  and `error` (the hook itself failed, counted as a block). A plain `rm` is no guard's to count:
+  the rm-to-Trash rewrite is gone (#702), and Claude Code's own rm approval and the `Bash(rm *)` deny
+  rule decide it. Paths, numbers and quoted text are taken out of a reason so
   like answers group.
 - Every blocked command, with its time, permission mode and the guard's reason. `[READ-ONLY]` marks a
   read-only one; `[folder gone]` marks one whose folder no longer exists. Lines holding a credential
@@ -83,13 +84,14 @@ glob) or `cd -` is not judged, so such a line counts as before.
   hook input the session would have sent: the command, its recorded folder and the session's permission
   mode at that point. It runs only for a line its own `gitActions` reads as a git commit or push (the
   hook returns at once on any other).
-- rm-trash and the safety checks run from the mod's own code (`mods/rm-trash.tsx`, types stripped by
+- The safety checks run from the mod's own code (`mods/safety-guard.tsx`, types stripped by
   node), in the mod's order, the first deny answering: a nested claude that skips permissions, a
-  `safety.mjs` that is not an onscope plugin's own, then the rm-trash rewrite. The order is copied from the
+  `safety.mjs` that is not an onscope plugin's own, then a switch-file write and an interpreter's tree
+  delete. The order is copied from the
   mod's Bash handler; when that handler changes, change `modCheck()` with it. The mod accepts only its
   own plugin root's `safety.mjs`; the replay accepts any installed onscope plugin's, since a transcript
   names the version that session ran. A nested claude while a switch change waits for the owner's yes is left
-  out: that depends on a live pending file, not on the command. The rm-trash switch is taken as on.
+  out: that depends on a live pending file, not on the command.
 - The hooks get `CLAUDE_CONFIG_DIR` set to a scratch copy of `settings.json` and the onscope switch
   files, so the owner's switches count and nothing in the real config folder is written; the copy is
   removed at the end. The guards read git (log, diff, status) and files; they write nothing and send
