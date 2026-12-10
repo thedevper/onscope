@@ -70,7 +70,9 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, now = Date.now, g
       boxRead = false;
       out.push([`inbox-unread:${err.code ?? 'error'}`, `the master's inbox could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): reports may wait there unseen; check ${inboxFile(D, MASTER_BOX)}`]);
     }
-    for (const m of box) if (m.read === null && old(m)) out.push([`inbox:${m.id}`, `report ${m.id} from ${m.from} waits in the master's inbox (sent ${hhmm(m.at)}): read it now with worker.mjs --inbox ${MASTER_BOX}`]);
+    // A report asking for a fresh restart (brief.md) names --fresh too; --inbox verifies who sent it first (#996 item 4).
+    const fresh = (m) => (!m.note && /restart me fresh/i.test(String(m.text ?? '')) ? `; it asks for a fresh restart: once --inbox shows it verified, run worker.mjs --fresh ${m.from}` : '');
+    for (const m of box) if (m.read === null && old(m)) out.push([`inbox:${m.id}`, `report ${m.id} from ${m.from} waits in the master's inbox (sent ${hhmm(m.at)}): read it now with worker.mjs --inbox ${MASTER_BOX}${fresh(m)}`]);
     let workers = [];
     try {
       workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string');

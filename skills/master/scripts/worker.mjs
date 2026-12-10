@@ -170,6 +170,9 @@ const approvedLine = (name) => `node ${WORKER_CMD} --approved ${name}`;
 const PENDING_LINE = `node ${WORKER_CMD} --pending`;
 const CHECKS_LINE = `node ${WORKER_CMD} --checks`; // brief.md's {{checks}} (#821)
 const CONTEXT_LINE = `node ${WORKER_CMD} --context "\${CLAUDE_CODE_SESSION_ID}"`; // brief.md's {{context}} (#964)
+// brief.md's {{drafts}} and {{draftsDoc}} (#1036 item 5): the plugin's skill-drafts script and its usage, by full path.
+const DRAFTS_LINE = `node ${join(ROOT, 'scripts', 'skill-drafts.mjs')} write …`;
+const DRAFTS_DOC = join(ROOT, 'docs', 'skill-drafts.md');
 // What Claude Code's worktree guard refuses a worktree-isolated worker, probed in one (#544, #547; Claude Code 2.1.330):
 // git aimed at the main clone (git -C <main>, cd <main> && git), a heredoc line with a quote inside {…}, and a
 // command line holding the word bind once it has a redirect, a pipe, &&, ; or $(…) (read as the shell builtin). Each brief
@@ -1304,7 +1307,10 @@ async function fresh(name) {
   if (!text) no(`its thread ${w.thread} could not be read`);
   const mine = new Set([w.session, s?.sessionId, lastLive(lastLiveIds(), w)].filter(Boolean).map(sessionSlug));
   const notes = text.split(/^## Notes$/m)[1]?.split(/^## /m)[0] ?? '';
-  if (![...notes.matchAll(/^- \S+ \S+ ([^\s:]+): handoff:/gm)].some((m) => mine.has(sessionSlug(m[1])))) no(`its thread ${w.thread} has no handoff note from its session (--note "handoff: …"): ask it to write one, then run --fresh ${name} again`);
+  // #996 item 2: the session's newest note must be the handoff; one it wrote before later work of its own is stale.
+  const own = [...notes.matchAll(/^- \S+ \S+ ([^\s:]+): (handoff:)?/gm)].filter((m) => mine.has(sessionSlug(m[1])));
+  if (!own.some((m) => m[2])) no(`its thread ${w.thread} has no handoff note from its session (--note "handoff: …"): ask it to write one, then run --fresh ${name} again`);
+  if (!own.at(-1)[2]) no(`its thread ${w.thread} has a note from its session after its last handoff: ask it to write the handoff again (--note "handoff: …"), then run --fresh ${name} again`);
   const domain = frontmatter(text).domain;
   if (typeof domain !== 'string' || !domain) no(`its thread ${w.thread} names no domain`);
   const tail = `Resume from the handoff in ${w.thread}.`;
@@ -2206,7 +2212,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -2727,7 +2733,7 @@ function rebriefHow(w, file) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };

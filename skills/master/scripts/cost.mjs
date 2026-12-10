@@ -47,6 +47,7 @@ function* lines(text, ...has) {
 // after a compaction (a compact_boundary line between it and the call before) that is a `compactions`, the
 // expected cost of a summary replacing the context; any other is a miss (the cache expired, or the model, tools
 // or system prompt changed). `first` is the session's own first call, null when that call came before `since`.
+const isCompact = (r) => r?.type === 'system' && r.subtype === 'compact_boundary';
 const empty = () => ({ ...Object.fromEntries(SUMS.map((k) => [k, 0])), first: null, models: {} });
 
 export function usageOf(text, since = 0) {
@@ -55,7 +56,7 @@ export function usageOf(text, since = 0) {
   let compacted = false;
   for (const r of lines(text, '"usage"', '"compact_boundary"')) {
     line += 1;
-    if (r.type === 'system' && r.subtype === 'compact_boundary') {
+    if (isCompact(r)) {
       compacted = true;
       continue;
     }
@@ -88,7 +89,7 @@ const promptOf = (t) => t.input + t.cacheWrite + t.cacheRead;
 export const hitRate = (t) => (promptOf(t) ? t.cacheRead / promptOf(t) : 0);
 
 // #964: the context a session carries now: its last call's prompt (input + cache write + cache read), from the last
-// CONTEXT_TAIL bytes of its transcript, or null when that holds no usage line. The master's restart step and the
+// CONTEXT_TAIL bytes of its transcript, or null when that holds no usage line after the last compaction. The master's restart step and the
 // worker brief's "Keep your context small" read it here (worker.mjs --context), in place of a pasted one-liner.
 // The transcript is <config>/projects/<cwd slug>/<session>.jsonl (wake.mjs transcriptFile) when `cwd` is given, else
 // the newest file of that id in any project folder (a session's cwd may have moved since it started).
@@ -107,11 +108,17 @@ export function contextOf(session, { cwd, config = configDir() } = {}) {
     closeSync(fd);
   }
   for (const l of text.split('\n').reverse()) {
-    if (!l.includes('"usage"')) continue;
+    if (!l.includes('"usage"') && !l.includes('"compact_boundary"')) continue;
+    let r;
     try {
-      const m = JSON.parse(l).message;
-      if (m?.usage && m.model !== '<synthetic>') return promptOf(callOf(m.usage));
-    } catch {} // the first line is cut by the tail, the last may be mid-write
+      r = JSON.parse(l);
+    } catch {
+      continue; // the first line is cut by the tail, the last may be mid-write
+    }
+    // #1033: a compaction after the last call left only its summary: the call before it is not the context now.
+    if (isCompact(r)) return null;
+    const m = r?.message;
+    if (m?.usage && m.model !== '<synthetic>') return promptOf(callOf(m.usage));
   }
   return null;
 }

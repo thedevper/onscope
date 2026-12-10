@@ -419,7 +419,10 @@ export function mergePush(req) {
   if (!m) return false;
   const { lease, lr, src, dst = src } = m.groups;
   if ([src, dst].some((r) => /^refs\/tags\/|^v?\d+(?:\.\d+)+$/.test(r))) return false;
-  return !lease || (dst === src && !/^(?:main|master|HEAD)$/.test(dst) && leaseNames(lr, dst));
+  // #1033: a branch by its full ref name (refs/heads/main) or git's heads/main shorthand, which a push resolves to
+  // refs/heads/main, is that branch, for the main check and the self-push check.
+  const [s, d] = [src, dst].map((r) => r.replace(/^(?:refs\/)?heads\//, ''));
+  return !lease || (d === s && !/^(?:main|master|HEAD)$/.test(d) && leaseNames(lr, d));
 }
 const oneLine = (s) => String(s).replace(/\s+/g, ' ').trim();
 // #356: the owner's press in the master pane, as the worker's own transcript has it. The pane wakes a background worker

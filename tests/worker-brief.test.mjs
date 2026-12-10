@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
@@ -140,6 +140,19 @@ test('a fitted role brings its done-check into the brief; only a release worker 
   assert.match(skillsLine(brief('cut')), /invoke the skill `onscope:git`/);
   assert.doesNotMatch(brief('feat-one'), /onscope:git/);
   assert.match(brief('feat-one'), /^\*\*Role done-check \(dev\):\*\*/m, 'a rebrief keeps the fitted done-check');
+});
+
+// #1033 (#1036 item 5): the skill-draft line names the plugin's own skill-drafts.mjs and its usage doc by full path,
+// at a start and a rebrief, so the worker can run it from its own repo.
+test('the skill-draft line names skill-drafts.mjs and docs/skill-drafts.md by their full paths at a start and a rebrief', () => {
+  const s = fx.setup();
+  const line = /^- \*\*Skill draft \(#657\), optional:\*\* .*with `node (\/\S+\/scripts\/skill-drafts\.mjs) write …` \(usage: (\/\S+\/docs\/skill-drafts\.md)\)/m;
+  const started = line.exec(fx.briefOf(s, 'drafts-a'));
+  assert.ok(started, 'the line names both paths');
+  assert.ok(existsSync(started[1]) && existsSync(started[2]), `${started[1]} and ${started[2]} exist`);
+  assert.equal(fx.start(s, 'drafts-b', ['--thread', 'shop-demo/drafts-b']).code, 0);
+  assert.equal(fx.run(s, ['--rebrief', 'drafts-b']).code, 0);
+  assert.deepEqual(line.exec(readFileSync(join(s.data, 'briefs', 'drafts-b.md'), 'utf8'))?.slice(1), started.slice(1));
 });
 
 // #978 (#964): the brief's {{context}} is filled at a start and a rebrief (a dropped fill ships an empty

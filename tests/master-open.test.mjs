@@ -418,8 +418,9 @@ test('in the master, current settings with an out-of-date shim are rewritten', (
   assert.doesNotMatch(start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed }), /rewritten/);
 });
 
-// #829: an Orca chat (Orca 1.4.284 runs Claude Code there with CLAUDE_CODE_ENTRYPOINT=orca and ORCA_STRUCTURED_SESSION=1,
-// and sets TERM_PROGRAM=Orca only in its terminal tabs) is in Orca too: --open asks Orca for a tab, never Terminal.app.
+// #829: an Orca chat (Orca 1.4.284 runs Claude Code there with CLAUDE_CODE_ENTRYPOINT=orca and ORCA_STRUCTURED_SESSION
+// set, which lib/orca.mjs inOrcaSession reads as any non-empty value, and sets TERM_PROGRAM=Orca only in its terminal
+// tabs) is in Orca too: --open asks Orca for a tab, never Terminal.app.
 // The fake Orca CLI is a /bin/sh script (worker.mjs runs Orca's under env -i); the fake osascript logs a Terminal window.
 test('--open from an Orca chat (no TERM_PROGRAM=Orca) opens the master in a new Orca tab, not a Terminal window', () => {
   const s = setup();

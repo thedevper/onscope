@@ -152,4 +152,25 @@ test('contextOf: the last non-synthetic call of a session, found by id or by its
   assert.equal(cli.code, 0, cli.stderr);
   assert.equal(cli.stdout, 'context unknown: no usage line read\n');
   assert.match(run('skills/master/scripts/cost.mjs', { args: ['--cwd', cwd], env: { HOME: config, CLAUDE_CONFIG_DIR: config } }).stderr, /--cwd goes with --context/);
+  // #1033: --context reads one session; --since and --json belong to the cost table and are refused beside it.
+  for (const extra of [['--since', '2026-12-01'], ['--json']]) {
+    const r = run('skills/master/scripts/cost.mjs', { args: ['--context', id, ...extra], env: { HOME: config, CLAUDE_CONFIG_DIR: config } });
+    assert.equal(r.code, 1, extra.join(' '));
+    assert.equal(r.stderr, 'onscope cost: --context takes only --cwd\n', extra.join(' '));
+    assert.equal(r.stdout, '', extra.join(' '));
+  }
+});
+
+// #1033: a compaction after the last usage line leaves only its summary in the context, so that line (the context
+// before it) is no longer the context now: unknown until the next call reports one. A call after the boundary counts.
+test('contextOf: a compact_boundary after the last usage line reads unknown, a call after it reads that call', () => {
+  const config = tempDir();
+  const id = '0a1b2c3d-0000-4000-8000-000000001033';
+  const file = transcriptFile(config, id, '/Users/owner/work/example-app');
+  mkdirSync(dirname(file), { recursive: true });
+  const boundary = { type: 'system', subtype: 'compact_boundary', timestamp: '2026-12-05T10:02:00Z' };
+  writeFileSync(file, jsonl([call('m1', '2026-12-05T10:01:00Z', [3, 1000, 160000, 7]), boundary]));
+  assert.equal(contextOf(id, { config }), null);
+  writeFileSync(file, jsonl([call('m1', '2026-12-05T10:01:00Z', [3, 1000, 160000, 7]), boundary, prompt('go on'), call('m2', '2026-12-05T10:03:00Z', [2, 9000, 12000, 5])]));
+  assert.equal(contextOf(id, { config }), 21002);
 });

@@ -19,6 +19,9 @@ test('#962: mergePush takes the lease forms the broker runs for the branch pushe
     `git push --force-with-lease=fix/demo:${'a'.repeat(64)} origin fix/demo`,
     `git push -u --force-with-lease=fix/demo:${sha} origin fix/demo:fix/demo`,
     'git push origin fix/demo',
+    // #1033: the PR branch by its full ref name is the same branch.
+    `git push --force-with-lease=fix/demo:${sha} origin fix/demo:refs/heads/fix/demo`,
+    `git push --force-with-lease=refs/heads/fix/demo:${sha} origin refs/heads/fix/demo`,
   ]) assert.equal(push(c), true, c);
 });
 
@@ -30,6 +33,16 @@ test('#962: mergePush refuses the lease forms the broker sends to the owner', ()
     `git push --force-with-lease=fix/demo:${sha} origin main`,
     `git push --force-with-lease=main:${sha} origin main`,
     `git push --force-with-lease=fix/demo:${sha} origin fix/demo:main`,
+    // #1033: main by its full ref name is main too.
+    'git push --force-with-lease origin refs/heads/main',
+    'git push --force-with-lease origin refs/heads/master',
+    `git push --force-with-lease=refs/heads/main:${sha} origin refs/heads/main`,
+    'git push --force-with-lease origin refs/heads/HEAD',
+    'git push --force-with-lease origin fix/demo:refs/heads/main',
+    'git push --force-with-lease origin heads/main', // git's shorthand: a push to it lands on refs/heads/main
+    'git push --force-with-lease origin heads/master',
+    'git push --force-with-lease origin refs/heads/main:main',
+    `git push --force-with-lease=fix/demo:${sha} origin refs/heads/fix/demo:refs/heads/main`,
     `git push --force-with-lease=fix/demo:${sha} origin +fix/demo`,
     `git push --force-with-lease=fix/b:${sha} origin fix/a:fix/b`, // a forced push to another branch
     'git push --force-with-lease origin fix/a:fix/b',

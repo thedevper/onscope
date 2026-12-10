@@ -32,6 +32,16 @@ test('a report unread past the grace is named once by its id, and a read one is 
   assert.deepEqual(await lines(), []);
 });
 
+// #1033 (#996 item 4): a report asking for a fresh restart (brief.md) names --fresh too, after the read that verifies it.
+test('a waiting "restart me fresh" report names --fresh after --inbox master; another report does not', async () => {
+  const D = tempDir();
+  const a = send(D, MASTER_BOX, { from: 'refund', text: 'context 152000: Restart me fresh' });
+  const b = send(D, MASTER_BOX, { from: 'ledger', text: 'PR open' });
+  const out = new Map(await inboxWatch({ D, claude: null, run: runner(null), now: later })());
+  assert.match(out.get(`inbox:${a.id}`), /: read it now with worker\.mjs --inbox master; it asks for a fresh restart: once --inbox shows it verified, run worker\.mjs --fresh refund$/);
+  assert.match(out.get(`inbox:${b.id}`), /worker\.mjs --inbox master$/);
+});
+
 test('a worker whose session ended with an unread message is named for --nudge; a running one is not', async () => {
   const D = tempDir();
   registry(D, [bg('refund'), bg('search'), { name: 'mine', kind: 'adopted', session: 'sid-mine' }]);

@@ -177,6 +177,25 @@ test('--fresh refuses while an approval of the worker is open, its inbox holds a
   assert.equal(bgStarts(old.s).length, 1);
 });
 
+// #1033 (#996 item 2): a handoff its session wrote before later work is stale: the session's newest note must be the
+// handoff. A note by another session (the master's) after it changes nothing.
+test('--fresh refuses a handoff its session wrote before a later note of its own; a later note by another session passes', () => {
+  const stale = started();
+  const file = threadFile(stale.s, 'refund');
+  writeFileSync(file, `${readFileSync(file, 'utf8')}- 2026-12-05 11:00 ${stale.w.session}: H1 ruled out by the CSV probe\n`);
+  const r = run(stale.s, ['--fresh', 'refund']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /refund was not restarted: its thread thread:refund has a note from its session after its last handoff: ask it to write the handoff again \(--note "handoff: …"\), then run --fresh refund again\. Nothing was changed/);
+  assert.deepEqual(workers(stale.s), [stale.w]);
+  assert.equal(bgStarts(stale.s).length, 1);
+
+  const other = started();
+  const f2 = threadFile(other.s, 'refund');
+  writeFileSync(f2, `${readFileSync(f2, 'utf8')}- 2026-12-05 11:00 abab1212-0000-4000-8000-master: passed on the owner's answer\n`);
+  assert.equal(run(other.s, ['--fresh', 'refund']).code, 0);
+  assert.equal(bgStarts(other.s).length, 2);
+});
+
 test('--fresh refuses an entry that is no background worker; a start that fails after the end names the full start line', () => {
   const { s, w } = started();
   const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
