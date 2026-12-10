@@ -37,6 +37,25 @@ test('a red default branch is one line keyed by its run; the newest finished run
   assert.deepEqual(green, [], 'a later green run clears it');
 });
 
+// #1065: a failed run whose jobs never ran a step says "did not run"; a real failure, or an unreadable job list, stays red.
+test('a failed run whose job was never acquired says CI did not run; a real failure or a failed job read stays red', async () => {
+  const D = tempDir();
+  const withJobs = (jobs) => async (argv) => (argv[1] === 'run' && argv[2] === 'view' ? (jobs === null ? { exitCode: 1, stdout: '', stderr: 'HTTP 502' } : ok({ jobs })) : ok([ghRun(8, 'test', 'failure')]));
+  const read = async (jobs) => (await changeWatch({ D, run: withJobs(jobs), claude: null, repos: ['/x'], ...one })())[0][1];
+  const calls = [];
+  const out = await changeWatch({ D, run: async (argv) => (calls.push(argv), withJobs([{ conclusion: 'cancelled', steps: [] }])(argv)), claude: null, repos: ['/x'], ...one })();
+  assert.deepEqual(keys(out), ['main-norun:acme/app:8'], 'its own key, so a run first said red by a failed job read is corrected');
+  assert.equal(out[0][1], 'acme/app main CI did not run: runner not acquired, rerun it (https://github.com/acme/app/actions/runs/8)');
+  assert.deepEqual(calls[1], ['gh', 'run', 'view', '8', '-R', 'acme/app', '--json', 'jobs']);
+  const red = /CI is red: test failure on 8abcdef0/;
+  assert.match(await read([{ conclusion: 'failure', steps: [{ conclusion: 'success' }, { conclusion: 'failure' }] }]), red);
+  assert.match(await read([{ conclusion: 'cancelled', steps: [{ conclusion: 'success' }, { conclusion: 'cancelled' }] }]), red, 'a job that ran steps then timed out is real');
+  assert.match(await read([{ conclusion: 'cancelled', steps: [{ conclusion: 'cancelled' }] }]), red, 'a job hung in its first step started');
+  assert.match(await read([{ conclusion: 'cancelled', steps: [] }, { conclusion: 'failure', steps: [{ conclusion: 'failure' }] }]), red);
+  assert.match(await read([]), red);
+  assert.match(await read(null), red, 'a failed job read never hides red');
+});
+
 test('timed_out and startup_failure are red; a newer cancelled or skipped run does not hide a red one', async () => {
   const D = tempDir();
   const runs = [ghRun(9, 'test', 'cancelled'), ghRun(8, 'test', 'failure'), ghRun(7, 'lint', 'skipped'), ghRun(6, 'lint', 'timed_out'), ghRun(5, 'build', 'startup_failure'), ghRun(4, 'docs', 'cancelled')];
@@ -60,6 +79,7 @@ test('a red branch stays open through a failed gh read, so it is not said again 
   const answers = [[ghRun(8, 'test', 'failure')], null, [ghRun(8, 'test', 'failure')]];
   let n = 0;
   const run = async (argv) => {
+    if (argv[2] === 'view') return runner()(argv); // the failed run's job read is no list read
     const v = answers[n++];
     return v === null ? { exitCode: 1, stdout: '', stderr: 'HTTP 502' } : runner({ runs: v })(argv);
   };
@@ -112,13 +132,14 @@ test('reads at most every everyMs and keeps the last lines in between', async ()
   const calls = [];
   const c = clock();
   const lines = changeWatch({ D, run: runner({ runs: [ghRun(8, 'test', 'failure')] }, calls), claude: null, repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
+  const lists = () => calls.filter((a) => a[2] === 'list').length;
   assert.equal((await lines()).length, 1);
   c.t += 4 * MIN;
   assert.equal((await lines()).length, 1);
-  assert.equal(calls.length, 1);
+  assert.equal(lists(), 1);
   c.t += MIN;
   await lines();
-  assert.equal(calls.length, 2);
+  assert.equal(lists(), 2);
 });
 
 const registry = (D, workers) => writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers }));
@@ -149,7 +170,7 @@ test('the settle re-read lists the sessions again without reading CI again', asy
   assert.deepEqual(keys(await lines()), ['main-red:acme/app:8']);
   c.t += STALL_SETTLE_MS;
   assert.deepEqual(keys(await lines()), ['main-red:acme/app:8', 'dead:refund:sid-refund']);
-  assert.deepEqual(calls.map((a) => a[0]).sort(), ['/bin/claude', '/bin/claude', 'gh'], 'gh once, the listing twice');
+  assert.deepEqual(calls.filter((a) => a[2] !== 'view').map((a) => a[0]).sort(), ['/bin/claude', '/bin/claude', 'gh'], 'gh list once, the listing twice');
 });
 
 test('a worker back to running before the settle time is not named', async () => {

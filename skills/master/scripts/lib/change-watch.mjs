@@ -87,9 +87,24 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
     const last = new Map();
     // A cancelled or skipped run says nothing about the branch (a newer push cancels one), so it never hides a red one.
     for (const x of runs) if (x?.status === 'completed' && !['cancelled', 'skipped'].includes(x.conclusion) && !last.has(x.workflowName)) last.set(x.workflowName, x);
-    return [...last.values()]
-      .filter((x) => ['failure', 'timed_out', 'startup_failure'].includes(x.conclusion))
-      .map((x) => [`main-red:${repo}:${x.databaseId}`, `${repo} ${branch} CI is red: ${x.workflowName} ${x.conclusion} on ${String(x.headSha).slice(0, 8)} (${x.url}): find the merge that broke it and start a fix before the next merge lands on it`]);
+    const failed = [...last.values()].filter((x) => ['failure', 'timed_out', 'startup_failure'].includes(x.conclusion));
+    return Promise.all(failed.map(async (x) => {
+      const key = `main-red:${repo}:${x.databaseId}`;
+      // Its own key: a run first said red because the job read failed still gets the right line once a read works.
+      if (await neverRan(repo, x.databaseId)) return [`main-norun:${repo}:${x.databaseId}`, `${repo} ${branch} CI did not run: runner not acquired, rerun it (${x.url})`];
+      return [key, `${repo} ${branch} CI is red: ${x.workflowName} ${x.conclusion} on ${String(x.headSha).slice(0, 8)} (${x.url}): find the merge that broke it and start a fix before the next merge lands on it`];
+    }));
+  };
+  // A failed run whose jobs all ended cancelled or skipped without one step that ran (a hosted runner never picked the job
+  // up) tested nothing. Any failed read or unexpected shape is false: it never hides red.
+  const neverRan = async (repo, id) => {
+    const r = await run(['gh', 'run', 'view', String(id), '-R', repo, '--json', 'jobs'], 30_000, D);
+    try {
+      const jobs = r?.exitCode === 0 ? JSON.parse(r.stdout)?.jobs : undefined;
+      return Array.isArray(jobs) && jobs.length > 0 && jobs.every((j) => ['cancelled', 'skipped'].includes(j?.conclusion) && Array.isArray(j.steps) && j.steps.length === 0) && jobs.some((j) => j.conclusion === 'cancelled');
+    } catch {
+      return false;
+    }
   };
   const mainRed = async () => (await Promise.all(dirs.map(readRepo))).flat();
   const deadWorkers = async (t) => {
