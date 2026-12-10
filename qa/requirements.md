@@ -53,6 +53,11 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC3.4 The master in the Orca tab shows the same master pane as in cmux, and a permission request is answered by a press in that pane.
 - AC3.5 The environment of the master in the Orca tab holds none of Orca's agent variables (`env` in that session lists none whose name starts `ORCA_`).
 
+- AC3.6 orca-bridge's `bots/morning-report.json` parses as JSON, is marked read-only, and is scheduled `45 7 * * 1-5` on the Mac's own zone (Monday to Friday at 07:45, after the 07:30 report; `--timezone Asia/Bangkok` on a Mac set to Bangkok) (#1046).
+- AC3.7 That template's one command runs only `sh`, `date`, `head`, `grep`, `cat` and `echo`, and its prompt says to run only that command and never merge, delete, post, approve or push.
+- AC3.8 Run in a shell, that command prints today's `<config>/onscope/morning-report.md` as it is; with no file it prints `No morning report: <file> does not exist.`, and with an older file `No morning report for today (<date>) yet. The newest is: <its first line>`.
+- AC3.9 `orca.mjs bot install morning-report --dry-run` prints `would run: orca automations create --name 'onscope morning report' …` and calls Orca for nothing; without `--dry-run` it creates that automation once, and leaves one of the same name as it is.
+
 **Open:** AC3.5 assumes Orca's agent variables all start `ORCA_`; assumption: check against the list in orca-bridge's `scripts/orca.mjs` before a test pins it.
 
 ## R4 Start and brief a worker

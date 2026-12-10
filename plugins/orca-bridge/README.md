@@ -148,6 +148,39 @@ mode), so this layout applies there. To read the exact width, press `r` (รา�
 is above 60, the phone gets the docked layout, not this one. Its `pane.columns` alone does not say inline or docked: a
 docked desk pane can be 60 or fewer too.
 
+## Morning report bot
+
+`bots/morning-report.json` is a read-only template that shows onscope's morning report in Orca on weekday mornings:
+open PRs, workers waiting, and the owner's open decisions. It runs Monday to Friday at 07:45 on the Mac's clock
+(`45 7 * * 1-5`; the install names the Mac's zone, such as `Asia/Bangkok`, for Orca). onscope's launchd job writes the
+report at 07:30 on the same clock, and the bot reads that file and shows
+it as it is. It does not run `morning-report.mjs` itself, since a second run would move the report's mark. When today's
+report is missing, it says so and names the newest one's date. Its one command uses only `sh`, `date`, `head`, `grep`,
+`cat` and `echo`. It never merges, deletes, posts or approves anything.
+
+How Orca 1.4.290 holds bots (measured from its CLI help and its app files):
+
+- Orca's own bot templates are built into the app.
+- Orca loads no template from a file or a folder. Bot sharing goes through Orca's hosted links.
+- A schedule is an automation, made with `orca automations create`. Each run is one agent turn on its prompt, so the bot
+  runs its command through that agent.
+
+To install it, say "install the morning report bot in Orca". Claude then runs the following:
+
+1. `node scripts/orca.mjs bot install morning-report --dry-run`, which prints the exact `orca automations create` call
+   and calls Orca for nothing. Read it first.
+2. The same call without `--dry-run`. It makes the automation once, as a claude automation in the master folder
+   (the folder must be an Orca project, which `open` adds). With `--bot <name>` it runs on one of your Orca bots
+   instead and reports in that bot's chat. If Orca already has an automation of that name, it is left as it is.
+
+Each run opens as an agent in the master folder in Orca, and its history is in Orca's Automations page (`orca
+automations runs`). No real run has been observed yet, because installing waits for the owner's yes. To change or remove the bot, use Orca's Automations page, or
+`orca automations edit` and `orca automations remove`.
+
+**Gap:** the prompt and its single command keep the bot read-only. Orca has no way to limit which tools that agent
+may use: for claude, its extra arguments take only `--model`, `--effort` and `--add-dir`. The run's agent has the
+permissions your Claude Code settings give a session in the master folder.
+
 ## What to switch off
 
 - **Orca's `orchestration` skill.** Orca installs it in `~/.agents/skills`, beside `orca-cli` and `orca-computer-use`.

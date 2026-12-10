@@ -2,6 +2,8 @@
 // orca-bridge: the onscope master in a tab of Orca's project for the master folder (onscope #616; README.md).
 //   node orca.mjs open [--dry-run]      open the master there; --dry-run prints the tab's command and calls Orca for nothing
 //   node orca.mjs restart [--dry-run]   run by the master itself: it comes back in a new tab there on the same conversation
+//   node orca.mjs bot install <template> [--bot <name>] [--dry-run]   a read-only bot template (bots/) as an Orca
+//                                       automation; --dry-run prints the orca call and runs nothing
 // Run open from a session that is not the master, after onscope's master is set up (`worker.mjs --master-settings` in the
 // master folder). Exit 0 opened (or printed), 1 not.
 //
@@ -15,8 +17,9 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 
 // The Orca CLI, run with a clean environment of its own: a session inside an Orca tab would otherwise act as that tab's
 // agent. ONSCOPE_ORCA is a test-only seam (the tests' fake orca); nothing else sets it.
@@ -218,14 +221,53 @@ export function restart({ dryRun = false } = {}) {
   return `restarting the master in Orca: ${openTab(folder, line)}. In about 2 s it ends this master (pid ${own.pid}) and starts it there again with --resume ${sid}; this turn ends here. The old tab stays at its shell: close it once the new one is up.`;
 }
 
+// A read-only bot template (bots/<id>.json, README "Morning report bot") as the `orca automations create` arguments that
+// install it: its schedule, in its time zone, with its prompt, whose one command has {file} set to the file the template
+// reads (`reads`, a name in <config>/onscope/). It runs on a bot of the owner's (`bot`) or else as a claude automation in
+// the master folder. Orca has no file it loads a template from, so this is the install. Returns the template and the args.
+const BOTS = join(dirname(fileURLToPath(import.meta.url)), '..', 'bots');
+export function botArgs(id, { bot, folder, D }) {
+  if (!/^[a-z0-9-]+$/.test(String(id))) throw new Error(`no bot template "${id}"`);
+  const t = readJson(join(BOTS, `${id}.json`));
+  if (!t?.readOnly || ![t.command, t.prompt, t.reads, t.schedule?.cron, t.schedule?.timezone].every((v) => typeof v === 'string') || !/^[\w.-]+$/.test(t.reads)) throw new Error(`no read-only bot template "${id}" in ${BOTS}`);
+  const file = join(D, t.reads);
+  if (/["'$`\\\x00-\x1f\x7f]/.test(file)) throw new Error(`the path ${JSON.stringify(file)} holds a quote, $, \`, \\ or a control character, which the template's command cannot hold`);
+  // A function replacer: the command's own $ signs are never read as replacement patterns ($&, $').
+  const prompt = t.prompt.replace('{command}', () => t.command.replace('{file}', () => file));
+  const where = bot ? ['--bot', bot] : ['--provider', 'claude', '--workspace', `path:${real(folder)}`];
+  // "local": this Mac's own zone, named for Orca, since the launchd job that writes the report runs on the Mac's clock.
+  const zone = t.schedule.timezone === 'local' ? Intl.DateTimeFormat().resolvedOptions().timeZone : t.schedule.timezone;
+  return { t, zone, args: ['automations', 'create', '--name', t.name, '--trigger', t.schedule.cron, '--timezone', zone, '--prompt', prompt, ...where] };
+}
+
+const shellQuote = (a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`);
+
+// Installs a bot template in Orca, once: an automation of the same name already there is left as it is.
+export function installBot(id, { bot, dryRun = false } = {}) {
+  if (bot !== undefined && !/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(bot)) throw new Error(`"${bot}" is not a bot name`);
+  const { D, folder } = masterSetup();
+  const { t, zone, args } = botArgs(id, { bot, folder, D });
+  if (dryRun) return `would run: orca ${args.map(shellQuote).join(' ')}`;
+  if ((orca(['automations', 'list']).automations ?? []).some((a) => a?.name === t.name)) return `Orca already has the automation "${t.name}"; left as it is`;
+  const made = orca(args);
+  return `installed "${t.name}" in Orca (${t.schedule.cron} ${zone}), automation ${made?.automation?.id ?? made?.id ?? 'unknown'}`;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const args = process.argv.slice(2);
-  if (!['open', 'restart'].includes(args[0]) || args.slice(1).some((a) => a !== '--dry-run')) {
-    process.stderr.write('usage: node orca.mjs open|restart [--dry-run]\n');
+  const usage = 'usage: node orca.mjs open|restart [--dry-run] | bot install <template> [--bot <name>] [--dry-run]\n';
+  let a;
+  try {
+    a = parseArgs({ allowPositionals: true, options: { 'dry-run': { type: 'boolean' }, bot: { type: 'string' } } });
+  } catch {}
+  const [cmd, ...pos] = a?.positionals ?? [];
+  const dryRun = !!a?.values['dry-run'];
+  const isBot = cmd === 'bot' && pos[0] === 'install' && pos.length === 2;
+  if (!a || !(isBot || (['open', 'restart'].includes(cmd) && !pos.length && a.values.bot === undefined))) {
+    process.stderr.write(usage);
     process.exit(1);
   }
   try {
-    process.stdout.write(`${(args[0] === 'open' ? open : restart)({ dryRun: args.includes('--dry-run') })}\n`);
+    process.stdout.write(`${isBot ? installBot(pos[1], { bot: a.values.bot, dryRun }) : (cmd === 'open' ? open : restart)({ dryRun })}\n`);
   } catch (e) {
     process.stderr.write(`orca.mjs: ${e.message}\n`);
     process.exit(1);
