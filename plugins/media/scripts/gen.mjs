@@ -5,6 +5,7 @@
 //   status  [<id>…] [--batch <name>] [--wait <seconds>]   polls running jobs
 //   fetch   [<id>…] [--batch <name>]                       saves the files and adds them to the manifest
 //   cost    [--batch <name>] [--worker <name>]             spend so far against the budget cap
+//   (status and cost list as `stuck` each job held over an hour, submitting or running, with what it holds)
 //   sheet   --batch <name>                                 an HTML contact sheet of the batch, next to its files
 // Common: --root <repo> (default .), --assets <dir> (MEDIA_ASSETS_DIR, default ~/media-assets), --repo <name>,
 // --manifest <path in the repo> (default media/manifest.json), --provider gemini.
@@ -96,7 +97,7 @@ function places() {
   // ledger (a later status would not poll it again).
   p.put = (id, fields) => {
     const job = { ...p.store.get(id), ...fields };
-    if (p.money && job.worker) p.money.ledger.put(`${job.worker}:${id}`, { worker: job.worker, job: id, approvalId: job.approvalId, estUsd: job.estUsd, actualUsd: job.actualUsd, sent: job.sent, state: job.state, refused: job.refused });
+    if (p.money && job.worker) p.money.ledger.put(`${job.worker}:${id}`, { worker: job.worker, job: id, approvalId: job.approvalId, estUsd: job.estUsd, actualUsd: job.actualUsd, sent: job.sent, state: job.state, refused: job.refused, heldSince: job.heldSince, approvedAt: job.approvedAt });
     return p.store.put(id, fields);
   };
   return p;
@@ -130,7 +131,25 @@ function connect(a) {
 // What the ledger holds as spent: by a worker, or under one approval, across every repo and assets root.
 // A job sent but not yet costed (a video still running, a call cut mid-way) holds its estimate x HEADROOM, as the
 // per-job check let it in: counted at its estimate, a batch of videos that each cost a bit over could pass the yes.
-const held = (j) => (j.actualUsd == null && (j.state === 'running' || j.state === 'submitting') ? (j.estUsd ?? 0) * HEADROOM : charged(j));
+const open = (j) => j.actualUsd == null && (j.state === 'running' || j.state === 'submitting');
+const held = (j) => (open(j) ? (j.estUsd ?? 0) * HEADROOM : charged(j));
+// A job held longer than this since its submit (heldSince; a record from before it: its approval, else its last write)
+// is named by status and cost, never released: what is held is the owner's to change. Not the last write first: a
+// failed poll writes too. A time that does not parse is named as well (since null): its age is unknown.
+const STUCK_MS = 60 * 60 * 1000;
+const stuck = (jobs) => {
+  const since = (j) => j.heldSince ?? j.approvedAt ?? j.at;
+  const list = jobs
+    .filter((j) => open(j) && !(Date.now() - Date.parse(since(j)) <= STUCK_MS))
+    .map((j) => {
+      const heldUsd = cents(held(j));
+      const next = j.elsewhere ? `held under another repo or assets root (only the spend ledger has it here): run status ${j.id} there`
+        : j.state === 'running' ? `still running after an hour: poll it with status ${j.id} --wait 600`
+        : `a submit was cut mid-call: billed or not is unknown, so it stays held at $${heldUsd.toFixed(2)}; ask the owner`;
+      return { id: j.id, worker: j.worker, state: j.state, since: Number.isNaN(Date.parse(since(j))) ? null : since(j), heldUsd, next };
+    });
+  return list.length ? list : undefined;
+};
 const spentBy = (p, keep) => (p.money ? p.money.ledger.all().filter(keep).reduce((s, j) => s + held(j), 0) : 0);
 
 // The worker's cap (onscope data folder, media/budget.json) and what it has spent; null without onscope.
@@ -255,10 +274,14 @@ async function submit() {
   // in this assets folder or (the ledger) under any other. A sent:false record from before the count counts as one.
   const refusedNow = (j) => j.state === 'failed' && j.sent === false;
   const refusals = (j) => j.refused ?? (refusedNow(j) ? 1 : 0);
-  const mine = [...p.store.all(), ...(p.money && o.worker ? p.money.ledger.all().filter((j) => j.worker === o.worker).map((j) => ({ ...j, id: j.job })) : [])];
-  const refusedOf = (id) => Math.max(0, ...mine.filter((j) => j.id === id).map(refusals));
+  const ledger = p.money && o.worker ? p.money.ledger.all().map((j) => ({ ...j, id: j.job })) : [];
+  const mine = [...p.store.all(), ...ledger.filter((j) => j.worker === o.worker)];
+  // Refusals count from every worker's lines: a job id is the request's content (provider, model, prompt, params), so
+  // a worker under a new name for the same batch does not start its 4xx count at 0.
+  const tried = [...p.store.all(), ...ledger];
+  const refusedOf = (id) => Math.max(0, ...tried.filter((j) => j.id === id).map(refusals));
   const known = new Set(mine.filter((j) => !refusedNow(j)).map((j) => j.id));
-  const final = new Set(mine.filter((j) => refusals(j) >= MAX_REFUSALS).map((j) => j.id));
+  const final = new Set(tried.filter((j) => refusals(j) >= MAX_REFUSALS).map((j) => j.id));
   const pending = all.filter((j) => !known.has(j.id) && !final.has(j.id));
   const estUsd = cents(pending.reduce((s, j) => s + j.estUsd, 0));
   // What the yes and the cap must hold for every job to pass the per-job check below when no job is costed yet (all
@@ -296,7 +319,7 @@ async function submit() {
       return say({ ...plan, submitted: done, budget: now, stopped: `${why}: job ${j.id} (est. $${j.estUsd.toFixed(2)}, needs $${cents(jobNeed).toFixed(2)} left) and the ${pending.length - n - 1} after it were not sent; ask the owner again for the rest` });
     }
     // Written before the call: a crash mid-call leaves a 'submitting' job, never a silent resend.
-    const job = p.put(j.id, { batch: spec.batch, hash, provider: a.name, worker: o.worker, kind: j.kind, model: j.model, prompt: j.prompt, params: j.params, estUsd: j.estUsd, state: 'submitting', sent: null, error: null, approvalId: o.approval, approvedAt: proof.record.at });
+    const job = p.put(j.id, { batch: spec.batch, hash, provider: a.name, worker: o.worker, kind: j.kind, model: j.model, prompt: j.prompt, params: j.params, estUsd: j.estUsd, state: 'submitting', sent: null, error: null, approvalId: o.approval, approvedAt: proof.record.at, heldSince: new Date().toISOString() });
     let answer;
     try {
       answer = await a.submit(job, ctx);
@@ -352,7 +375,7 @@ async function status() {
       }
     }
     const jobs = pick(p);
-    if (!jobs.some((j) => j.state === 'running') || Date.now() + every > until) return say({ jobs: jobs.map((j) => ({ ...view(j), lastPollError: j.lastPollError })) });
+    if (!jobs.some((j) => j.state === 'running') || Date.now() + every > until) return say({ jobs: jobs.map((j) => ({ ...view(j), lastPollError: j.lastPollError })), stuck: stuck(jobs) });
     await new Promise((r) => setTimeout(r, every));
   }
 }
@@ -413,7 +436,11 @@ function cost() {
   const jobs = pick(p).filter((j) => !o.worker || j.worker === o.worker);
   const byState = {};
   for (const j of jobs) byState[j.state] = (byState[j.state] ?? 0) + 1;
-  say({ jobs: jobs.length, byState, estUsd: cents(jobs.reduce((s, j) => s + (j.estUsd ?? 0), 0)), chargedUsd: cents(jobs.reduce((s, j) => s + charged(j), 0)), budget: o.worker ? budget(p, o.worker) : undefined, note: 'charged = actual cost where the reply gave usage, else the estimate; spend made outside gen.mjs is not here' });
+  // With --worker, its holds from the ledger too (held under another assets root), where the cap counts them.
+  // Only a hold listed here already is skipped: a local record that is done does not hide the same id held elsewhere.
+  const here = new Set(jobs.filter(open).map((j) => j.id));
+  const elsewhere = o.worker && p.money && !ids.length && !o.batch ? p.money.ledger.all().filter((j) => j.worker === o.worker && !here.has(j.job)).map((j) => ({ ...j, id: j.job, elsewhere: true })) : [];
+  say({ jobs: jobs.length, byState, stuck: stuck([...jobs, ...elsewhere]), estUsd: cents(jobs.reduce((s, j) => s + (j.estUsd ?? 0), 0)), chargedUsd: cents(jobs.reduce((s, j) => s + charged(j), 0)), budget: o.worker ? budget(p, o.worker) : undefined, note: 'charged = actual cost where the reply gave usage, else the estimate; spend made outside gen.mjs is not here' });
 }
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);

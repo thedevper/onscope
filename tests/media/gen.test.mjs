@@ -677,6 +677,8 @@ test('status and fetch write a cost they learn to the spend ledger even where th
   };
   assert.equal(rec().actualUsd, 28960 * 12 / 1e6, 'the actual cost is in the ledger, not only the job store');
   assert.equal(rec().worker, 'pics');
+  assert.ok(Date.parse(rec().heldSince) <= Date.now(), 'the submit time a stuck hold is measured from reaches the ledger');
+  assert.ok(Date.parse(rec().approvedAt) <= Date.parse(rec().heldSince), 'and its approval time, for a record from before heldSince');
   // fetch after the folder is gone again: its state change reaches the ledger too.
   renameSync(join(s.config, 'onscope'), join(s.dir, 'onscope-moved-2'));
   const f = await gen(s, ['fetch', id], { base: api.url });
@@ -736,4 +738,124 @@ test('the ledger is read again under the lock: a job another submit sent meanwhi
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(r.json.sent, /every job of this batch is submitted already/);
   assert.equal(api.seen.length, 0, 'the job was sent already: no second payment');
+});
+
+// #1033 batch R follow-ups of #1038.
+const ledgerLine = (rec) => `${JSON.stringify({ id: `${rec.worker}:${rec.job}`, ...rec })}\n`;
+
+test('a job cut mid-call (submitting, not costed) holds its estimate x 1.5, like a running one', async (t) => {
+  const s = setup({ cap: 1 });
+  mkdirSync(s.money, { recursive: true });
+  writeFileSync(join(s.money, 'spend.jsonl'), ledgerLine({ worker: 'pics', job: 'cut-1', estUsd: 0.4, state: 'submitting', sent: null }));
+  const api = await fake(t, { 'POST /v1beta/interactions': imageReply });
+  const dry = (await gen(s, [...IMG, '--dry-run', '--worker', s.worker], { base: api.url })).json;
+  assert.equal(dry.budget.spentUsd, 0.6, '$0.40 x 1.5, not its $0.40 estimate');
+  assert.equal(dry.budget.leftUsd, 0.4);
+});
+
+test('a paid submit with no onscope data folder is refused before any lock, ledger or call', async (t) => {
+  const s = setup();
+  const api = await fake(t, { 'POST /v1beta/interactions': imageReply });
+  const { paid } = await approved(s, api);
+  renameSync(join(s.config, 'onscope'), join(s.dir, 'onscope-moved'));
+  const r = await gen(s, paid, { base: api.url });
+  assert.equal(r.code, 4, r.out + r.err);
+  assert.match(r.json.refused, /^not approved: no onscope data folder \(.*\): a paid submit needs onscope/);
+  assert.equal(api.seen.length, 0);
+  assert.ok(!existsSync(join(s.config, 'onscope')), 'no money folder or lock was made');
+});
+
+test('money is shown up to the cent: a real fraction of a cent rounds up, float noise under a millionth does not', async (t) => {
+  for (const [est, shown] of [[0.1000004, 0.1], [0.100001, 0.11], [0.004, 0.01], [0, 0]]) {
+    const s = setup();
+    mkdirSync(s.money, { recursive: true });
+    writeFileSync(join(s.money, 'spend.jsonl'), ledgerLine({ worker: 'pics', job: 'old-1', estUsd: est, state: 'fetched', sent: true }));
+    const api = await fake(t, {});
+    const r = await gen(s, [...IMG, '--dry-run', '--worker', s.worker], { base: api.url });
+    assert.equal(r.json.budget.spentUsd, shown, `spent ${est}`);
+  }
+});
+
+test('a worker under a new name counts the 4xx refusals recorded under another worker for the same job; its own sends stay its own', async (t) => {
+  const s = setup();
+  const api = await fake(t, { 'POST /v1beta/interactions': imageReply });
+  const IMG2 = ['submit', '--spec', join(s.dir, 'two.json')];
+  writeFileSync(IMG2[2], JSON.stringify({ batch: 'duo', jobs: ['a fox', 'a hare'].map((prompt) => ({ kind: 'image', prompt })) }));
+  const dry = (await gen(s, [...IMG2, '--dry-run'], { base: api.url })).json;
+  const [refused, sent] = dry.jobs.map((j) => j.id);
+  // Worker pics was refused twice on job 1 and sent job 2, in another assets root (only the ledger holds them).
+  mkdirSync(s.money, { recursive: true });
+  writeFileSync(join(s.money, 'spend.jsonl'), ledgerLine({ worker: 'pics', job: refused, estUsd: 0.04, state: 'failed', sent: false, refused: 2 }) + ledgerLine({ worker: 'pics', job: sent, estUsd: 0.04, actualUsd: 0.04, state: 'fetched', sent: true }));
+  approve(s, dry.ask, { worker: 'pics-two' });
+  const r = await gen(s, [...IMG2, '--worker', 'pics-two', '--approval', questionId(dry.ask)], { base: api.url });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(api.seen.length, 1, 'job 1 is not sent a third time; job 2 (another worker sent it) is');
+  assert.equal(api.seen[0].body.input[0].text, 'a hare');
+  assert.match(r.json.jobs[0].state, /^refused 2 times/);
+  assert.equal(r.json.submitted[0].id, sent);
+});
+
+test("a 4xx under a new worker name adds to the other name's count: one refusal there and one here make the job final", async (t) => {
+  const s = setup();
+  const api = await fake(t, { 'POST /v1beta/interactions': () => [400, { error: { message: 'no' } }] });
+  const dry = (await gen(s, [...IMG, '--dry-run'], { base: api.url })).json;
+  const id = dry.jobs[0].id;
+  mkdirSync(s.money, { recursive: true });
+  writeFileSync(join(s.money, 'spend.jsonl'), ledgerLine({ worker: 'pics', job: id, estUsd: 0.06, state: 'failed', sent: false, refused: 1 }));
+  approve(s, dry.ask, { worker: 'pics-two' });
+  const paid = [...IMG, '--worker', 'pics-two', '--approval', questionId(dry.ask)];
+  const first = await gen(s, paid, { base: api.url });
+  assert.equal(first.code, 1, first.out + first.err);
+  assert.match(first.json.stopped, new RegExp(`refused 2 times \\(4xx\\), so ${id} is failed for good`));
+  const rec = openStore(s.money, { name: 'spend.jsonl' }).get(`pics-two:${id}`);
+  assert.equal(rec.refused, 2, 'the new name starts from the 1 recorded under pics');
+  const again = await gen(s, paid, { base: api.url, assets: join(s.dir, 'other-root') });
+  assert.equal(again.code, 0, again.out);
+  assert.equal(api.seen.length, 1, 'never sent a third time');
+});
+
+test('status and cost name a job held over an hour (submitting or running) with its held USD and what to do; the hold is unchanged', async (t) => {
+  const s = setup();
+  const old = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+  const recent = new Date(Date.now() - 60 * 1000).toISOString();
+  const store = join(s.assets, 'example-app', 'jobs.jsonl');
+  mkdirSync(dirname(store), { recursive: true });
+  const job = (id, state, at, more = {}) => JSON.stringify({ id, batch: 'clips', kind: 'video', provider: 'gemini', worker: 'pics', estUsd: 0.4, state, sent: state === 'running' ? true : null, at, ...more });
+  writeFileSync(store, [
+    job('clips-aaaaaa-1', 'submitting', old),
+    job('clips-aaaaaa-2', 'running', old, { providerId: 'p-2' }),
+    job('clips-aaaaaa-3', 'running', recent, { providerId: 'p-3' }), // under an hour
+    job('clips-aaaaaa-4', 'ready', old, { actualUsd: 0.4 }),
+    job('clips-aaaaaa-5', 'running', old, { providerId: 'p-5', actualUsd: 0.4 }), // costed: holds no headroom
+    // Sent two hours ago, written a minute ago by a failed poll (and again by this status): still stuck.
+    job('clips-aaaaaa-6', 'running', recent, { providerId: 'p-6', heldSince: old, lastPollError: 'timeout' }),
+    // From before heldSince: measured from its approval, not its last write.
+    job('clips-aaaaaa-7', 'running', recent, { providerId: 'p-7', approvedAt: old }),
+    // Done here, but held under another assets root by the ledger: the local record does not hide that hold.
+    job('clips-aaaaaa-8', 'failed', old, { sent: true, actualUsd: 0 }),
+  ].join('\n') + '\n');
+  mkdirSync(s.money, { recursive: true });
+  // Held in the ledger only (another assets root): cost --worker names it too.
+  writeFileSync(join(s.money, 'spend.jsonl'), ledgerLine({ worker: 'pics', job: 'elsewhere-1', estUsd: 0.2, state: 'submitting', sent: null, at: old }) + ledgerLine({ worker: 'pics', job: 'no-time-1', estUsd: 0.1, state: 'submitting', sent: null }) + ledgerLine({ worker: 'pics', job: 'clips-aaaaaa-8', estUsd: 0.2, state: 'submitting', sent: null, at: old }));
+  const running = (id) => () => [200, { id, status: 'in_progress' }];
+  const api = await fake(t, Object.fromEntries(['p-2', 'p-3', 'p-5', 'p-6', 'p-7'].map((id) => [`GET /v1beta/interactions/${id}`, running(id)])));
+  const st = await gen(s, ['status'], { base: api.url });
+  assert.equal(st.code, 0, st.out + st.err);
+  assert.deepEqual(st.json.stuck.map((j) => [j.id, j.state, j.heldUsd]), [['clips-aaaaaa-1', 'submitting', 0.6], ['clips-aaaaaa-2', 'running', 0.6], ['clips-aaaaaa-6', 'running', 0.6], ['clips-aaaaaa-7', 'running', 0.6]]);
+  assert.match(st.json.stuck[0].next, /cut mid-call.*ask the owner/);
+  assert.match(st.json.stuck[1].next, /status clips-aaaaaa-2 --wait 600/);
+  assert.equal(st.json.stuck[2].since, old);
+  const c = await gen(s, ['cost', '--worker', 'pics'], { base: api.url });
+  assert.equal(c.code, 0, c.out + c.err);
+  assert.deepEqual(c.json.stuck.map((j) => j.id), ['clips-aaaaaa-1', 'clips-aaaaaa-2', 'clips-aaaaaa-6', 'clips-aaaaaa-7', 'elsewhere-1', 'no-time-1', 'clips-aaaaaa-8']);
+  const [elsewhere, noTime] = c.json.stuck.slice(4);
+  assert.equal(elsewhere.heldUsd, 0.3);
+  assert.match(elsewhere.next, /another repo or assets root.*run status elsewhere-1 there/, 'not a status command that fails here');
+  assert.equal(noTime.since, null, 'a time that does not parse is named, its age unknown');
+  // The ledger holds elsewhere-1, no-time-1, job 8 and job 6 (status wrote it when its poll worked again), each still at its
+  // estimate x 1.5.
+  assert.equal(c.json.budget.spentUsd, 1.35, 'nothing released: $0.20, $0.10, $0.20 and $0.40, each x 1.5');
+  // Nothing held long: no stuck list at all.
+  const none = await gen(s, ['cost', '--batch', 'nope'], { base: api.url });
+  assert.equal(none.json.stuck, undefined);
 });
