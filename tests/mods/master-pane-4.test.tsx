@@ -18,7 +18,7 @@ import { type Files, typed,
   CONFIG, DATA, NOW, CLONE, test, request, workers, thread, threads, AGENTS, world, woke, pane, START, texts, label,
   asking, sends, closedSession, missPolls, DAY, WAKE_FAILS, journal, OLD, rowOf, stallToasts, withStatus, peer, stored,
   DONE, none, eventsOf, asks, BG_WORKERS, REAL_EVENTS, CLAUDE_BIN, IDLE_W3, bgRuns, ASK_CLIP, ASK_PUSH, BUSY_W3,
-  eventsOfKind, peerEntry, REAL_ANSWER, iso, limitLine, CHECKOUT, inSet, SET, psLine,
+  eventsOfKind, peerEntry, REAL_ANSWER, iso, limitLine, CHECKOUT, inSet, SET, psLine, stale,
 } from './helpers/master-pane-world'
 
 
@@ -2238,5 +2238,48 @@ test('a clock set back an hour: a transcript that moved on is read again within 
   await w.clock.advance(35_000)
   ui = await $.ui.mount(pane('terminal'))
   expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).not.toContain('usage limit')
+  await ui.unmount()
+})
+
+// #988 item 2: a bad limitWakeAtOnce, or a broker.json that does not parse, used to give the default 2 with no word. The
+// owner is told once per distinct problem; the wake still goes with the default.
+for (const [what, text, why] of [
+  ['a string', JSON.stringify({ version: 1, limitWakeAtOnce: '5' }), 'limitWakeAtOnce'],
+  ['out of range', JSON.stringify({ version: 1, limitWakeAtOnce: 50 }), 'limitWakeAtOnce'],
+  ['not whole', JSON.stringify({ version: 1, limitWakeAtOnce: 2.5 }), 'limitWakeAtOnce'],
+  ['a file that does not parse', '{"version": 1, "limitWakeAtOnce": 3', 'broker.json'],
+] as const) test(`a limitWakeAtOnce that is ${what} says so once and the default 2 still wakes`, async ($, on) => {
+  const { w, woken } = await limitWorld($, on, ['worker-3', 'worker-4', 'worker-5'], { [`${DATA}/broker.json`]: { text, mtimeMs: OLD } })
+  for (let i = 0; i < 10 && woken().length < 2; i++) await w.clock.advance(1_000)
+  expect(woken()).toEqual(['worker-3', 'worker-4'])
+  for (let i = 0; i < 45 && woken().length < 3; i++) await w.clock.advance(1_000)
+  expect(woken()).toHaveLength(3) // read again for the second batch: still told once
+  const told = w.toasts.filter(t => t.includes('limitWakeAtOnce') || t.includes('broker.json'))
+  expect(told).toHaveLength(1)
+  expect(told[0]).toContain(why)
+})
+
+test('a good or missing limitWakeAtOnce says nothing', async ($, on) => {
+  const { w, woken } = await limitWorld($, on, ['worker-3', 'worker-4'], { [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, limitWakeAtOnce: 1 }), mtimeMs: OLD } })
+  for (let i = 0; i < 40 && woken().length < 2; i++) await w.clock.advance(1_000)
+  expect(w.toasts.filter(t => t.includes('limitWakeAtOnce'))).toEqual([])
+})
+
+// #1037 item 3: the stall pass read its slow signals at most every RECHECK_MS from the time stored with them; after a
+// clock set back an hour those times were an hour ahead, so a stalled worker that moved again kept its mark (and a wait of
+// its own kept its hold) until the clock caught up. They run from the new time, as the limit pass's do.
+test('a clock set back an hour: a stalled worker that moves again loses its mark within about 30 s, not after the set-back', { mockedBudgetMs: 3 * 60_000 }, async ($, on) => {
+  const w = world(on, stale({ [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, stallMinutes: 5 }), mtimeMs: OLD } }))
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('ค้าง')
+  await ui.unmount()
+  w.live.skew = 3_600_000 // set back; the stall pass has read its slow signals just before
+  await w.clock.advance(5_000)
+  w.files['/work/shop-demo-web-workers/worker-3/.git/refs/heads/feat/worker-3'] = { text: 'abc\n', mtimeMs: NOW - 60_000 } // its branch head moves
+  await w.clock.advance(40_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
   await ui.unmount()
 })

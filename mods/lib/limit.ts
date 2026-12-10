@@ -11,13 +11,16 @@ export type LimitStop = { at: number; text: string; resetAt?: number }
 // What the pane sends a worker once its limit has reset. It answers nothing: the owner's answers stay as they were.
 export const LIMIT_WAKE = 'the usage limit has reset: continue from where you stopped; an owner answer you got just before stays as it was'
 
-// Limit wakes go a few at a time, spaced, never all at once: a resume that woke ~152 sessions at once crashed its host
-// (Orca #56795). A batch of up to `atOnce` starts once the one before ended and LIMIT_WAKE_GAP_MS passed since its
-// start. The gap is a guess, kept short: a stop-then-wake takes seconds, and a worker's own pace is its turn.
+// Limit wakes go a few at a time, spaced, never all at once: Orca #56795 reports a host crashing when a resume started
+// many sessions (about 150) in one go. A batch of up to `atOnce` starts once the one before ended and LIMIT_WAKE_GAP_MS
+// passed since its start. The gap is a guess, kept short: a stop-then-wake takes seconds, and a worker's own pace is its
+// turn. Known limit: the cap bounds how many wakes START together, not how many woken workers run at once; each batch
+// leaves its workers running, so after many batches they all do.
 export const LIMIT_WAKE_AT_ONCE = 2
 export const LIMIT_WAKE_GAP_MS = 30_000
 // broker.json's limitWakeAtOnce: a whole number from 1 to 10, else LIMIT_WAKE_AT_ONCE.
-export const limitWakeAtOnce = (n: unknown): number => (typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 10 ? n : LIMIT_WAKE_AT_ONCE)
+export const limitWakeAtOnceOk = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 10
+export const limitWakeAtOnce = (n: unknown): number => (limitWakeAtOnceOk(n) ? n : LIMIT_WAKE_AT_ONCE)
 // A batch still running this long after its start no longer holds the next: one wake that never settles must not keep
 // every other worker asleep.
 export const LIMIT_WAKE_HOLD_MS = 5 * 60_000

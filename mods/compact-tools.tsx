@@ -39,8 +39,9 @@ let view: boolean | undefined
 let followed = false
 // What a row that says no view uses for isExpanded: `view`, noting that it was read.
 const follow = (): boolean | undefined => ((followed = true), view)
-// Set from the two props the engine defines as ctrl+o or --verbose alone, ToolResult's and TurnDuration's (ToolUse,
-// ToolGroup and UserMessage set theirs for other reasons too). A change redraws only when a row that follows `view` read
+// Set from the props the engine defines as ctrl+o or --verbose alone: ToolResult's, TurnDuration's and ToolGroup's (a
+// group unfolds only through a hook's rewrite, which this mod never makes; ToolUse and UserMessage set theirs for other
+// reasons too). A change redraws only when a row that follows `view` read
 // the old one since the last change, so a toggle costs at most one more pass.
 function see($: EngineInterface, surface: string, isExpanded: boolean | undefined): void {
   if (surface !== 'terminal' || typeof isExpanded !== 'boolean' || isExpanded === view) return
@@ -218,6 +219,9 @@ export const register: Register = on => {
   // row; the mod draws it as a count line without that row, when it holds nothing but calls (isCallsOnly: no recalled
   // memory or hook timing to lose).
   on('ui.render', { component: 'ToolGroup' }, ($, e, next) => {
+    // Its isExpanded is documented (plugin API) as true only in --verbose and the ctrl+o transcript (this mod never unfolds a group), so a view of
+    // replies and groups with no turn line or result still says its view (#999 item 2; the doc, not a real session, is the source).
+    see($, e.surface, e.props.isExpanded)
     const bad = e.props.calls.filter(failed)
     const answer = e.props.calls.some(c => ANSWER_TOOLS.has(c.tool))
     if (answer || engineDraws($, e.surface, e.props.isExpanded)) return next(e)

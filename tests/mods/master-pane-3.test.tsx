@@ -654,6 +654,14 @@ test('ตอบ puts @worker in the master prompt; a typed @worker reply goes in
   await $.prompt.submit({ text: '@worker-2 from elsewhere', wait: false, origin: { kind: 'unclassified' } } as never)
   expect(passed.at(-1)).toBe('@worker-2 from elsewhere')
   expect(woke(w)).toEqual(['merge ได้เลย\nแล้วลบ branch'])
+  // #926: each of them is logged with its origin and no text, so an origin kind the owner meant as their own can be found.
+  await w.clock.advance(2_000)
+  expect(eventsOfKind(w, 'reply.not-forwarded')).toEqual([
+    expect.objectContaining({ worker: 'worker-2', origin: 'peer' }),
+    expect.objectContaining({ worker: 'worker-2', origin: null }),
+    expect.objectContaining({ worker: 'worker-2', origin: 'unclassified' }),
+  ])
+  expect(JSON.stringify(eventsOfKind(w, 'reply.not-forwarded'))).not.toContain('delete the branch')
   // The Remote Control bridge is the owner's own hand: forwarded as a composer prompt is.
   expect(await $.prompt.submit({ text: '@worker-2 via the phone', wait: false, origin: { kind: 'bridge' } } as never)).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
   expect(woke(w)).toEqual(['merge ได้เลย\nแล้วลบ branch', 'via the phone'])

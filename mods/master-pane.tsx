@@ -46,7 +46,7 @@ import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, s
 import { PS_TREE, psRows, stallLimitMs } from '../scripts/lib/wake.mjs'
 import { hungStep, isHung, outputsOf, refusedLast, treeCpu } from './lib/stall.mjs'
 import type { WakeOutcome } from './lib/wake'
-import { LIMIT_WAKE, limitStop, limitWakeAtOnce, limitWakesNow } from './lib/limit'
+import { LIMIT_WAKE, limitStop, limitWakeAtOnce, limitWakeAtOnceOk, limitWakesNow } from './lib/limit'
 import type { LimitStop } from './lib/limit'
 import { checkMark, listThreads, listThreadsChecked, sessionSlug, timedWait, waitingLines } from './lib/threads'
 import type { Thread } from './lib/threads'
@@ -2472,7 +2472,13 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   // The engine stamps every origin (PromptSubmitInput.origin); one missing is no proof of the owner's hand, so it is
   // passed on as typed, never forwarded as the owner's words (#889: fail closed).
   const origin = (e.origin as { kind?: string } | undefined)?.kind
-  if (!m || e.command || e.isMeta || (origin !== 'composer' && origin !== 'bridge')) return next(e)
+  if (!m || e.command || e.isMeta) return next(e)
+  // Passed on as typed, never dropped; the origin is logged (not the text), so a kind the engine adds later and the owner
+  // sees go unforwarded can be found in pane-events.jsonl (#926).
+  if (origin !== 'composer' && origin !== 'bridge') {
+    await note($, 'reply.not-forwarded', { worker: m[1], origin: origin ?? null })
+    return next(e)
+  }
   const [, worker = '', text = ''] = m
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
@@ -2876,6 +2882,11 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     // its recheck is not due.
     const waited = ownWaits.get(w.name)
     ownWaits.delete(w.name)
+    // A clock set back: the times kept with a worker's slow read and its own wait are ahead of now, so their rechecks run
+    // from now and not from the old clock (#1037 item 3, as limitOf's read does).
+    if (waited && now < waited.checked) waited.checked = now
+    const slowed = slow.get(w.name)
+    if (slowed && now < slowed.checked) slowed.checked = now
     const thread = threads.find(t => w.thread && t.id === w.thread)
     // Its live session (lib/live.ts): the registry's, or the one found by its name or worktree after a restart.
     const agent = found.get(w.name)
@@ -3116,11 +3127,22 @@ let limitApproving = new Set<string>()
 async function readLimitWakeAtOnce($: EngineInterface, D: string): Promise<number> {
   const text = await $.fs.read(`${D}/broker.json`).catch(() => undefined)
   let n: unknown
+  let problem: string | undefined
   try {
-    n = (JSON.parse(text ?? '') as { limitWakeAtOnce?: unknown }).limitWakeAtOnce
-  } catch {}
+    if (text !== undefined) n = (JSON.parse(text) as { limitWakeAtOnce?: unknown }).limitWakeAtOnce
+  } catch {
+    problem = 'broker.json ไม่ใช่ JSON ที่อ่านได้'
+  }
+  if (n !== undefined && !limitWakeAtOnceOk(n)) problem = `limitWakeAtOnce ใน broker.json (${(JSON.stringify(n) ?? String(n)).slice(0, 40)}) ต้องเป็นจำนวนเต็ม 1 ถึง 10`
+  // A bad value or file gives the default, and the owner is told once per distinct problem (#988 item 2).
+  if (text === undefined) return limitWakeAtOnce(undefined) // not read this time: what was told stays told
+  if (problem !== atOnceTold) {
+    atOnceTold = problem
+    if (problem) toast($, `onscope: ${problem} จึงปลุก worker ที่ติด usage limit ทีละ ${limitWakeAtOnce(undefined)} แทน`)
+  }
   return limitWakeAtOnce(n)
 }
+let atOnceTold: string | undefined
 // A worker whose thread is done or parked is not woken (as it raises no stall): the owner closes or picks it up. One
 // the owner ended left the registry (--end), so it is not in `list`. One with an [อนุมัติ] question still open or a
 // permission request in the queue (`approving`) waits for that answer, which wakes it.
@@ -3258,6 +3280,16 @@ function pollTrouble($: EngineInterface, why: string) {
 }
 
 const errText = (err: unknown) => (err instanceof Error ? `${err.name}: ${err.message}` : String(err))
+
+// Display columns of one character: 0 for a combining mark (a Thai vowel above or below, a tone mark) or a format character, 2 for an East
+// Asian wide character or an emoji, else 1. Close to wcwidth for what a command or a question holds, not all of it.
+const COMBINING = /^[\p{M}\p{Cf}]$/u
+const cellsOf = (ch: string): number => {
+  if (COMBINING.test(ch)) return 0
+  const c = ch.codePointAt(0)!
+  return (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1f64f) || (c >= 0x1f650 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd) ? 2 : 1
+}
+const cellWidth = (s: string): number => [...s].reduce((n, ch) => n + cellsOf(ch), 0)
 
 // `current` throws SUPERSEDED once a newer tick took over (the stuck one resumed): called after each long read, so a
 // tick never writes answers, toasts or the status from reads made minutes before.
@@ -3702,12 +3734,20 @@ export const register: Register = on => {
     // #618: what the phone shows of a command or an approval to read: up to three lines, and a longer one says how much is
     // cut and where the rest is, never a bare ellipsis (security review: a tail past the edge would be approved unseen).
     // lead: what stands before it on the same line (the worker, the tool); the notice's own length is kept out of the room.
+    // The room is counted in display columns, not characters (#986 item 3): a wide character takes two, a Thai vowel or
+    // tone mark none. The notice counts the characters cut.
     const phoneCut = (s: string, lead = 0) => {
       const room = 3 * Math.max(20, width - 6) - lead
       const chars = [...s]
-      if (chars.length <= room) return s
+      if (cellWidth(s) <= room) return s
       const told = (n: number) => ` … (ตัดไป ${n} ตัวอักษร ดูทั้งหมดใน รายละเอียด)`
-      const keep = Math.max(0, room - [...told(chars.length)].length)
+      // The notice is sized for the most it could count: cutting more only makes its number longer.
+      const left = Math.max(0, room - cellWidth(told(chars.length)))
+      let keep = 0
+      for (let used = 0; keep < chars.length; keep++) {
+        used += cellsOf(chars[keep]!)
+        if (used > left) break
+      }
       return `${chars.slice(0, keep).join('')}${told(chars.length - keep)}`
     }
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
@@ -3932,7 +3972,9 @@ export const register: Register = on => {
       if (compact) {
         const more = phoneDetails.has(c.stem)
         const tool = `${req.tool}${req.tool === 'Bash' ? ' $' : ''}`
-        const brief = more ? shown : phoneCut(full, [...`${req.worker} ${tool} `].length)
+        // The head stays as it was when รายละเอียด opens: the whole command is drawn below the buttons, so they do not
+        // move under the finger (#986 item 2). the details draw `full`, not the capped `shown` (a long command of short lines passes the raw MAX_SUBJECT test and is longer once its newlines read as ⏎).
+        const brief = phoneCut(full, cellWidth(`${req.worker} ${tool} `))
         return shut(
           <Box key={`card-${c.stem}`} flexDirection="column">
             <Text bold wrap="wrap">{req.worker} <Text color={P.dim}>{tool}</Text> {brief}</Text>
@@ -3950,6 +3992,7 @@ export const register: Register = on => {
             {foldChip(`details-${c.stem}`, phoneDetails, c.stem, !done && !c.expired)}
             {more && (
               <Box flexDirection="column">
+                {brief !== full && <Text wrap="wrap">{full}</Text>}
                 {reason && <Text color={P.dim} wrap="wrap">เหตุผล: {cut(clean(reason))}</Text>}
                 <Text color={P.dim} wrap="wrap">cwd {clean(req.cwd)}</Text>
                 {!done && openButton(req.worker)}
@@ -4027,8 +4070,8 @@ export const register: Register = on => {
       // ไม่ทำ, เก็บไว้ทีหลัง, อื่นๆ fold behind รายละเอียด (key i on the first item still to answer). Same answer path.
       const compact = phone && q.approval === true
       const more = compact && phoneAsks.has(id)
-      const short = compact ? phoneCut(q.text, [...`${[q.worker, ...twins.map(x => x.worker)].join(', ')} อนุมัติ `].length) : q.text
-      const brief = more ? q.text : short
+      const short = compact ? phoneCut(q.text, cellWidth(`${[q.worker, ...twins.map(x => x.worker)].join(', ')} อนุมัติ `)) : q.text
+      const brief = short // the whole text is drawn below the choices once รายละเอียด opens, so they do not move (#986 item 2)
       const choices = answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) // the quiet answers fold on the phone
       const quiet = answerable && WORKER_NAME.test(q.worker) && (!compact || more || !choices) // ไม่ทำ … อื่นๆ drawn
       const folds = compact && (short !== q.text || choices) // รายละเอียด drawn
@@ -4109,6 +4152,7 @@ export const register: Register = on => {
             {chip(`ans-${id}-other`, 'อื่นๆ (พิมพ์คำตอบเอง)', onPress($, () => otherIn($, q, e.surface, asked)), 'quiet')}
           </Box>
         )}
+        {more && short !== q.text && <Text wrap="wrap">{q.text}</Text>}
         {/* Merge hints arrive later (suggestMerges): drawn last, so they never move the question or its keys. */}
         {like.map(({ pair, other }, k) => (
           <Box key={`like-${id}-${k}`} flexDirection="row" flexWrap="wrap" columnGap={2}>

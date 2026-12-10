@@ -10,6 +10,8 @@ import { NONCE, START, asking, asks, eventsOf, label, pane, request, test, threa
 // keeps the full card, and above 60 columns the card is the one it always was. The press paths are the same.
 // The phone is a pane the engine seats inline (#966); a docked pane of the same width is the desk's.
 const phonePane = (columns: number) => { const p = pane('terminal', columns); return { ...p, props: { ...p.props, placement: 'inline' as const } } }
+// Display columns (#986 item 3): a Thai vowel or tone mark takes none, an East Asian wide character two.
+const columnsOf = (s: string) => [...s].reduce((n, ch) => n + (/^\p{M}$/u.test(ch) ? 0 : ch.codePointAt(0)! >= 0x2e80 && ch.codePointAt(0)! <= 0xa4cf ? 2 : 1), 0)
 const STEM = '1793471160963-31327'
 const LONG = { input: { command: 'git push --dry-run origin HEAD:refs/heads/test/a-long-probe-branch-name 2>&1 | tail -3', description: 'Probe the push' }, pushAsks: 'a push of another branch asks' }
 
@@ -41,11 +43,17 @@ test('phone request card: a command past three lines says how much is cut and wh
   const ui = await $.ui.mount(phonePane(46))
   const [head] = await ui.findAll({ type: 'Text', text: /^worker-2 Bash \$ git status/ })
   expect(head?.text).toMatch(/… \(ตัดไป \d+ ตัวอักษร ดูทั้งหมดใน รายละเอียด\)$/)
-  expect([...(head?.text ?? '')].length).toBeLessThanOrEqual(3 * (46 - 6)) // the worker, the tool and the notice fit the three lines
+  expect(columnsOf(head?.text ?? '')).toBeLessThanOrEqual(3 * (46 - 6)) // the worker, the tool and the notice fit the three lines
+  const before = (await label(ui, `card-${STEM}`)) ?? ''
   await ui.press({ key: `details-${STEM}` })
   const card = (await label(ui, `card-${STEM}`)) ?? ''
+  expect(before).not.toContain(tail)
   expect(card).toContain(tail)
-  expect(card.split('git status --short')).toHaveLength(2) // the command once, not the cut line and the whole one
+  // #986 item 2: the head and the two buttons stay where they were (the whole command is drawn below them), so the
+  // choice row does not move under the finger.
+  const headOf = (t: string) => t.slice(0, t.indexOf('อนุมัติ'))
+  expect(headOf(card)).toBe(headOf(before))
+  expect(card.indexOf(tail)).toBeGreaterThan(card.indexOf('ปฏิเสธ'))
   await ui.unmount()
 })
 
@@ -175,12 +183,17 @@ test('phone [อนุมัติ] question: a text past three lines says how m
   expect(await item()).not.toContain(tail)
   const [head] = await ui.findAll({ type: 'Text', text: /^worker-3 อนุมัติ / })
   const cut = (head?.text ?? '').match(/^worker-3 อนุมัติ (.*) … \(ตัดไป (\d+) ตัวอักษร/)
-  expect([...(head?.text ?? '')].length).toBeLessThanOrEqual(3 * (46 - 6)) // the names and the notice fit the three lines
+  expect(columnsOf(head?.text ?? '')).toBeLessThanOrEqual(3 * (46 - 6)) // the names and the notice fit the three lines
+  const before = await item()
   await ui.press({ key: `details-q-${QID}` })
-  expect(await item()).toContain(tail)
-  const [whole] = await ui.findAll({ type: 'Text', text: /^worker-3 อนุมัติ / })
-  const full = [...(whole?.text ?? '')].length - [...'worker-3 อนุมัติ '].length
-  expect([...(cut?.[1] ?? '')].length + Number(cut?.[2])).toBe(full) // what is shown and what the notice counts make the whole
+  const after = await item()
+  expect(after).toContain(tail)
+  // #986 item 2: the cut head and the choices stay where they were; the whole text is drawn below the quiet answers.
+  const headOf = (t: string) => t.slice(0, t.indexOf('… (ตัดไป'))
+  expect(headOf(after)).toBe(headOf(before))
+  expect(after.indexOf(tail)).toBeGreaterThan(after.indexOf('อื่นๆ'))
+  const [whole] = await ui.findAll({ type: 'Text', text: /^push the reviewed.*example-tail/ })
+  expect([...(cut?.[1] ?? '')].length + Number(cut?.[2])).toBe([...(whole?.text ?? '')].length) // what is shown and what the notice counts make the whole
   await ui.unmount()
 })
 
@@ -253,3 +266,44 @@ const redrawn = (first: 'desk' | 'phone', key: string) => test(`the focus key is
 })
 redrawn('desk', 'details-q-worker-2')
 redrawn('phone', 'ans-worker-2-other')
+
+// #986 item 3: the three lines are counted in display columns, not characters: a wide character takes two, and a Thai
+// vowel or tone mark none.
+test('phone request card: a command of wide characters is cut by display columns, so it stays three lines', async ($, on) => {
+  const wide = `echo ${'推送'.repeat(50)} && true`
+  world(on, { ...workers(), ...threads(), ...request({ input: { command: wide, description: 'Probe' } }) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  const [head] = await ui.findAll({ type: 'Text', text: /^worker-2 Bash \$ echo/ })
+  expect(head?.text).toMatch(/… \(ตัดไป \d+ ตัวอักษร ดูทั้งหมดใน รายละเอียด\)$/) // 106 characters fit a character count of 120, but not 120 columns
+  expect(columnsOf(head?.text ?? '')).toBeLessThanOrEqual(3 * (46 - 6))
+  await ui.press({ key: `details-${STEM}` })
+  expect((await label(ui, `card-${STEM}`)) ?? '').toContain('&& true') // the whole command is under รายละเอียด
+  await ui.unmount()
+})
+
+// #986 item 3, second half: the cut says "see all in รายละเอียด", so it shows all: a command of many short lines is under
+// MAX_SUBJECT raw (so not destructive) but over it once each newline reads as ⏎, and the detail must not be capped.
+test('phone request card: รายละเอียด shows a command whose newlines push it past MAX_SUBJECT in full', async ($, on) => {
+  const command = `${'ab\n'.repeat(600)}echo LAST-LINE`
+  world(on, { ...workers(), ...threads(), ...request({ input: { command, description: 'Probe' } }) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  await ui.press({ key: `details-${STEM}` })
+  const card = (await label(ui, `card-${STEM}`)) ?? ''
+  expect(card).toContain(`${'ab ⏎ '.repeat(600)}echo LAST-LINE`) // every line, none cut
+  await ui.unmount()
+})
+
+test('phone request card: Thai marks take no column, so a Thai command is not cut early', async ($, on) => {
+  const thai = `echo ${'ที่ผู้ใช้ปรับปรุงแล้ว '.repeat(6)}`.trim()
+  expect([...thai].length).toBeGreaterThan(3 * (46 - 6) - [...'worker-2 Bash $ '].length) // a character count would cut it
+  expect(columnsOf(thai) + [...'worker-2 Bash $ '].length).toBeLessThanOrEqual(3 * (46 - 6)) // three lines of columns hold it
+  world(on, { ...workers(), ...threads(), ...request({ input: { command: thai, description: 'Probe' } }) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(phonePane(46))
+  const [head] = await ui.findAll({ type: 'Text', text: /^worker-2 Bash \$ echo/ })
+  expect(head?.text).not.toContain('ตัดไป')
+  expect(head?.text).toContain(thai)
+  await ui.unmount()
+})

@@ -33,6 +33,32 @@ test('a slow hung look does not hold the poll tick', async ($, on) => {
   await ui.unmount()
 })
 
+// #866 (#926 item): a look whose stat never answers is not waited for for ever: once it has run HUNG_STUCK_MS (5 min) the
+// next look takes over, and the old one, should it resume, writes nothing.
+test('a look whose stat never answers is taken over after 5 minutes, not before, and the old one then writes nothing', { mockedBudgetMs: 9 * 60_000 }, async ($, on) => {
+  const out = '/private/tmp/claude-501/-work-demo/sess-w3/tasks/b1.output'
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile('shell'), ...STALL_1, [out]: { text: 'waiting\n', mtimeMs: NOW - 60_000 } }, { agents: [AGENTS[0], SHELL_W3] })
+  w.live.tree = [psLine(12, 1, 12, 'claude bg-spare --bg-spare /tmp/x.sock'), psLine(30001, 12, 30001, SH)].join('\n')
+  w.live.outs = { 30001: out }
+  let stats = 0
+  const held: (() => void)[] = []
+  w.live.onStat = (path) => (path === out ? (stats++, stats === 1 ? new Promise<void>(r => held.push(r)) : Promise.resolve()) : Promise.resolve())
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(5_000)
+  expect(stats).toBe(1)
+  for (let i = 0; i < 4; i++) await w.clock.advance(60_000) // 4 minutes: the look still runs, no second one beside it
+  expect(stats).toBe(1)
+  for (let i = 0; i < 3 && stats < 2; i++) await w.clock.advance(60_000) // past 5 minutes: taken over
+  expect(stats).toBe(2)
+  const seen = eventsOfKind(w, 'shell.hung').length
+  held[0]!() // the first look resumes late: it is no longer the worker's look
+  await w.clock.advance(1_000)
+  expect(eventsOfKind(w, 'shell.hung')).toHaveLength(seen)
+  await ui.unmount()
+})
+
 // #820: the "used" check of a withdrawn press counts only this worker's pane-press record of this question since the
 // press; another worker's, another question's, a typed one, one with no question and a malformed line are not used.
 const PRESSES = `${DATA}/pane-presses.jsonl`

@@ -407,6 +407,22 @@ test('a reply, which says no view, follows the last turn line or tool result: pu
   expect(redraws).toBe(before + 3)
 })
 
+test('a ctrl+o view with a tool group and replies but no turn line or tool result moves the reply off the plain view (#999 item 2)', async ($, on) => {
+  engine(on)
+  const pull = { texts: ['ENGINE AssistantMessage'], marginTop: -1 }
+  const plain = { texts: ['ENGINE AssistantMessage'], marginTop: undefined }
+  await settle($)
+  await pulled($, 'TurnDuration', TURN)
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual(pull)
+  const before = redraws
+  // the group is the only row of the ctrl+o view that says so: the reply read the old view, so one redraw follows
+  await pulled($, 'ToolGroup', { ...MORE, isExpanded: true })
+  expect(redraws).toBe(before + 1)
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual(plain)
+  await pulled($, 'ToolGroup', MORE)
+  expect(await pulled($, 'AssistantMessage', REPLY)).toEqual(pull)
+})
+
 test('a reply drawn before any row said its view, or with no text, keeps its blank row', async ($, on) => {
   engine(on)
   await settle($)
