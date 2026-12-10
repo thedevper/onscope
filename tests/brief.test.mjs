@@ -112,7 +112,8 @@ test('the brief names the role skill to load first from the repo and the files t
   assert.match(line, /separate `qa:qa` worker the master starts before its review; never run it on your own change/);
   assert.match(line, /Name each skill you invoked, or why none applied, in your report/);
   assert.match(skill, /pick `--role` by the files the task owns as well as by the repo, by the list in the brief's "Skills to load first" line/);
-  assert.match(skill, /for a web frontend PR start a `--role qa` worker/);
+  assert.match(skill, /for any PR whose behaviour a user or client can exercise .* start a `--role qa` worker/);
+  assert.match(skill, /the files the task owns pick the surface \(`web`, `backend`, `app`, `cli`\)/);
 });
 
 // #481: a worker tells a check waiting for a heavy-check slot from a hung one by the line it prints; the brief's default
