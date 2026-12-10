@@ -198,6 +198,45 @@ test('a failed listing is said; no bg worker runs no listing', async () => {
   assert.equal(calls.length, 0);
 });
 
+// #1001 item 1: a failed listing between two reads must not drop an open dead: key (the same worker would be announced again).
+test('a failed listing keeps the dead worker already named, so it is not announced twice', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  const c = clock();
+  let agents = [died('refund')];
+  const run = async (argv) => (argv[0] === 'gh' ? ok([]) : agents === null ? { exitCode: 1, stdout: '', stderr: 'boom' } : ok(agents));
+  const lines = changeWatch({ D, run, claude: '/bin/claude', everyMs: 5 * MIN, now: c.now });
+  await lines();
+  c.t += STALL_SETTLE_MS;
+  assert.deepEqual(keys(await lines()), ['dead:refund:sid-refund']);
+  agents = null;
+  c.t += 5 * MIN;
+  assert.deepEqual(keys(await lines()), ['dead-list-failed', 'dead:refund:sid-refund'], 'the open key stays through the failed read');
+  registry(D, [bg('other')]);
+  c.t += 5 * MIN;
+  assert.deepEqual(keys(await lines()), ['dead-list-failed'], 'a worker no longer registered is not carried over');
+  registry(D, [bg('refund')]);
+  agents = [listed('refund')];
+  c.t += 5 * MIN;
+  assert.deepEqual(await lines(), [], 'a read that works and shows it running closes it');
+});
+
+// #1069: a failed gh run view on a run already said "did not run" must not turn it red for one refresh.
+test('a failed job read keeps the run already said did not run; a run never read stays red', async () => {
+  const D = tempDir();
+  const c = clock();
+  let jobs = [{ conclusion: 'cancelled', steps: [] }];
+  const run = async (argv) => (argv[1] === 'run' && argv[2] === 'view' ? (jobs === null ? { exitCode: 1, stdout: '', stderr: 'HTTP 502' } : ok({ jobs })) : ok([ghRun(8, 'test', 'failure')]));
+  const lines = changeWatch({ D, run, claude: null, repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
+  assert.deepEqual(keys(await lines()), ['main-norun:acme/app:8']);
+  jobs = null;
+  c.t += 5 * MIN;
+  assert.deepEqual(keys(await lines()), ['main-norun:acme/app:8'], 'no flip to red on a failed read');
+  jobs = [{ conclusion: 'failure', steps: [{ conclusion: 'failure' }] }];
+  c.t += 5 * MIN;
+  assert.deepEqual(keys(await lines()), ['main-red:acme/app:8'], 'a read that works decides again');
+});
+
 test('beatState: up, down, and unknown when a read failed', () => {
   const agents = [{ sessionId: 'm1', pid: 7 }, { sessionId: 'm2', pid: null }];
   assert.deepEqual(beatState({ agents, session: 'm1', ps: 'node /p/broker.mjs --watch --once\n' }), { master: 'up', watch: 'up' });

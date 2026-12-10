@@ -22,16 +22,22 @@ import { liveAgents } from '../../../scripts/lib/live.mjs';
 import { linesOf, MISSED_FILE } from '../../../scripts/lib/missed-rows.mjs';
 import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
 import { githubRepo } from './lib/inbox-watch.mjs';
-import { git, gitTimeout, liveIn, readLive, registeredRepos, sweep } from './lib/worktrees.mjs';
+import { git, gitDeadline, gitTimeout, liveIn, readLive, registeredRepos, sweep } from './lib/worktrees.mjs';
 import { frontmatter } from '../../map/scripts/store.mjs';
 
 const DAY = 24 * 3600_000;
 const IDLE_MS = 2 * 3600_000; // an in-progress thread untouched this long, its session not busy, is idle
 const MARK = 'morning-report.json';
 const GIT_MS = 20_000; // each git call's limit (#1013); a fetch keeps its own 60 s
+const TOTAL_MS = 300_000; // every git call together (#1014): after it no git call starts, and each read says so
 const OUT = 'morning-report.md';
 const first = (err) => String(err?.stderr || err?.message || err).trim().split('\n')[0].slice(0, 200);
-const jsonl = (text) => String(text ?? '').split('\n').flatMap((l) => { try { return l.trim() ? [JSON.parse(l)] : []; } catch { return []; } });
+// The rows of a jsonl text; `torn` counts the lines that did not parse (a write cut short), never dropped without a word.
+const jsonl = (text) => {
+  let torn = 0;
+  const rows = String(text ?? '').split('\n').flatMap((l) => { try { return l.trim() ? [JSON.parse(l)] : []; } catch { torn++; return []; } });
+  return { rows, torn };
+};
 const after = (at, since) => Date.parse(at) >= since;
 const ago = (ms) => (ms >= 3600_000 ? `${Math.round(ms / 3600_000)} ชม.` : `${Math.max(1, Math.round(ms / 60_000))} นาที`);
 const realOr = (p) => { try { return real(p); } catch { return p; } };
@@ -87,8 +93,11 @@ export function stalls(events, reports) {
 export function workerRows(D, { reg, agents, now }) {
   let st = new Map();
   let stallFail = '';
+  let torn = 0;
   try {
-    st = stalls(jsonl(readFileSync(join(D, 'pane-events.jsonl'), 'utf8')), messages(D, MASTER_BOX));
+    const ev = jsonl(readFileSync(join(D, 'pane-events.jsonl'), 'utf8'));
+    torn = ev.torn;
+    st = stalls(ev.rows, messages(D, MASTER_BOX));
   } catch (err) {
     if (err.code !== 'ENOENT') stallFail = `stalls not read (${first(err)})`;
   }
@@ -120,7 +129,7 @@ export function workerRows(D, { reg, agents, now }) {
     if (!fm.status) says.push('FAIL: อ่าน thread ไม่ได้');
     if (says.length) rows.push(`${w.name}: ${says.join(', ')}`);
   }
-  const notes = [stallFail, listed ? '' : `idle not judged (${agents?.error ?? 'live sessions not read'})`].filter(Boolean);
+  const notes = [stallFail, torn ? `pane-events.jsonl: ${torn} line${torn === 1 ? '' : 's'} could not be read and ${torn === 1 ? 'was' : 'were'} skipped, so a stall may be missing` : '', listed ? '' : `idle not judged (${agents?.error ?? 'live sessions not read'})`].filter(Boolean);
   return { rows, notes };
 }
 
@@ -132,7 +141,7 @@ export function leftBehind({ repos, live, workers, run = sweep }) {
   const fails = [];
   for (const r of run(repos, { dryRun: true, live, workers, sizes: false })) {
     if (r.error) fails.push(`${r.repo}: ${r.error}`);
-    else if (!held.has(realOr(r.path)) && !liveIn(live, realOr(r.path))) rows.push(`${basename(r.repo)}/${basename(r.path)} (${r.branch ?? 'detached'}): ${r.may ? 'รวมแล้ว สะอาด ลบได้ด้วย worker.mjs --sweep' : String(r.keep).split('; ')[0].replace(/ \(.*/s, '')}`);
+    else if (!held.has(realOr(r.path)) && !liveIn(live, realOr(r.path))) rows.push(`${basename(r.repo)}/${basename(r.path)} (${r.branch ?? 'detached'}): ${r.may ? `รวมแล้ว สะอาด ลบได้ด้วย worker.mjs --sweep${r.stale ? ` (fetch origin ไม่ได้: ${r.stale}; ตัดสินจาก ref ที่ fetch ครั้งก่อน)` : ''}` :String(r.keep).split('; ')[0].replace(/ \(.*/s, '')}`);
   }
   return fails.length ? { rows, fail: fails.join('; ') } : { rows };
 }
@@ -304,6 +313,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   }
   if (!repoFail && !repos.length) repoFail = 'ไม่มี repo ที่ลงทะเบียนไว้ (broker.json repos ว่างหรือไม่มีไฟล์)';
   gitTimeout(deps.gitTimeout ?? GIT_MS);
+  gitDeadline(Date.now() + (deps.totalMs ?? TOTAL_MS)); // the real clock: deps.now is a test's stand-in for the report's time
   const { ok, unread } = readable(repos);
   repos = ok;
   let workers;
@@ -328,6 +338,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   };
   // A section that left a repo out says so, never "none"; its merged PRs unread also keep the mark.
   if (unread.length) for (const k of ['merged', 'open', 'red', 'worktrees']) s[k] = { ...s[k], fail: [s[k].fail, `${unread.length} repo อ่านไม่ได้ (บรรทัด FAIL ด้านบน)`].filter(Boolean).join('; ') };
+  gitDeadline(undefined);
   const scheduled = o.since === undefined && o.out === undefined;
   const keep = !!markFail || WINDOWED.some((k) => s[k].fail);
   let text = render(s, { since, now });

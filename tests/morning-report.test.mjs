@@ -1,9 +1,10 @@
 // The morning report (skills/master/scripts/morning-report.mjs): each source's rows, and a failed read shown as FAIL, never "none".
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { deniedOnTimeout, github, learnCount, leftBehind, main, prState, redRuns, render, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
+import { git, gitDeadline, judge, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { which } from '../scripts/lib/tools.mjs';
@@ -317,4 +318,62 @@ test('render: an empty section says none, a failed one says FAIL and never none'
   assert.match(text, /## PR ที่ merge แล้ว \(1\)\n- o\/app #1 x\n/);
   assert.match(text, /## CI แดงบน main\n- FAIL: o\/app: HTTP 401\n## /);
   assert.match(text, /## PR ที่เปิดอยู่\n- ไม่มี\n/);
+});
+
+// #1000 items 1 and 2: the FAIL paths of the two reads, and a torn line is never dropped without a word.
+test('learn and stall reads that fail say FAIL; a torn pane-events line is counted, never dropped silently', () => {
+  const dir = tempDir();
+  mkdirSync(join(dir, 'learn.md')); // a folder where the file should be: EISDIR, not ENOENT
+  assert.match(learnCount(join(dir, 'learn.md'), SINCE).fail, /^learn\.md: EISDIR/);
+  const D = data();
+  rmSync(join(D, 'pane-events.jsonl'));
+  mkdirSync(join(D, 'pane-events.jsonl'));
+  assert.match(workerRows(D, { reg: [], agents: [], now: NOW }).notes[0], /^stalls not read \(EISDIR/);
+  const torn = data({ events: [{ at: '2026-12-05T23:00:00Z', kind: 'item.drawn', id: 'stall-a' }] });
+  writeFileSync(join(torn, 'pane-events.jsonl'), `${lines([{ at: '2026-12-05T23:00:00Z', kind: 'item.drawn', id: 'stall-a' }])}{"at":"2026-12-05T23:\n`);
+  const r = workerRows(torn, { reg: [{ name: 'a' }], agents: [], now: NOW });
+  assert.match(r.rows[0], /^a: .*ค้าง/, 'the intact line still counts');
+  assert.deepEqual(r.notes, ['pane-events.jsonl: 1 line could not be read and was skipped, so a stall may be missing']);
+});
+
+// #1000 item 3: a worktree judged merged against a ref origin could not refresh says so on its row.
+test('worktrees: a row judged against a ref whose fetch failed says so; judge passes the flag up', () => {
+  const rows = leftBehind({ repos: ['/r/app'], live: [], workers: [], run: () => [{ repo: '/r/app', path: '/r/app/.claude/worktrees/done', branch: 'fix/done', may: true, stale: 'could not resolve host' }] });
+  assert.deepEqual(rows, { rows: ['app/done (fix/done): รวมแล้ว สะอาด ลบได้ด้วย worker.mjs --sweep (fetch origin ไม่ได้: could not resolve host; ตัดสินจาก ref ที่ fetch ครั้งก่อน)'] });
+  const repo = gitRepo();
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+  const g = (...a) => execFileSync('git', ['-C', repo, ...a], { env, encoding: 'utf8' });
+  g('commit', '-q', '--allow-empty', '-m', 'one');
+  const wt = join(repo, '.claude', 'worktrees', 'done');
+  g('worktree', 'add', '-q', '-b', 'fix/done', wt);
+  const e = worktreeList(repo).find((x) => x.branch === 'refs/heads/fix/done');
+  const ref = g('branch', '--show-current').trim();
+  assert.deepEqual(judge(repo, e, { base: { ref, failed: '' } }), { remove: true });
+  assert.deepEqual(judge(repo, e, { base: { ref, failed: 'offline' } }), { remove: true, stale: 'offline' });
+});
+
+// #1014 item 2: every git call together has a budget, so many slow repos cannot add up to minutes.
+test('a spent time budget starts no git call; main reads each repo as unreadable', (t) => {
+  t.after(() => gitDeadline(undefined));
+  gitDeadline(Date.now() - 1);
+  assert.throws(() => git(['--version']), /time budget/);
+  gitDeadline(undefined);
+  assert.match(git(['--version']), /^git version/);
+  // A call that starts inside the budget but runs past it is ended at the budget (no per-call limit set here).
+  gitDeadline(Date.now() + 300);
+  const began = Date.now();
+  assert.throws(() => git(['-c', 'alias.slow=!sleep 10', 'slow']), /timed out/);
+  assert.ok(Date.now() - began < 5000, 'ended near the budget, not after the 10 s sleep');
+  gitDeadline(undefined);
+  const config = tempDir();
+  mkdirSync(join(config, 'onscope'), { recursive: true });
+  writeFileSync(join(config, 'onscope', 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
+  const was = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = config;
+  t.after(() => (was === undefined ? delete process.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR = was)));
+  t.mock.method(process.stdout, 'write', () => true);
+  const repo = gitRepo();
+  main(['--out', join(config, 'r.md')], { now: NOW, repos: [repo], live: [], gh: () => [], slug: () => 'o/app', totalMs: -1 });
+  assert.match(readFileSync(join(config, 'r.md'), 'utf8'), /- FAIL: .*: could not read \(the report's time budget was spent before this read\)/);
+  assert.match(git(['--version']), /^git version/, 'main leaves no deadline behind');
 });

@@ -36,7 +36,16 @@ const gitEnv = () => (GIT_ENV ??= { PATH: [...new Set([dirname(GIT ??= which('gi
 // waits in open() with no error, so only a timeout ends it). SIGKILL, so a git that ignores SIGTERM still ends.
 let TIMEOUT;
 export const gitTimeout = (ms) => (TIMEOUT = ms);
+// A time (ms since epoch) after which no git call starts, and no running one outlasts: the morning report's total
+// budget, so many slow repos cannot add their per-call limits up to minutes (#1014). undefined: none.
+let DEADLINE;
+export const gitDeadline = (at) => (DEADLINE = at);
 export function git(args, raw = false, timeout = TIMEOUT, env = gitEnv(), input = undefined) {
+  if (DEADLINE !== undefined) {
+    const left = DEADLINE - Date.now();
+    if (left <= 0) throw Object.assign(new Error('git skipped: time budget spent'), { reason: 'the report\'s time budget was spent before this read' });
+    timeout = timeout === undefined ? left : Math.min(timeout, left);
+  }
   const res = spawnSync((GIT ??= which('git')), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', ...args], { encoding: 'utf8', env, timeout, killSignal: 'SIGKILL', input, maxBuffer: 256 * 1024 * 1024 });
   if (res.status !== 0) {
     let i = 0;
@@ -423,7 +432,9 @@ export function judge(repo, e, { base, live = [], workers = [] }) {
     return { keep: `cannot tell whether its work is in ${base.ref} (${first(err)})`, idle: true };
   }
   if (missing) return { keep: `${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : ''}`, idle: true };
-  return { remove: true };
+  // `stale`: origin could not be fetched, so the merge was judged against the ref as last fetched. That can only miss a
+  // merge (never invent one), so it still may go, but a report says so (#1000).
+  return { remove: true, ...(base.failed ? { stale: base.failed } : {}) };
 }
 
 // Removes worktree `e` of `repo` that judge passed: a stale session lock is cleared first, re-read so a session that
@@ -499,7 +510,7 @@ export function sweep(repos, { dryRun = false, read = readLive, live = read(), w
       const fresh = v.idle && !dryRun ? read() : live;
       const idle = v.idle && Array.isArray(fresh) && !liveIn(fresh, quiet(() => real(e.path), e.path));
       const built = idle ? quiet(() => pruneBuilt(e.path, { dryRun }), undefined) : undefined;
-      rows.push({ repo, path: e.path, branch: e.branch?.replace(/^refs\/heads\//, ''), kib, removed: Boolean(v.remove && !dryRun && !done.keep), may: Boolean(v.remove), keep: done.keep, ...(built?.folders.length ? { built } : {}) });
+      rows.push({ repo, path: e.path, branch: e.branch?.replace(/^refs\/heads\//, ''), kib, removed: Boolean(v.remove && !dryRun && !done.keep), may: Boolean(v.remove), ...(v.stale ? { stale: v.stale } : {}), keep: done.keep, ...(built?.folders.length ? { built } : {}) });
     }
   }
   return rows;

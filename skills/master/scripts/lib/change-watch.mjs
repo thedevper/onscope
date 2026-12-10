@@ -65,6 +65,7 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
   let redAt = -Infinity;
   let goneAt = -Infinity;
   const dead = new Map(); // worker -> first time read stalled, so a session starting (no pid for ~2 s) is not dead
+  const ran = new Map(); // repo:run id -> the last verdict of a job read that worked (neverRan)
   const redOf = new Map(); // dir -> its last read red lines, kept through a failed read so a red key stays open
   const readRepo = async (dir) => {
     const l = await readRed(dir);
@@ -99,11 +100,15 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
   // up) tested nothing. Any failed read or unexpected shape is false: it never hides red.
   const neverRan = async (repo, id) => {
     const r = await run(['gh', 'run', 'view', String(id), '-R', repo, '--json', 'jobs'], 30_000, D);
+    const memo = `${repo}:${id}`;
     try {
       const jobs = r?.exitCode === 0 ? JSON.parse(r.stdout)?.jobs : undefined;
-      return Array.isArray(jobs) && jobs.length > 0 && jobs.every((j) => ['cancelled', 'skipped'].includes(j?.conclusion) && Array.isArray(j.steps) && j.steps.length === 0) && jobs.some((j) => j.conclusion === 'cancelled');
+      if (!Array.isArray(jobs)) return ran.get(memo) ?? false; // a failed read keeps the verdict of a read that worked
+      const v = jobs.length > 0 && jobs.every((j) => ['cancelled', 'skipped'].includes(j?.conclusion) && Array.isArray(j.steps) && j.steps.length === 0) && jobs.some((j) => j.conclusion === 'cancelled');
+      ran.set(memo, v);
+      return v;
     } catch {
-      return false;
+      return ran.get(memo) ?? false;
     }
   };
   const mainRed = async () => (await Promise.all(dirs.map(readRepo))).flat();
@@ -114,7 +119,8 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
     } catch {} // a registry being rewritten: the next read
     if (!workers.length) return [];
     const list = claude ? await listAgents(run, claude) : undefined;
-    if (!list) return [['dead-list-failed', `claude agents --json ${claude ? 'failed' : 'was not found'}, so the change watch cannot tell which workers died mid-turn; it reads again in ${Math.round(everyMs / 60_000)} min`]];
+    // A failed read keeps the dead: keys already open, so the same worker is not announced again after it (#1001).
+    if (!list) return [['dead-list-failed', `claude agents --json ${claude ? 'failed' : 'was not found'}, so the change watch cannot tell which workers died mid-turn; it reads again in ${Math.round(everyMs / 60_000)} min`], ...gone.filter(([k]) => workers.some((w) => k.startsWith(`dead:${w.name}:`)))];
     const found = liveAgents(workers, list);
     const lines = [];
     for (const w of workers) {

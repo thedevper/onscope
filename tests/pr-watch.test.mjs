@@ -53,6 +53,8 @@ test('snapshot keeps the words of people with write access and configured bots, 
 test('red CI is one event per head with the failed check, a rerun and a red-to-green time are counted', () => {
   const [first, again, rerun, green] = walk([answer({ ...RED }), answer({ ...RED }), answer({ roll: 'PENDING', checks: [run('test', null, 'IN_PROGRESS')] }), answer()]);
   assert.match(first.lines.join('\n'), /Red CI on aaaaaaaa: test \(https:[^)]+\) \[push 1 of 3 for it\]/);
+  // #1041: a rerun is a gh write, so it goes through the user's gh rule, never a bare gh around it.
+  assert.match(first.lines.join('\n'), /gh run rerun <run id> -R acme\/app --failed \(a gh write: through the gh wrapper or account rule the user's CLAUDE\.md names, plain gh only when it names none\)/);
   assert.match(first.lines.join('\n'), /gh run view <run id> -R acme\/app --log-failed/);
   assert.doesNotMatch(first.lines.join('\n'), /lint/, 'a passing check is not named');
   assert.deepEqual(again.lines, [], 'the same red head again: no second event');
