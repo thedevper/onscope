@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
@@ -359,7 +359,7 @@ test('summary with no log yet reports zero', () => {
   const { env } = setup();
   const res = run(LOG, { args: ['summary'], env });
   assert.equal(res.code, 0, res.stderr);
-  assert.deepEqual(JSON.parse(res.stdout), { reviews: 0, checks: {} });
+  assert.deepEqual(JSON.parse(res.stdout), { reviews: 0, checks: {}, escapes: { missed: 0, withCause: 0, checks: {}, depths: {} } });
 });
 
 test('summary --log counts several machines\' logs together, a line found in two of them once', () => {
@@ -385,11 +385,14 @@ test('summary --log counts several machines\' logs together, a line found in two
     return JSON.parse(res.stdout);
   };
   const zero = { fixed: 0, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 0, kinds: {} };
-  const both = { reviews: 2, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 }, 'code-review': { ...zero, missed: 1 } } };
+  const guardsEsc = { missed: 0, withCause: 0, real: 1, rate: 0 };
+  const both = { reviews: 2, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 }, 'code-review': { ...zero, missed: 1 } },
+    escapes: { missed: 1, withCause: 0, checks: { guards: guardsEsc, 'code-review': { missed: 1, withCause: 0, real: 0, rate: 1 } }, depths: { 1: { missed: 1, withCause: 0 } } } };
   assert.deepEqual(sum('--log', join(a, 'review-log.jsonl'), '--log', join(b, 'review-log.jsonl')), both);
   assert.deepEqual(sum('--log', dir), both, 'a folder reads its own review-log.jsonl and those up to two levels below (machines/<machine>/), nothing deeper');
   assert.deepEqual(sum('--log', dir, '--log', join(a, 'review-log.jsonl')), both, 'a file given twice counts once');
-  assert.deepEqual(sum('--log', dir, '--until', '2026-11-11'), { reviews: 1, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 } } }, '--until reads rows before that date only');
+  assert.deepEqual(sum('--log', dir, '--until', '2026-11-11'), { reviews: 1, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 } },
+    escapes: { missed: 0, withCause: 0, checks: { guards: guardsEsc }, depths: {} } }, '--until reads rows before that date only');
   assert.equal(sum('--log', join(b, 'review-log.jsonl')).checks.guards.dismissed, 1);
   const mine = sum();
   assert.equal(mine.reviews, 1, 'without --log this machine\'s log is read, alone');
@@ -562,4 +565,105 @@ test('the second reviewer logs under its own check, its model in the kind (#577)
   assert.equal(row.check, 'second-reviewer');
   assert.equal(row.kind, 'fable: race');
   assert.equal(summarize(env).checks['second-reviewer'].real, 1);
+});
+
+test('a missed finding keeps its cause on the line: the introducing PR, commit and depth (escape link)', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'shop-demo-api', '--depth', '1'], [
+    { check: 'guards', finding: 'filter let a wrapped command through', outcome: 'missed', cause: { repo: 'shop-demo-api', pr: 41, sha: 'ABC1234', depth: 1 } },
+    { check: 'guards', finding: 'no cause found', outcome: 'missed' },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const [one, two] = lines(file);
+  assert.deepEqual(one.cause, { repo: 'shop-demo-api', pr: 41, sha: 'abc1234', depth: 1 });
+  assert.equal('cause' in two, false, 'no cause given, none written');
+  // A partial cause is kept as given; null is no cause.
+  assert.equal(add(env, ['--repo', 'r', '--depth', '0'], [{ check: 'other', finding: 'f', outcome: 'missed', cause: { sha: 'deadbeef' } }]).code, 0);
+  assert.equal(add(env, ['--repo', 'r', '--depth', '0'], [{ check: 'other', finding: 'g', outcome: 'missed', cause: null }]).code, 0);
+  assert.deepEqual(lines(file).slice(2).map((r) => r.cause), [{ sha: 'deadbeef' }, undefined]);
+  // A bug linked later (only rows with a cause) is no review: the count stays at the two adds that hold a row without one.
+  assert.equal(summarize(env).reviews, 2);
+});
+
+test('a bad cause is refused and nothing is written: not on missed, unknown field, bad pr, sha, depth, repo, empty', () => {
+  const { env, file } = setup();
+  const bad = [
+    [{ outcome: 'fixed', cause: { pr: 1 } }, /only on outcome missed/],
+    [{ cause: 'pr 41' }, /must be an object/],
+    [{ cause: [41] }, /must be an object/],
+    [{ cause: { pr: 41, url: 'x' } }, /unknown field\(s\) url/],
+    [{ cause: { pr: 0 } }, /pr must be/],
+    [{ cause: { pr: '41' } }, /pr must be/],
+    [{ cause: { pr: 4.5 } }, /pr must be/],
+    [{ cause: { sha: 'abc12' } }, /sha must be/],
+    [{ cause: { sha: 'zzzzzzz' } }, /sha must be/],
+    [{ cause: { sha: 'a'.repeat(41) } }, /sha must be/],
+    [{ cause: { depth: 3 } }, /depth must be/],
+    [{ cause: { depth: '1' } }, /depth must be/],
+    [{ cause: { repo: ' ' } }, /repo must be/],
+    [{ cause: { repo: 7 } }, /repo must be/],
+    [{ cause: {} }, /needs at least one/],
+  ];
+  for (const [f, why] of bad) {
+    const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: 'ok', outcome: 'fixed' }, { check: 'guards', finding: 'f', outcome: 'missed', ...f }]);
+    assert.equal(res.code, 1, JSON.stringify(f));
+    assert.match(res.stderr, why, JSON.stringify(f));
+  }
+  assert.equal(existsSync(file), false, 'a refused add writes no line, not even the good finding');
+});
+
+test('a credential in the cause repo drops the finding', () => {
+  const { env, file } = setup();
+  const token = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8';
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: 'f', outcome: 'missed', cause: { repo: token, pr: 3 } }]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stderr, /1 finding\(s\) dropped/);
+  assert.equal(existsSync(file), false);
+});
+
+test('summary reports escapes per check and per depth, with how many carry a cause, and rate = missed / (missed + real)', () => {
+  const { env, file } = setup();
+  add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'guards', finding: 'a', outcome: 'fixed' },
+    { check: 'guards', finding: 'b', outcome: 'reported' },
+    { check: 'guards', finding: 'c', outcome: 'carded' },
+    { check: 'guards', finding: 'd', outcome: 'dismissed' },
+    { check: 'code-review', finding: 'e', outcome: 'dismissed' },
+  ]);
+  add(env, ['--repo', 'r', '--depth', '2'], [
+    { check: 'guards', finding: 'm1', outcome: 'missed', cause: { pr: 12, depth: 1 } },
+    { check: 'code-review', finding: 'm2', outcome: 'missed', cause: { sha: 'abcdef1' } },
+    { check: 'code-review', finding: 'm3', outcome: 'missed' },
+  ]);
+  // An older missed line, written before cause existed, still reads, at its own depth.
+  appendFileSync(file, JSON.stringify({ date: '2026-11-01T10:00:00.000+07:00', repo: 'r', depth: 0, check: 'guards', finding: 'old', outcome: 'missed' }) + '\n');
+  const { escapes, checks } = summarize(env);
+  assert.equal(checks.guards.missed, 2, 'the per-check counts are unchanged');
+  assert.deepEqual(escapes, {
+    missed: 4,
+    withCause: 2,
+    checks: {
+      guards: { missed: 2, withCause: 1, real: 3, rate: 0.4 },
+      'code-review': { missed: 2, withCause: 1, real: 0, rate: 1 },
+    },
+    // cause.depth when the cause names it; 'unknown' for a cause without one; the line's depth when no cause.
+    depths: { 0: { missed: 1, withCause: 0 }, 1: { missed: 1, withCause: 1 }, 2: { missed: 1, withCause: 0 }, unknown: { missed: 1, withCause: 1 } },
+  });
+  // The window applies: only the old line is before 2026-12.
+  const old = JSON.parse(run(LOG, { args: ['summary', '--until', '2026-12-01'], env }).stdout).escapes;
+  assert.deepEqual(old, { missed: 1, withCause: 0, checks: { guards: { missed: 1, withCause: 0, real: 0, rate: 1 } }, depths: { 0: { missed: 1, withCause: 0 } } });
+});
+
+test('a check with only dismissed findings has rate null; a malformed cause on an old line reads as no cause', () => {
+  const { env, file } = setup();
+  mkdirSync(join(file, '..'), { recursive: true });
+  const row = (o) => JSON.stringify({ date: '2026-11-01T10:00:00.000+07:00', repo: 'r', depth: 2, finding: 'f', ...o });
+  writeFileSync(file, [row({ check: 'least-code', outcome: 'dismissed' }), row({ check: 'guards', outcome: 'missed', cause: 'pr 4' }),
+    row({ check: 'guards', outcome: 'fixed' }), row({ check: 'guards', outcome: 'fixed' }),
+    row({ check: 'other', outcome: 'missed', depth: 'two' })].join('\n') + '\n');
+  const { escapes } = summarize(env);
+  assert.deepEqual(escapes.checks['least-code'], { missed: 0, withCause: 0, real: 0, rate: null });
+  assert.deepEqual(escapes.checks.guards, { missed: 1, withCause: 0, real: 2, rate: 0.333 }, 'the rate is rounded to 3 places');
+  // A hand-edited line whose depth is not 0-2 counts under unknown, not under its text.
+  assert.deepEqual(escapes.depths, { 2: { missed: 1, withCause: 0 }, unknown: { missed: 1, withCause: 0 } });
 });

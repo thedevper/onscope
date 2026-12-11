@@ -1,7 +1,9 @@
 // The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
-//   add --repo <name> --depth <0|1|2>   stdin: [{"check","kind"?,"finding","outcome"}, ...]
+//   add --repo <name> --depth <0|1|2>   stdin: [{"check","kind"?,"finding","outcome","cause"?}, ...]
+//                                       cause (outcome missed only): {repo?, pr?, sha?, depth?} of the change that brought the bug in
 //   summary [--since <date>] [--until <date>] [--log <file or folder>]...   (--until: before that date)
-//                                       prints {"reviews", "checks": {check: {<each outcome>, real, kinds}}}
+//                                       prints {"reviews", "checks": {check: {<each outcome>, real, kinds}},
+//                                       "escapes": {missed, withCause, checks: {check: {missed, withCause, real, rate}}, depths: {depth: {missed, withCause}}}}
 //     --log, repeatable: read these logs instead of this machine's; a folder means its own
 //     review-log.jsonl and each one up to two levels below it (<data>/<machine>/ or
 //     <data>/machines/<machine>/). A line found in two files counts once.
@@ -16,6 +18,7 @@ import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
 
 const OUTCOMES = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
 const REAL = ['fixed', 'reported', 'carded'];
+const DEPTHS = [0, 1, 2];
 // The fixed check names: the lens's 11 lenses (role: a role plugin's own review questions), the bundled reviewers,
 // second-reviewer (the master's lens agent on another model at depth 2, #577; its model starts the kind), and 'other'. A name outside
 // them and the aliases below (the free text older lines hold) counts as 'other', its text kept as the kind.
@@ -96,9 +99,40 @@ function repoName() {
 
 const oneLine = (s) => stripPrivate(String(s)).trim().replace(/\r?\n/g, ' ⏎ ').slice(0, 300);
 
+// A missed finding's cause: the PR or commit that brought the bug in, and that PR's review depth when known.
+// Only on outcome missed; each field optional, at least one given; anything else refuses the whole add.
+const CAUSE_KEYS = ['repo', 'pr', 'sha', 'depth'];
+function asCause(c, outcome, n) {
+  const bad = (why) => fail(`finding ${n}: cause ${why}`);
+  if (outcome !== 'missed') bad('is kept only on outcome missed');
+  if (typeof c !== 'object' || Array.isArray(c)) bad('must be an object {repo, pr, sha, depth}');
+  const extra = Object.keys(c).filter((k) => !CAUSE_KEYS.includes(k));
+  if (extra.length) bad(`has unknown field(s) ${extra.join(', ')} (fields: ${CAUSE_KEYS.join(', ')})`);
+  const out = {};
+  if (c.repo != null) {
+    const repo = typeof c.repo === 'string' ? oneLine(c.repo).slice(0, 100) : '';
+    if (!repo) bad('repo must be a non-empty string');
+    out.repo = repo;
+  }
+  if (c.pr != null) {
+    if (!Number.isSafeInteger(c.pr) || c.pr < 1) bad('pr must be a positive whole number');
+    out.pr = c.pr;
+  }
+  if (c.sha != null) {
+    if (typeof c.sha !== 'string' || !/^[0-9a-f]{7,40}$/i.test(c.sha)) bad('sha must be 7 to 40 hex characters');
+    out.sha = c.sha.toLowerCase();
+  }
+  if (c.depth != null) {
+    if (!DEPTHS.includes(c.depth)) bad('depth must be 0, 1 or 2');
+    out.depth = c.depth;
+  }
+  if (!Object.keys(out).length) bad(`needs at least one of ${CAUSE_KEYS.join(', ')}`);
+  return out;
+}
+
 function add() {
   const depth = Number(values.depth);
-  if (![0, 1, 2].includes(depth) || values.depth?.trim() === '') fail('--depth must be 0, 1 or 2');
+  if (!DEPTHS.includes(depth) || values.depth?.trim() === '') fail('--depth must be 0, 1 or 2');
   const repo = (values.repo || repoName()).trim();
   // --model (#659): the reviewing session's model, so the log can tell reviews by model apart (workers run on sonnet by default since #956).
   // One it cannot read is said and left off the rows: the findings are never lost over it.
@@ -123,11 +157,12 @@ function add() {
     if (f.kind != null && typeof f.kind !== 'string') fail(`finding ${i + 1}: kind must be a string`);
     if (typeof f.finding !== 'string' || !f.finding.trim()) fail(`finding ${i + 1}: finding is missing`);
     if (!OUTCOMES.includes(f.outcome)) fail(`finding ${i + 1}: outcome must be one of ${OUTCOMES.join(', ')}`);
+    const cause = f.cause == null ? undefined : asCause(f.cause, f.outcome, i + 1);
     const named = asCheck(oneLine(f.check), oneLine(f.kind ?? ''));
     // Checked on the raw text (a cut could leave half a key) and on the final row (removing a
     // <private> span could join a key back together).
-    const row = { date, repo, depth, ...(model && { model }), check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome };
-    if ([repo, f.check, f.kind ?? '', f.finding, JSON.stringify(row)].some(hasCredential)) dropped++;
+    const row = { date, repo, depth, ...(model && { model }), check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome, ...(cause && { cause }) };
+    if ([repo, f.check, f.kind ?? '', f.finding, f.cause?.repo ?? '', JSON.stringify(row)].some(hasCredential)) dropped++;
     else {
       rows.push(row);
       if (!named.known && oneLine(f.check)) unknown.add(oneLine(f.check));
@@ -209,6 +244,8 @@ function summary() {
   const checks = Object.create(null); // a check named 'constructor' or '__proto__' is a plain key
   // A line counts as often as it appears in the one file holding it most: a row copied into two
   // machines' logs counts once, while two equal findings of one review in one log still count twice.
+  const escapes = { missed: 0, withCause: 0, checks: Object.create(null), depths: Object.create(null) };
+  const withCause = Object.create(null); // per check; its missed and real come from checks
   const most = new Map();
   for (const f of logFiles()) {
     const here = new Map();
@@ -233,7 +270,8 @@ function summary() {
     if ((since && at < since) || (until && at >= until)) continue;
     // shortcut: a review is one add call (a shared date + repo), so a review with no findings is
     // not counted; log a review id if the 30-review tune trigger turns out to need it.
-    reviews.add(`${r.date}|${r.repo}`);
+    // A row with a cause is a bug linked later (root-cause), not a review: it never counts as one.
+    if (r.cause == null) reviews.add(`${r.date}|${r.repo}`);
     const { check, kind: given } = asCheck(r.check, typeof r.kind === 'string' ? r.kind : '', CHECKS.includes(r.check) ? JOINED : CUT);
     const kind = kindKey(given); // the log keeps the text as given; the count folds case, separators and a plural s
     checks[check] ??= { ...counts(), kinds: Object.create(null) };
@@ -243,8 +281,28 @@ function summary() {
     };
     bump(checks[check]);
     if (kind) bump((checks[check].kinds[kind] ??= counts()));
+    if (r.outcome === 'missed') {
+      // A cause object names the introducing PR's depth; a cause without one is 'unknown'; a line with no
+      // cause (older ones) keeps its own depth, the depth that change got.
+      const cause = r.cause && typeof r.cause === 'object' && !Array.isArray(r.cause) ? r.cause : null;
+      const at = cause ? cause.depth : r.depth;
+      const depth = DEPTHS.includes(at) ? String(at) : 'unknown';
+      const d = (escapes.depths[depth] ??= { missed: 0, withCause: 0 });
+      escapes.missed++;
+      d.missed++;
+      if (cause) {
+        escapes.withCause++;
+        d.withCause++;
+        withCause[check] = (withCause[check] ?? 0) + 1;
+      }
+    }
   }
-  console.log(JSON.stringify({ reviews: reviews.size, checks }));
+  // Escape rate per check: missed / (missed + real caught) over the window; null when the check has neither.
+  for (const [check, { missed, real }] of Object.entries(checks)) {
+    const seen = missed + real;
+    escapes.checks[check] = { missed, withCause: withCause[check] ?? 0, real, rate: seen ? Math.round((missed / seen) * 1000) / 1000 : null };
+  }
+  console.log(JSON.stringify({ reviews: reviews.size, checks, escapes }));
 }
 
 if (values.model !== undefined && positionals[0] !== 'add') fail('--model is read only by add');
