@@ -25,7 +25,9 @@
 //                                       --pending lists nothing of it, its inbox is read and its thread holds a handoff
 //                                       note from its session, --end (worktree kept) and start it again with its entry's
 //                                       arguments, its thread's domain and destination plus "Resume from the handoff in
-//                                       thread:<name>."; else it says why and changes nothing
+//                                       thread:<name>."; else it says why and changes nothing. A worktree on another
+//                                       <type>/… branch (stacked PRs) is reopened on it, which the brief names; one
+//                                       on no such branch or not git's worktree of its repo is refused before --end
 //   node worker.mjs --sweep [--dry-run]  every Claude Code worktree of the registered repos: removes the clean, merged,
 //                                       idle ones (branches kept), names the rest with size and why
 //   node worker.mjs --checks            in a worker's worktree: print the PR body's Checks block for its HEAD (head, tree,
@@ -1325,6 +1327,10 @@ async function fresh(name) {
   const surfaces = Array.isArray(w.surfaces) ? w.surfaces : [];
   const olds = Object.keys(RENAMED).filter((k) => RENAMED[k][0] === w.role && surfaces.includes(RENAMED[k][1]));
   const lead = olds.length && olds.length === surfaces.length ? olds : [w.role];
+  // #1088: the start again reopens its worktree on the work branch it has checked out (stacked PRs) and refuses any
+  // other (reopenAt): checked here before --end, so that refusal changes nothing. A missing folder is made again.
+  const at = typeof w.worktree === 'string' && existsSync(w.worktree) ? reopenAt(w.repoPath, w.worktree) : undefined;
+  if (at?.why) no(`its worktree ${w.worktree} ${at.why}, so a start again would not reopen it: run --fresh ${name} again once it is the worker's worktree on a work branch`);
   const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', w.model], ['--master', w.master]];
   // --flag=value: a value starting with - (a destination "- refunds …") is no option to parseArgs then.
   const args = [['--repo', w.repoPath], ['--name', name], ['--domain', domain], ['--thread', w.thread], ['--destination', destination], ['--type', type[1]], ['--owns', w.owns], ...given].flatMap(([f, v]) => (v ? [`${f}=${v}`] : []));
@@ -2483,7 +2489,12 @@ function pluginsOff(repoDir, roles, given) {
 // A Node repo's node_modules: cloned there from the main clone before the first install (#476), as --deps says.
 // The worker's worktree, where claude --worktree put one, so the pane, --end, --adopt and orca find it as before.
 const tree = join(repo, '.claude', 'worktrees', o.name);
-const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.branch}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_CMD} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
+// A worker started again under its name (a fresh session, SKILL.md) reopens its worktree on the branch it has checked
+// out, its own or one it switched to for stacked PRs (#1088), which its brief names; checked below.
+const reopen = existsSync(tree);
+const reopened = reopen ? reopenAt(repo, tree) : undefined;
+o.onBranch = reopened?.branch ?? o.branch;
+const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_CMD} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
 let { fill, peers, brief, briefFile, fitted } = briefFor(startIn);
 const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
@@ -2536,13 +2547,11 @@ if (!trusted) {
 
 // The worktree is made after the name is reserved, from the default branch as --adopt makes one; fetched before the
 // reservation, so a fetch cut off leaves no entry behind.
-// A worker started again under its name (a fresh session, SKILL.md) reopens its worktree and branch, as claude --worktree
-// did; a branch of that name with no worktree is checked out again. Any other folder there is refused.
-const reopen = existsSync(tree);
-// Only this repo's own worktree there, on its branch: git lists it (a plain folder inside the repo would answer git as
-// the main clone).
-if (reopen && worktreeEntry(repo, real(tree))?.branch !== `refs/heads/${o.branch}`) {
-  fail(`${tree} already exists and is not this repo's worktree on ${o.branch}: nothing started. Start it under another --name, or ask the owner about that folder`);
+// A worker started again under its name reopens its worktree (read above), as claude --worktree did; a branch of that
+// name with no worktree is checked out again. Any other folder there is refused: only this repo's own worktree, on a
+// work branch, as git lists it (a plain folder inside the repo would answer git as the main clone).
+if (reopened?.why) {
+  fail(`${tree} already exists and is not this repo's worktree on ${o.branch}: nothing started (it ${reopened.why}). Start it under another --name, or ask the owner about that folder`);
 }
 let branchNote = '';
 const branchThere = !reopen && quiet(() => (git(['-C', repo, 'rev-parse', '--verify', '-q', `refs/heads/${o.branch}`]), true), false);
@@ -2554,7 +2563,7 @@ try {
 }
 
 if (o['dry-run']) {
-  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.branch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -2756,7 +2765,7 @@ function rebriefHow(w, file) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
@@ -2928,6 +2937,19 @@ function nestedOf(w, at) {
   } catch (err) {
     return `its repo's worktrees could not be listed (${err.message.split('\n')[0]})`;
   }
+}
+
+// #1088: whether a worker's worktree folder `path` can be reopened: `{ branch }`, the work branch (<type>/…, the git
+// skill's) it has checked out, its own or one it switched to for stacked PRs; else `{ why }`. Never the default branch
+// (its brief would say to work on and force-push it), a detached HEAD, a symbolic link (it would resolve to another
+// worktree) or a folder git does not list as repo's worktree.
+function reopenAt(repo, path) {
+  if (quiet(() => lstatSync(path).isSymbolicLink(), false)) return { why: 'is a symbolic link' };
+  const e = worktreeEntry(repo, real(path));
+  if (!e) return { why: `is not listed by git as a worktree of ${repo}` };
+  const branch = /^refs\/heads\/((?:feat|fix|hotfix|release|chore)\/.+)$/.exec(e.branch ?? '')?.[1];
+  if (branch) return { branch };
+  return { why: e.branch ? `has ${e.branch.replace(/^refs\/heads\//, '')} checked out, which is no <type>/… work branch` : 'has no branch checked out (detached HEAD)' };
 }
 
 // Worktree `at` (a real path) of repo as git worktree list lists it; undefined when not listed or the list fails.

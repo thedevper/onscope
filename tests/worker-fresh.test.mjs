@@ -3,7 +3,7 @@
 // approval of it is listed, its inbox holds unread messages or its thread has no handoff from its session. The fakes and
 // setup are tests/lib/worker-fixture.mjs's (a fake claude whose --bg writes the session file).
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { send } from '../scripts/lib/inbox.mjs';
@@ -47,6 +47,81 @@ test('--fresh ends the worker and starts it again with the same arguments, the t
   assert.ok(existsSync(join(w.worktree, 'refund.md')), 'its worktree and commit stay');
   assert.equal(gitIn(w.worktree, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim(), 'feat/refund');
   assert.match(readFileSync(threadFile(s, 'refund'), 'utf8'), /^status: in-progress$/m, 'the thread stays open');
+});
+
+// #1088: a worker on stacked PRs switched its worktree to a second branch; --fresh ended it, then the start again
+// refused the worktree as "not on feat/refund", leaving it ended with no session.
+test('--fresh restarts a worker whose worktree has another branch checked out, there, and tells it that branch', () => {
+  const { s, w } = started();
+  gitIn(w.worktree, 'switch', '-q', '--no-track', '-c', 'feat/refund-csv');
+  writeFileSync(join(w.worktree, 'csv.md'), 'a csv\n');
+  gitIn(w.worktree, 'add', 'csv.md');
+  gitIn(w.worktree, 'commit', '-qm', 'feat: csv');
+  for (const round of [1, 2]) {
+    const res = run(s, ['--fresh', 'refund']);
+    assert.equal(res.code, 0, `round ${round}: ${res.stderr}`);
+    assert.equal(bgStarts(s).length, 1 + round);
+    const [n] = workers(s);
+    assert.equal(n.branch, 'feat/refund', 'the worker branch stays its own, so the next --fresh finds it');
+    assert.equal(n.worktree, w.worktree);
+    assert.equal(gitIn(w.worktree, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim(), 'feat/refund-csv', 'the checked-out branch stays');
+    assert.ok(existsSync(join(w.worktree, 'csv.md')));
+    const brief = readFileSync(n.brief, 'utf8');
+    assert.match(brief, /on branch feat\/refund-csv, a branch it switched to after its own branch feat\/refund/);
+    assert.match(brief, /Work on branch feat\/refund-csv,/);
+    assert.match(brief, /git push --force-with-lease origin feat\/refund-csv`/);
+    // Session of the new start, so the next round's handoff is its own.
+    writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^(- \S+ \S+ )\S+(: handoff:)/m, `$1${n.session}$2`));
+  }
+});
+
+test('--fresh refuses before ending the worker when its worktree is on no work branch or is no worktree of its repo', () => {
+  const refused = (k, why) => {
+    const res = run(k.s, ['--fresh', 'refund']);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, new RegExp(`refund was not restarted: its worktree \\S+ ${why}, so a start again would not reopen it: run --fresh refund again once it is the worker's worktree on a work branch\\. Nothing was changed`));
+    assert.equal(bgStarts(k.s).length, 1);
+  };
+  const detached = started();
+  gitIn(detached.w.worktree, 'switch', '-q', '--detach');
+  refused(detached, 'has no branch checked out \\(detached HEAD\\)');
+  assert.deepEqual(workers(detached.s), [detached.w]);
+
+  // A branch outside the git skill's <type>/… shape, such as a default branch: its brief would say to force-push it.
+  const trunk = started();
+  gitIn(trunk.w.worktree, 'switch', '-q', '--no-track', '-c', 'develop');
+  refused(trunk, 'has develop checked out, which is no <type>/… work branch');
+  assert.deepEqual(workers(trunk.s), [trunk.w]);
+
+  // An entry whose worktree is a plain folder git does not list for its repo, or a link to a listed worktree.
+  for (const [make, why] of [[(at) => mkdirSync(at), 'is not listed by git as a worktree of \\S+'], [(at, w) => symlinkSync(w.worktree, at), 'is a symbolic link']]) {
+    const k = started();
+    const at = join(k.s.repo, '..', 'other-folder');
+    make(at, k.w);
+    const reg = JSON.parse(readFileSync(k.s.registry, 'utf8'));
+    writeFileSync(k.s.registry, JSON.stringify({ ...reg, workers: [{ ...k.w, worktree: at }] }));
+    refused(k, why);
+    assert.equal(workers(k.s)[0].worktree, at);
+  }
+
+  // A start by hand under its name after --end (worktree kept) refuses that detached worktree too, nothing registered.
+  assert.equal(run(detached.s, ['--end', 'refund', '--keep-worktree']).code, 0);
+  const r = run(detached.s, ['--repo', detached.s.repo, '--name', 'refund', ...NO_THREAD]);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /already exists and is not this repo's worktree on feat\/refund: nothing started \(it has no branch checked out \(detached HEAD\)\)/);
+  assert.deepEqual(workers(detached.s), []);
+});
+
+test('a start by hand under its name reopens its kept worktree on the branch it switched to', () => {
+  const { s, w } = started();
+  gitIn(w.worktree, 'switch', '-q', '--no-track', '-c', 'feat/refund-csv');
+  assert.equal(run(s, ['--end', 'refund', '--keep-worktree']).code, 0);
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...NO_THREAD]);
+  assert.equal(res.code, 0, res.stderr);
+  const [n] = workers(s);
+  assert.equal(n.branch, 'feat/refund');
+  assert.equal(gitIn(w.worktree, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim(), 'feat/refund-csv');
+  assert.match(readFileSync(n.brief, 'utf8'), /on branch feat\/refund-csv, a branch it switched to after its own branch feat\/refund/);
 });
 
 test('--fresh appends the handoff line once: a destination that already holds it is not doubled', () => {
