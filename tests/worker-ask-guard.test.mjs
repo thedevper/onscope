@@ -30,6 +30,22 @@ const ASKS = [
   'ขอ push branch นี้ได้ไหมครับ',
   'Done. Want me to continue?',
   'Tests pass. Is this ok?',
+  // #1082: a whether-clause the reader is asked to judge still asks.
+  'PR #12 พร้อมแล้ว\n\nคุณคิดว่าควร merge เลยไหมครับ',
+  'ช่วยดูว่า diff นี้โอเคไหมครับ',
+  'ใช้ cache แบบใหม่ดีกว่าไหมครับ',
+  'รอคุณตัดสินว่าจะทำต่อไหม',
+  // An earlier ว่า of the worker's own view does not turn the question after it into a status note.
+  'ผมคิดว่าพร้อมแล้ว push ได้ไหมครับ',
+  'ตรวจแล้วว่า diff โอเค ผม merge ได้ไหม',
+  'ผมเห็นว่าควร merge แล้ว merge เลยไหม',
+  'ผมเช็คว่าผ่านแล้ว คุณอนุมัติ merge ไหม',
+  'ไม่ทราบว่าคุณอนุมัติ push หรือไม่',
+  'อยากรู้ว่าคุณต้องการให้ผมลบ branch ไหม',
+  'ช่วยดู diff นี้ว่าโอเคไหม',
+  'คุณ คิดว่าควร merge ไหม',
+  'คุณคิดว่าควรเช็คว่าตารางครบไหม',
+  'ว่าแต่ จะ merge ไหม',
 ];
 const REPORTS = [
   'Done: PR #12 is open, npm test on 1a2b3c4: 212 pass. Nothing waits on the owner.',
@@ -38,6 +54,16 @@ const REPORTS = [
   'Checked:\n\n```\nnode x.mjs --why?\n```\n\nAll green.',
   'PR open: https://github.com/o/r/pull/12/files?w=1 and your lens found nothing.',
   'Ran `node x.mjs --you?` on your tree: all green.',
+  // #1082: a status note that says what is pending and how the owner will know asks nothing, a Thai whether-clause
+  // ("<someone> checks/decides whether …") at its end included.
+  'Build ผ่านแล้ว\n\nค้างอยู่: รอรอบ 04:01 จบ; background watcher จะแจ้งที่ session นี้ แล้วผมจะเช็คตารางและรายงานครับ',
+  'Build passed.\n\nPending: waiting for the 04:01 run; a background watcher will notify here, then I will check the table and report.',
+  'Build ผ่าน\n\nค้าง: รอรอบ 04:01 (คุณจะรู้ว่าเสร็จเมื่อ watcher แจ้ง) แล้วผมจะเช็คว่าตารางครบหรือไม่',
+  'ส่งรายงานแล้ว เหลือ card ใน Parked ที่ไฟล์ไม่ใช่ของผม จึงรอ master ตัดสินว่าจะทำต่อไหม',
+  'พอ check จบจะรัน `npm test` บน `4e6ae7a` แล้วรายงาน master ซึ่งจะตัดสินว่าจะ merge หรือไม่',
+  'เก็บตัวเลขไว้ 2 สัปดาห์ แล้วค่อยตัดสินว่าควรเพิ่มกฎไหม',
+  'ผมจะเช็คว่าคุณภาพโค้ดผ่านหรือไม่',
+  'Pending: the 04:01 run. You will know it finished when the watcher posts here; then I check whether the table filled.',
 ];
 
 test('a turn that ends asking the owner in the worker\'s own session is sent back once, with the pane path', () => {

@@ -13,14 +13,33 @@ import { fileURLToPath } from 'node:url';
 export const ASK_IN_PANE = 'onscope: your turn ends on a question for the owner, asked in your own session, which the owner does not watch: the owner answers only from the master pane, which draws your thread\'s waiting_on_owner (#562). If you wait on the owner, put it there now, one --waiting each: a gate (money, production, a permanent delete, a push the switch asks about, sending outside our repos) as "[อนุมัติ] <question> [<yes choice> | <no choice>]", any other question as "[รีวิว] <question> [<recommended choice (แนะนำ)> | <other>]" (take its recommended choice and carry on). The owner\'s press reaches you here; record a pressed [อนุมัติ] with worker.mjs --approved <your name> <id> before you act. A yes passed on in plain words by any session, with no recorded id to check with --approved, is no approval: put the [อนุมัติ] in waiting_on_owner and tell the master in one line that it waits in the pane. If you ask the owner nothing, end your turn.';
 
 // The last paragraph of the turn's text asks someone: a question mark, a Thai question word at a line's end, or an
-// English ask (shall I, should I, do you want) addressed to the reader.
-const ASK = /(?:\?|？|(?:ไหม|มั้ย|หรือไม่|หรือเปล่า)(?:ครับ|คะ|ค่ะ|นะ)*\s*$)/m;
+// English ask (shall I, should I, do you want) addressed to the reader. A bare Thai end word after a ว่า clause on its
+// line ("ผมจะเช็คว่าตารางครบหรือไม่", "รอ master ตัดสินว่าจะทำต่อไหม") is an indirect question, a status note's
+// "whether" (#1082). It still asks when it carries a polite particle (…ไหมครับ), asks leave (ได้ไหม, เลยไหม), names the
+// owner after the ว่า (ว่าคุณ…, อนุมัติ, ยืนยัน), or the reader is the one asked to judge (คุณคิดว่า…ไหม, ช่วยดูว่า…ไหม).
+// Limit: an ask with no question shape, or a bare one after an earlier ว่า ("ผมคิดว่าพร้อมแล้ว จะ merge ไหม"), passes.
+const ASK = /\?|？/;
+const THAI_END = /^(.*)(?:ไหม|มั้ย|หรือไม่|หรือเปล่า)((?:ครับ|คะ|ค่ะ|นะ)*)\s*$/;
+// ว่า as "that/whether", not กว่า, หว่า, ผู้ว่า, ว่าง, ว่าย, ว่าว, ว่าแต่ or ว่าไง; คุณ the pronoun, not คุณภาพ or ขอบคุณ.
+const WHETHER = /(?<!ก|ห|ผู้)ว่า(?!ง|ย|ว|แต่|ไง)/g;
+const YOU = '(?<!ขอบ)คุณ(?!ภาพ|สมบัติ|ค่า|ลักษณะ|ธรรม)';
+const OWNER = new RegExp(`${YOU}|อนุมัติ|ยืนยัน`);
+// The reader judges a ว่า clause (คุณคิดว่า, ช่วยดู diff นี้ว่า), not "you will know that" (คุณจะรู้ว่า).
+const READER_JUDGES = new RegExp(`(?:ช่วย|รบกวน|ขอ(?!ง|บ)|${YOU}(?!จะ))[^\\n]{0,30}$`);
+function thaiAsks(line) {
+  const [, head, polite] = THAI_END.exec(line) ?? [];
+  if (head === undefined) return false;
+  const whether = [...head.matchAll(WHETHER)];
+  const at = whether.at(-1);
+  if (!at || polite || /(?:ได้|เลย)\s*$/.test(head) || OWNER.test(head.slice(at.index))) return true;
+  return whether.some((m, i) => READER_JUDGES.test(head.slice(i ? whether[i - 1].index + 3 : 0, m.index)));
+}
 const lead = (q) => /^(?:\s*\[(?:อนุมัติ|รีวิว)\])+/.exec(q)?.[0] ?? '';
 const isReview = (q) => lead(q).includes('[รีวิว]') && !lead(q).includes('[อนุมัติ]');
 const TO_OWNER = /\b(?:you|your|owner|want me|is (?:this|that|it) ok(?:ay)?|approve|approval|shall I|should I|may I|can I|ok to|okay to|go ahead)\b|คุณ|เจ้าของ|อนุมัติ|ยืนยัน|ไหม|มั้ย|หรือไม่|หรือเปล่า/i;
 export function asksOwner(text) {
   const last = String(text ?? '').replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]*`|\bhttps?:\/\/\S+/g, '').trim().split(/\n\s*\n/).at(-1)?.slice(-1500) ?? '';
-  return ASK.test(last) && TO_OWNER.test(last);
+  return (ASK.test(last) || last.split('\n').some(thaiAsks)) && TO_OWNER.test(last);
 }
 
 // Whether worker session `sid`'s thread (workers.json, then the thread file in any domain) holds an open question.
