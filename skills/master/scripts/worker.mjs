@@ -107,6 +107,7 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
+import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 import { effective, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
@@ -1343,7 +1344,8 @@ async function fresh(name) {
     writeAll(r.stdout ?? '');
     if (r.stderr) process.stderr.write(r.stderr);
   };
-  const end = child(['--end', name, '--keep-worktree'], 120e3);
+  // Its work-ledger line says end "fresh": one session's segment of the task, not the task's end.
+  const end = spawnSync(process.execPath, [SELF, '--end', name, '--keep-worktree'], { encoding: 'utf8', env: { ...process.env, ONSCOPE_LEDGER_END: 'fresh' }, cwd: CWD, timeout: 120e3, maxBuffer: 10e6 });
   pass(end);
   if (end.status !== 0) {
     const stays = (readRegistry().workers ?? []).some((x) => x.name === name);
@@ -2005,6 +2007,20 @@ try {
     }
     let ended;
     updateRegistry((ws) => ws.filter((w) => (w.name === o.end ? ((ended = w), false) : true)));
+    // The work ledger's line (lib/work-ledger.mjs), measured now, before its inbox moves aside, and written once the end
+    // is through. A line that cannot be built or written is a stderr warning, never a failed --end.
+    let ledger;
+    if (ended) {
+      try {
+        const file = threadFileOf(ended.thread);
+        const text = file ? readText(file) : '';
+        const domain = frontmatter(text).domain;
+        const sessions = [ended.session, lastLive(lastLiveIds(), ended)].filter(Boolean);
+        ledger = ledgerLine({ w: ended, D, config: CFG, sessions, thread: text, domain: typeof domain === 'string' ? domain : undefined, end: process.env.ONSCOPE_LEDGER_END === 'fresh' ? 'fresh' : 'end', remote: remoteOf(ended.repoPath) });
+      } catch (err) {
+        process.stderr.write(`work-ledger.jsonl not written: ${String(err.message).split('\n')[0].slice(0, 200)}\n`);
+      }
+    }
     // The session goes back to being the owner's own: its marker goes, so the broker leaves its prompts alone.
     const marker = markerPath(ended?.session);
     if (marker) rmSync(marker, { force: true });
@@ -2053,6 +2069,13 @@ try {
     else if (ended?.worktree && !open) process.stdout.write(leftoverLine(o.end, ended.worktree));
     else if (ended?.worktree) process.stdout.write(`${o.end}'s session stays open, so the processes in its worktree are its own: none was looked for or is to be stopped\n`);
     if (ended) process.stdout.write(closeEndedThread(ended, readRegistry().workers ?? [], Boolean(run) || Boolean(live?.read && !live.of(ended))));
+    if (ledger) {
+      try {
+        writeLedger(D, ledger);
+      } catch (err) {
+        process.stderr.write(`work-ledger.jsonl not written: ${String(err.message).split('\n')[0].slice(0, 200)}\n`);
+      }
+    }
     process.exit(0);
   }
   // The master got this worker's done report: the pane stops warning that it never arrived. The mark ends
