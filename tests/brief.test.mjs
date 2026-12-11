@@ -192,6 +192,15 @@ test('#1011: next to "Fewer, bigger calls" the brief says a push, a commit and a
   assert.ok(line.includes('Batch reads only: a git push, a git commit and a file edit each go as their own Bash call, with no pipe, `;` or `&&` joining them to other steps (`| tail -N` on the push\'s output is fine), and a text change uses the Edit tool, never `sed -i` (#1011).'), line);
 });
 
+// #1074: workers still chained the push with a cd, a sleep, a trash or a read; the push step had "alone" mid-sentence.
+// It now holds one short rule of its own, in bold, naming the one shape that runs unasked and what may not join it.
+test('#1074: the push step says in one short rule that a push is its own Bash call', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const line = brief.split('\n').find((l) => l.startsWith('- When the destination is met:'));
+  assert.ok(line, 'the When the destination is met line');
+  assert.ok(line.includes('**A push is its own Bash call (#1074):** `git push [-u] origin <branch> 2>&1 | tail -N` and nothing else, no `cd`, `sleep`, `trash`, read or check before it and no `;`, `&&` or other command after it; that call runs without asking, and a push joined with anything waits for the owner.'), line);
+});
+
 // One full review per PR (owner, 2026-12-11): the local review log showed the master kept finding what a worker's full
 // review missed, so a worker runs a self-check and the master's review is the one full stack; the master reads the
 // lens's Runs: line instead of redoing its checks, and simplify (never the only check with a real finding) runs at depth 2.

@@ -362,8 +362,10 @@ const unansweredBy = (secs, asks, by, lead) => (!asks || !by ? unanswered(secs, 
 // alone runs unasked (ownPush) and the other steps raise no request without it (measured: the push ask rule raised all
 // three incident lines). So the deny says to split it, instead of sending the worker to the master.
 const SPLIT = 'This line joins your own push with other steps, so it waited for the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.';
-const unansweredSplit = (secs) => `No answer from the owner within ${secs} s, so this call did not run. ${SPLIT}`;
-// True when `input` is a line of more than one step whose every git push, taken as its own call, ownPush runs: as many
+// #1074: the deny names the push call to send, word for word, so the worker resends it alone instead of rebuilding it.
+const unansweredSplit = (secs, alone) => `No answer from the owner within ${secs} s, so this call did not run. ${SPLIT} Run each step that came before the push first, then send the push as its own Bash call, word for word: ${alone.map((c) => `\`${c} 2>&1 | tail -3\``).join(', then ')}.`;
+// The pushes of `input`, each as its own call (output cut taken off), when it is a line of more than one step whose
+// every git push, taken as its own call, ownPush runs, else false: as many
 // pushes as gitActions finds (a push in a form the word match reads past, such as git -c or GIT_DIR=… git, gives no
 // hint), none hidden ('any', as after export GIT_DIR), each in the call's own folder (one cut from a cd or pushd would be
 // judged in another).
@@ -380,11 +382,9 @@ async function splitPush(input, worker) {
     const actions = gitActions(command, cwd);
     const found = actions.filter((a) => a.kind === 'push');
     if (actions.some((a) => a.kind === 'any') || found.length !== pushes.length || found.some((a) => resolve(a.ctx.dir) !== cwd)) return false;
-    for (const st of pushes) {
-      const alone = command.slice(st.start, st.end).trim();
-      if (!(await ownPush({ ...input, tool_input: { ...input.tool_input, command: alone } }, worker))) return false;
-    }
-    return true;
+    const alone = pushes.map((st) => command.slice(st.start, st.end).trim());
+    for (const c of alone) if (!(await ownPush({ ...input, tool_input: { ...input.tool_input, command: c } }, worker))) return false;
+    return alone.map((c) => c.replace(/ 2>&1$/, ''));
   } catch {
     return false;
   }
@@ -801,7 +801,7 @@ async function serve(input, worker, D) {
       } catch (err) {
         process.stderr.write(`onscope broker: the missed call was not recorded (${err.message})\n`);
       }
-      answer('deny', split ? unansweredSplit(timeoutSeconds) : unansweredBy(timeoutSeconds, why.text, why.by, asksLead));
+      answer('deny', split ? unansweredSplit(timeoutSeconds, split) : unansweredBy(timeoutSeconds, why.text, why.by, asksLead));
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }

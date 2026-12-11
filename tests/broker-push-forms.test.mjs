@@ -551,3 +551,30 @@ test('#942: a merge push refused for its branch names why, as the worker\'s own 
   assert.match(d.deny, /^push auto asks: push\.followTags is true.*If you fix the push as the reason says, run the same call again\.$/);
   assert.doesNotMatch(d.deny, /merge push waits for a go|Once the master has done/);
 });
+
+// #1074: workers still chained their own push with other steps (made-up shapes of the incident lines below). The plain
+// own push with -u or --set-upstream and its output cut by `2>&1 | tail -N` runs unasked; a push joined with any other
+// command still goes to the owner, and its deny names the push call to resend alone, word for word. A push to main
+// inside a chain asks with the push switch's reason, never the split hint.
+test('#1074: the own push alone with -u and | tail runs; chained, it asks and the deny names the push to resend', async () => {
+  const s = setup({ config: { timeoutSeconds: 1, pollMs: 50 } });
+  for (const c of ['git push -u origin fix/demo 2>&1 | tail -2', 'git push --set-upstream origin fix/demo 2>&1 | tail -n 2', 'git push -q -u origin fix/demo']) assert.deepEqual(await outcome(s, c), { allow: true }, c);
+  const chained = [
+    ['git push origin fix/demo 2>&1 | tail -3; (timeout 1500 node scripts/done-check.mjs -- npm test > tmp/check.log 2>&1; echo exit $?) | tail -3', 'git push origin fix/demo'],
+    ['git push -u origin fix/demo 2>&1 | tail -3; sed -n 1,40p ~/.claude/gh-accounts.md | head -20', 'git push -u origin fix/demo'],
+    [`cd ${s.wt}; sleep 20; git push origin fix/demo 2>&1 | tail -4; git log -1 --format=%h`, 'git push origin fix/demo'],
+    ['trash bin/__pycache__; git push -u origin fix/demo 2>&1 | tail -2', 'git push -u origin fix/demo'],
+    ['git push origin fix/demo 2>&1 | tail -2; gh pr list --head fix/demo --json number -q .[0].number', 'git push origin fix/demo'],
+    ['git push --set-upstream origin fix/demo; npm test', 'git push --set-upstream origin fix/demo'],
+  ];
+  for (const [c] of chained) assert.ok((await outcome(s, c)).queued, c);
+  for (const [c, push] of chained) {
+    const { deny } = await outcome(s, c, { wait: true });
+    assert.ok(deny.includes('This line joins your own push with other steps'), `${c}: ${deny}`);
+    assert.ok(deny.endsWith(`Run each step that came before the push first, then send the push as its own Bash call, word for word: \`${push} 2>&1 | tail -3\`.`), `${c}: ${deny}`);
+  }
+  const main = await outcome(s, 'git diff origin/main HEAD --stat | tail -1; git push origin fix/demo:main 2>&1 | tail -3', { wait: true });
+  assert.match(main.deny, /^push auto asks: push auto here is the default/);
+  assert.doesNotMatch(main.deny, /joins your own push|send the push as its own Bash call/);
+  assert.deepEqual(records(s).map((r) => r.proof), ['push-auto', 'push-auto', 'push-auto']);
+});
