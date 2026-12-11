@@ -63,11 +63,79 @@ test('timed_out and startup_failure are red; a newer cancelled or skipped run do
   assert.deepEqual(keys(out), ['main-red:acme/app:8', 'main-red:acme/app:6', 'main-red:acme/app:5']);
 });
 
-test('a failed gh read is said, never read as green; a clone with no GitHub remote is skipped', async () => {
+// #1080: a transient GitHub 5xx is retried inside the watch and wakes nobody; only a read failing for 15 minutes is said.
+test('a gh 503 then a good read says nothing: it is read again after 30 s, not in everyMs', async () => {
   const D = tempDir();
-  const out = await changeWatch({ D, run: runner({ runs: null }), claude: null, repos: ['/x'], ...one })();
+  const c = clock();
+  const calls = [];
+  const answers = [null, [ghRun(8, 'test', 'failure')]];
+  let n = 0;
+  const run = async (argv) => (calls.push(argv), argv[2] === 'view' ? runner()(argv) : answers[n++] === null ? { exitCode: 1, stdout: '', stderr: 'HTTP 503: Service Unavailable' } : runner({ runs: answers[n - 1] })(argv));
+  const lines = changeWatch({ D, run, claude: null, repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
+  assert.deepEqual(await lines(), [], 'one 503 is no wake');
+  c.t += 29_000;
+  await lines();
+  assert.equal(n, 1, 'not read again before 30 s');
+  c.t += 1_000;
+  assert.deepEqual(keys(await lines()), ['main-red:acme/app:8'], 'the retry reads it');
+  assert.deepEqual(JSON.parse(readFileSync(join(D, 'change-watch-reads.json'), 'utf8')), {}, 'a good read ends the streak');
+  c.t += 4 * MIN;
+  await lines();
+  assert.equal(n, 2, 'a good read goes back to everyMs');
+});
+
+test('a gh read that keeps failing is said once at 15 min under one key, across watchers, until a read works', async () => {
+  const D = tempDir();
+  const c = clock();
+  let fail = true;
+  const tries = [];
+  const run = async (argv) => (fail ? (tries.push(c.t), { exitCode: 1, stdout: '', stderr: 'HTTP 504: Gateway Timeout' }) : runner({ runs: [] })(argv));
+  const watch = () => changeWatch({ D, run, claude: null, repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
+  let lines = watch();
+  const t0 = c.t;
+  for (; c.t < t0 + 14 * MIN; c.t += 30_000) assert.deepEqual(await lines(), [], 'under 15 min: no line');
+  assert.deepEqual(tries.map((t) => (t - t0) / 1000), [0, 30, 60, 120, 240, 480, 780], 'the wait about doubles from 30 s, capped at everyMs');
+  // Every --once is a new process: a new watcher on the same data folder keeps the streak's start.
+  lines = watch();
+  c.t = t0 + 15 * MIN;
+  const out = await lines();
   assert.deepEqual(keys(out), ['main-read-failed:acme/app']);
-  assert.match(out[0][1], /HTTP 401: Bad credentials/);
+  assert.match(out[0][1], /HTTP 504: Gateway Timeout\).*\(every read failed for 15 min, still retried\)$/);
+  c.t += 5 * MIN;
+  assert.deepEqual(keys(await lines()), ['main-read-failed:acme/app'], 'the same key stays open, so the broker says it once');
+  fail = false;
+  c.t += 5 * MIN;
+  assert.deepEqual(await lines(), [], 'a read that works closes it');
+  fail = true;
+  c.t += 5 * MIN;
+  assert.deepEqual(await lines(), [], 'a new failure starts a new streak');
+  // No watch ran for an hour: the streak's old start says nothing about that hour, so a failure after it starts again.
+  c.t += 60 * MIN;
+  lines = watch();
+  assert.deepEqual(await lines(), [], 'a gap of more than two polls starts a new streak');
+  for (let i = 0; i < 2; i++) (c.t += 5 * MIN), assert.deepEqual(await lines(), []);
+  c.t += 5 * MIN;
+  assert.deepEqual(keys(await lines()), ['main-read-failed:acme/app'], 'and that streak is said once it is 15 min old');
+});
+
+// The master in long turns: each --once sees the failure a while, with gaps longer than two polls between. The gaps add
+// nothing, yet end nothing, so a failure that never ends is still said once the watches saw it fail for 15 minutes.
+test('a failure seen by short watches with long gaps between is said once they saw it fail for 15 min', async () => {
+  const D = tempDir();
+  const c = clock();
+  const run = async () => ({ exitCode: 1, stdout: '', stderr: 'HTTP 401: Bad credentials' });
+  const watch = () => changeWatch({ D, run, claude: null, repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
+  for (let i = 0; i < 3; i++) {
+    const lines = watch();
+    assert.deepEqual(await lines(), [], `watch ${i + 1}: first read`);
+    c.t += 5 * MIN;
+    assert.deepEqual(keys(await lines()), i < 2 ? [] : ['main-read-failed:acme/app'], `watch ${i + 1}: ${(i + 1) * 5} min seen failing`);
+    c.t += 12 * MIN; // the master's turn: no watch runs
+  }
+});
+
+test('a clone with no GitHub remote is skipped', async () => {
+  const D = tempDir();
   const calls = [];
   assert.deepEqual(await changeWatch({ D, run: runner({}, calls), claude: null, repos: ['/x'], repoOf: () => null })(), []);
   assert.equal(calls.length, 0);
@@ -86,26 +154,30 @@ test('a red branch stays open through a failed gh read, so it is not said again 
   const lines = changeWatch({ D, run, claude: null, repos: ['/x'], everyMs: 5 * MIN, now: c.now, ...one });
   assert.deepEqual(keys(await lines()), ['main-red:acme/app:8']);
   c.t += 5 * MIN;
-  assert.deepEqual(keys(await lines()), ['main-read-failed:acme/app', 'main-red:acme/app:8']);
+  assert.deepEqual(keys(await lines()), ['main-red:acme/app:8'], 'a failed read keeps the red key and says nothing yet');
   c.t += 5 * MIN;
   assert.deepEqual(keys(await lines()), ['main-red:acme/app:8']);
 });
 
-test('a clone whose git read failed is said and read again; a clone with no GitHub remote is cached', async () => {
+test('a clone whose git read keeps failing is said after 15 min and read again; a good remote is cached', async () => {
   const D = tempDir();
   const c = clock();
-  const answers = [{ error: 'timed out' }, { repo: 'acme/app', branch: 'main' }];
   let asked = 0;
-  const of = async () => answers[Math.min(asked++, 1)];
+  let good = false;
+  const of = async () => (asked++, good ? { repo: 'acme/app', branch: 'main' } : { error: 'timed out' });
   const lines = changeWatch({ D, run: runner({ runs: [] }), claude: null, repos: ['/tmp/example/app'], everyMs: 5 * MIN, now: c.now, repoOf: of });
+  assert.deepEqual(await lines(), []);
+  for (let i = 0; i < 2; i++) (c.t += 5 * MIN), assert.deepEqual(await lines(), []);
+  c.t += 5 * MIN;
   const out = await lines();
   assert.deepEqual(keys(out), ['main-read-failed:/tmp/example/app']);
   assert.match(out[0][1], /timed out/);
+  good = true;
   c.t += 5 * MIN;
   assert.deepEqual(await lines(), []);
   c.t += 5 * MIN;
   await lines();
-  assert.equal(asked, 2, 'the good answer is kept');
+  assert.equal(asked, 5, 'read again while it fails; the good answer is kept');
 });
 
 test('a dead-worker read that throws is tried again in everyMs', async () => {

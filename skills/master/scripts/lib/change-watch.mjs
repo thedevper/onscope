@@ -4,7 +4,8 @@
 //   [key, line] pairs wake the master once per key, as the watch's other lines. It names what the rest of the watch
 //   does not: the default branch's CI red on a registered repo (after a merge nobody's PR is watched any more), and a
 //   registered background worker whose session died mid-turn (listed working with no process, wake.mjs stalled) with
-//   no unread message (inbox-watch.mjs names that one), so nobody would ever wake it.
+//   no unread message (inbox-watch.mjs names that one), so nobody would ever wake it. A failed CI or remote read is
+//   read again after RETRY_MS, the wait about doubling up to everyMs, and is said only once it has failed for FAIL_WAKE_MS (#1080).
 // - `node skills/master/scripts/lib/change-watch.mjs --beat`, run by a scheduler outside the master (launchd every 5 minutes; `--plist`
 //   prints the job, installed by hand), since the watch above dies with the master session: it reads whether the
 //   master session runs and whether its broker watch runs, compares with the last state saved in D/change-watch.json,
@@ -24,6 +25,8 @@ import { githubRepo } from './inbox-watch.mjs';
 
 export const CHANGE_POLL_MS = 300_000;
 export const BEAT_DAY_MS = 86_400_000;
+export const RETRY_MS = 30_000; // a failed CI or remote read is read again after 30 s, doubling up to everyMs
+export const FAIL_WAKE_MS = 900_000; // a read that keeps failing this long is said, once
 const first = (s) => String(s ?? '').trim().split('\n')[0].slice(0, 160);
 
 // The GitHub repo and default branch of a local clone, from git alone (no network), through the watch's async runner
@@ -60,18 +63,43 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
     if (!w?.error) where.set(dir, w); // a failed git read is read again next time
     return w;
   };
-  let red = [];
   let gone = [];
-  let redAt = -Infinity;
   let goneAt = -Infinity;
   const dead = new Map(); // worker -> first time read stalled, so a session starting (no pid for ~2 s) is not dead
   const ran = new Map(); // repo:run id -> the last verdict of a job read that worked (neverRan)
-  const redOf = new Map(); // dir -> its last read red lines, kept through a failed read so a red key stays open
-  const readRepo = async (dir) => {
+  const redOf = new Map(); // dir -> the red lines of its last read that worked, kept open through a failed read
+  const nextAt = new Map(); // dir -> when its CI is read again
+  // #1080: a transient GitHub 5xx is no wake. A clone's failing streak ({ last, failed, key, msg }) is saved in D, since
+  // every --once is a new process; its line shows only once its reads have failed for FAIL_WAKE_MS, under the streak's
+  // first key, so the broker's seen ids keep it to one wake until a read works and ends the streak. `failed` counts only
+  // time a watch saw failing: a gap of more than two polls with no read (no watch ran, the master in a long turn) adds
+  // nothing, so an old saved streak never wakes on one 503, and ends nothing, so a failure that never ends is still
+  // said. A failed read is read again after `failed` (RETRY_MS at least, everyMs at most): the wait about doubles.
+  const streakFile = join(D, 'change-watch-reads.json');
+  const streaks = {};
+  try {
+    for (const [d, s] of Object.entries(readJson(streakFile) ?? {})) if (Number.isFinite(s?.last) && Number.isFinite(s.failed) && typeof s.key === 'string' && typeof s.msg === 'string') streaks[d] = s;
+  } catch {} // missing or damaged: no streak yet
+  let dirty = false;
+  const readRepo = async (dir, t) => {
     const l = await readRed(dir);
-    if (l.some(([k]) => k.startsWith('main-read-failed:'))) return [...l, ...(redOf.get(dir) ?? [])];
-    redOf.set(dir, l);
-    return l;
+    const fail = l.find(([k]) => k.startsWith('main-read-failed:'));
+    dirty ||= Boolean(fail || streaks[dir]);
+    if (!fail) {
+      redOf.set(dir, l);
+      delete streaks[dir];
+      return;
+    }
+    let s = streaks[dir];
+    if (!s || s.last > t) s = streaks[dir] = { last: t, failed: 0, key: fail[0] };
+    const gap = t - s.last;
+    if (gap <= 2 * everyMs) s.failed += gap;
+    Object.assign(s, { last: t, msg: fail[1] });
+    nextAt.set(dir, t + Math.min(everyMs, Math.max(RETRY_MS, s.failed)));
+  };
+  const failLine = (dir) => {
+    const s = streaks[dir];
+    return s && s.failed >= FAIL_WAKE_MS ? [[s.key, `${s.msg} (every read failed for ${Math.round(s.failed / 60_000)} min, still retried)`]] : [];
   };
   const readRed = async (dir) => {
     const w = await at(dir);
@@ -111,7 +139,7 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
       return ran.get(memo) ?? false;
     }
   };
-  const mainRed = async () => (await Promise.all(dirs.map(readRepo))).flat();
+  const mainRed = (t) => Promise.all(dirs.filter((d) => t >= (nextAt.get(d) ?? -Infinity)).map((d) => (nextAt.set(d, t + everyMs), readRepo(d, t))));
   const deadWorkers = async (t) => {
     let workers = [];
     try {
@@ -143,11 +171,7 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
   };
   return async function changeLines() {
     const t = now();
-    const reads = [];
-    if (t >= redAt) {
-      redAt = t + everyMs;
-      reads.push(mainRed().then((l) => (red = l)));
-    }
+    const reads = [mainRed(t)];
     if (t >= goneAt) {
       goneAt = t + everyMs; // a read that throws is tried again in everyMs
       reads.push(
@@ -159,7 +183,13 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
       );
     }
     await Promise.all(reads);
-    return [...red, ...gone];
+    if (dirty) {
+      dirty = false;
+      try {
+        writeJsonAtomic(streakFile, Object.fromEntries(dirs.filter((d) => streaks[d]).map((d) => [d, streaks[d]])));
+      } catch {} // an unwritable data folder: the streak lives in this process only
+    }
+    return [...dirs.flatMap((d) => [...failLine(d), ...(redOf.get(d) ?? [])]), ...gone];
   };
 }
 
