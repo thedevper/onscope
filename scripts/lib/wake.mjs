@@ -142,8 +142,8 @@ export async function stopAndWake(run, claude, session, text, o = {}) {
   return shells.note ? { ...r, detail: [shells.note, r.detail].filter(Boolean).join('; '), ...(shells.left ? { shellsLeft: true } : {}) } : r
 }
 // The stall rule's limit (#866: one source): broker.json's stallMinutes, a number from 1 to 1440, else 15, as ms. The
-// master pane's stalled and hung signs read it here; scripts/lib/agent-stall.mjs keeps a copy of its own until it imports it.
-export const stallLimitMs = (minutes) => (typeof minutes === 'number' && minutes >= 1 && minutes <= 1440 ? minutes : 15) * 60_000
+// master pane's stalled and hung signs read it here; it lives in stall-limit.mjs, which scripts/lib/agent-stall.mjs also imports.
+export { stallLimitMs } from './stall-limit.mjs'
 
 // Every process with its group, cumulative CPU time and start time, in UTC with the C locale as proc.mjs reads a start
 // (so a start read here compares with one read later, and with a sessions file's procStart).

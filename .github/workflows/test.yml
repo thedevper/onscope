@@ -128,6 +128,23 @@ jobs:
           case "$(command -v claude)" in "$RUNNER_TEMP"/*) ;; *) echo "claude is not the job-local one: $(command -v claude)"; exit 1 ;; esac
           claude --version
           echo "HOME=$HOME CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR TMPDIR=$TMPDIR"
+      # qa-web's dry run (tests/qa/web/dry-run.test.mjs) skips itself without a Playwright and its Chromium. Both go
+      # into the job-local prefix and the runner's temp folder, never the owner's home (the test reads these two
+      # variables instead of the real home's browser cache). On Linux the browser's system libraries come with it.
+      # 1.66.0: 1.57.0's browser download hung while extracting on Node 26 until the job's hour ran out (2026-12-11); the
+      # step's own limit keeps a hang from costing the whole job again.
+      - if: steps.tested.outputs.hit != 'true'
+        timeout-minutes: 10
+        run: |
+          prefix="$RUNNER_TEMP/npm-global"
+          npm install -g --prefix "$prefix" @playwright/test@1.66.0
+          pw="$prefix/lib/node_modules/@playwright/test/node_modules/playwright"
+          [ -f "$pw/cli.js" ] || pw="$prefix/lib/node_modules/playwright"
+          [ -f "$pw/cli.js" ] || { echo "no playwright cli under $prefix"; exit 1; }
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
+          if [ "$RUNNER_OS" = Linux ]; then node "$pw/cli.js" install --with-deps chromium; else node "$pw/cli.js" install chromium; fi
+          echo "QA_WEB_TEST_PLAYWRIGHT=$pw" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
       # The devDependencies the tests import (fast-check); the plugin itself ships none.
       - if: steps.tested.outputs.hit != 'true'
         run: npm ci

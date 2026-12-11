@@ -33,6 +33,9 @@ const RM_DENY = 'Bash(rm *)';
 const MANAGED = {
   'autoMode.allow': [COMMIT_ALLOW, PUSH_ALLOW],
   // soft_deny: the user's own explicit message can clear these (FULL CONTROL for production).
+  // The stash/commit -a line does not clash with the broker's `git commit [-a]` allow (scripts/broker.mjs DEFAULT_AUTO):
+  // it fires only in a checkout holding files Claude did not create, and a worker's own worktree holds none (#1033).
+  // Its text stays as is: a reworded entry would leave the old one behind in every settings file, as MANAGED removes by exact text.
   'autoMode.soft_deny': [
     'Never permanently delete user files or real data (rm outside build, temp and cache directories, emptying the Trash, dropping tables): move user files to the Trash instead.',
     'Never run git stash, git add -A or git reset over files, or git commit -a in a checkout that holds files Claude did not create in this session: they may be someone else\'s uncommitted work.',

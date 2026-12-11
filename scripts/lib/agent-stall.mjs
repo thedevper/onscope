@@ -20,6 +20,7 @@
 // longer running and is left out.
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { stallLimitMs } from './stall-limit.mjs';
 
 const REVIEWER = /^(onscope:)?review-lens$/;
 export const TAIL_BYTES = 1024 * 1024; // past a final report of any size (a whole transcript is about 1 MB)
@@ -169,12 +170,9 @@ export function sessionStart(configDir, pid, session) {
   }
 }
 
-// broker.json's stallMinutes as ms: a number from 1 to 1440, else 15. A copy of scripts/lib/wake.mjs stallLimitMs (the
-// master pane reads that one): wake.mjs is a master file and this one is core, which tests/core-imports.test.mjs keeps
-// from importing it, so tests/stall.test.mjs holds the two equal (#866).
-export function stallLimitMs(minutes) {
-  return (typeof minutes === 'number' && minutes >= 1 && minutes <= 1440 ? minutes : 15) * 60_000;
-}
+// broker.json's stallMinutes as ms (1 to 1440, else 15): the one source is stall-limit.mjs, which wake.mjs re-exports for
+// the master pane; wake.mjs is a master file and this one is core, so it imports the leaf, not wake.mjs (#866).
+export { stallLimitMs };
 
 // The broker watch's reader: read() gives its [key, line] pairs, looked at every minute (every 5 s until the session's
 // subagents folder appears). Keys: `agent-stall:<id>:<transcript mtime ms>`, so an agent continued by SendMessage that
