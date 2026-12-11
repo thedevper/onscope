@@ -23,7 +23,7 @@
 8. **Native first.** Check what Claude Code already does before building.
 9. **Skill before code.** Code only for a hard safety line or a mechanical step.
 10. **New gates need a real incident.** Tests never pin other tests. <!-- lens -->
-11. **Review every change, never blocking.** The `review` skill picks the depth at the end of a task; a worker runs it before reporting done. Fix real findings inside the destination at once; the rest become cards.
+11. **Review every change, never blocking.** The `review` skill picks the depth at the end of a task; a worker runs only its self-check; the master's review of its PR is the full one. Fix real findings inside the destination at once; the rest become cards.
 12. **Release is light.** Tag and push; no audit ledgers.
 13. **Credit what we borrow.** Check the license, keep their LICENSE, record source, author and license in `CREDITS.md`, link adapted ideas. No license: ideas only, our own words, still credit.
 14. **Never lose work.**

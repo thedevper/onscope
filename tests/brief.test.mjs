@@ -191,3 +191,18 @@ test('#1011: next to "Fewer, bigger calls" the brief says a push, a commit and a
   assert.ok(line, 'the Fewer, bigger calls line');
   assert.ok(line.includes('Batch reads only: a git push, a git commit and a file edit each go as their own Bash call, with no pipe, `;` or `&&` joining them to other steps (`| tail -N` on the push\'s output is fine), and a text change uses the Edit tool, never `sed -i` (#1011).'), line);
 });
+
+// One full review per PR (owner, 2026-12-11): the local review log showed the master kept finding what a worker's full
+// review missed, so a worker runs a self-check and the master's review is the one full stack; the master reads the
+// lens's Runs: line instead of redoing its checks, and simplify (never the only check with a real finding) runs at depth 2.
+test('a worker runs only the review self-check and the master review is the one full review', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const review = readFileSync(join(ROOT, 'skills', 'review', 'SKILL.md'), 'utf8');
+  const rules = readFileSync(join(ROOT, 'rules', 'rules.md'), 'utf8');
+  const line = brief.split('\n').find((l) => l.startsWith('- When the destination is met:')) ?? '';
+  assert.match(line, /the review skill's worker self-check .*`security-review` at depth 2; no lens, `simplify`, `code-review` or Gemini/);
+  assert.match(review, /\*\*A worker's own review\*\* .*no lens, `simplify`, `code-review` or Gemini, .* A session with no master runs the rows in full\./);
+  assert.match(review, /read its `Runs:` and `Samples:` lines instead of running them again\. Re-run one yourself only when a merge decision rests on it or the line is missing/);
+  assert.match(review, /\(1\) `simplify` \(depth 2 only\)/);
+  assert.match(rules, /^11\. .*a worker runs only its self-check; the master's review of its PR is the full one\./m);
+});
