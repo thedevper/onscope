@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT } from './helpers.mjs';
@@ -160,6 +160,64 @@ test('the lens never lets a shell parse a sample and runs probes inside the thro
   assert.match(l, /no sample typed bare into a command line, only as a JS string inside a single-quoted `node -e` program/);
   assert.match(l, /start every later probe, mutation and test command with `cd <that path> &&`/);
   assert.match(l, /made-up paths such as `\/tmp\/example`, never `~`, `\$HOME`, `\/`, a real project path or a real `rm -rf` target/);
+  // PR #1084 reworded this paragraph and lost these; a trim keeps them.
+  assert.match(l, /\(on 2026-12-01 a lens wrote samples with a here-document closed by `EOF`; one sample held its own `EOF` line, so the outer one closed early and the lines after it ran as commands in the session's folder and deleted it\)/);
+  assert.match(l, /`spawnSync\(command, args, \{ input, cwd, env \}\)`/);
+  assert.match(l, /read them with node from the JSON block of the guard-inputs file \(it says how\)/);
+  assert.match(l, /; none runs in the session's folder\./);
+});
+
+// lens-trim (2026-12-11): the lens is short principles; domain items live in references/lens-<domain>.md beside
+// guard-inputs.md, read only when the diff touches that domain. The review skill's log reads the lens names, and
+// the report lines below, so those stay.
+const lensText = () => read('agents/review-lens.md');
+const lensNames = () => [...(/## Lenses\n([\s\S]*?)\n## /.exec(lensText())?.[1] ?? '').matchAll(/^\d+\. \*\*([a-z-]+):?\*\*/gm)].map((m) => m[1]);
+
+test('every lens the review skill logs under is a lens in the agent', () => {
+  const listed = /a lens name \(([^)]*)\)/.exec(read('skills/review/SKILL.md'))?.[1] ?? '';
+  const skillNames = [...listed.matchAll(/`([a-z-]+)`/g)].map((m) => m[1]);
+  assert.ok(skillNames.length, 'the skill lists lens names');
+  assert.deepEqual(lensNames(), skillNames);
+});
+
+test('least-code and real-data-assumption run at depth 2 only, and depth 1 names each lens it skips', () => {
+  const text = lensText();
+  const deep = text.split('\n').filter((l) => /^\d+\. \*\*[a-z-]+\*\* [^:]*depth 2 only:/.test(l)).map((l) => /\*\*([a-z-]+)\*\*/.exec(l)[1]);
+  assert.deepEqual(deep, ['least-code', 'real-data-assumption']);
+  const numbers = deep.map((n) => lensNames().indexOf(n) + 1).join(' and ');
+  assert.ok(text.includes(`Lenses ${numbers} run at depth 2 only; at depth 1, \`Runs:\` names them as not run.`));
+});
+
+// The master's review of the trim (PR #1084): general checks had moved into domain-only files, so a diff outside
+// that domain never got them. One key phrase of each stays in its lens in the agent itself.
+test('general checks stay in the lens, not only in a domain file', () => {
+  const has = (name, re) => assert.match(lens(name), re, `${name}: ${re}`);
+  has('truthful-report', /Release notes are checked against the tagged tree/);
+  has('test-hygiene', /waits a fixed pump or sleep asserts the call it waits for ran/);
+  has('test-hygiene', /subtests stop after a failed setup step/);
+  has('test-hygiene', /raw output/);
+  has('real-data-assumption', /Rows the server returns are read for what they hold/);
+  has('destination', /against the permission it needs/);
+  assert.match(lensText(), /A whole-row write from an earlier read writes only its own fields or runs under a lock/);
+});
+
+test('every domain file the lens names exists, each one there is named, and each logs under a real lens', () => {
+  const dir = 'skills/review/references';
+  const named = [...lensText().matchAll(/`(lens-[a-z]+\.md)`/g)].map((m) => m[1]);
+  const files = readdirSync(join(ROOT, dir)).filter((f) => /^lens-.*\.md$/.test(f));
+  assert.deepEqual([...new Set(named)].sort(), files.sort());
+  const lenses = new Set(lensNames());
+  for (const f of files) {
+    const text = read(`${dir}/${f}`);
+    assert.match(text, /^Read by the review lens when /m, `${f} says when it is read`);
+    for (const [, n] of text.matchAll(/^- \*\*([a-z-]+):\*\*/gm)) assert.ok(lenses.has(n), `${f} logs under a lens that exists: ${n}`);
+  }
+});
+
+test('the report keeps the lines the review skill reads', () => {
+  const report = lensText().split('## Report\n')[1] ?? '';
+  assert.ok(report.includes('`1. [<lens name>: <bug kind>] <file>:<line> - <what is wrong, in one sentence> - <inside destination: yes | no>[; outside the threat model: <reason>]`'));
+  for (const l of ['`Runs: ', '`Samples: ', '`Destination check: ✅`', '`No findings`', '`(unsure)`']) assert.ok(report.includes(l), `report line ${l}`);
 });
 
 const guardInputs = () => read('skills/review/references/guard-inputs.md');
