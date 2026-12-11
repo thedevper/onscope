@@ -69,12 +69,15 @@ test('#823: a request denied unanswered is in the ledger, and the owner\'s next 
 test('#823: a re-offer allow runs the worker\'s re-run of the denied call once, recorded as the owner\'s; the next one asks again', () => {
   const s = setup();
   const call = { tool_name: 'Bash', tool_input: { command: 'npm publish --dry-run', description: 'dry run' } };
-  const broker = (c = call) => {
+  const broker = (c = call, timeout) => {
     const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'broker.mjs')], {
       env: { PATH: process.env.PATH, ...s.env },
       input: JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'session-worker-1', cwd: '/w', permission_mode: 'bypassPermissions', ...c }),
       encoding: 'utf8',
+      timeout,
+      killSignal: 'SIGKILL', // the broker traps SIGTERM and exits 1, which would hide the kill
     });
+    assert.equal(r.signal, null, 'the broker answered before the spawn timeout');
     return JSON.parse(r.stdout).hookSpecificOutput.decision;
   };
   assert.equal(broker().behavior, 'deny');
@@ -87,9 +90,13 @@ test('#823: a re-offer allow runs the worker\'s re-run of the denied call once, 
   // A sandbox switch is another call too; a fresh description, or the fields in another order, is the same one.
   assert.equal(broker({ tool_name: 'Bash', tool_input: { ...call.tool_input, dangerouslyDisableSandbox: true } }).behavior, 'deny');
   assert.equal(broker({ ...call, cwd: '/w/sub' }).behavior, 'deny', 'the same command from another folder is another call');
-  const t = Date.now();
-  assert.equal(broker({ tool_name: 'Bash', tool_input: { description: 'publish dry run again', command: 'npm publish --dry-run' } }).behavior, 'allow');
-  assert.ok(Date.now() - t < 900, 'allowed at once, never queued');
+  // Allowed at once, never queued (#1086): a queued call would now wait 600 s, and the spawn is killed after 30 s, a
+  // gap no start-up time under load comes near (a wall-clock cut of 900 ms measured node's start-up, not the queue).
+  const brokerJson = join(s.D, 'broker.json');
+  const quick = readFileSync(brokerJson, 'utf8');
+  writeFileSync(brokerJson, JSON.stringify({ version: 1, timeoutSeconds: 600, pollMs: 50 }));
+  assert.equal(broker({ tool_name: 'Bash', tool_input: { description: 'publish dry run again', command: 'npm publish --dry-run' } }, 30_000).behavior, 'allow');
+  writeFileSync(brokerJson, quick);
   const allows = readFileSync(join(s.D, 'approvals.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(allows.map((r) => [r.worker, r.decision, r.by, r.via, r.proof, r.carried, r.what]), [['worker-1', 'allow', 'owner', 'broker', 're-offer', miss.id, 'Bash: npm publish --dry-run']]);
   assert.equal(broker().behavior, 'deny', 'used once: the next run asks again');
