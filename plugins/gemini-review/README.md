@@ -204,7 +204,7 @@ turned off.
    driver (a git-crypt or sops one would put decrypted text in the diff), and a submodule only as its commit line,
    never its files, and never left out by an ignore setting (`diff.ignoreSubmodules`, a `.gitmodules` `ignore`).
 2. It makes an empty temp folder and runs there
-   `agy -p <prompt with the diff> --model gemini-4-neon-high --output-format json --sandbox --mode plan
+   `agy -p <prompt with the diff> --model gemini-4-hydrogen-high --output-format json --sandbox --mode plan
    --settings <deny rules, inline> --json-schema <schema, inline> --print-timeout 600s` (600 s unless `--timeout` says otherwise) in its own process group, and
    kills that group (agy and anything it started) 5 s after the timeout if agy has not ended, or as soon as agy
    exits. A SIGTERM, SIGINT, SIGHUP or SIGQUIT to the script kills that group and removes the temp folder too.
@@ -222,7 +222,10 @@ turned off.
    to head, a bad ref or a failed diff read, an opt-out) logs no head, so it never counts as tried. Each line holds the date, the repo's name, the base and head commits, ok, a short why, the
    seconds it took and the model, and for a run that did not review, `skip`, its reason in one word (`size`, `secret`,
    `soft-deny`, `timeout`, `signal`, `quota`, `error`, or `off`, `input` and `empty`, which asked nothing of Gemini); `parts` and
-   `retried` when they apply. No diff text, no finding and no path goes in it. `status` prints its path as `runs`,
+   `retried` when they apply. A run that sent a diff also holds `bytes` (the diff's size), `files` (files in it), `findings`
+   (how many Gemini returned, 0 on a clean reply, absent on a failed run), `agy` (its version, from `agy --version`,
+   absent when unreadable) and `tokens` (`input_tokens`, `output_tokens`, `thinking_tokens` as agy's reply names them,
+   summed over the parts of a split diff, absent when the reply has none). No diff text, no finding and no path goes in it. `status` prints its path as `runs`,
    and `gemini-review.mjs runs [--since <date>]` counts it: `{"runs","ok","skipped","skip_rate","by_reason"}`, the runs
    that asked nothing of Gemini left out, an older line read by its `why`.
    onscope's `worker.mjs --go` reads it
@@ -254,8 +257,9 @@ A spent quota (agy exits non-zero with an `AGY_ERROR` line on stderr saying `RES
 `Resets in 49h10m5s` in its error) fails with why `quota spent until <ISO time>` and writes
 `<config>/onscope/gemini-quota.json` (`{"until":"<ISO time>"}`) beside the run log. Until that time every `run` fails
 at once with the same why, without starting agy, and still logs its line (`skip` `quota`). A reset more than 7 days
-away, in the reply or the file, is not believed; a quota reply with no reset time fails as `quota spent (agy gave no
-reset time)` and records nothing. Delete the file to try agy again sooner.
+away, in the reply or the file, is not believed: the run fails as `quota spent (reset time not believed)` and
+records nothing; a quota reply with no reset time fails as `quota spent (agy gave no reset time)` and records
+nothing. Delete the file to try agy again sooner.
 
 `--disable-slash-commands` is not passed: agy 1.5.17 warns that `--mode plan` has no effect with it, and the prompt
 starts with fixed text, never a slash, so there is nothing to expand.

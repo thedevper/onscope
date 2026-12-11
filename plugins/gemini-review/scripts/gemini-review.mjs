@@ -24,7 +24,7 @@ import { constants as os, homedir, tmpdir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const MODEL = 'gemini-4-neon-high';
+export const MODEL = 'gemini-4-hydrogen-high';
 // #797: at 300 s half the runs on diffs of a few hundred lines timed out with agy's turn still in progress.
 export const TIMEOUT_S = 600;
 const KEY = 'onscope.geminiReview';
@@ -548,7 +548,8 @@ function quotaWhy(stderr, output, now) {
   if (!e || (e.status !== 'RESOURCE_EXHAUSTED' && e.error_code !== 429)) return null;
   const left = RESET.exec(output)?.[1] ?? '';
   const ms = [...left.matchAll(PIECE)].reduce((n, [, k, u]) => n + Number(k) * UNIT_MS[u], 0);
-  return ms > 0 && ms <= QUOTA_MAX_MS ? spentUntil(now + ms) : 'quota spent (agy gave no reset time)';
+  if (ms > QUOTA_MAX_MS) return 'quota spent (reset time not believed)';
+  return ms > 0 ? spentUntil(now + ms) : 'quota spent (agy gave no reset time)';
 }
 
 // Judges one agy run: { status, signal, stdout, stderr, error, timedOut }, for a diff of `files`.
@@ -599,7 +600,23 @@ export function judge(run, files = [], now = Date.now()) {
     }
     findings.push({ file: f.file, line: f.line, claim: f.claim.trim() });
   }
-  return { ok: true, findings };
+  return { ok: true, findings, ...usageOf(out) };
+}
+
+// The token counts agy's reply carries (agy 1.5.28: usage {input_tokens, output_tokens, thinking_tokens, ...}), kept under
+// the names agy gives them; none when the reply has no usage object or none of the three is a count (counts only, no text).
+const TOKEN_KEYS = ['input_tokens', 'output_tokens', 'thinking_tokens'];
+function usageOf(out) {
+  const u = out.usage && typeof out.usage === 'object' ? out.usage : {};
+  const tokens = Object.fromEntries(TOKEN_KEYS.filter((k) => Number.isFinite(u[k]) && u[k] >= 0).map((k) => [k, u[k]]));
+  return Object.keys(tokens).length ? { tokens } : {};
+}
+
+// agy's version, once per run, from `agy --version` run outside the repo; none when it cannot be read.
+function agyVersion(agy, env) {
+  const r = spawnSync(agy, ['--version'], { cwd: tmpdir(), env: agyEnv(env), encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+  const v = r.status === 0 ? /^[\w.+-]{1,40}$/.exec(String(r.stdout).trim())?.[0] : null;
+  return v ? { agy: v } : {};
 }
 
 // q is in folder `here` (not `here` itself), with a name like `..tools` counted as inside.
@@ -719,6 +736,7 @@ export async function review({ diff, files = [], model = MODEL, timeout = TIMEOU
   if (!agy) return { ok: false, why: 'agy is not installed (not on PATH, not in ~/.local/bin)' };
   const parts = partsOf(diff);
   if (typeof parts === 'string') return { ok: false, why: parts };
+  const version = agyVersion(agy, env);
   // The agy runs under way, each { child, dir }. A SIGTERM, SIGINT, SIGHUP or SIGQUIT kills each one's group and
   // removes its folder before this script exits; both would else be left.
   const live = new Set();
@@ -749,9 +767,12 @@ export async function review({ diff, files = [], model = MODEL, timeout = TIMEOU
     // A part that met a spent quota is the one named, so run() records the window whichever part failed first.
     const spent = results.findIndex((r) => r && !r.ok && SPENT_UNTIL.test(r.why));
     const failed = spent >= 0 ? spent : results.findIndex((r) => !r.ok);
-    if (failed < 0) return { ok: true, model, findings: results.flatMap((r) => r.findings), ...extra };
+    // Token counts add up over the parts; a part whose reply had none adds none, and no part with any leaves them out.
+    const counts = results.map((r) => r.tokens).filter(Boolean);
+    const tokens = Object.fromEntries(TOKEN_KEYS.map((k) => [k, counts.reduce((n, c) => (Number.isFinite(c[k]) ? (n ?? 0) + c[k] : n), undefined)]).filter(([, v]) => v !== undefined));
+    if (failed < 0) return { ok: true, model, findings: results.flatMap((r) => r.findings), ...(counts.length ? { tokens } : {}), ...version, ...extra };
     const partial = results.filter((r) => r.ok).flatMap((r) => r.findings);
-    return { ok: false, why: results[failed].why, ...(parts.length > 1 ? { part: failed + 1 } : {}), ...(partial.length ? { partial_findings: partial } : {}), ...extra };
+    return { ok: false, why: results[failed].why, ...(parts.length > 1 ? { part: failed + 1 } : {}), ...(partial.length ? { partial_findings: partial } : {}), ...version, ...extra };
   } finally {
     for (const sig of SIGNALS) process.off(sig, stop);
   }
@@ -872,13 +893,16 @@ async function run(rest, cwd, say) {
   let at = null;
   const pin = () => (at ??= { base: sha(pos[0], root), head: pos[1] ? sha(pos[1], root) : null });
   const goodModel = typeof model === 'string' && /^\w[\w.-]*$/.test(model);
+  // What a run that sent a diff adds to its log line: the diff's size and file count (numbers only), set just before agy runs.
+  let sent = null;
   const log = (ok, why, o = {}) => logRun({
     date: new Date().toISOString(), repo: root ? repoName(root) : null, ...pin(),
     ok, why: ok ? null : shortWhy(why), skip: ok ? null : skipOf(shortWhy(why)), secs: Math.round((Date.now() - t0) / 100) / 10, model: goodModel ? model.slice(0, 80) : null,
     ...(o.parts ? { parts: o.parts } : {}), ...(o.retried ? { retried: true } : {}),
+    ...sent, ...(sent && o.ok ? { findings: o.findings.length } : {}), ...(o.agy ? { agy: o.agy } : {}), ...(o.tokens ? { tokens: o.tokens } : {}),
   });
-  const end = (o, code, why = o.why) => {
-    log(o.ok === true, why, o);
+  const end = (o, code, why = o.why, more = {}) => {
+    log(o.ok === true, why, { ...o, ...more });
     return say(o, code);
   };
   const badArgs = (why) => { at = { base: sha(pos[0], root), head: null }; return end({ ok: false, why }, 2); };
@@ -901,11 +925,14 @@ async function run(rest, cwd, say) {
   const spent = quotaSpent();
   if (spent) return end({ ok: false, why: spent }, 1); // no notes: the reply is exactly the skip
   let r;
+  sent = { bytes: Buffer.byteLength(d.text), files: d.files.length };
   try {
     r = await review({ diff: d.text, files: d.files, model, timeout, cwd: root, onStop: (sig) => log(false, `stopped by ${sig}`) });
   } catch (e) { r = { ok: false, why: `the review threw: ${e.message}` }; }
   if (!r.ok) recordQuota(r.why);
-  return end({ ...r, ...notes }, r.ok ? 0 : 1);
+  // agy's version and the token counts go to the log line only: the printed reply keeps its fields.
+  const { agy: version, tokens, ...shown } = r;
+  return end({ ...shown, ...notes }, r.ok ? 0 : 1, shown.why, { agy: version, tokens });
 }
 
 // #897: why a run did not review, as one word the run log counts by: size, secret, soft-deny, timeout, signal, quota, off,

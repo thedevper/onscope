@@ -24,6 +24,7 @@ writeFileSync(join(bin, 'agy'), `#!${process.execPath}
 const fs = require('node:fs');
 const cp = require('node:child_process');
 const cfg = JSON.parse(fs.readFileSync(process.env.HOME + '/fake.json', 'utf8'));
+if (process.argv.includes('--version')) process.exit(cfg.version ? (console.log(cfg.version), 0) : 1); // the version only when the test sets one
 const arg = (f) => process.argv[process.argv.indexOf(f) + 1];
 const prompt = arg('-p');
 const tag = /<(diff-[0-9a-f]{16})>\\n/.exec(prompt)[1];
@@ -35,7 +36,7 @@ for (;; calls++) { try { fs.closeSync(fs.openSync(cfg.log + '.call' + calls, 'wx
 fs.writeFileSync(cfg.log + '.n', String(Math.max(calls, Number((() => { try { return fs.readFileSync(cfg.log + '.n', 'utf8'); } catch { return 0; } })()))));
 fs.appendFileSync(cfg.log + '.prompts', JSON.stringify(prompt) + '\\n');
 fs.writeFileSync(cfg.log, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), ls: fs.readdirSync('.'), env: process.env, prompt, tag, diff, settings: JSON.parse(arg('--settings')), schema: JSON.parse(arg('--json-schema')) }));
-const ok = (body) => { body = { reviewed_files: files, ...body }; process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(body), structured_output: body }) + '\\n'); };
+const ok = (body) => { body = { reviewed_files: files, ...body }; process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(body), structured_output: body, ...(cfg.usage ? { usage: cfg.usage } : {}) }) + '\\n'); };
 switch (cfg.mode) {
   case 'success': ok({ findings: [{ file: 'a.js', line: 2, claim: 'off-by-one: reads past the end' }] }); break;
   case 'clean': ok({ findings: [] }); break;
@@ -301,7 +302,8 @@ test('success: findings come back as file, line and claim; agy gets the whole di
   const a = r.called.argv;
   const flag = (f) => a[a.indexOf(f) + 1];
   assert.ok(a.includes('-p') && a.includes('--sandbox'));
-  assert.equal(flag('--model'), MODEL);
+  assert.equal(flag('--model'), 'gemini-4-hydrogen-high'); // the default model (2026-12-11), spelled out so a revert fails
+  assert.equal(MODEL, 'gemini-4-hydrogen-high');
   assert.equal(flag('--output-format'), 'json');
   assert.equal(flag('--mode'), 'plan');
   assert.equal(flag('--print-timeout'), '600s'); // #797: 300 s cut half the larger reviews short
@@ -1250,7 +1252,7 @@ test('quota: a spent-quota reply is judged quota with its reset time; another ex
   assert.equal(reply('Individual quota reached.').why, 'quota spent (agy gave no reset time)');
   assert.equal(reply('x', 3, 'AGY_ERROR: {"status":"OTHER","error_code":429}\n').why, 'quota spent (agy gave no reset time)');
   // a reset over 7 days away is not believed: no window
-  assert.equal(reply('Resets in 200h.').why, 'quota spent (agy gave no reset time)');
+  assert.equal(reply('Resets in 200h.').why, 'quota spent (reset time not believed)');
   // Go durations: ms is not minutes, a fraction counts whole, a word after the number is no duration
   assert.equal(reply('Resets in 500ms.').why, 'quota spent until 2026-12-11T00:00:00.500Z');
   assert.equal(reply('Resets in 1m0.5s.').why, 'quota spent until 2026-12-11T00:01:00.500Z');
@@ -1264,7 +1266,7 @@ test('quota: a spent-quota reply is judged quota with its reset time; another ex
   assert.match(reply('print timeout after 10m0s', 3, 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","error_code":504}\n').why, /^agy exited 3: /);
   assert.match(reply('Individual quota reached. Resets in 49h10m5s.', 3, '').why, /^agy exited 3: /);
   assert.match(reply('Resets in 1h', 3, 'AGY_ERROR: not json RESOURCE_EXHAUSTED\n').why, /^agy exited 3: /);
-  for (const why of ['quota spent until 2026-12-13T01:10:05.000Z', 'quota spent (agy gave no reset time)']) {
+  for (const why of ['quota spent until 2026-12-13T01:10:05.000Z', 'quota spent (agy gave no reset time)', 'quota spent (reset time not believed)']) {
     assert.equal(shortWhy(why), why);
     assert.equal(skipOf(why), 'quota');
   }
@@ -1326,7 +1328,8 @@ test('run log: one line per attempt, ok, failed, refused and opted out, with its
   assert.equal(ok.code, 0);
   assert.equal(ok.runs.length, 1);
   const [line] = ok.runs;
-  assert.deepEqual({ ...line, date: 0, secs: 0 }, { date: 0, secs: 0, repo: 'example-org/example-app', base, head, ok: true, why: null, skip: null, model: MODEL });
+  assert.deepEqual({ ...line, date: 0, secs: 0 }, { date: 0, secs: 0, repo: 'example-org/example-app', base, head, ok: true, why: null, skip: null, model: MODEL, bytes: line.bytes, files: 2, findings: 1 });
+  assert.ok(Number.isInteger(line.bytes) && line.bytes > 0, 'the diff bytes sent, a number');
   assert.ok(!Number.isNaN(Date.parse(line.date)) && typeof line.secs === 'number' && line.secs >= 0);
   const text = JSON.stringify(line);
   assert.doesNotMatch(text, /brand new|two|off-by-one|a\.js/, 'no diff text, finding text or path');
@@ -1677,4 +1680,24 @@ test('#980: an obvious placeholder set to a key naming a secret passes on any pa
   }
   // a secret file is refused by its name, whatever it holds
   assert.equal(secretIn('', ['.env'])?.kind, 'a .env file');
+});
+
+test('run log: a run that sent a diff logs bytes, files, findings, agy version and the token counts, numbers only', () => {
+  const dir = repo();
+  on(dir);
+  commit(dir, 'a.js', 'new.js');
+  const usage = { input_tokens: 1200, output_tokens: 80, thinking_tokens: 300, cache_read_tokens: 5, total_tokens: 1585 }; // made-up reply, agy 1.5.28's field names
+  const ok = run(dir, 'clean', ['run', 'HEAD~1', 'HEAD'], { version: '1.5.28', usage });
+  assert.equal(ok.code, 0);
+  const [line] = ok.runs;
+  assert.deepEqual([line.files, line.findings, line.agy, line.tokens], [2, 0, '1.5.28', { input_tokens: 1200, output_tokens: 80, thinking_tokens: 300 }]);
+  assert.deepEqual(Object.keys(ok.out).sort(), ['findings', 'model', 'ok'], 'the printed reply keeps its fields');
+  // no version, no usage in the reply: none of the three fields; a failed run has bytes and files, no findings
+  const bare = run(dir, 'clean', ['run', 'HEAD~1', 'HEAD']);
+  assert.deepEqual([bare.runs[0].agy, bare.runs[0].tokens, bare.runs[0].findings], [undefined, undefined, 0]);
+  const bad = run(dir, 'json', ['run', 'HEAD~1', 'HEAD'], { reply: { status: 'SUCCESS', response: 'not findings' }, version: 'x y' });
+  assert.deepEqual([bad.code, typeof bad.runs[0].bytes, bad.runs[0].files, bad.runs[0].findings, bad.runs[0].agy, bad.runs[0].tokens], [1, 'number', 2, undefined, undefined, undefined]);
+  // a refusal before anything is sent logs none of them
+  const empty = run(dir, 'clean', ['run', 'HEAD', 'HEAD']);
+  assert.deepEqual([empty.runs[0].bytes, empty.runs[0].files], [undefined, undefined]);
 });

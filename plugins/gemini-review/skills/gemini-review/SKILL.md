@@ -17,7 +17,7 @@ Installing the plugin is the user's yes: it is on in every repo, and each review
 
 ## Review a diff
 
-1. Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-review.mjs" run <base> [<head>]` in the repo: a committed range as `origin/main <head sha>`, work not yet committed as `HEAD` alone (untracked files are included). Run it in the background beside your own review; each agy run waits up to `--timeout` seconds (600 by default), and a split diff runs its parts two at a time, a soft deny once more, so a run of 8 parts can take up to about 4 times that, or 8 with retries; no new part starts after one fails and uses `--model gemini-4-neon-high` unless you pass another.
+1. Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-review.mjs" run <base> [<head>]` in the repo: a committed range as `origin/main <head sha>`, work not yet committed as `HEAD` alone (untracked files are included). Run it in the background beside your own review; each agy run waits up to `--timeout` seconds (600 by default), and a split diff runs its parts two at a time, a soft deny once more, so a run of 8 parts can take up to about 4 times that, or 8 with retries; no new part starts after one fails and uses `--model gemini-4-hydrogen-high` unless you pass another.
 2. Read the one JSON line it prints:
    - exit 0, `{"ok":true,"model","findings":[{"file","line","claim"}]}`: each finding is a claim, not a fact. Verify each one in the code yourself like any other reviewer's finding (read, ran or reproduced) before you act on it or log it; one you cannot confirm is `dismissed` with why.
    - a split diff (over 120,000 bytes after moved blocks and lockfiles are left out) is reviewed in parts and says `parts`; `left_out` names files not sent.

@@ -50,7 +50,7 @@ function setup({ file = 'src/app.js', body = 'console.log(1);\n', installed = tr
   writeFileSync(join(data, 'master-session.json'), JSON.stringify({ sessionId: 'master-sid', at: '2026-11-08T00:00:00.000Z' }));
   const go = () => spawnSync(process.execPath, [WORKER, '--go', 'refund', head, '--deploys', 'no'], { env, cwd, encoding: 'utf8' });
   const gos = () => (existsSync(join(data, 'approvals.jsonl')) ? readFileSync(join(data, 'approvals.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).filter((r) => r.kind === 'go') : []);
-  const ran = (h = head, ok = false) => appendFileSync(join(data, 'gemini-runs.jsonl'), `${JSON.stringify({ date: new Date().toISOString(), repo: 'example-app', base: null, head: h, ok, why: ok ? null : 'agy exited 3: print timeout', secs: 600.2, model: 'gemini-4-neon-high' })}\n`);
+  const ran = (h = head, ok = false) => appendFileSync(join(data, 'gemini-runs.jsonl'), `${JSON.stringify({ date: new Date().toISOString(), repo: 'example-app', base: null, head: h, ok, why: ok ? null : 'agy exited 3: print timeout', secs: 600.2, model: 'gemini-4-hydrogen-high' })}\n`);
   return { cfg, tree, head, go, gos, ran };
 }
 
