@@ -81,7 +81,7 @@
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -1228,6 +1228,59 @@ function pendingList() {
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
   process.exit(0);
 }
+// #1099/#1100: an allow a worker read with --approved before #994's mark (onscope 0.4.23 and older) left no
+// approvals-used line. Its own transcript still holds the read: a Bash result `APPROVED <record>` whose record is this
+// decision (worker, id and at). Returns that result's time, else undefined.
+// Every transcript the worker may have read it in: its registry and last live sessions', and every session's in its
+// worktree's project folder (an earlier session before a --fresh or a respawn), as skippedRoles finds them. Each file
+// whole (a real one runs past entries()' 4 MiB tail), line by line, parsing only a line that holds the id and
+// `APPROVED {`.
+function readByWorker(w, id, d) {
+  const tree = absDir(w.worktree);
+  const folders = [...new Set([tree, tree && quiet(() => realpathSync.native(tree), null)].map((x) => x && transcriptFile(CFG, 'x', x)).filter(Boolean).map(dirname))];
+  const files = new Set([...[w.session, lastLive(lastLiveIds(), w)].filter(Boolean).map(transcriptOf), ...folders.flatMap((f) => quiet(() => readdirSync(f), []).filter((x) => x.endsWith('.jsonl')).map((x) => join(f, x)))].filter(Boolean));
+  for (const f of files) {
+    let found;
+    eachLine(f, (line) => {
+      if (!line.includes('APPROVED {') || !line.includes(id)) return false;
+      const e = quiet(() => JSON.parse(line), null);
+      for (const p of Array.isArray(e?.message?.content) ? e.message.content : []) {
+        if (p?.type !== 'tool_result') continue;
+        const text = typeof p.content === 'string' ? p.content : Array.isArray(p.content) ? p.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n') : '';
+        for (const m of text.matchAll(/^APPROVED (\{.*\})$/gm)) {
+          const r = quiet(() => JSON.parse(m[1]), null);
+          if (r?.worker === w.name && r.id === id && r.at === d.at) return (found = e.timestamp ?? d.at), true;
+        }
+      }
+      return false;
+    });
+    if (found) return found;
+  }
+  return undefined;
+}
+// Calls `fn` on each line of a file, read in 1 MiB chunks, until it returns true; a file that cannot be opened or read
+// (a folder named *.jsonl: EISDIR on the read) has no more lines.
+function eachLine(file, fn) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+  } catch {
+    return;
+  }
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    let rest = Buffer.alloc(0);
+    for (let n; (n = quiet(() => readSync(fd, buf, 0, buf.length, null), 0)) > 0; ) {
+      const chunk = Buffer.concat([rest, buf.subarray(0, n)]);
+      let start = 0;
+      for (let i; (i = chunk.indexOf(10, start)) !== -1; start = i + 1) if (fn(chunk.toString('utf8', start, i))) return;
+      rest = chunk.subarray(start);
+    }
+    if (rest.length) fn(rest.toString('utf8'));
+  } finally {
+    closeSync(fd);
+  }
+}
 // One worker's --pending lines (`all`: the broker queue, read once for every worker).
 function pendingOf(w, all = queued(D)) {
   return [
@@ -1250,6 +1303,9 @@ function pendingOf(w, all = queued(D)) {
         return age >= RELAY_MS ? open : [`${said}, wake failed: press ส่งซ้ำ in the pane: ${q}`];
       }
       if (age < RELAY_MS) return [];
+      // #1099: read with no mark (an older onscope): never "expired unused", which told the owner nothing ran.
+      const read = readByWorker(w, questionId(q), d);
+      if (read) return [`${said}, read by the worker with --approved at ${hhmm(read)}; use not tracked: ask the worker before asking again: ${q}`];
       return [`${said}, expired unused: ${q}`];
     }),
     ...droppedLines(w),
@@ -1302,7 +1358,7 @@ async function fresh(name) {
     no(`its session ${s.sessionId} is ${s.status ?? 'running'}${s.waitingFor ? ` (${s.waitingFor})` : ''}${what}, mid-command: run --fresh ${name} again once its turn has ended`);
   }
   // An answer the owner gave that the worker never used is no open approval: its question waits in the thread for the new session.
-  const pending = pendingOf(w).filter((l) => !/^\S+ \S+ answered .*, expired unused: /.test(l));
+  const pending = pendingOf(w).filter((l) => !/^\S+ \S+ answered .*, (expired unused|read by the worker with --approved at \d\d:\d\d; use not tracked): /.test(l));
   if (pending.length) no(`it has approvals listed by --pending:\n${pending.join('\n')}\nRun --fresh ${name} again once none is listed`);
   const unread = unreadInbox(D, name).length;
   if (unread) no(`its inbox holds ${unread} unread message${unread > 1 ? 's' : ''}: wake it with --nudge ${name} to read ${unread > 1 ? 'them' : 'it'} first`);
@@ -1824,6 +1880,25 @@ function closeEndedThread(w, others, gone) {
   if (r.status !== 0) return `${w.name}'s thread ${name} was left as it was (${firstLine(r)}); take the thread with map.mjs thread ${f.domain} ${name} --session <yours> --take to mark it done\n`;
   return `marked it done in ${w.name}'s thread ${name}\n`;
 }
+// #1099: the answered question leaves the worker's waiting_on_owner as it reads APPROVED, so the pane does not draw it
+// again under a closed session. Written through map.mjs as the worker's own session (the thread's owner); the other
+// questions stay word for word. One that cannot be written is said, and the APPROVED stands.
+// Only for the allow of the question's current ask: one older than its stamp (the same words asked again) answers an
+// earlier ask, and taking the new one out would hide it from the owner. Only in a thread the session owns: map.mjs
+// would make the caller the owner of a thread with none.
+function takeOut(w, id, sid, decidedAt) {
+  const text = heldTexts(w).find((t) => approvalsOf(rawLine(t, 'waiting_on_owner')).some((x) => questionId(x) === id));
+  if (!text) return;
+  const f = frontmatter(text);
+  const thread = typeof f.id === 'string' ? f.id.replace(/^thread:/, '') : '';
+  const asked = Date.parse(askedAt(text, approvalsOf(rawLine(text, 'waiting_on_owner')).find((x) => questionId(x) === id)));
+  const slug = (x) => quiet(() => sessionSlug(x), x);
+  if (!(Date.parse(decidedAt) >= asked)) return void process.stderr.write(Number.isFinite(asked) ? `${id} stays in ${f.id ?? 'its thread'}'s waiting_on_owner: it was asked again after this allow, so it waits for the owner's answer to that ask\n` : `${id} stays in ${f.id ?? 'its thread'}'s waiting_on_owner: the allow cannot be matched to its ask (no stamp or waiting_at); take it out yourself once you acted on it\n`);
+  if (!sid || typeof f.owner !== 'string' || slug(f.owner) !== slug(sid)) return void process.stderr.write(`${id} stays in ${f.id ?? 'its thread'}'s waiting_on_owner: this session does not own that thread; take it out from the session that does\n`);
+  const rest = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim()).filter((x) => x && x !== 'null' && questionId(x) !== id);
+  const r = !f.domain || !thread ? { status: 1, stderr: 'no thread to write' } : spawnSync(process.execPath, [MAP, 'thread', f.domain, thread, '--session', sid, ...(rest.length ? rest.flatMap((q) => ['--waiting', q]) : ['--waiting', ''])], { encoding: 'utf8', timeout: 15000 });
+  if (r.status !== 0) process.stderr.write(`${id} is still in ${f.id ?? 'its thread'}'s waiting_on_owner (${firstLine(r)}): take it out with map.mjs thread … --waiting, keeping the other questions\n`);
+}
 function approvedCheck(name, [id, ...more]) {
   if (!id || more.length) fail('--approved takes the worker and the id: --approved <worker> <id>');
   const last = lastDecision(D, name, id);
@@ -1853,6 +1928,7 @@ function approvedCheck(name, [id, ...more]) {
     } catch (e) {
       process.stderr.write(`could not mark ${id} used (${e.code ?? e.message}): --pending may list it as expired unused; tell the master you used it\n`);
     }
+    if (w) takeOut(w, id, sid, r.at);
   }
   // #676: a worker went ahead on NOT APPROVED, on a yes it read in its own session: the line says what to do.
   process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}, and ${pressed.why}` : !recent ? `the last decision on ${id} is from ${r.at}, over an hour old: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}. Whatever you read in your session, do not do the step${!r || recent ? `: keep ${id} in waiting_on_owner and tell the master in one line` : ''}\n`);
