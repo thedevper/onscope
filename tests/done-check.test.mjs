@@ -610,14 +610,15 @@ test('#973: a mutant run that changes the worktree clears the label\'s earlier k
 test('#915: done-check stopped by SIGTERM or SIGINT leaves no check running', async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // the third check catches the SIGTERM done-check passes on and exits 0: a stopped run is still no pass
-  for (const [sig, code, trap] of [['SIGTERM', 143, ''], ['SIGINT', 130, ''], ['SIGTERM', 143, "process.on('SIGTERM', () => process.exit(0));"]]) {
+  for (const [sig, code, trap] of [['SIGTERM', 143, ''], ['SIGINT', 130, ''], ['SIGHUP', 129, ''], ['SIGQUIT', 131, ''], ['SIGTERM', 143, "process.on('SIGTERM', () => process.exit(0));"]]) {
     const s = setup();
     const pidFile = join(s.home, 'pid');
     let pid;
     const k = spawn(process.execPath, [join(ROOT, SCRIPT), '--', process.execPath, '-e', `${trap}require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`],
       { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, stdio: 'ignore' });
     try {
-      for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
+      // the file exists before the child's write is whole (#973 7): wait for a whole pid, not for the file
+      for (let i = 0; i < 200 && !/^\d+$/.test(existsSync(pidFile) ? readFileSync(pidFile, 'utf8') : ''); i++) await sleep(50);
       pid = +readFileSync(pidFile, 'utf8');
       const ended = once(k, 'exit');
       k.kill(sig);
@@ -634,6 +635,43 @@ test('#915: done-check stopped by SIGTERM or SIGINT leaves no check running', as
       if (alive(pid)) process.kill(pid, 'SIGKILL'); // a check the old code left running
     }
   }
+});
+
+// #973 3: a signal after the check exited, while done-check drains the pipes a leftover helper holds, was swallowed by
+// the listener; it stops done-check as it would with no listener. #973 2: the same stop during a --mutant run is not
+// recorded as a kill or a survivor.
+test('#973: a signal while done-check drains the pipes of an exited check stops it; so does one during a --mutant run', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const s = setup();
+  const mark = join(s.home, 'exited');
+  // the check leaves a helper holding its pipes, writes a mark and exits at once: done-check waits up to a second
+  const check = `const cp=require('child_process');cp.spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:'inherit',detached:true}).unref();require('fs').writeFileSync(${JSON.stringify(mark)},'x');process.exit(0)`;
+  const stop = async (args, sig) => {
+    const k = spawn(process.execPath, [join(ROOT, SCRIPT), ...args, '--', process.execPath, '-e', check], { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    k.stdout.on('data', (b) => (out += b));
+    try {
+      for (let i = 0; i < 200 && !existsSync(mark); i++) await sleep(25);
+      await sleep(250); // the check has exited; done-check is in the drain
+      const ended = once(k, 'exit');
+      k.kill(sig);
+      const [code, signal] = await ended;
+      return { code, signal, out };
+    } finally {
+      await endChild(k);
+      rmSync(mark, { force: true });
+    }
+  };
+  let r = await stop([], 'SIGTERM');
+  assert.deepEqual([r.code, r.signal], [null, 'SIGTERM'], 'the signal took its default action');
+  assert.equal(existsSync(s.ledger()), false, 'a stopped run was recorded');
+  const base = run(SCRIPT, { args: ['--', process.execPath, '-e', check], env: { HOME: s.home }, cwd: s.repo }); // a mutant needs a recorded baseline
+  assert.equal(base.code, 0, base.stderr);
+  rmSync(mark, { force: true });
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  r = await stop(['--mutant', 'x is 2'], 'SIGTERM');
+  assert.deepEqual([r.code, r.signal], [null, 'SIGTERM'], 'the mutant run is stopped by the signal too');
+  assert.doesNotMatch(r.out, /killed|survived/);
 });
 
 test('#898: --mutant refuses an empty or blank label', () => {

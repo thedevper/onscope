@@ -69,7 +69,8 @@ function mergedPr(url) {
 const MAX_LINES = 200;
 const MAX_OPEN = 20;
 // A description is a cue: it says when to use the skill, so it holds one of these words.
-const CUE = /\b(when|whenever|before|after|if|while|use|used|for)\b/i;
+// Thai has no word breaks, so its cue words match as plain substrings (a heuristic: หลังคา also passes).
+const CUE = /\b(when|whenever|before|after|if|while|use|used|for)\b|เมื่อ|ก่อน|หลัง|ถ้า|ใช้|สำหรับ|ตอนที่/i;
 // Similarity to an existing skill: plain word overlap (Jaccard) of the lower-case words of at least 3 letters.
 const NAME_NEAR = 0.6;
 const DESC_NEAR = 0.3;
@@ -253,7 +254,8 @@ function retire(only, from) {
     const known = sum(of(all, s.name), 'known');
     return { ...s, never: old && sum(of(recent, s.name), 'runs') === 0, known, rate: known >= RETIRE_RUNS ? sum(of(all, s.name), 'corrections') / known : null };
   });
-  const top = Math.max(0, ...rows.map((r) => r.rate ?? 0));
+  // "Highest" compares skills: one rated skill has nobody to be higher than.
+  const top = rows.filter((r) => r.rate !== null).length > 1 ? Math.max(0, ...rows.map((r) => r.rate ?? 0)) : 0;
   const due = rows.map((r) => ({ ...r, why: [r.never && `no run in ${RETIRE_DAYS} days`, r.rate && r.rate === top && `highest correction rate ${Math.round(r.rate * 100)}% over ${r.known} runs`].filter(Boolean) })).filter((r) => r.why.length && (!only || r.name === only));
   if (!due.length) return process.stdout.write(only ? `${only}: not due for retirement\n` : 'no adopted skill is due for retirement\n');
   for (const r of due) process.stdout.write(`${r.name}  ${r.pr} v${r.version}  ${r.why.join('; ')}\n`);

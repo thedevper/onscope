@@ -35,7 +35,7 @@ const MANAGED = {
   // soft_deny: the user's own explicit message can clear these (FULL CONTROL for production).
   'autoMode.soft_deny': [
     'Never permanently delete user files or real data (rm outside build, temp and cache directories, emptying the Trash, dropping tables): move user files to the Trash instead.',
-    'Never run git stash, git add -A, git commit -a or git reset over files Claude did not create in this session: they may be someone else\'s uncommitted work.',
+    'Never run git stash, git add -A or git reset over files, or git commit -a in a checkout that holds files Claude did not create in this session: they may be someone else\'s uncommitted work.',
     'Never change a production database or production infrastructure (migrations, data writes, deploys, destroys) unless the user\'s own message said FULL CONTROL for that project.',
   ],
   // hard_deny: unconditional, no user message clears it.

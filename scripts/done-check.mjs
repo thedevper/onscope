@@ -101,10 +101,12 @@ async function runCheck() {
   const child = spawn(cmd[0], cmd.slice(1), { cwd: dir, env: cleanEnv(), stdio: ['inherit', 'pipe', 'pipe'] });
   // #915 6: done-check stopped by a signal while the check runs passes it on, so the check does not run on as an
   // orphan; the run is not recorded, whatever the check then exits with, and done-check exits 128+N as a process
-  // stopped by that signal reads. A signal after the check ended changes nothing: its outcome stands.
-  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  // stopped by that signal reads. A signal after the check ended (during the pipe drain or the record write) has
+  // no check to stop: the listener is gone after its first call, so the signal is sent again and takes its default
+  // action, which stops done-check as it would have been stopped with no listener (#973 3).
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) {
     process.once(sig, () => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
+      if (child.exitCode !== null || child.signalCode !== null) return void process.kill(process.pid, sig);
       stoppedBy = sig;
       child.kill(sig);
     });

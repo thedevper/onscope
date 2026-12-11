@@ -1622,6 +1622,20 @@ test('npm token: every value after the key is refused but the safe forms, howeve
   for (const line of passed) assert.equal(at(line), null, line);
 });
 
+// #1008 1 (review of the PR that tried a floor of 16): a real 8 to 15 character password in a config or source file is
+// refused; the same value in a test file passes (test files take no generic shape), a 7 character value passes anywhere.
+test('#1008: the value floor stays 8 outside test files: a 13 character password in config is refused, in a test file it passes', () => {
+  const at = (line, file) => secretIn(`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`)?.kind ?? null;
+  const pw = `db_${'pass'}word: "Hunter2${'pass'}99"`; // 13 characters
+  const bare = `DB_PASS=Xk9-pl2mQa`; // 10 characters
+  for (const file of ['config/app.yml', 'src/db.js', '.github/workflows/ci.yml']) {
+    assert.equal(at(pw, file), 'a password or token value', file);
+    assert.equal(at(bare, file), 'a password or token value', file);
+    assert.equal(at(`db_${'pass'}word: "Hunt3r7"`, file), null, `${file}: 7 characters`);
+  }
+  for (const file of ['tests/app.test.js', 'src/__tests__/a.js', 'fixtures/a.js']) assert.equal(at(pw, file), null, file);
+});
+
 test('#980: an obvious placeholder set to a key naming a secret passes on any path; a real-looking value is still refused', () => {
   const at = (line, file = 'src/client.mjs') => secretIn(`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`)?.kind ?? null;
   // placeholders: a word that marks a made-up value, one repeated character, a variable name, a short value

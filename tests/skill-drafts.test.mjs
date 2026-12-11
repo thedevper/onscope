@@ -240,6 +240,27 @@ test('adopt marks the skill; retire lists never-used and the highest-correction 
   assert.match(own.stderr, /not an adopted skill/);
 });
 
+test('#1008-skill-drafts: a Thai cue is a cue; a lone adopted skill is not "the highest correction rate"', () => {
+  const s = setup();
+  const thai = run(SCRIPT, { env: s.env, args: ['write', '--name', 'freeze-clock', '--description', 'ใช้เมื่อเทสต์พังใกล้เที่ยงคืน', '--pr', PR, '--checks', 'c', '--steps', s.steps] });
+  assert.equal(thai.code, 0, thai.stderr);
+  const noCue = run(SCRIPT, { env: s.env, args: ['write', '--name', 'other-clock', '--description', 'ตัวช่วยนาฬิกา', '--pr', PR, '--checks', 'c', '--steps', s.steps] });
+  assert.equal(noCue.code, 1, 'a Thai description with no cue word is still refused');
+
+  const into = join(s.home, 'work', 'example-app', '.claude', 'skills');
+  const adopted = (name) => {
+    mkdirSync(join(into, name), { recursive: true });
+    writeFileSync(join(into, name, 'SKILL.md'), `---\nname: ${name}\ndescription: "when x"\nsource-pr: ${PR}\nsource-version: 1\nadopted: ${new Date().toISOString().slice(0, 10)}\n---\n`);
+  };
+  adopted('only-skill');
+  const now = new Date().toISOString();
+  const rows = [];
+  for (let i = 0; i < 12; i++) rows.push({ at: now, skill: 'only-skill', id: `o-${i}` }, { signal: `o-${i}`, at: now, correction: i < 6, error: false, exit: false });
+  mkdirSync(join(s.cfg, 'onscope'), { recursive: true });
+  writeFileSync(join(s.cfg, 'onscope', 'skill-usage.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  assert.match(run(SCRIPT, { env: s.env, args: ['retire', '--from', into] }).stdout, /no adopted skill is due for retirement/);
+});
+
 test('retire refuses a skills folder that does not exist, and counts only the skill\'s own log key', () => {
   const s = setup();
   for (const from of [join(s.home, 'nonexistent'), '']) {
