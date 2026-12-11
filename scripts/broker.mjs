@@ -729,6 +729,31 @@ async function serve(input, worker, D) {
   const pollMs = Number(cfg.pollMs ?? 200);
   if (!(timeoutSeconds > 0 && timeoutSeconds <= 600)) throw new Error('broker.json timeoutSeconds must be above 0 and at most 600');
   if (!(pollMs >= 10 && pollMs <= 5000)) throw new Error('broker.json pollMs must be 10 to 5000');
+  // Owner 2026-12-11: inside quiet hours a request that would wait for the owner is answered at once and queued for the
+  // morning, never a timeout. After every allow path above (re-offer, own push, go, grant, approvals auto), so those
+  // behave as today; it allows nothing.
+  const { inQuiet, quietAnswer, quietEnd, quietWindow, recordQuiet } = await import('./lib/quiet-hours.mjs');
+  const quiet = quietWindow(cfg.quietHours);
+  const at = new Date();
+  if (inQuiet(quiet, at)) {
+    const { asksLead, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
+    const call = { tool: input.tool_name, input: input.tool_input, cwd: input.cwd };
+    let kept = true;
+    try {
+      recordQuiet(D, { at: at.toISOString(), worker: worker.name, id: `${at.getTime()}-${process.pid}`, what: requestLine(call), until: isoLocal(quietEnd(quiet, at).getTime()), tool: call.tool, cwd: call.cwd, ...(why.text && { pushAsks: why.text }), ...(why.text && why.by && { asksBy: why.by }) });
+    } catch (err) {
+      // Unrecorded, the morning report would not list it: it waits as outside quiet hours, so a miss is still recorded.
+      kept = false;
+      process.stderr.write(`onscope broker: the quiet-hours call was not recorded, so it waits as usual (${err.message})\n`);
+    }
+    if (kept) {
+      const split = !why.text && (await splitPush(input, worker));
+      // As a timeout's answer (unansweredBy): a go or grant reason leads with its own words and is the master's to settle.
+      const lead = why.text ? `${asksLead(why.by)}: ${why.text}. ` : '';
+      const rerun = why.text && why.by ? ' Once the master has done what the reason asks, run the same call again.' : '';
+      answer('deny', `${lead}${quietAnswer(quiet)}${split ? ` ${SPLIT}` : ''}${rerun}`);
+    }
+  }
 
   mkdirSync(queue, { recursive: true, mode: 0o700 });
   chmodSync(queue, 0o700);

@@ -75,6 +75,8 @@ It also adds auto-mode rules: no spending money (a hard line), no production cha
 
 Next time, a session opened in that folder already knows it is the master's folder and opens the master when you ask. After an onscope update the master rewrites its own settings for the new version at its next start; restart it when convenient to load them.
 
+**Quiet hours** (broker settings, `<config>/onscope/broker.json`, off by default). A worker's request for your approval waits up to 10 minutes and is then denied, so at night it times out unseen. Add `"quietHours": "00:00-08:00"` (your machine's local time; a window like `"22:30-06:15"` runs across midnight, `"off"` turns it off) and a request that arrives inside it is answered at once instead: the worker parks it in its thread, carries on, and asks again after the window, and the morning report lists the parked requests in one block so the master asks you them together. The morning report runs at 07:30, so a request parked after it (in a window that ends at 08:00) is listed in the next day's report; the worker still asks it again after the window. It approves nothing: what already runs without you (a worker's own push, a merge go, a push grant) runs as before.
+
 ## Review
 
 At the end of a code change the `review` skill picks a depth from the diff (0 self-check, 1 quick, 2 deep), runs the bundled reviewers and onscope's review-lens, fixes real findings in your own change, only reports on someone else's, and logs outcomes so the checks tune themselves. It never blocks.

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { deniedOnTimeout, github, learnCount, leftBehind, main, prState, redRuns, render, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
+import { deniedOnTimeout, github, learnCount, leftBehind, main, prState, queuedQuiet, redRuns, render, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
 import { git, gitDeadline, judge, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -94,6 +94,23 @@ test('denied on timeout: only those since the mark; no ledger is none, an unread
   assert.deepEqual(deniedOnTimeout(data(), SINCE), { rows: [] });
   chmodSync(join(D, 'missed.jsonl'), 0o000);
   assert.match(deniedOnTimeout(D, SINCE).fail ?? '', /^missed\.jsonl: /);
+});
+
+test('queued in quiet hours: one block of those since the mark; none, a torn line and an unreadable ledger said', () => {
+  const D = data();
+  writeFileSync(join(D, 'quiet-queued.jsonl'), lines([
+    { at: '2026-12-04T19:00:00Z', kind: 'queued-quiet', worker: 'old', id: '1', what: 'Bash: x' },
+    { at: '2026-12-05T18:10:00Z', kind: 'queued-quiet', worker: 'w', id: '2', what: 'Bash: npm publish' },
+    { at: '2026-12-05T19:00:00Z', kind: 'other', worker: 'w', id: '3', what: 'Bash: y' },
+  ]) + 'not json\n');
+  const hhmm = new Date('2026-12-05T18:10:00Z').toTimeString().slice(0, 5); // local, as the window is
+  const r = queuedQuiet(D, SINCE);
+  assert.deepEqual(r.rows, [`${hhmm} w: Bash: npm publish`]);
+  assert.deepEqual(r.notes, ['quiet-queued.jsonl: 1 line could not be read and was skipped']);
+  assert.match(render({ ...empty(), quiet: r }, { since: SINCE, now: NOW }), /## คำขอที่ถูกปฏิเสธเพราะไม่มีคนตอบ\n- ไม่มี\n## คำขอที่รอช่วงเวลาเงียบ [^\n]*\(1\)\n- \d\d:\d\d w: Bash: npm publish\n- FAIL: quiet-queued/);
+  assert.deepEqual(queuedQuiet(data(), SINCE), { rows: [] });
+  chmodSync(join(D, 'quiet-queued.jsonl'), 0o000);
+  assert.match(queuedQuiet(D, SINCE).fail ?? '', /^quiet-queued\.jsonl: /);
 });
 
 test('PR state: draft, red, running, behind, conflict, changes requested, else waiting for review', () => {
@@ -310,7 +327,7 @@ test('morning-report.mjs run through a linked folder still runs', () => {
 
 function empty() {
   const none = { rows: [] };
-  return { merged: none, open: none, red: none, workers: none, denied: none, worktrees: none, learn: none };
+  return { merged: none, open: none, red: none, workers: none, denied: none, quiet: none, worktrees: none, learn: none };
 }
 
 test('render: an empty section says none, a failed one says FAIL and never none', () => {

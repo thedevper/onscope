@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The morning report (owner 2026-12-05): what got stuck since the last report, written by this script alone (no model,
 // no quota) into one short file the owner and the master read: <data>/morning-report.md. It reads only: the local
-// onscope data (workers.json, threads, pane-events.jsonl, missed.jsonl, the master's inbox), git worktree lists, and gh
+// onscope data (workers.json, threads, pane-events.jsonl, missed.jsonl, quiet-queued.jsonl, the master's inbox), git worktree lists, and gh
 // read calls (pr list, run list) per registered repo (broker.json repos). It never sends anything off the machine and
 // never changes a repo's files or branches; the worktree judge it shares with worker.mjs --sweep runs `git fetch origin`
 // per repo, which updates only the remote-tracking refs. The one write besides the report is its own mark
@@ -21,6 +21,7 @@ import { MASTER_BOX, messages } from '../../../scripts/lib/inbox.mjs';
 import { liveAgents } from '../../../scripts/lib/live.mjs';
 import { linesOf, MISSED_FILE } from '../../../scripts/lib/missed-rows.mjs';
 import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
+import { QUIET_FILE, quietSince } from '../../../scripts/lib/quiet-hours.mjs';
 import { githubRepo } from './lib/inbox-watch.mjs';
 import { git, gitDeadline, gitTimeout, liveIn, readLive, registeredRepos, sweep } from './lib/worktrees.mjs';
 import { frontmatter } from '../../map/scripts/store.mjs';
@@ -54,6 +55,22 @@ export function deniedOnTimeout(D, since) {
     return { fail: `${MISSED_FILE}: ${first(err)}` };
   }
   return { rows: linesOf(text).filter((r) => after(r.at, since)).map((r) => `${r.worker}: ${String(r.what ?? '').slice(0, 120)} (${r.why ?? 'denied'})`) };
+}
+
+// Requests the broker answered at once inside quiet hours (quiet-queued.jsonl, scripts/lib/quiet-hours.mjs), for the
+// master to ask the owner together. The time is local, as the window is.
+export function queuedQuiet(D, since) {
+  let r;
+  try {
+    r = quietSince(D, since);
+  } catch (err) {
+    return { fail: `${QUIET_FILE}: ${first(err)}` };
+  }
+  const hhmm = (at) => new Date(at).toTimeString().slice(0, 5);
+  return {
+    rows: r.rows.map((q) => `${hhmm(q.at)} ${q.worker}: ${String(q.what ?? '').slice(0, 120)}`),
+    ...(r.torn && { notes: [`${QUIET_FILE}: ${r.torn} line${r.torn === 1 ? '' : 's'} could not be read and ${r.torn === 1 ? 'was' : 'were'} skipped`] }),
+  };
 }
 
 // The text of the thread whose id is `thread` (thread:<name>, the registry's w.thread) in any domain, or ''.
@@ -272,6 +289,8 @@ export function render(s, { since, now }) {
     section('CI แดงบน main', s.red),
     section('worker ที่ติด (ค้าง อ่านจาก pane events เป็นการเดา)', s.workers, 'ไม่มี worker ติด'),
     section('คำขอที่ถูกปฏิเสธเพราะไม่มีคนตอบ', s.denied),
+    // Owner 2026-12-11: one block, so the master asks them together when the owner is back.
+    section('คำขอที่รอช่วงเวลาเงียบ (master ถามเจ้าของรวมกันทีเดียว worker ขอใหม่หลังเวลาเงียบ)', s.quiet),
     section('worktree ที่ค้างไว้', s.worktrees),
     section('learn', s.learn, 'ไม่มี learn.md บนเครื่องนี้', false),
     '',
@@ -280,7 +299,7 @@ export function render(s, { since, now }) {
 
 // The sections that list what happened in the window: one that failed keeps the mark where it was, so the next report
 // covers that window again instead of losing its rows.
-const WINDOWED = ['merged', 'denied', 'learn'];
+const WINDOWED = ['merged', 'denied', 'quiet', 'learn'];
 
 // `deps` stand in for the outside reads in tests: repos, live (readLive), gh, slug, now. Only the scheduled form (no
 // --since, no --out) writes the default file's mark; a preview never moves it.
@@ -331,6 +350,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     // Without the registry a registered worktree would read as left behind, and could be offered for the sweep.
     workers: regFail ? { fail: regFail } : workerRows(D, { reg: workers, agents: live, now }),
     denied: deniedOnTimeout(D, since),
+    quiet: queuedQuiet(D, since),
     worktrees: regFail || repoFail ? { fail: regFail || repoFail } : leftBehind({ repos, live, workers }),
     learn: learnCount(join(configDir(), 'skills', 'onscope-audit', 'runs', 'learn.md'), since),
     markFail,
