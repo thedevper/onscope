@@ -181,6 +181,25 @@ automations runs`). No real run has been observed yet, because installing waits 
 may use: for claude, its extra arguments take only `--model`, `--effort` and `--add-dir`. The run's agent has the
 permissions your Claude Code settings give a session in the master folder.
 
+### The other two bot templates
+
+Two more read-only templates sit beside it in `bots/`. Both read the same `morning-report.md` the morning report bot
+reads, and only the one section each names. They install the same way (`bot install <template> --dry-run`, then
+without it, after the owner's yes), run on the Mac's clock, and each shows its section as it is, or says plainly that
+today's report is missing. None of them acts.
+
+- `bots/unreviewed-agent-work.json`, Monday to Friday at 07:50: the report's "PR ที่เปิดอยู่" section, the open PRs
+  with their state (draft, CI red or running, behind main, conflict, changes requested, or waiting for review or merge).
+  **Gap:** the report does not record whether the master reviewed a PR, so a reviewed PR that is not merged yet still
+  shows as waiting. The bot lists; it never reviews or merges.
+- `bots/workspace-cleanup.json`, Mondays at 08:00: the report's "worktree ที่ค้างไว้" section, the worktrees left behind,
+  each with its branch and state (merged and clean, uncommitted or untracked changes, ignored files). The bot only
+  lists. It removes nothing and moves nothing to the Trash: a removal goes through the master and the owner's yes.
+
+Both name a section title the morning report writes, and `tests/orca-bots.test.mjs` fails when the report renames it.
+Like the morning report bot, they have the Gap above: the run's agent has the permissions of a session in the master
+folder, and only the prompt and the single command keep it read-only.
+
 ## What to switch off
 
 - **Orca's `orchestration` skill.** Orca installs it in `~/.agents/skills`, beside `orca-cli` and `orca-computer-use`.

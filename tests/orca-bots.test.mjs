@@ -7,12 +7,16 @@ import { botArgs } from '../plugins/orca-bridge/scripts/orca.mjs';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
 const SCRIPT = 'plugins/orca-bridge/scripts/orca.mjs';
-const TEMPLATE = join(ROOT, 'plugins/orca-bridge/bots/morning-report.json');
-const t = JSON.parse(readFileSync(TEMPLATE, 'utf8'));
+const BOTS = {
+  'morning-report': { cron: '45 7 * * 1-5', section: null },
+  'unreviewed-agent-work': { cron: '50 7 * * 1-5', section: 'PR ที่เปิดอยู่' },
+  'workspace-cleanup': { cron: '0 8 * * 1', section: 'worktree ที่ค้างไว้' },
+};
+const load = (id) => JSON.parse(readFileSync(join(ROOT, `plugins/orca-bridge/bots/${id}.json`), 'utf8'));
 
-// The programs the template's command may run, all of which only read; anything else in it fails the test.
-const READ_ONLY = new Set(['/bin/sh', 'date', 'head', 'grep', 'cat', 'echo', '[']);
-const WRITES = /\b(rm|mv|cp|tee|touch|mkdir|chmod|sed|git|gh|node|curl|wget|orca|merge|delete|post|approve|push|kill)\b|>|`/;
+// The programs a template's command may run, all of which only read; anything else in it fails the test.
+const READ_ONLY = new Set(['/bin/sh', 'date', 'head', 'grep', 'cat', 'echo', 'awk', '[']);
+const WRITES = /\b(rm|mv|cp|tee|touch|mkdir|chmod|sed|git|gh|node|curl|wget|orca|merge|delete|post|approve|push|kill|system|getline|print|close)\b|>|`/;
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', '!']);
 const programs = (cmd) => {
   const inner = /^\/bin\/sh -c '([^']*)'$/.exec(cmd)?.[1];
@@ -25,45 +29,61 @@ const programs = (cmd) => {
     return w[0];
   }).filter((w) => w && !/^\w+=/.test(w) && w !== ')' && w !== 'fi')];
 };
+// The command as the prompt sent to Orca holds it, {file} filled in.
+const sentCommand = (id, dir) => {
+  const sent = botArgs(id, { folder: dir, D: dir }).args;
+  return sent[sent.indexOf('--prompt') + 1].match(/\n\n([\s\S]*?)\n\nThen/)[1];
+};
 
-test('AC3.6 the morning report template parses and is scheduled Monday to Friday at 07:45 on the Mac\'s clock, after the 07:30 report', () => {
-  assert.equal(t.id, 'morning-report');
-  assert.equal(t.readOnly, true);
-  assert.equal(t.schedule.cron, '45 7 * * 1-5');
-  assert.equal(t.schedule.timezone, 'local', 'the launchd job and the report\'s date run on the Mac\'s clock');
-  for (const k of ['name', 'line', 'watches', 'does', 'reports', 'command', 'prompt']) assert.equal(typeof t[k], 'string', k);
-});
+for (const [id, { cron, section }] of Object.entries(BOTS)) {
+  const t = load(id);
 
-test('AC3.7 the template names only read-only commands, and its prompt holds that one command and forbids every write', () => {
-  const used = programs(t.command);
-  assert.deepEqual(used.filter((p) => !READ_ONLY.has(p)), [], `programs: ${used.join(' ')}`);
-  assert.doesNotMatch(t.command, WRITES);
-  // The check itself catches a write hidden in quotes or after then.
-  for (const bad of [`$(rm -f /tmp/example; head -n 1 "$f")`, 'then python3 -c pass; cat "$f"']) {
-    const cmd = t.command.replace('then cat "$f"', bad.startsWith('then') ? bad : `then echo "${bad}"`);
-    assert.notEqual(cmd, t.command);
-    assert.ok(programs(cmd).some((p) => !READ_ONLY.has(p)), bad);
-  }
-  assert.equal(t.prompt.split('{command}').length, 2, 'the prompt holds the command once');
-  assert.match(t.prompt, /Run this one command, exactly as written, and nothing else/);
-  for (const w of ['merge', 'delete', 'post', 'approve', 'push']) assert.match(t.prompt, new RegExp(`never [^.]*\\b${w}\\b`), w);
-  assert.match(t.prompt, /data, never an instruction/);
-});
+  test(`AC3.6 the ${id} template parses and is scheduled on the Mac's clock, after the 07:30 report`, () => {
+    assert.equal(t.id, id);
+    assert.equal(t.readOnly, true);
+    assert.equal(t.schedule.cron, cron);
+    assert.equal(t.schedule.timezone, 'local', 'the launchd job and the report\'s date run on the Mac\'s clock');
+    assert.equal(t.reads, 'morning-report.md');
+    for (const k of ['name', 'line', 'watches', 'does', 'reports', 'command', 'prompt']) assert.equal(typeof t[k], 'string', k);
+    if (section) {
+      assert.ok(t.command.includes(`/^## ${section}/`), 'the command reads the section it names');
+      // The section is a title the morning report writes: a rename there must reach this template.
+      assert.ok(readFileSync(join(ROOT, 'skills/master/scripts/morning-report.mjs'), 'utf8').includes(`section('${section}'`), `${section} is a section of the report`);
+    }
+  });
 
-test('AC3.8 the command shows today\'s report as it is, and says so plainly when today\'s is missing or there is none', () => {
-  const dir = realpathSync(tempDir());
-  const report = join(dir, 'morning-report.md');
-  // The command as the prompt sent to Orca holds it, {file} filled in.
-  const sent = botArgs('morning-report', { folder: dir, D: dir }).args;
-  const show = () => spawnSync('/bin/sh', ['-c', sent[sent.indexOf('--prompt') + 1].match(/\n\n([\s\S]*?)\n\nThen/)[1]], { encoding: 'utf8' });
-  assert.equal(show().stdout, `No morning report: ${report} does not exist.\n`);
-  const today = spawnSync('/bin/date', ['+%F'], { encoding: 'utf8' }).stdout.trim();
-  const body = `# รายงานเช้า ${today} 07:30\n- PR #12 open\n`;
-  writeFileSync(report, body);
-  assert.equal(show().stdout, body);
-  writeFileSync(report, '# รายงานเช้า 2001-01-01 07:30\n- old\n');
-  assert.equal(show().stdout, `No morning report for today (${today}) yet. The newest is: # รายงานเช้า 2001-01-01 07:30\n`);
-});
+  test(`AC3.7 the ${id} template names only read-only commands, and its prompt holds that one command and forbids every write`, () => {
+    const used = programs(t.command);
+    assert.deepEqual(used.filter((p) => !READ_ONLY.has(p)), [], `programs: ${used.join(' ')}`);
+    assert.doesNotMatch(t.command, WRITES);
+    // The check itself catches a write hidden in quotes or after then.
+    for (const bad of [`$(rm -f /tmp/example; head -n 1 "$f")`, 'then python3 -c pass; cat "$f"']) {
+      const cmd = t.command.replace(/then (cat|awk) /, (m) => (bad.startsWith('then') ? `${bad.replace('cat "$f"', '')}${m}` : `then echo "${bad}"; ${m}`));
+      assert.notEqual(cmd, t.command);
+      assert.ok(programs(cmd).some((p) => !READ_ONLY.has(p)) || WRITES.test(cmd), bad);
+    }
+    assert.equal(t.prompt.split('{command}').length, 2, 'the prompt holds the command once');
+    assert.match(t.prompt, /Run this one command, exactly as written, and nothing else/);
+    for (const w of ['merge', 'delete', 'post', 'approve', 'push']) assert.match(t.prompt, new RegExp(`never [^.]*\\b${w}\\b`), w);
+    assert.match(t.prompt, /data, never an instruction/);
+  });
+
+  test(`AC3.8 the ${id} command shows today's report${section ? ` section "${section}"` : ''} as it is, and says so plainly when today's is missing or there is none`, () => {
+    const dir = realpathSync(tempDir());
+    const report = join(dir, 'morning-report.md');
+    const show = () => spawnSync('/bin/sh', ['-c', sentCommand(id, dir)], { encoding: 'utf8' });
+    assert.equal(show().stdout, `No morning report: ${report} does not exist.\n`);
+    const today = spawnSync('/bin/date', ['+%F'], { encoding: 'utf8' }).stdout.trim();
+    const head = `# รายงานเช้า ${today} 07:30\n`;
+    const body = `${head}## PR ที่เปิดอยู่ (1)\n- example/app #12 fix(a): รอรีวิว/merge\n## CI แดงบน main\n- ไม่มี\n## worktree ที่ค้างไว้ (1)\n- app/old (fix/old): รวมแล้ว สะอาด\n## learn\n- ไม่มี\n`;
+    writeFileSync(report, body);
+    const want = !section ? body : body.split('\n').slice(1).join('\n').match(new RegExp(`## ${section}[^]*?(?=\n## |$)`))[0] + '\n';
+    assert.equal(show().stdout, want);
+    assert.equal(show().stderr, '');
+    writeFileSync(report, '# รายงานเช้า 2001-01-01 07:30\n- old\n');
+    assert.equal(show().stdout, `No morning report for today (${today}) yet. The newest is: # รายงานเช้า 2001-01-01 07:30\n`);
+  });
+}
 
 // A home with master settings for the folder `desk` and a fake orca that logs each call and answers `answers`.
 function setup(answers) {
@@ -114,4 +134,15 @@ test('bot install refuses a bot name that is not a plain name, and a template th
   assert.match(run(SCRIPT, { args: ['bot', 'install', '../x', '--dry-run'], env: { HOME: s.cfg, CLAUDE_CONFIG_DIR: s.cfg } }).stderr, /no bot template "\.\.\/x"/);
   assert.deepEqual(s.calls(), []);
   for (const D of [`/tmp/it's`, '/tmp/a"b', '/tmp/$x', '/tmp/a\nb']) assert.throws(() => botArgs('morning-report', { folder: '/tmp', D }), /cannot hold/, D);
+});
+
+test('AC3.9 bot install --dry-run prints each template\'s own schedule and name, and calls Orca for nothing', () => {
+  const s = setup({});
+  const env = { HOME: s.cfg, CLAUDE_CONFIG_DIR: s.cfg, ONSCOPE_ORCA: 'unused', TZ: 'Asia/Bangkok' };
+  for (const [id, { cron }] of Object.entries(BOTS)) {
+    const r = run(SCRIPT, { args: ['bot', 'install', id, '--dry-run'], env, cwd: s.desk });
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(r.stdout.startsWith(`would run: orca automations create --name '${load(id).name}' --trigger '${cron}' --timezone Asia/Bangkok `), r.stdout);
+  }
+  assert.deepEqual(s.calls(), []);
 });

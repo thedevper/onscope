@@ -131,3 +131,12 @@ confirmed it was the phone. Usable, but hard to use on a phone's narrow screen.
 Threat model, as #618 sets it: this stops an answer the owner did not give (a replay, another device, a stale nonce),
 since the nonce and expiry checks are the pane's own. It does not stop a stolen unlocked phone, which holds a shell
 anyway.
+
+## Bot templates (#1046)
+
+`plugins/orca-bridge/bots/` holds three read-only Orca Bot templates: the morning report, unreviewed agent work and a
+weekly workspace cleanup. Each is a schedule and one `sh` command that reads `<config>/onscope/morning-report.md`
+(the morning report bot shows the whole file, the other two one section of it) and shows it as it is. No template acts:
+none merges, reviews, deletes or moves anything to the Trash, and a removal of a worktree goes through the master and
+the owner. Nothing installs or runs a bot until the owner says yes to `orca.mjs bot install <template>`. What each one
+reads, its schedule and its gaps are in the plugin's README.
