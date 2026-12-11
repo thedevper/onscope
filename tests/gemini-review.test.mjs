@@ -66,6 +66,21 @@ switch (cfg.mode) {
   }
   case 'empty': break;
   case 'error': process.stdout.write(JSON.stringify({ status: 'ERROR', error: { message: 'quota' } })); process.exitCode = 1; break;
+  // agy 1.5.28's reply when the account's quota is spent, as a real run printed it (ids made up)
+  case 'quota':
+    process.stdout.write(JSON.stringify({ conversation_id: 'c-1', status: 'ERROR', response: '', error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 49h10m5s.', finished_reason: 'error' }) + '\\n');
+    process.stderr.write('error: Individual quota reached. Resets in 49h10m5s.\\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\\n');
+    process.exitCode = 3;
+    break;
+  // a split diff: the part holding cfg.file meets the spent quota after the other part has failed
+  case 'quotalate':
+    if (!files.includes(cfg.file)) { process.stdout.write('not json'); break; }
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ status: 'ERROR', response: '', error: 'Individual quota reached. Resets in 2h.' }));
+      process.stderr.write('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\\n');
+      process.exitCode = 3;
+    }, 1000);
+    break;
   case 'timeout': { // a helper that holds the pipes and outlives agy unless its group is killed
     const helper = cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' });
     fs.writeFileSync(cfg.log + '.pid', ''); // an empty pid file first, as a slow write shows it
@@ -1224,6 +1239,78 @@ test('judge: a finding that is not file, line and claim fails the run; a fenced 
   assert.equal(judge({ status: 0, stdout: JSON.stringify({ status: 'SUCCESS', response: '{"reviewed_files":["a.js"],"findings":[]}' }), stderr: 'warning: something minor\n' }, files).ok, true);
   // an error reading agy's output fails the run, even with a good reply
   assert.match(judge({ status: 0, stdout: JSON.stringify({ status: 'SUCCESS', response: '{"reviewed_files":["a.js"],"findings":[]}' }), stderr: '', ioError: new Error('EPIPE') }, files).why, /reading agy's output failed/);
+});
+
+test('quota: a spent-quota reply is judged quota with its reset time; another exit 3 is not', () => {
+  const now = Date.parse('2026-12-11T00:00:00.000Z');
+  const stderr = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\n';
+  const reply = (error, status = 3, err = stderr) => judge({ status, stdout: JSON.stringify({ status: 'ERROR', response: '', error }), stderr: err }, ['a.js'], now);
+  assert.deepEqual(reply('Individual quota reached. Resets in 49h10m5s.'), { ok: false, why: 'quota spent until 2026-12-13T01:10:05.000Z' });
+  assert.deepEqual(reply('Individual quota reached. Resets in 1d2m.'), { ok: false, why: 'quota spent until 2026-12-12T00:02:00.000Z' });
+  assert.equal(reply('Individual quota reached.').why, 'quota spent (agy gave no reset time)');
+  assert.equal(reply('x', 3, 'AGY_ERROR: {"status":"OTHER","error_code":429}\n').why, 'quota spent (agy gave no reset time)');
+  // a reset over 7 days away is not believed: no window
+  assert.equal(reply('Resets in 200h.').why, 'quota spent (agy gave no reset time)');
+  // Go durations: ms is not minutes, a fraction counts whole, a word after the number is no duration
+  assert.equal(reply('Resets in 500ms.').why, 'quota spent until 2026-12-11T00:00:00.500Z');
+  assert.equal(reply('Resets in 1m0.5s.').why, 'quota spent until 2026-12-11T00:01:00.500Z');
+  assert.equal(reply('Resets in 1.5h.').why, 'quota spent until 2026-12-11T01:30:00.000Z');
+  assert.equal(reply('Resets in 2hours').why, 'quota spent (agy gave no reset time)');
+  // the reset said only on stderr: an empty reply, or an error that is an object
+  const bare = (stdout) => judge({ status: 3, stdout, stderr: `error: Individual quota reached. Resets in 2h.\n${stderr}` }, ['a.js'], now).why;
+  assert.equal(bare(''), 'quota spent until 2026-12-11T02:00:00.000Z');
+  assert.equal(bare(JSON.stringify({ status: 'ERROR', error: { message: 'Individual quota reached.' } })), 'quota spent until 2026-12-11T02:00:00.000Z');
+  // a non-quota exit 3: another AGY_ERROR status, none at all, or quota words only in the reply
+  assert.match(reply('print timeout after 10m0s', 3, 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","error_code":504}\n').why, /^agy exited 3: /);
+  assert.match(reply('Individual quota reached. Resets in 49h10m5s.', 3, '').why, /^agy exited 3: /);
+  assert.match(reply('Resets in 1h', 3, 'AGY_ERROR: not json RESOURCE_EXHAUSTED\n').why, /^agy exited 3: /);
+  for (const why of ['quota spent until 2026-12-13T01:10:05.000Z', 'quota spent (agy gave no reset time)']) {
+    assert.equal(shortWhy(why), why);
+    assert.equal(skipOf(why), 'quota');
+  }
+  assert.equal(skipOf('agy exited 3'), 'error');
+});
+
+test('quota: a spent quota is recorded; a run inside the window skips agy and logs; after it agy runs again', () => {
+  const dir = repo();
+  on(dir);
+  commit(dir, 'a.js', 'new.js');
+  const cfg = mkdtempSync(join(root, 'cfg-q-'));
+  const env = { CLAUDE_CONFIG_DIR: cfg };
+  const file = join(cfg, 'onscope', 'gemini-quota.json');
+  const spent = run(dir, 'quota', ['run', 'HEAD~1', 'HEAD'], { env });
+  assert.equal(spent.code, 1);
+  assert.ok(spent.called, 'agy ran');
+  const until = /^quota spent until (\S+)$/.exec(spent.out.why)?.[1];
+  assert.ok(until && Math.abs(Date.parse(until) - Date.now() - (49 * 3600 + 10 * 60 + 5) * 1000) < 60_000, spent.out.why);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { until });
+  assert.deepEqual([spent.runs[0].why, spent.runs[0].skip], [spent.out.why, 'quota']);
+  // inside the window: no agy, the same why, a run-log line at the head
+  const t0 = Date.now();
+  const skipped = run(dir, 'clean', ['run', 'HEAD~1', 'HEAD'], { env });
+  assert.equal(skipped.code, 1);
+  assert.equal(skipped.called, null, 'agy was not started');
+  assert.deepEqual(skipped.out, { ok: false, why: `quota spent until ${until}` });
+  assert.ok(Date.now() - t0 < 5000);
+  assert.equal(skipped.runs.length, 2);
+  assert.deepEqual([skipped.runs[1].ok, skipped.runs[1].why, skipped.runs[1].skip, skipped.runs[1].head], [false, `quota spent until ${until}`, 'quota', sha(dir, 'HEAD')]);
+  // after the window (and for a record that cannot be believed: past 7 days, not a date, not JSON): agy runs again
+  for (const text of [JSON.stringify({ until: new Date(Date.now() - 1000).toISOString() }), JSON.stringify({ until: new Date(Date.now() + 8 * 86400_000).toISOString() }), '{"until":"soon"}', 'not json']) {
+    writeFileSync(file, text);
+    const again = run(dir, 'clean', ['run', 'HEAD~1', 'HEAD'], { env });
+    assert.equal(again.code, 0, text);
+    assert.ok(again.called, text);
+  }
+  // another failure records no window
+  const other = run(dir, 'json', ['run', 'HEAD~1', 'HEAD'], { env, reply: { status: 'ERROR', error: 'Individual quota reached. Resets in 1h.' } });
+  assert.equal(other.code, 1);
+  assert.equal(readFileSync(file, 'utf8'), 'not json');
+  // a split diff: the spent quota of one part is recorded though another part failed first
+  for (const n of ['p1.txt', 'p2.txt']) writeFileSync(join(dir, n), `${`${n} ${'y'.repeat(70)}\n`.repeat(1000)}`);
+  const split = run(dir, 'quotalate', ['run', 'HEAD'], { env, file: 'p2.txt' });
+  assert.equal(split.out.parts, 2, JSON.stringify(split.out).slice(0, 300));
+  assert.match(split.out.why, /^quota spent until /);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).until, /^quota spent until (\S+)$/.exec(split.out.why)[1]);
 });
 
 // gemini-proof: every run attempt is one line of <config>/onscope/gemini-runs.jsonl, read by worker.mjs --go.

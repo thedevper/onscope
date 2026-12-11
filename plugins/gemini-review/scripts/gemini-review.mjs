@@ -14,11 +14,12 @@
 // "line","claim"}]} (exit 0) or {"ok":false,"why"} (exit 1; 2 for an empty diff, a bad ref or a secret in the diff, 3
 // when off). A failed run is never a clean review: empty stdout (agy issues #76, #318), a soft-deny notice on stderr or
 // in the reply, a changed workspace, a non-SUCCESS status, a non-zero exit, a timeout, a reply that is not the findings
-// JSON or one whose reviewed_files leaves out a file of the diff all fail.
+// JSON or one whose reviewed_files leaves out a file of the diff all fail. A spent quota fails with why "quota spent
+// until <ISO>" and is recorded (quotaFile); until then a run fails at once with that why, agy not started, still logged.
 // Standalone: Node modules only, like plugins/orca-bridge (onscope's own scripts may not be installed beside it).
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants as os, homedir, tmpdir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -529,8 +530,29 @@ function proseOf(text) {
 // most often the findings themselves (#832).
 const around = (text, m) => text.slice(Math.max(0, m.index - 60), m.index + m[0].length + 120);
 
+// A spent quota: agy (1.5.28) exits non-zero with an AGY_ERROR line on stderr whose JSON says RESOURCE_EXHAUSTED or 429,
+// and its reply's error says "Resets in 49h10m5s". The why carries the reset as an ISO time, which run() records; a
+// reset over QUOTA_MAX_MS away is not believed, so a bad reply or record cannot stop reviews for long.
+export const QUOTA_MAX_MS = 7 * 86400_000;
+// agy prints a Go duration ("49h10m5s", "1m0.5s", "500ms"); d is kept in case a reply spells days.
+const UNIT_MS = { d: 86400_000, h: 3600_000, m: 60_000, s: 1000, ms: 1, us: 1e-3, µs: 1e-3, ns: 1e-6 };
+const RESET = /Resets in ((?:\d+(?:\.\d+)?(?:ms|us|µs|ns|d|h|m|s))+)(?!\w|\.\d)/;
+const PIECE = /(\d+(?:\.\d+)?)(ms|us|µs|ns|d|h|m|s)/g;
+// The why of a spent quota with its reset (a time in ms), and the pattern that reads the reset back (recordQuota).
+const spentUntil = (t) => `quota spent until ${new Date(t).toISOString()}`;
+const SPENT_UNTIL = /^quota spent until (\S+)$/;
+// The reset is read from agy's whole output, stdout and stderr: both say it, and either may be all there is.
+function quotaWhy(stderr, output, now) {
+  let e = null;
+  try { e = JSON.parse(/^AGY_ERROR: (.*)$/m.exec(stderr)?.[1]); } catch { /* not JSON: no quota */ }
+  if (!e || (e.status !== 'RESOURCE_EXHAUSTED' && e.error_code !== 429)) return null;
+  const left = RESET.exec(output)?.[1] ?? '';
+  const ms = [...left.matchAll(PIECE)].reduce((n, [, k, u]) => n + Number(k) * UNIT_MS[u], 0);
+  return ms > 0 && ms <= QUOTA_MAX_MS ? spentUntil(now + ms) : 'quota spent (agy gave no reset time)';
+}
+
 // Judges one agy run: { status, signal, stdout, stderr, error, timedOut }, for a diff of `files`.
-export function judge(run, files = []) {
+export function judge(run, files = [], now = Date.now()) {
   if (run.timedOut) return { ok: false, why: 'agy timed out' };
   if (run.tooBig) return { ok: false, why: `agy printed more than ${MAX_OUT} bytes` };
   if (run.error) return { ok: false, why: `agy did not start: ${run.error.message}` };
@@ -540,6 +562,8 @@ export function judge(run, files = []) {
   const stderr = (run.stderr ?? '').trim();
   // agy's exact soft-deny wording is not documented, so any refusal word fails the run: a false skip, never a false clean.
   if (/denied|blocked|rejected|refused|requires\s+approval|not\s+permitted|allow[- ]rule/i.test(stderr)) return { ok: false, why: `agy refused a tool (soft deny): ${stderr.slice(0, 300)}` };
+  const quota = run.status !== 0 && quotaWhy(stderr, `${stdout}\n${stderr}`, now);
+  if (quota) return { ok: false, why: quota };
   if (!stdout.trim()) return { ok: false, why: `agy printed nothing (exit ${run.status})${stderr ? `: ${stderr.slice(0, 300)}` : ''}` };
   let out;
   try { out = JSON.parse(stdout); } catch { return { ok: false, why: `agy's reply is not JSON: ${stdout.slice(0, 200)}` }; }
@@ -722,7 +746,9 @@ export async function review({ diff, files = [], model = MODEL, timeout = TIMEOU
     };
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, parts.length) }, worker));
     const extra = { ...(parts.length > 1 ? { parts: parts.length } : {}), ...(results.some((r) => r.retried) ? { retried: true } : {}) };
-    const failed = results.findIndex((r) => !r.ok);
+    // A part that met a spent quota is the one named, so run() records the window whichever part failed first.
+    const spent = results.findIndex((r) => r && !r.ok && SPENT_UNTIL.test(r.why));
+    const failed = spent >= 0 ? spent : results.findIndex((r) => !r.ok);
     if (failed < 0) return { ok: true, model, findings: results.flatMap((r) => r.findings), ...extra };
     const partial = results.filter((r) => r.ok).flatMap((r) => r.findings);
     return { ok: false, why: results[failed].why, ...(parts.length > 1 ? { part: failed + 1 } : {}), ...(partial.length ? { partial_findings: partial } : {}), ...extra };
@@ -782,6 +808,29 @@ export function logRun(entry, env = process.env) {
     appendFileSync(file, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
   } catch (e) {
     console.error(`gemini-review: the run was not logged to ${file}: ${e.message}`);
+  }
+}
+// The spent-quota record beside the run log: {"until":"<ISO>"}. Until then a run skips agy (a run log of 544 runs held 151
+// that failed on a spent quota, about 5 s each). One record for the account, whatever the model or repo.
+export const quotaFile = (env = process.env) => join(dirname(runsFile(env)), 'gemini-quota.json');
+// The why of a run inside the window, else null: a missing, unreadable or unbelievable record (not a date, past, or over
+// QUOTA_MAX_MS away) lets agy run.
+export function quotaSpent(env = process.env, now = Date.now()) {
+  let until;
+  try { until = JSON.parse(readFileSync(quotaFile(env), 'utf8'))?.until; } catch { return null; }
+  const t = typeof until === 'string' ? Date.parse(until) : NaN;
+  return t > now && t - now <= QUOTA_MAX_MS ? spentUntil(t) : null;
+}
+// Records the window a quota why names; a failed write warns, as logRun does.
+function recordQuota(why, env = process.env) {
+  const until = SPENT_UNTIL.exec(why ?? '')?.[1];
+  if (!until) return;
+  try {
+    const file = quotaFile(env);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${JSON.stringify({ until })}\n`, { mode: 0o600 });
+  } catch (e) {
+    console.error(`gemini-review: the spent quota was not recorded: ${e.message}`);
   }
 }
 // The repo's name only: origin's <owner>/<name>, else the main clone's folder name (a worktree's own folder name says
@@ -849,14 +898,17 @@ async function run(rest, cwd, say) {
   if (unfit) return end({ ok: false, why: unfit, ...notes }, 2);
   const secret = secretIn(d.text, d.names);
   if (secret) return end({ ok: false, why: `the diff holds what looks like ${secret.kind} in ${secret.file}; nothing was sent`, ...notes }, 2, `the diff holds what looks like ${secret.kind}; nothing was sent`);
+  const spent = quotaSpent();
+  if (spent) return end({ ok: false, why: spent }, 1); // no notes: the reply is exactly the skip
   let r;
   try {
     r = await review({ diff: d.text, files: d.files, model, timeout, cwd: root, onStop: (sig) => log(false, `stopped by ${sig}`) });
   } catch (e) { r = { ok: false, why: `the review threw: ${e.message}` }; }
+  if (!r.ok) recordQuota(r.why);
   return end({ ...r, ...notes }, r.ok ? 0 : 1);
 }
 
-// #897: why a run did not review, as one word the run log counts by: size, secret, soft-deny, timeout, signal, off,
+// #897: why a run did not review, as one word the run log counts by: size, secret, soft-deny, timeout, signal, quota, off,
 // empty, error (agy's own failure, a bad reply) or input (bad options, a bad ref, a failed git read).
 export function skipOf(why) {
   const w = String(why ?? '');
@@ -865,6 +917,7 @@ export function skipOf(why) {
   if (SOFT_DENY.test(w)) return 'soft-deny';
   if (/^agy timed out|^agy exited -?\d+: print timeout$/.test(w)) return 'timeout';
   if (/^(?:agy was )?stopped by /.test(w)) return 'signal';
+  if (/^quota spent\b/.test(w)) return 'quota';
   if (/^gemini-review is off for this repo/.test(w)) return 'off';
   if (/^the diff is empty|^base and head are the same commit/.test(w)) return 'empty';
   if (/^(?:bad --|--timeout|run takes|not a commit|not in a git repo|git )/.test(w)) return 'input';

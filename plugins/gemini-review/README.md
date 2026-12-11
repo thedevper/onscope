@@ -221,7 +221,7 @@ turned off.
    SIGKILL, a signal before agy starts or a throw in the ref or diff reads writes none. A refusal that reads no diff of the head (a bad option, base equal
    to head, a bad ref or a failed diff read, an opt-out) logs no head, so it never counts as tried. Each line holds the date, the repo's name, the base and head commits, ok, a short why, the
    seconds it took and the model, and for a run that did not review, `skip`, its reason in one word (`size`, `secret`,
-   `soft-deny`, `timeout`, `signal`, `error`, or `off`, `input` and `empty`, which asked nothing of Gemini); `parts` and
+   `soft-deny`, `timeout`, `signal`, `quota`, `error`, or `off`, `input` and `empty`, which asked nothing of Gemini); `parts` and
    `retried` when they apply. No diff text, no finding and no path goes in it. `status` prints its path as `runs`,
    and `gemini-review.mjs runs [--since <date>]` counts it: `{"runs","ok","skipped","skip_rate","by_reason"}`, the runs
    that asked nothing of Gemini left out, an older line read by its `why`.
@@ -249,6 +249,13 @@ A failed run is never a clean review. These all fail:
 - a status other than `SUCCESS`, a non-zero exit, a signal, output over 16 MB or a timeout;
 - a reply that is not the findings JSON (a plan, a question, prose);
 - a `reviewed_files` list that leaves out a file of the diff.
+
+A spent quota (agy exits non-zero with an `AGY_ERROR` line on stderr saying `RESOURCE_EXHAUSTED` or code 429, and
+`Resets in 49h10m5s` in its error) fails with why `quota spent until <ISO time>` and writes
+`<config>/onscope/gemini-quota.json` (`{"until":"<ISO time>"}`) beside the run log. Until that time every `run` fails
+at once with the same why, without starting agy, and still logs its line (`skip` `quota`). A reset more than 7 days
+away, in the reply or the file, is not believed; a quota reply with no reset time fails as `quota spent (agy gave no
+reset time)` and records nothing. Delete the file to try agy again sooner.
 
 `--disable-slash-commands` is not passed: agy 1.5.17 warns that `--mode plan` has no effect with it, and the prompt
 starts with fixed text, never a slash, so there is nothing to expand.
