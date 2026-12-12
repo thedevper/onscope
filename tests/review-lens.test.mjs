@@ -228,7 +228,8 @@ test('guard-inputs keeps its runnable samples in a JSON block a pasted line cann
   const block = SAMPLE_BLOCK.exec(text)?.[1] ?? '';
   const pairs = JSON.parse(block);
   assert.ok(Array.isArray(pairs) && pairs.length, 'a list of samples');
-  for (const p of pairs) assert.ok(Array.isArray(p) && p.length === 2 && p.every((s) => typeof s === 'string' && s), `a [class, input] pair: ${JSON.stringify(p)}`);
+  // #1103: the third field is the expected result, so a run can name which results are wrong.
+  for (const p of pairs) assert.ok(Array.isArray(p) && p.length === 3 && p.every((s) => typeof s === 'string' && s) && ['refuse', 'pass', 'mask'].includes(p[2]), `a [class, input, expect] triple: ${JSON.stringify(p)}`);
   const inputs = pairs.map(([, i]) => i);
   // The #813 input: a here-document whose body holds its own EOF line, kept as data.
   assert.ok(inputs.some((i) => i.includes("<<'EOF'\nEOF\n")), 'holds the early-EOF here-document');
@@ -236,6 +237,23 @@ test('guard-inputs keeps its runnable samples in a JSON block a pasted line cann
   // In the file, $ and the backtick are written as \u0024 and \u0060, so a line pasted into a shell expands nothing.
   assert.doesNotMatch(block, /[$`]/);
   // The prose outside the block and its one list of banned forms: tests/review-samples.test.mjs.
+});
+
+// #1103: 101 guard bugs escaped the guards check against 80 caught (2026-12-01..11); 76 of the 101 fell in classes
+// guard-inputs.md lacked and the rest in classes it had but the lens never ran. Each class is run as data and counted.
+test('every guard-input class is named in the prose, and the lens and the master count runs per class', () => {
+  const text = guardInputs();
+  const prose = text.replace(SAMPLE_BLOCK, '');
+  const tags = new Set([...prose.matchAll(/`([a-z][a-z-]+)`/g)].map((t) => t[1]));
+  const classes = new Set(JSON.parse(SAMPLE_BLOCK.exec(text)[1]).map(([c]) => c));
+  for (const c of classes) assert.ok(tags.has(c), `sample class ${c} is named in the prose as \`${c}\``);
+  assert.match(prose, /`Runs:` gives one `guards <class> <run>\/<listed>` count per class that fits/);
+  assert.match(prose, /a fitting class not run is `guards <class> unchecked: <why>`/);
+  const lens = lensText().split('\n').find((l) => l.startsWith('5. **guards**')) ?? '';
+  assert.match(lens, /every sample of every class there that fits what it reads/);
+  assert.match(lens, /one `guards <class> <run>\/<listed>` count per fitting class/);
+  assert.match(read('skills/review/SKILL.md'), /a fitting class of `guard-inputs\.md` with no `guards <class>` count, or `unchecked` with no reason, is a finding and you run that class yourself; `not reachable: <why>` is an entry, no finding \(#1103\)/);
+  assert.match(prose, /a class in a fitting section that the guard cannot reach is one entry `guards <class> not reachable: <why>`, no finding/);
 });
 
 test('the review skill carries the samples-are-data rule for the master and the second reviewer', () => {

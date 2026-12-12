@@ -32,7 +32,7 @@ test('step 6 logs findings from a file the Write tool wrote, never through a her
 test('the hook feed keeps the sample in input and never uses a shell', () => {
   const text = read(GUARD_INPUTS);
   assert.match(text, /The sample stays in `input`, never in `args`; never `shell: true`\./);
-  assert.match(text, /spawnSync\(command, args, \{ input: JSON\.stringify\(/);
+  assert.match(text, /spawnSync\(command, args, \{ input: c === "tool-input" \? i : JSON\.stringify\(/);
 });
 
 // #836 item 9, #852 item 5: the list was spelled in three texts and they drifted (the skill lacked `$SHELL -c`). It is
@@ -79,12 +79,15 @@ test('the feed recipe runs: node reads every sample from this file and hands eac
   assert.ok(line, 'the recipe line');
   const dir = tempDir();
   const guard = join(dir, 'guard.mjs');
-  writeFileSync(guard, 'export const check = (i) => (typeof i === "string" ? i.length : "not a string");\n');
+  writeFileSync(guard, 'export const check = (i) => (typeof i === "string" ? i.length : `tool ${i.tool_name}`);\n');
   // Run as the shell would hand it over: the program is the quoted text, <fn> the guard's export.
   const r = spawnSync(process.execPath, [line[1], '-e', line[2].replace('<fn>', 'check'), join(ROOT, GUARD_INPUTS), 'guard.mjs'], { cwd: dir, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   const pairs = JSON.parse(SAMPLE_BLOCK.exec(text)[1]);
   const out = r.stdout.trim().split('\n');
   assert.equal(out.length, pairs.length);
-  pairs.forEach(([c, i], n) => assert.equal(out[n], `${c} ${JSON.stringify(i)} ${i.length}`));
+  // #1103: a tool-input sample reaches the guard as the parsed tool call, every other sample as its string.
+  pairs.forEach(([c, i, e], n) => assert.equal(out[n], `${c} ${e} ${JSON.stringify(i)} ${c === 'tool-input' ? `tool ${JSON.parse(i).tool_name}` : i.length}`));
+  assert.ok(pairs.some(([c]) => c === 'tool-input'), 'the run covers a tool-input sample');
+  assert.match(text, /input: c === "tool-input" \? i : JSON\.stringify\(\{ tool_name: "Bash"/, 'the hook feed sends a tool-input sample as the stdin unchanged');
 });
