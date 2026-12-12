@@ -1578,8 +1578,12 @@ function geminiUntried(tree, head) {
 // --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that
 // holds its id (or the owner's typed yes to it) is a decision --approve records and passes to the worker, as for a
 // question the worker asked. It decides nothing itself: --approve still needs the owner's own yes.
+// #1109: the master is no registered worker, but it asks the owner for its own paid batches (gen.mjs --worker master).
+// Its ask and the owner's yes are recorded under the master's inbox name, master, which checkApproval reads as a
+// worker's name.
+const masterSelf = (name) => (name === MASTER_BOX ? { name, thread: undefined, session: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, undefined) } : null);
 function askOwner(name, [question, ...given]) {
-  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name) ?? masterSelf(name);
   if (!w) fail(`no worker named ${name}`);
   const q = unTagged(String(question ?? '')).replace(/\s+/g, ' ').trim();
   if (!q) fail('--ask takes the worker and the question: --ask <worker> "<question>" ["<choice>"…]');
@@ -1608,7 +1612,7 @@ function askOwner(name, [question, ...given]) {
 async function approve(name, [id, verdict, choice, ...more]) {
   if (!id || !/^(allow|deny)$/.test(verdict ?? '') || more.length) throw new Error('--approve takes the worker, an id --pending printed and allow or deny: --approve <worker> <id> allow|deny ["<choice>"]');
   const reg = readRegistry().workers ?? [];
-  const w = reg.find((x) => x.name === name);
+  const w = reg.find((x) => x.name === name) ?? masterSelf(name);
   if (!w) throw new Error(`no worker named ${name}`);
   const all = queued(D);
   const req = requestsOf(w, all).find((r) => r.id === id);
@@ -1714,6 +1718,11 @@ async function approve(name, [id, verdict, choice, ...more]) {
     process.exit(0);
   }
   recordApproval(D, rec);
+  // #1109: the master's own question goes to no worker: the record is the whole answer, and gen.mjs submit reads it.
+  if (name === MASTER_BOX) {
+    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} the master's ${id} (${rec.what}); recorded in ${join(D, APPROVALS_FILE)}. The batch runs with: gen.mjs submit --worker ${MASTER_BOX} --approval ${id}\n`);
+    process.exit(0);
+  }
   const asked = unTagged(q);
   const pick = choice ?? (allow ? choices[0] || 'อนุมัติ' : 'ไม่อนุมัติ');
   const text = `${allow ? APPROVAL_FROM : DENIAL_FROM} at ${at}, id ${id} (check it: ${approvedLine(name)} ${id}):\n\n${asked} → ${pick}`;
