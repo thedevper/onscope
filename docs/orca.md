@@ -134,8 +134,9 @@ anyway.
 
 ## Bot templates (#1046)
 
-`plugins/orca-bridge/bots/` holds three read-only Orca Bot templates: the morning report, unreviewed agent work and a
-weekly workspace cleanup. Each is a schedule and one `sh` command that reads `<config>/onscope/morning-report.md`
+`plugins/orca-bridge/bots/` holds three read-only templates: the morning report, unreviewed agent work and a
+weekly workspace cleanup. They install as scheduled automations (`orca automations create`), so they show on Orca's
+Automations page, not in Orca's sidebar Bots list. Each is a schedule and one `sh` command that reads `<config>/onscope/morning-report.md`
 (the morning report bot shows the whole file, the other two one section of it) and shows it as it is. No template acts:
 none merges, reviews, deletes or moves anything to the Trash, and a removal of a worktree goes through the master and
 the owner. Nothing installs or runs a bot until the owner says yes to `orca.mjs bot install <template>`. What each one

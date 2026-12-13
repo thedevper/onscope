@@ -250,7 +250,7 @@ export function installBot(id, { bot, dryRun = false } = {}) {
   if (dryRun) return `would run: orca ${args.map(shellQuote).join(' ')}`;
   if ((orca(['automations', 'list']).automations ?? []).some((a) => a?.name === t.name)) return `Orca already has the automation "${t.name}"; left as it is`;
   const made = orca(args);
-  return `installed "${t.name}" in Orca (${t.schedule.cron} ${zone}), automation ${made?.automation?.id ?? made?.id ?? 'unknown'}`;
+  return `installed "${t.name}" as a scheduled automation in Orca (${t.schedule.cron} ${zone}), automation ${made?.automation?.id ?? made?.id ?? 'unknown'}. Find it on Orca's Automations page, not in the Bots list (Orca's bots are made in the app).`;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {

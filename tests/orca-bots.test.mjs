@@ -119,13 +119,26 @@ test('AC3.9 bot install creates the automation once, and leaves one of the same 
   const s = setup({ 'automations list': { automations: [] }, 'automations create': { automation: { id: 'a1' } } });
   const r = s.install();
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, /installed "onscope morning report" in Orca \(45 7 \* \* 1-5 Asia\/Bangkok\), automation a1/);
+  assert.match(r.stdout, /installed "onscope morning report" as a scheduled automation in Orca \(45 7 \* \* 1-5 Asia\/Bangkok\), automation a1/);
   const [list, create] = s.calls();
   assert.deepEqual(list, ['automations', 'list', '--json']);
   assert.deepEqual(create.slice(0, 8), ['automations', 'create', '--name', 'onscope morning report', '--trigger', '45 7 * * 1-5', '--timezone', 'Asia/Bangkok']);
   const again = setup({ 'automations list': { automations: [{ name: 'onscope morning report' }] } });
   assert.match(again.install().stdout, /already has the automation "onscope morning report"; left as it is/);
   assert.deepEqual(again.calls().map((c) => c[1]), ['list']);
+});
+
+test('#1108 every place that names the templates says they are scheduled automations, found on Orca\'s Automations page', () => {
+  const s = setup({ 'automations list': { automations: [] }, 'automations create': { automation: { id: 'a1' } } });
+  const out = s.install().stdout;
+  assert.match(out, /scheduled automation/, out);
+  assert.match(out, /Automations page/, out);
+  assert.match(out, /not in the Bots list/, out);
+  for (const f of ['plugins/orca-bridge/README.md', 'docs/orca.md']) {
+    const text = readFileSync(join(ROOT, f), 'utf8');
+    assert.match(text, /scheduled automation/, f);
+    assert.match(text, /not in Orca's sidebar Bots list/, f);
+  }
 });
 
 test('bot install refuses a bot name that is not a plain name, and a template that is not there', () => {

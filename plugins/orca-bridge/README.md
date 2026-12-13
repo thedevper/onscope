@@ -150,7 +150,8 @@ docked desk pane can be 60 or fewer too.
 
 ## Morning report bot
 
-`bots/morning-report.json` is a read-only template that shows onscope's morning report in Orca on weekday mornings:
+`bots/morning-report.json` is a read-only template that installs as a scheduled automation in Orca (find it on Orca's
+Automations page, not in Orca's sidebar Bots list, which holds only bots made in the app). It shows onscope's morning report in Orca on weekday mornings:
 open PRs, workers waiting, and the owner's open decisions. It runs Monday to Friday at 07:45 on the Mac's clock
 (`45 7 * * 1-5`; the install names the Mac's zone, such as `Asia/Bangkok`, for Orca). onscope's launchd job writes the
 report at 07:30 on the same clock, and the bot reads that file and shows
@@ -173,8 +174,9 @@ To install it, say "install the morning report bot in Orca". Claude then runs th
    (the folder must be an Orca project, which `open` adds). With `--bot <name>` it runs on one of your Orca bots
    instead and reports in that bot's chat. If Orca already has an automation of that name, it is left as it is.
 
-Each run opens as an agent in the master folder in Orca, and its history is in Orca's Automations page (`orca
-automations runs`). No real run has been observed yet, because installing waits for the owner's yes. To change or remove the bot, use Orca's Automations page, or
+Each run opens as an agent in the master folder in Orca, and the automation and its history are on Orca's Automations
+page (`orca automations list`, `orca automations runs`); `orca bot list` stays empty, since `orca bot create` only
+proposes a bot as a card the owner accepts in a bot chat. No real run has been observed yet, because installing waits for the owner's yes. To change or remove the bot, use Orca's Automations page, or
 `orca automations edit` and `orca automations remove`.
 
 **Gap:** the prompt and its single command keep the bot read-only. Orca has no way to limit which tools that agent
