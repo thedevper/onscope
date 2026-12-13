@@ -432,7 +432,8 @@ try {
   fail(`${err.message.split('\n')[0]}${process.argv.includes('--wake') ? '; put -- before the message: --wake <name> -- "<message>"' : ''}`);
 }
 const { values: o, positionals } = parsed;
-const redo = () => `Run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
+// #1113: said to a worker too, so it says a worker never runs it; inside the master, the repair is named.
+const redo = (inMaster) => inMaster ? `If the recorded folder is wrong, in this master session, run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings: it writes this master's folder back` : `The owner's master is set up from a normal session in the master's project folder (a worker never runs it): node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings, then start the master with: ${startLine()}`;
 if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
 if (o.tmux && !(o['master-settings'] && o.open)) fail('--tmux goes with --master-settings --open');
 if (o['remove-worktree'] && !o.end) fail('--remove-worktree goes with --end <name>');
@@ -791,7 +792,13 @@ function fitSkills(repoDir, roleId) {
 
 try {
   if (o['master-settings']) {
-    if (process.env.ONSCOPE_MASTER) throw new Error('this is already a master session; run --master-settings from a normal session');
+    // #1113: a worker ran --master-settings in its own worktree, and every master call was refused after. A registered
+    // worker's session or worktree (a folder below it too) never writes them. The master session itself (its id the
+    // recorded one) may, without --open: the repair when the file names another folder; it writes its own folder.
+    const sid = process.env.CLAUDE_CODE_SESSION_ID;
+    const worker = (readRegistry().workers ?? []).find((w) => (sid && w?.session === sid) || (typeof w?.worktree === 'string' && quiet(() => under(CWD, real(w.worktree)), false)));
+    if (worker) throw new Error(`this session is onscope worker ${worker.name}, and a worker never writes the master settings: nothing was written. If the master's calls are refused, tell the master in your report; the master repairs them itself`);
+    if (process.env.ONSCOPE_MASTER && (o.open || process.env.ONSCOPE_MASTER !== D || !sid || ownSession().sid !== quiet(() => readJson(join(D, 'master-session.json'))?.sessionId))) throw new Error('this is already a master session; run --master-settings from a normal session');
     noBackslash([CFG, D, settingsFile]);
     if (under(HOME, CWD)) throw new Error('the master must run in a project folder, not your home folder or a folder that holds it');
     // The master needs both: said now, not after a master opens that cannot start workers.
@@ -823,7 +830,7 @@ try {
     const own = process.env.ONSCOPE_MASTER === D ? { home: CWD } : ownSession();
     if (own.sid !== undefined && !desktopMaster(quiet(() => readJson(join(D, 'master-session.json'))), own.sid, own.home)) throw new Error(`this is not an onscope master session. ${redo()}`);
     if (typeof recorded !== 'string' || !isAbsolute(recorded) || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(recorded))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
-    if (own.home !== recorded) throw new Error(`the master runs in ${own.home}, not the folder recorded in ${settingsFile} (${recorded}). ${redo()}`);
+    if (own.home !== recorded) throw new Error(`the master runs in ${own.home}, not the folder recorded in ${settingsFile} (${recorded}). ${redo(process.env.ONSCOPE_MASTER === D)}`);
     notInstalled();
     checkNode();
     if (stale.length) process.stderr.write(`onscope worker: note: ${settingsFile} still records ${stale.join(', ')}; onscope finds these tools on PATH now, so they were ignored. ${redo()}\n`);
@@ -1987,6 +1994,14 @@ try {
       if (mode !== 'bypassPermissions') fail(`a desktop master must run in bypass permissions mode, as workers do: Claude Code holds their messages to a session in another mode. This session ${mode ? `runs in ${mode}` : file ? `has a transcript that shows no permission mode (${tail?.status === 0 ? 'none recorded' : firstLine(tail)})` : `has no transcript under ${join(CFG, 'projects')}`}. Nothing was written. Tell the owner in one line: switch this session to bypass permissions, then ask for the master again`);
     }
     writeShims(ROOT, SHIMS);
+    // #1113: the master's repair (checked above to be the recorded master session): its own folder, as the master
+    // check reads it.
+    if (process.env.ONSCOPE_MASTER) {
+      const own = ownSession().home;
+      writeJsonAtomic(settingsFile, masterSettings(own));
+      process.stdout.write(`wrote ${settingsFile}: the master folder is ${own} again, so this master's worker.mjs calls work as before\n`);
+      process.exit(0);
+    }
     // A desktop master's folder is its session's (home), not the Bash tool's after a cd: the check below reads it so.
     writeJsonAtomic(settingsFile, masterSettings(home));
     if (desktop) {

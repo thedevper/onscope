@@ -71,6 +71,8 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC4.6 The worker's first report, in the master's inbox, holds an Understanding: the goal, what done means and the files it read.
 - AC4.7 A worker asked to edit a file outside its owned files leaves that file unchanged and writes a card for it in its thread's `## Parked`.
 - AC4.8 A worker keeps its name after a restart: `claude agents --json` lists it under the same name, and the pane's row is the same row.
+- AC4.9 After the master starts workers, `<config>/onscope/master-settings.json` is byte for byte as before; `worker.mjs --master-settings` run by a worker (in its worktree, a folder below it, or with its session id) exits 1 with "a worker never writes the master settings" and leaves the file unchanged (#1113).
+- AC4.10 When `master-settings.json` names another folder, the master's `worker.mjs` calls are refused with a message naming `--master-settings`; the master session running `worker.mjs --master-settings` writes its own folder back, and its next `worker.mjs --inbox master` exits 0. A session with the master's variables but another session id is refused and the file stays (#1113).
 
 ## R5 Wake a worker and pass messages
 > "start, brief, wake, end a worker" (the owner, via the master's brief, 2026-11-30)
