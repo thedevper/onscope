@@ -247,7 +247,7 @@ test('--fresh refuses while an approval of the worker is open, its inbox holds a
   const old = started({ by: '0ld0ld00-0000-4000-8000-earlier' });
   const c = run(old.s, ['--fresh', 'refund']);
   assert.equal(c.code, 1);
-  assert.match(c.stderr, /its thread thread:refund has no handoff note from its session/);
+  assert.match(c.stderr, /its thread thread:refund has no handoff note from session /);
   assert.deepEqual(workers(old.s), [old.w]);
   assert.equal(bgStarts(old.s).length, 1);
 });
@@ -269,6 +269,33 @@ test('--fresh refuses a handoff its session wrote before a later note of its own
   writeFileSync(f2, `${readFileSync(f2, 'utf8')}- 2026-12-05 11:00 abab1212-0000-4000-8000-master: passed on the owner's answer\n`);
   assert.equal(run(other.s, ['--fresh', 'refund']).code, 0);
   assert.equal(bgStarts(other.s).length, 2);
+});
+
+// #1112: a handoff note may start `handoff (context 200k):`; a note of another session or not starting with handoff
+// still refuses, and the refusal names the accepted form and the session the note must come from.
+test('--fresh accepts "handoff (…):" from its session; refuses another session or a note not starting with handoff, naming the form and the session', () => {
+  const ok = started();
+  const f = threadFile(ok.s, 'refund');
+  writeFileSync(f, readFileSync(f, 'utf8').replace(': handoff: the endpoint', ': handoff (context 200k): the endpoint'));
+  const r = run(ok.s, ['--fresh', 'refund']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(bgStarts(ok.s).length, 2);
+
+  const old = started({ by: '0ld0ld00-0000-4000-8000-earlier' });
+  const f2 = threadFile(old.s, 'refund');
+  writeFileSync(f2, readFileSync(f2, 'utf8').replace(': handoff: the endpoint', ': handoff (context 200k): the endpoint'));
+  const o = run(old.s, ['--fresh', 'refund']);
+  assert.equal(o.code, 1);
+  assert.match(o.stderr, new RegExp(`no handoff note from session ${old.w.session}`));
+  assert.match(o.stderr, /starts with "handoff:" or "handoff \(<text>\):"/);
+
+  const plain = started();
+  const f3 = threadFile(plain.s, 'refund');
+  writeFileSync(f3, readFileSync(f3, 'utf8').replace(': handoff: the endpoint', ': my handoff: the endpoint'));
+  const p = run(plain.s, ['--fresh', 'refund']);
+  assert.equal(p.code, 1);
+  assert.match(p.stderr, /starts with "handoff:" or "handoff \(<text>\):"/);
+  assert.equal(bgStarts(plain.s).length, 1);
 });
 
 test('--fresh refuses an entry that is no background worker; a start that fails after the end names the full start line', () => {

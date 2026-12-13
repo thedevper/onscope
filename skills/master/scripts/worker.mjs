@@ -1374,8 +1374,8 @@ async function fresh(name) {
   const mine = new Set([w.session, s?.sessionId, lastLive(lastLiveIds(), w)].filter(Boolean).map(sessionSlug));
   const notes = text.split(/^## Notes$/m)[1]?.split(/^## /m)[0] ?? '';
   // #996 item 2: the session's newest note must be the handoff; one it wrote before later work of its own is stale.
-  const own = [...notes.matchAll(/^- \S+ \S+ ([^\s:]+): (handoff:)?/gm)].filter((m) => mine.has(sessionSlug(m[1])));
-  if (!own.some((m) => m[2])) no(`its thread ${w.thread} has no handoff note from its session (--note "handoff: …"): ask it to write one, then run --fresh ${name} again`);
+  const own = [...notes.matchAll(/^- \S+ \S+ ([^\s:]+): (handoff(?: \([^)]*\))?:)?/gm)].filter((m) => mine.has(sessionSlug(m[1])));
+  if (!own.some((m) => m[2])) no(`its thread ${w.thread} has no handoff note from session ${s?.sessionId ?? w.session} (a note written with --session ${s?.sessionId ?? w.session} whose text starts with "handoff:" or "handoff (<text>):"): ask it to write one, then run --fresh ${name} again`);
   if (!own.at(-1)[2]) no(`its thread ${w.thread} has a note from its session after its last handoff: ask it to write the handoff again (--note "handoff: …"), then run --fresh ${name} again`);
   const domain = frontmatter(text).domain;
   if (typeof domain !== 'string' || !domain) no(`its thread ${w.thread} names no domain`);
