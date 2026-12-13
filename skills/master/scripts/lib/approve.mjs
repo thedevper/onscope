@@ -120,7 +120,7 @@ const unpathed = (text) => text.replace(/(?<!\S)(?:[~./]\S*\/|\S*\/\S*\/)\S*/g, 
 // worker-b's) is no yes for either: which item it means is the owner's to say.
 // Returns true, or why not (null when it names no item beside the word).
 const CONNECTOR = /(?<![\w-])(?:and|&|และ|กับ|\+)(?![\w-])|[()[\]:/]/gi;
-const namedYes = (text, id, name, { siblings, workers, others, owners }) => {
+const namedYes = (text, id, name, { siblings, workers, others, owners, byName = true }) => {
   const no = text.match(NO);
   if (no) return `it holds a no ("${no[0]}")`;
   const hold = text.match(HOLD);
@@ -131,7 +131,7 @@ const namedYes = (text, id, name, { siblings, workers, others, owners }) => {
   if (stray) return `"${stray}" reads as an id (a-<8 hex>, or digits-digits as in a range) and nothing waits on it`;
   const all = [...new Set([name, ...workers])];
   const theirs = (x) => (x === id ? name : owners[x]);
-  const names = (c) => holdsWord(c, id) || (!siblings.length && holdsWord(c, name));
+  const names = (c) => holdsWord(c, id) || (byName && !siblings.length && holdsWord(c, name));
   // What is left of a clause once every worker's name, every id and the connectors are taken out.
   const rest = (c) => all.reduce((t, n) => t.replace(new RegExp(`(?<![\\w-])${escape(n)}(?![\\w-])`, 'g'), ' '), c).replace(ANY_ID, ' ').replace(CONNECTOR, ' ').trim();
   const clauses = unpathed(text).split(/[,;.!\n]+/);
@@ -156,7 +156,10 @@ const namedYes = (text, id, name, { siblings, workers, others, owners }) => {
 // `workers`: every worker's name, so a clause that names two workers ("worker-a and worker-b อนุมัติ") is still a plain yes.
 // `owners`: the worker of each id waiting now ({ id: name }).
 // `since`: the id's last decision; a prompt typed at or before it is no yes for the id (#819).
-export function ownerProof(all, id, name, now = Date.now(), { choice, plain, others = [], siblings = [], workers = [], owners = {}, since } = {}) {
+// `byName: false` (#1109, the master's own question under the name master, the word the owner calls the master by):
+// the name never picks the item, so "master อนุมัติ" is no yes; only a yes naming the id, or a plain yes after a
+// reply that showed the id alone.
+export function ownerProof(all, id, name, now = Date.now(), { choice, plain, others = [], siblings = [], workers = [], owners = {}, since, byName = true } = {}) {
   // #763: the newest prompt that is not a peer's message or a notification, as its own entry or typed mid-turn. A peer's
   // message never approves, and one landing after the owner's yes no longer hides it (as with a press, #352).
   let at = all.length;
@@ -181,8 +184,8 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
   if (since !== undefined && !(Date.parse(e.timestamp) > Date.parse(since))) return { ok: false, why: `the owner's latest prompt is from before ${id}'s last decision (${since})` };
   if (choice !== undefined && choice !== plain && !text.includes(choice)) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") does not name the choice "${choice}"` };
   // A path is no word of the yes ("./worker-a yes" is a plain yes: the name there is a folder's).
-  if (!approves(unpathed(text), [name, ...(choice === undefined ? [] : [choice])])) {
-    const named = namedYes(text, id, name, { siblings, workers, others, owners });
+  if (!approves(unpathed(text), [...(byName ? [name] : []), ...(choice === undefined ? [] : [choice])])) {
+    const named = namedYes(text, id, name, { siblings, workers, others, owners, byName });
     if (named === true) return yes;
     const two = !holdsWord(text, id) && holdsWord(text, name) && siblings.length ? `; ${name} waits on ${siblings.join(', ')} too, so its name alone does not say which` : '';
     return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") is not a plain yes, nor a yes that names ${id}${named ? `: ${named}` : ''}${two}. Accepted: ${ACCEPTED_FORM(id, name)}` };
@@ -193,7 +196,7 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
   if (named.length) return { ok: false, why: `the owner's yes names ${named.join(', ')}, not ${id}` };
   // "worker-a อนุมัติ": the worker's name picks its one item, whatever else the master's reply showed. A plain yes that
   // names the worker in another word ("ok worker-a", "worker-a yes yes") is read as before: by what the reply showed.
-  if (holdsWord(unpathed(text), name)) {
+  if (byName && holdsWord(unpathed(text), name)) {
     const named = namedYes(text, id, name, { siblings, workers, others, owners });
     if (named === true) return yes;
     if (named || siblings.length) return { ok: false, why: `the owner's yes names ${name}${named ? `, but ${named}` : `, which waits on ${siblings.join(', ')} too, so its name alone does not say which`}. Accepted: ${ACCEPTED_FORM(id, name)}` };

@@ -298,7 +298,7 @@ async function submit() {
   const cap = o.worker ? budget(p, o.worker) : null;
   const over = cap && spent() + need > cap.capUsd + 1e-9;
   const headroom = `each job is sent only while what is left of the yes and of the cap covers its estimate x ${HEADROOM}`;
-  if (o['dry-run']) return say({ dryRun: true, sent: 'nothing', ...plan, headroom, budget: cap, overBudget: !!over, next: pending.length ? 'ask the owner: put the ask line in your thread\'s waiting_on_owner as is; after worker.mjs --approved prints APPROVED, run the same submit with --worker <you> --approval <its a- id>' : `${nothingLeft}: run status` });
+  if (o['dry-run']) return say({ dryRun: true, sent: 'nothing', ...plan, headroom, budget: cap, overBudget: !!over, next: pending.length ? 'ask the owner: put the ask line in your thread\'s waiting_on_owner as is; after worker.mjs --approved prints APPROVED, run the same submit with --worker <you> --approval <its a- id>; the master\'s own batch: worker.mjs --ask master "<the ask line>", the owner\'s press, worker.mjs --approve master <id> allow สร้าง, then --worker master --approval <id>' : `${nothingLeft}: run status` });
   if (!pending.length) return say({ ...plan, sent: `nothing: ${nothingLeft}` });
   if (over) throw new Exit(4, { refused: `over budget: ${o.worker} has spent or holds $${cap.spentUsd.toFixed(2)} of $${cap.capUsd.toFixed(2)}, and this batch needs up to $${needUsd.toFixed(2)} (est. $${estUsd.toFixed(2)}; ${headroom}). Raising the cap in ${cap.file} is the owner's [อนุมัติ]`, budget: cap, estUsd, needUsd });
   const proof = await checkApproval({ worker: o.worker, id: o.approval, batch: spec.batch, hash, needUsd });

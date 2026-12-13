@@ -1237,10 +1237,14 @@ function openQuestions(w) {
 // held question is recorded too).
 const masterOnly = (w, q) => asksOf(w).some((r) => r.what === q) && !heldTexts(w).some((t) => approvalsOf(rawLine(t, 'waiting_on_owner')).includes(q));
 const questionsOf = (w) => openQuestions(w).map((x) => x.what);
+// #1109: the master's own --ask questions (its own paid media batch, which gen.mjs gates by an approval for
+// --worker master) sit under the name master, which no worker may take (--name refuses it): a worker with no thread,
+// session or worktree, so only D/asks.jsonl holds its questions. --ask, --approve and --pending see it.
+const withMaster = (reg) => (reg.some((x) => x.name === MASTER_BOX) ? reg : [...reg, { name: MASTER_BOX }]);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 function pendingList() {
   const all = queued(D);
-  const lines = (readRegistry().workers ?? []).flatMap((w) => pendingOf(w, all));
+  const lines = withMaster(readRegistry().workers ?? []).flatMap((w) => pendingOf(w, all));
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
   process.exit(0);
 }
@@ -1595,7 +1599,7 @@ function geminiUntried(tree, head) {
 // holds its id (or the owner's typed yes to it) is a decision --approve records and passes to the worker, as for a
 // question the worker asked. It decides nothing itself: --approve still needs the owner's own yes.
 function askOwner(name, [question, ...given]) {
-  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  const w = withMaster(readRegistry().workers ?? []).find((x) => x.name === name);
   if (!w) fail(`no worker named ${name}`);
   const q = unTagged(String(question ?? '')).replace(/\s+/g, ' ').trim();
   if (!q) fail('--ask takes the worker and the question: --ask <worker> "<question>" ["<choice>"…]');
@@ -1623,7 +1627,7 @@ function askOwner(name, [question, ...given]) {
 }
 async function approve(name, [id, verdict, choice, ...more]) {
   if (!id || !/^(allow|deny)$/.test(verdict ?? '') || more.length) throw new Error('--approve takes the worker, an id --pending printed and allow or deny: --approve <worker> <id> allow|deny ["<choice>"]');
-  const reg = readRegistry().workers ?? [];
+  const reg = withMaster(readRegistry().workers ?? []);
   const w = reg.find((x) => x.name === name);
   if (!w) throw new Error(`no worker named ${name}`);
   const all = queued(D);
@@ -1666,7 +1670,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const siblings = [...requestsOf(w, all).map((r) => r.id), ...questionsOf(w).map(questionId), ...grantAsks.filter((r) => r.worker === w.name).map((r) => r.id)].filter((x) => x !== id);
   // #819: a typed yes from before the id's last decision (a later pane deny of it) is no yes for it, as for a press.
   const decidedAt = lastDecision(D, name, id)?.at;
-  let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, siblings, workers: reg.map((x) => x.name), owners, since: decidedAt }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
+  let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, siblings, workers: reg.map((x) => x.name), owners, since: decidedAt, byName: name !== MASTER_BOX }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
   // #352: the owner's press in the master's own AskUserQuestion that holds the id, a peer's message after it or not.
   // #371: a question the worker reworded (a new id) takes the owner's press on its old wording when its text differs
   // only in spacing, --pending listed the old id for this worker alone, no worker asked anything between that run and
@@ -1730,6 +1734,11 @@ async function approve(name, [id, verdict, choice, ...more]) {
     process.exit(0);
   }
   recordApproval(D, rec);
+  // #1109: the master's own question (its own paid batch): the master asked it and acts on it, so nobody is woken.
+  if (name === MASTER_BOX) {
+    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} the master's own ${id} (${q}); recorded in ${join(D, APPROVALS_FILE)}.${allow ? ` Use it within the hour: --worker ${MASTER_BOX} --approval ${id}` : ''}\n`);
+    process.exit(0);
+  }
   const asked = unTagged(q);
   const pick = choice ?? (allow ? choices[0] || 'อนุมัติ' : 'ไม่อนุมัติ');
   const text = `${allow ? APPROVAL_FROM : DENIAL_FROM} at ${at}, id ${id} (check it: ${approvedLine(name)} ${id}):\n\n${asked} → ${pick}`;
