@@ -928,8 +928,9 @@ const rebindHint = (name) => `If the owner's session runs on under a new id (aft
 // own wake rules (scripts/lib/wake.mjs, one copy): stop-then-wake, never a second process on a running session, a
 // forked copy found by its words or its transcript and stopped. A worker that runs, under its registry id or a moved
 // one (scripts/lib/live.mjs), is not woken: the master sends it the nudge with SendMessage (exit 3). The nudge goes in
-// as a user message, so it says it is the master's, never the owner's approval. Exit 0: woken; 1: not woken, or it may
-// have reached the worker (forked, unconfirmed: never sent again). Either way a recorded message stays in the inbox,
+// as a user message, so it says it is the master's, never the owner's approval. Exit 0: woken, its transcript showing
+// the nudge (#1115); 3: up again but not shown woken (unconfirmed), so the nudge line too; 1: not woken, or it may
+// have reached the worker (forked: never sent again). Either way a recorded message stays in the inbox,
 // and the broker's watch names a worker whose session ended with it unread. --nudge <name> (record: false) records
 // nothing: it wakes a worker the watch named, to read its inbox and send a report it owes.
 const inboxLine = (name) => `node ${WORKER_CMD} --inbox ${name}`;
@@ -1002,6 +1003,8 @@ async function wakeWorker(name, words, { record = true } = {}) {
     pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: async () => Date.now(),
     landed: (since) => has(session, live?.cwd ?? w.worktree, since),
+    // #1115: "woke session" alone is no proof; woken only once its transcript shows the nudge.
+    confirm: Number(process.env.ONSCOPE_WAKE_CONFIRM_MS) >= 1000 ? Number(process.env.ONSCOPE_WAKE_CONFIRM_MS) : 15000,
     copied: (a, since) => has(a.sessionId, a.cwd, since),
     others: othersOf(reg, found, moved, session),
     // #423: a process still holding the session the listing calls ended (its session file, alive) is waited for, and
@@ -1014,8 +1017,14 @@ async function wakeWorker(name, words, { record = true } = {}) {
     process.exit(0);
   }
   if (r.outcome === 'busy' || r.outcome === 'open') notWoken(`${r.outcome === 'open' ? 'open in a terminal' : 'running'}${detail}`);
+  // #1115: up again but no turn shown on the nudge: the nudge line to send. It only says to read the inbox, which
+  // prints each message once, so it is safe to send even if the wake did reach the worker.
+  if (r.outcome === 'unconfirmed') {
+    process.stdout.write(`${name} was woken but its transcript does not show the nudge${detail}: not confirmed${inBox}. Nudge it with SendMessage to "${name}", word for word: ${nudge}\n`);
+    process.exit(3);
+  }
   if (r.outcome === 'unreached') throw new Error(`could not wake ${name}${detail}${m ? kept : '; nothing was sent'}. Try once more later with --nudge ${name}, then tell the owner`);
-  throw Object.assign(new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the nudge'}${detail}. It may have reached ${name}: do not send it again${kept}; tell the owner in one line`), { mayHaveReached: true });
+  throw Object.assign(new Error(`Claude Code started a copy of the session instead of waking it${detail}. It may have reached ${name}: do not send it again${kept}; tell the owner in one line`), { mayHaveReached: true });
 }
 
 // --respawn-all (#743): a running background session keeps the login it read when its process started; a usage-limit

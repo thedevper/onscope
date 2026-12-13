@@ -334,17 +334,18 @@ test('--approve on an unstamped question with the pane\'s recorded press says so
 });
 
 // A wake that may have reached the worker (its transcript does not show the message) records no wake line, so the pane
-// never offers to send the approval a second time.
-test('--approve whose wake may have reached the worker records no failed wake', () => {
+// never offers to send the approval a second time. It prints the nudge line instead (#1115): the nudge only says to
+// read the inbox, where the approval waits, so it is safe to send.
+test('--approve whose wake may have reached the worker records no failed wake and prints the nudge line', () => {
   const s = setup();
   const a = approvals(s);
   const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
   a.say([a.reply(`refund: ${PUSH_Q} (${id})`), a.prompt('ok')]);
   listAgents(s, []);
   writeFileSync(join(s.bin, 'mode'), 'wordless lost');
-  const res = run(s, ['--approve', 'refund', id, 'allow']);
-  assert.equal(res.code, 1);
-  assert.match(res.stderr, new RegExp(`do not send it again; message m-\\S+ waits in its inbox, and the broker's watch names refund while it stays unread; tell the owner in one line\\. The allow on ${id} stays recorded$`, 'm'));
+  const res = run(s, ['--approve', 'refund', id, 'allow'], { ONSCOPE_WAKE_CONFIRM_MS: '1000' });
+  assert.equal(res.code, 3, res.stderr);
+  assert.match(res.stdout, /^refund was woken but its transcript does not show the nudge .*: not confirmed; message m-\S+ is in its inbox\. Nudge it with SendMessage to "refund", word for word: /m);
   assert.deepEqual(a.records().map((r) => r.kind), ['question']);
 });
 

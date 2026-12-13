@@ -87,6 +87,7 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC5.8 A background worker whose session died mid-turn (listed by `claude agents --json` as `state: working` with no pid and no status) is woken by `worker.mjs --wake`, with no `claude stop`, once a second listing after the settle still shows no process (#924).
 - AC5.9 Such a worker with an unread message is named in the inbox watch's line `<name>'s session ended with N unread message(s) … worker.mjs --nudge <name>` (#924).
 - AC5.10 A session only starting, listed the same way for its first ~2 s, is never woken beside its own process: once a pid shows for it, in the listing or in its sessions file, `--wake` holds it as busy (#924).
+- AC5.11 `worker.mjs --wake <name> -- "<text>"` on a stopped or idle background worker prints `woke <name> …` (exit 0) only once the worker's transcript shows the nudge as a user message; when it does not within 15 s, it prints `<name> was woken but its transcript does not show the nudge …: not confirmed …. Nudge it with SendMessage to "<name>", word for word: …` and exits 3 (#1115).
 
 ## R6 End a worker
 > "start, brief, wake, end a worker" (the owner, via the master's brief, 2026-11-30)

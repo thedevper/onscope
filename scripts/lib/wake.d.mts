@@ -16,6 +16,9 @@ export type WakeOptions = {
   now?: () => Promise<number>
   // whether the session's transcript holds the text as a user message stamped since `since`
   landed?: (since: number) => Promise<boolean>
+  // #1115: how long (ms) to read `landed` after Claude Code says it woke the session; not shown by then, the wake is
+  // unconfirmed rather than sent. Unset (the pane, which checks the transcript itself after): those words are sent.
+  confirm?: number
   // the same for a background session new since the wake: true makes it a copy of this wake, which is stopped
   copied?: (a: Listed, since: number) => Promise<boolean>
   // sessions that are never a copy: other registered workers (one may wake at the same time with the same answer)

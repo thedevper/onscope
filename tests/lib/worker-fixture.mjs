@@ -112,7 +112,14 @@ if (argv[0] === '--resume' && mode.includes('wordless')) {
   if (mode.includes('big')) fs.appendFileSync(dir + '/' + argv[1] + '.jsonl', (JSON.stringify({ type: 'assistant', message: { content: 'x'.repeat(1000) } }) + '\\n').repeat(2000));
   const entry = mode.includes('peer') ? { origin: { kind: 'peer', body: argv[3] }, message: { content: '<cross-session-message from-name="x">' + argv[3] + '</cross-session-message>' } } : { message: { content: argv[3] } };
   if (!mode.includes('lost')) fs.appendFileSync(dir + '/' + argv[1] + '.jsonl', JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), ...entry }) + '\\n');
-} else if (argv[0] === '--resume') process.stdout.write('note: woke session ' + argv[1].slice(0, 8) + ' with its saved options (--name).\\n');
+} else if (argv[0] === '--resume') {
+  // The real one writes the text to the session's transcript too, as a user message (#1115); \`lost\`: it does not.
+  const [w] = JSON.parse(fs.readFileSync(cfg.sessions + '/../onscope/workers.json', 'utf8')).workers;
+  const dir = cfg.sessions + '/../projects/' + w.worktree.replace(/[^A-Za-z0-9]/g, '-');
+  fs.mkdirSync(dir, { recursive: true });
+  if (!mode.includes('lost')) fs.appendFileSync(dir + '/' + argv[1] + '.jsonl', JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { content: argv[3] } }) + '\\n');
+  process.stdout.write('note: woke session ' + argv[1].slice(0, 8) + ' with its saved options (--name).\\n');
+}
 if (argv[0] !== '--bg') process.exit(0);
 if (mode.includes('untrusted')) {
   process.stderr.write('Workspace not trusted. Run \\x60claude\\x60 in ' + process.cwd() + ' once and accept the trust prompt, then retry.\\n');

@@ -352,7 +352,18 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
       const started = Boolean(entry && (await o.copied?.(entry, since).catch(() => false)))
       return { outcome: 'forked', detail: `${copy}${stopped ? '' : ' (claude stop failed)'}${started ? ' (the answer in its transcript)' : ''}`, clean: stopped && !started }
     }
-    if (r?.exitCode === 0 && out.includes(`woke session ${session.slice(0, 8)}`)) return { outcome: 'sent', detail: '' }
+    // Claude Code prints these words before the text is in the session (#596; 617 ms against ~1.8 s, measured
+    // 2026-12-13), and a worker so woken has sat idle with it unread (#1115). With o.confirm (ms), sent only once its
+    // transcript shows the text, read each second; else unconfirmed. Without it (the pane), sent: the pane checks after.
+    if (r?.exitCode === 0 && out.includes(`woke session ${session.slice(0, 8)}`)) {
+      if (!o.confirm) return { outcome: 'sent', detail: '' }
+      for (let waited = 0; ; waited += 1_000) {
+        if (await o.landed?.(since).catch(() => false)) return { outcome: 'sent', detail: '' }
+        if (waited >= o.confirm || !pause) break
+        await pause(1_000)
+      }
+      return { outcome: 'unconfirmed', detail: `Claude Code said it woke the session, the text not in its transcript after ${Math.round(o.confirm / 1000)} s` }
+    }
     // Not the words looked for, or no answer in time. A copy runs in the caller's folder under a new name (spike 1d), so
     // every background session new since the wake is a suspect, whatever its folder or name. One whose transcript holds
     // the answer is a copy and is stopped; any other (the owner may have started one just then) is left running and

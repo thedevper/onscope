@@ -354,16 +354,45 @@ test('--wake whose wake prints no words is sent only when the worker\'s transcri
   listAgents(s, []);
   writeFileSync(join(s.bin, 'mode'), 'wordless peer');
   const peer = run(s, ['--wake', 'refund', 'hello peer']);
-  assert.equal(peer.code, 1);
-  assert.match(peer.stderr, /its transcript does not show the nudge/);
+  assert.equal(peer.code, 3, peer.stderr);
+  assert.match(peer.stdout, /^refund was woken but its transcript does not show the nudge .*Nudge it with SendMessage/);
   // The same, its transcript not holding the message: it may have reached it, so not sent again.
   listAgents(s, []);
   writeFileSync(join(s.bin, 'mode'), 'wordless lost');
-  const again = run(s, ['--wake', 'refund', 'hello again']);
-  assert.equal(again.code, 1);
-  assert.match(again.stderr, /its transcript does not show the nudge.*do not send it again/);
+  // The same, its transcript not holding the message: not shown woken, so the nudge line to send (#1115). The nudge only
+  // says to read the inbox, which prints each message once, so sending it is safe even if the wake did reach it.
+  listAgents(s, []);
+  writeFileSync(join(s.bin, 'mode'), 'wordless lost');
+  const again = run(s, ['--wake', 'refund', 'hello again'], { ONSCOPE_WAKE_CONFIRM_MS: '1000' });
+  assert.equal(again.code, 3, again.stderr);
+  assert.doesNotMatch(again.stdout, /^woke /);
+  assert.match(again.stdout, /^refund was woken but its transcript does not show the nudge \(listed after the wake, the answer not in its transcript\): not confirmed; message m-\S+ is in its inbox\. Nudge it with SendMessage to "refund", word for word: Message m-\S+ from your onscope master/);
   assert.equal(resumes(s).length, 3);
   assert.equal(w.session, resumes(s)[2][1]);
+});
+
+// #1115: Claude Code prints `woke session <job>` before the text is in the session (measured 2026-12-13: 617 ms after
+// the wake, the transcript showed it only at ~1.8 s), and a worker so woken was seen idle 40 minutes later with its
+// message unread. Those words alone are no proof: woken only once its transcript shows the nudge, else the nudge line.
+test('AC5.11 --wake whose wake prints "woke session" is woken only when the worker\'s transcript shows the nudge, else it prints the SendMessage nudge (#1115)', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  listAgents(s, []);
+  writeFileSync(join(s.bin, 'mode'), 'lost');
+  const t0 = Date.now();
+  const res = run(s, ['--wake', 'refund', 'rebase on main'], { ONSCOPE_WAKE_CONFIRM_MS: '1000' });
+  assert.equal(res.code, 3, res.stderr);
+  assert.doesNotMatch(res.stdout, /^woke /);
+  assert.match(res.stdout, /^refund was woken but its transcript does not show the nudge \(Claude Code said it woke the session, the text not in its transcript after 1 s\): not confirmed; message m-\S+ is in its inbox\. Nudge it with SendMessage to "refund", word for word: Message m-\S+ from your onscope master "onscope-master" waits in your inbox\./);
+  assert.ok(Date.now() - t0 >= 1_000, 'its transcript is read for the whole confirm wait before giving up');
+  assert.equal(resumes(s).length, 1, 'never woken a second time');
+  // Its transcript shows it: woken.
+  listAgents(s, []);
+  writeFileSync(join(s.bin, 'mode'), '');
+  const ok = run(s, ['--wake', 'refund', 'and run npm test'], { ONSCOPE_WAKE_CONFIRM_MS: '1000' });
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.match(ok.stdout, new RegExp(`^woke refund \\(session ${w.session}\\) with a nudge to read message m-`));
 });
 
 test('--wake wakes an ended worker listed under a moved id at that id, not the registry\'s; a message after -- may start with -', () => {
