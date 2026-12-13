@@ -6,6 +6,15 @@ onscope is a Claude Code plugin for people who keep several sessions busy at onc
 
 Everything stays small: budgets for rules, hooks, skills and code are checked by `scripts/budget-check.mjs`.
 
+## Why onscope
+
+In December 2026 the Anthropic Institute published what 490,074 Claude users said they want from AI ([What half a million people want from AI](https://institute.anthropic.com/your-thoughts-on-ai/analysis/), 2026-12-10, interviews from 180 countries). Two findings shaped how onscope is built:
+
+- **People worry about AI outpacing human control.** It was the most common safety concern in high-income countries and the first or second reason for asking for safer AI in every region. onscope keeps the decisions that cannot be undone with you: workers ask before money, production changes, permanent deletes and sending anything other people will see or your code and data to an outside service, and only your own message can lift one of those lines. Workers run in their own git worktrees, not in your open sessions. Pushing to main, tags and force pushes are not left to a worker alone.
+- **Reviewing AI-written code is a burden.** Two-thirds of the code review mentions in the study were negative. onscope does not remove review: every change gets a review at the end, sized from its diff, and the outcome of each check is logged so a check that never catches anything is cut. A worker must say what failed or was skipped, and may not weaken a check to make it pass.
+
+onscope does not make AI correct. It keeps what AI did visible (one pane for every worker, question and approval) and keeps the final yes with you.
+
 ## Goals
 
 Every change and every release is judged against these five (set by the owner, 2026-11-21):
