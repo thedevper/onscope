@@ -1078,9 +1078,12 @@ async function answerMissed($: EngineInterface, m: Missed, allow: boolean, drawn
   const D = await masterData($)
   if (!D || missedPressed.has(m.id)) return
   // As a live card reads its request again at the press: a row answered or closed since it was drawn (the worker asked
-  // the call again and a live card or a switch answered it, reasked) takes no answer; an allow then would run it twice.
+  // the call again and a live card or a switch answered it, reasked, or reported it done another way, #1111) takes no
+  // answer; an allow then would run it twice. Limit (#1111): an allow line stays an answer even unused, so a pane that
+  // dies between writing it and sending the message below hides the row for good, with no message sent; the worker's
+  // own re-ask of the call (it was told the call timed out) then asks live.
   const fresh = await $.fs.read(`${D}/${ANSWERS_FILE}`).catch(() => '')
-  if (typeof fresh === 'string' && answersById(linesOf(fresh.slice(-TAIL))).get(m.id)?.decision === 'reasked') {
+  if (typeof fresh === 'string' && ['reasked', 'done'].includes(answersById(linesOf(fresh.slice(-TAIL))).get(m.id)?.decision ?? '')) {
     missedPressed.add(m.id)
     $.ui.invalidate('ui.render')
     return toast($, `onscope: ${m.worker} ตอบหรือขอใหม่ไปแล้ว คำขอนี้จึงไม่ได้ตอบซ้ำ`)
@@ -1098,7 +1101,7 @@ async function answerMissed($: EngineInterface, m: Missed, allow: boolean, drawn
   const said = !allow
     ? `The owner denied your call ${call}, which timed out while the owner was away. Do not run it; record it in your thread and carry on.`
     : !m.askOnly
-      ? `The owner allowed your call ${call}, which timed out while the owner was away. Run exactly that call again now, unchanged, within ${REOFFER_MS / 60_000} minutes: it runs once without asking.`
+      ? `The owner allowed your call ${call}, which timed out while the owner was away. Run exactly that call again now, unchanged, within ${REOFFER_MS / 60_000} minutes: it runs once without asking. If that work is already done another way, do not run it: run node ${D}/bin/worker.mjs --missed-done ${m.worker} ${m.id} instead. This allow is sent once.`
       : `The owner wants your call ${call}, which timed out while the owner was away, asked again. Run that call again now if you still need it: it asks once more in the pane, with the whole call on its card, and the owner answers it.`
   const { where, agent } = await findWorker($, m.worker)
   const sent = await sendAnswer($, m.worker, [`missed\n${m.id}`], said, where, targetAt($, where), agent, { missed: m.id }, undefined, false)

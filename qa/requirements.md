@@ -112,6 +112,8 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC7.8 A typed yes older than 15 minutes is refused by `--approve` with a reason naming its age.
 - AC7.9 When the owner accepts Claude Code's prompt suggestion in the master and it reads as a yes to a waiting request, `--approve` records it as the owner's yes and the worker's `--approved` prints `APPROVED`.
 - AC7.10 A `[อนุมัติ]` question in a worker's thread shows in the pane labelled `อนุมัติ`, and only its first choice approves.
+- AC7.11 After the owner presses อนุมัติ on a missed (timed-out) row in the master pane, the worker gets the "Run exactly that call again" message once: the row does not come back in the pane when the allow goes unused for 30 minutes, nor after the pane reloads (#1111).
+- AC7.12 After a worker runs `worker.mjs --missed-done <worker> <id>` for its missed call, the pane shows no row for that call, a press on the row as drawn before writes no allow and sends the worker nothing, and the broker never runs the call on an allow written after it; the pane's allow message names that command (#1111).
 
 Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept with Tab or Enter is their own answer; onscope 0.4.19 still refuses it as Claude's own text (#763), so a failing test of AC7.9 there is that known gap.
 

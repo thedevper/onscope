@@ -42,6 +42,8 @@
 //                                       (stop-then-wake, as the pane does); one that runs is left for SendMessage
 //   node worker.mjs --pending           every approval a worker waits on (a broker request, an [อนุมัติ] question), with its id;
 //                                       read only, so from any folder or session
+//   node worker.mjs --missed-done <worker> <id>   the worker did the work of its missed call <id> (a request denied
+//                                       while the owner was away) another way: the master pane drops its row (#1111)
 //   node worker.mjs --ask <worker> "<question>" ["<choice>"…]   the master's own [อนุมัติ] question for a worker, for an
 //                                       owner decision (#403; one the worker holds keeps its id): prints its id for
 //                                       --approve; recorded in D/asks.jsonl, open an hour or until decided, whatever
@@ -107,6 +109,7 @@ import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transc
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
+import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
@@ -423,7 +426,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'context', 'fresh'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'context', 'fresh', 'missed-done'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -490,10 +493,10 @@ if (o.sweep || o.deps) {
   }
   process.exit(0);
 }
-// Only --wake, --ask, --approve, --approved, --go and --report take words that are no option's value.
-if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control and --report <worker> "<report>" take one`);
+// Only --wake, --ask, --approve, --approved, --go, --report and --missed-done take words that are no option's value.
+if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>" and --missed-done <worker> <id> take one`);
 // #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
-const boxCmds = ['inbox', 'report', 'nudge'].filter((k) => o[k] !== undefined);
+const boxCmds = ['inbox', 'report', 'nudge', 'missed-done'].filter((k) => o[k] !== undefined);
 if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0]);
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
@@ -1246,6 +1249,30 @@ function pendingList() {
   const all = queued(D);
   const lines = withMaster(readRegistry().workers ?? []).flatMap((w) => pendingOf(w, all));
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
+  process.exit(0);
+}
+// #1111: --missed-done <worker> <id>: the worker did the work of its missed call <id> another way. Appends
+// { decision: done, by: worker } to D/missed-answers.jsonl under its lock (docs/formats.md Timeout), so the master pane
+// drops the row and the broker never runs the call on an allow written after it (scripts/lib/missed-rows.mjs
+// answersById: done is final). Here, not in missed.mjs: the broker loads that file, and its writers are pinned
+// (tests/broker-writers.test.mjs). Refused, writing nothing, for a worker not registered, a malformed id or an id that
+// is no miss of that worker; a miss whose allow already ran, or already done, writes nothing more.
+function missedDone(name, rest) {
+  const [id, ...more] = rest;
+  if (!(readRegistry().workers ?? []).some((w) => w.name === name)) fail(`no worker named ${name}`);
+  if (!/^[\w.-]{1,80}$/.test(id ?? '') || more.length) fail('--missed-done takes the worker and the missed call\'s id the pane\'s message named: --missed-done <worker> <id>');
+  const ledger = join(D, MISSED_FILE);
+  const tailOf = (f) => quiet(() => readFileSync(f, 'utf8'), '').slice(-MISSED_TAIL);
+  if (!missedLines(tailOf(ledger)).some((r) => r.id === id && r.worker === name)) fail(`no missed call ${id} of ${name} in ${ledger}`);
+  const file = join(D, MISSED_ANSWERS);
+  const done = withLock(file, () => {
+    const text = quiet(() => readFileSync(file, 'utf8'), '');
+    const a = answersById(missedLines(text.slice(-MISSED_TAIL))).get(id);
+    if (a?.used || a?.decision === 'done') return false;
+    appendFileSync(file, `${text && !text.endsWith('\n') ? '\n' : ''}${JSON.stringify({ at: new Date().toISOString(), id, worker: name, decision: 'done', by: 'worker' })}\n`, { mode: 0o600 });
+    return true;
+  });
+  process.stdout.write(done ? `${name}'s missed call ${id} is recorded done another way: the master pane drops its row\n` : `${name}'s missed call ${id} was already done or run: nothing more recorded\n`);
   process.exit(0);
 }
 // #1099/#1100: an allow a worker read with --approved before #994's mark (onscope 0.4.23 and older) left no
@@ -2304,6 +2331,7 @@ try {
   if (o.report !== undefined) await report(o.report, positionals);
   if (o.approved !== undefined) approvedCheck(o.approved, positionals);
   if (o.pending) pendingList();
+  if (o['missed-done'] !== undefined) missedDone(o['missed-done'], positionals);
   if (o.fresh !== undefined) await fresh(o.fresh);
   if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);

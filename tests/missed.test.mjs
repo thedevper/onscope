@@ -237,7 +237,10 @@ test('#823: the re-offer rows: the newest miss of each call of a worker still wa
   assert.deepEqual(openMissed(missed, answers, live, now).map((r) => [r.id, r.older]), [['b', ['a']], ['f', ['e']]]);
   const allowB = [...answers, { at: at(9), id: 'b', decision: 'allow' }];
   assert.deepEqual(openMissed(missed, allowB, live, now).map((r) => [r.id, r.older]), [['a', []], ['f', ['e']]], 'an older miss left unanswered still shows');
-  assert.deepEqual(openMissed(missed, allowB, live, Date.parse(at(9)) + 30 * 60_000).map((r) => r.id), ['b', 'f'], 'an allow left unused 30 minutes shows its row again');
+  // #1111: the worker declined an allow and it lapsed unused; offering the row again re-sent "run it again" at every press.
+  assert.deepEqual(openMissed(missed, allowB, live, Date.parse(at(9)) + 30 * 60_000).map((r) => [r.id, r.older]), [['a', []], ['f', ['e']]], 'AC7.11 an allow left unused 30 minutes stays an answer: its row does not show again');
+  assert.deepEqual(openMissed(missed, [...allowB, { at: at(11), id: 'b', decision: 'withdrawn' }], live, now).map((r) => r.id), ['b', 'f'], 'an allow withdrawn (its message never went) shows again');
+  assert.deepEqual(openMissed(missed, [...answers, { at: at(9), id: 'b', decision: 'done', by: 'worker' }], live, now).map((r) => r.id), ['a', 'f'], 'AC7.12 a miss the worker reported done shows no row');
   assert.deepEqual(openMissed(missed, [...allowB, { at: at(11), id: 'b', used: true }, { at: at(12), id: 'b', decision: 'withdrawn' }], live, Date.parse(at(9)) + 30 * 60_000).map((r) => r.id), ['a', 'f'], 'a used allow stays settled after a withdraw');
   assert.deepEqual(openMissed(missed, answers, new Map([['w', Date.parse(at(5))]]), now).map((r) => r.id), ['f'], 'misses before the worker started (a reused name) are not offered');
   assert.deepEqual(openMissed(missed, answers, new Map([['w', NaN]]), now), [], 'no start time offers none');
@@ -305,4 +308,52 @@ test('#862: a ledger shorter than the seen mark (replaced) is read from its star
   recordMissed(D, { at: new Date().toISOString(), worker: 'w', id: '7-7', what: 'Bash: new ledger', why: 'y' });
   writeFileSync(join(D, 'missed-seen.json'), JSON.stringify({ offset: 10_000 }));
   assert.match(catchUp(D, writeJsonAtomic), /1 worker request\(s\)[\s\S]*7-7: Bash: new ledger/);
+});
+
+// #1111: the worker did the work of a missed call another way (worker.mjs --missed-done writes a done line). An allow
+// pressed after it (on the row as drawn before) never runs the call.
+test('AC7.12 the broker runs nothing on an allow written after the worker\'s done line', () => {
+  const D = tempDir();
+  const input = { command: 'git commit -m x' };
+  const key = callKey('Bash', input, '/w');
+  const now = Date.now();
+  recordMissed(D, { at: new Date(now - 120_000).toISOString(), worker: 'w', id: '1-1', what: 'Bash: git commit -m x', why: 'y', key, tool: 'Bash', input, cwd: '/w' });
+  const allow = JSON.stringify({ at: new Date(now - 1000).toISOString(), id: '1-1', worker: 'w', key, decision: 'allow', by: 'owner', via: 'pane' });
+  const done = JSON.stringify({ at: new Date(now - 2000).toISOString(), id: '1-1', worker: 'w', decision: 'done', by: 'worker' });
+  writeFileSync(join(D, ANSWERS_FILE), `${done}\n${allow}\n`);
+  assert.equal(reofferAllow(D, 'w', { tool: 'Bash', input, cwd: '/w' }, now - 3_600_000, () => assert.fail('no allow after done'), now), undefined);
+  writeFileSync(join(D, ANSWERS_FILE), `${allow}\n`);
+  assert.equal(reofferAllow(D, 'w', { tool: 'Bash', input, cwd: '/w' }, now - 3_600_000, () => {}, now)?.id, '1-1', 'the look-alike with no done line still runs');
+});
+
+test('AC7.12 worker.mjs --missed-done <worker> <id> records the done line once, and refuses a bad id, an unknown worker or another worker\'s miss', () => {
+  const s = setup();
+  const env = { ...s.env, ONSCOPE_MASTER: '' };
+  recordMissed(s.D, { at: new Date().toISOString(), worker: 'worker-1', id: '1700000000000-42', what: 'Bash: git commit -m x', why: 'y' });
+  recordMissed(s.D, { at: new Date().toISOString(), worker: 'worker-2', id: '1700000000000-43', what: 'Bash: npm test', why: 'y' });
+  const cli = (...args) => run('skills/master/scripts/worker.mjs', { env, args: ['--missed-done', ...args] });
+  assert.notEqual(cli('worker-9', '1700000000000-42').code, 0);
+  const bad = cli('worker-1', '../x;rm');
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /--missed-done <worker> <id>/);
+  assert.match(cli('worker-1', '1700000000000-43').stderr, /no missed call 1700000000000-43 of worker-1/);
+  assert.match(cli('worker-1', '9-9').stderr, /no missed call 9-9 of worker-1/);
+  assert.equal(existsSync(join(s.D, ANSWERS_FILE)), false, 'a refused report writes nothing');
+  const ok = cli('worker-1', '1700000000000-42');
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.match(ok.stdout, /recorded done another way: the master pane drops its row/);
+  assert.match(cli('worker-1', '1700000000000-42').stdout, /already done or run: nothing more recorded/);
+  assert.deepEqual(linesOf(readFileSync(join(s.D, ANSWERS_FILE), 'utf8')).map((r) => [r.id, r.worker, r.decision, r.by]), [['1700000000000-42', 'worker-1', 'done', 'worker']]);
+});
+
+test('AC7.12 worker.mjs --missed-done on a miss whose allow already ran writes nothing', () => {
+  const s = setup();
+  const env = { ...s.env, ONSCOPE_MASTER: '' };
+  recordMissed(s.D, { at: new Date().toISOString(), worker: 'worker-1', id: '1700000000000-42', what: 'Bash: git commit -m x', why: 'y' });
+  const ran = `${JSON.stringify({ at: new Date().toISOString(), id: '1700000000000-42', worker: 'worker-1', decision: 'allow', by: 'owner', via: 'pane' })}\n${JSON.stringify({ at: new Date().toISOString(), id: '1700000000000-42', worker: 'worker-1', used: true })}\n`;
+  writeFileSync(join(s.D, ANSWERS_FILE), ran);
+  const r = run('skills/master/scripts/worker.mjs', { env, args: ['--missed-done', 'worker-1', '1700000000000-42'] });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /already done or run: nothing more recorded/);
+  assert.equal(readFileSync(join(s.D, ANSWERS_FILE), 'utf8'), ran);
 });

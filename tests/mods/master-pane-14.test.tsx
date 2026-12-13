@@ -1,5 +1,5 @@
 import { expect } from 'claude-code/testing'
-import { type Files, textOf, AGENTS, BG_WORKERS, CLAUDE_BIN, DATA, IDLE_W3, NOW, START, label, pane, test, texts, withStatus, woke, world } from './helpers/master-pane-world'
+import { type Files, textOf, AGENTS, BG_WORKERS, CLAUDE_BIN, DATA, IDLE_W3, NOW, START, label, pane, test, texts, withStatus, woke, workers, world } from './helpers/master-pane-world'
 
 // #823 item 4: a call denied while the owner was away is offered again in the รอคุณ box; one press answers it in
 // D/missed-answers.jsonl and tells the worker, and the row leaves.
@@ -109,6 +109,71 @@ test('#823: an answer that reaches no worker is withdrawn, so the row shows agai
   expect(answerLines(w).map(l => l.decision)).toEqual(['allow', 'withdrawn'])
   await w.clock.advance(5_000)
   expect(await texts(ui)).toMatch(/worker-2 .*npm run build/)
+  await ui.unmount()
+})
+
+// #1111: the worker declined an allow (it had done the work another way), the allow lapsed unused after 30 minutes and
+// the row came back, so each new press sent "Run exactly that call again" once more, five times over hours.
+test('AC7.11 an allow the worker let lapse unused is delivered once: its row never comes back, after a reload too', { mockedBudgetMs: 35 * 60_000 /* REOFFER_MS */ }, async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...ledger(miss()) }, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'missed-allow-1700000000000-42' })
+  await w.clock.advance(5_000)
+  const told = () => woke(w).filter(t => /The owner allowed your call 1700000000000-42/.test(t ?? '')).length
+  expect(told()).toBe(1)
+  await w.clock.advance(31 * 60_000)
+  expect(await texts(ui)).not.toContain('npm run build')
+  await ui.unmount()
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await texts(again)).not.toContain('npm run build')
+  expect(told()).toBe(1)
+  await again.unmount()
+})
+
+test('AC7.11 an allow already lapsed in the answers file, read by a fresh pane, shows no row', async ($, on) => {
+  const lapsed = JSON.stringify({ at: new Date(NOW - 31 * 60_000).toISOString(), id: '1700000000000-42', worker: 'worker-3', key: KEY, decision: 'allow', by: 'owner', via: 'pane' })
+  // A worker started two hours ago, its miss 40 minutes ago: a fresh pane (no press in its memory) reads only the files.
+  const early = workers([{ name: 'worker-3', kind: 'bg', session: 'sess-w3', repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 7_200_000).toISOString() }])
+  world(on, { ...BG_WORKERS(), ...early, ...CLAUDE_BIN, ...ledger(miss({ at: new Date(NOW - 40 * 60_000).toISOString() })), [ANSWERS]: { text: `${lapsed}\n`, mtimeMs: NOW - 60_000 } }, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('npm run build')
+  await ui.unmount()
+})
+
+// #1111: the worker did the work another way and said so (worker.mjs --missed-done writes a done line): the row leaves,
+// and a press on the row as drawn before that line writes no allow.
+test('AC7.12 a missed call the worker reported done another way shows no row', async ($, on) => {
+  const done = JSON.stringify({ at: new Date(NOW - 60_000).toISOString(), id: '1700000000000-42', worker: 'worker-3', decision: 'done', by: 'worker' })
+  world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...ledger(miss()), [ANSWERS]: { text: `${done}\n`, mtimeMs: NOW - 60_000 } }, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('npm run build')
+  await ui.unmount()
+})
+
+test('AC7.12 a press on a row the worker reported done since it was drawn writes no allow and wakes no one', async ($, on) => {
+  const files: Files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...ledger(miss()) }
+  const w = world(on, files, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/worker-3 .*npm run build/)
+  files[ANSWERS] = { text: `${JSON.stringify({ at: new Date(NOW + 500).toISOString(), id: '1700000000000-42', worker: 'worker-3', decision: 'done', by: 'worker' })}\n`, mtimeMs: NOW + 500 }
+  await ui.press({ key: 'missed-allow-1700000000000-42' })
+  await w.clock.advance(1_000)
+  expect(answerLines(w).map(l => l.decision)).toEqual(['done'])
+  expect(woke(w).some(t => /1700000000000-42/.test(t ?? ''))).toBe(false)
+  await ui.unmount()
+})
+
+test('AC7.12 the allow message tells the worker how to report the work done another way instead of running it', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...ledger(miss()) }, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'missed-allow-1700000000000-42' })
+  await w.clock.advance(5_000)
+  expect(woke(w).at(-1)).toMatch(/already done another way.*--missed-done worker-3 1700000000000-42/)
   await ui.unmount()
 })
 

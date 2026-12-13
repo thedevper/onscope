@@ -8,11 +8,14 @@
 // live, with no allow. `merged`: an older miss of the same call, answered with the newer one. `withdrawn`: the pane's
 // message to the worker did not go, so the row shows again. The broker writes { at, id, worker, decision: reasked,
 // by: broker } when the worker asks that call again itself (missed.mjs markReasked): a live card or a switch answers it.
+// #1111: worker.mjs --missed-done writes { at, id, worker, decision: done, by: worker } when the worker did that call's
+// work another way: the row leaves and no allow runs it.
 export const MISSED_FILE = 'missed.jsonl';
 export const ANSWERS_FILE = 'missed-answers.jsonl';
 export const REOFFER_MS = 30 * 60_000; // an allow the worker does not use this soon lapses: its re-run asks again
 export const TAIL = 256 * 1024; // only a file's end is read (a line cut there does not parse): the readers run at every prompt, request and poll
-const ANSWERED = new Set(['allow', 'ask', 'deny', 'merged', 'reasked']);
+const ANSWERED = new Set(['allow', 'ask', 'deny', 'merged', 'reasked', 'done']);
+const FINAL = new Set(['reasked', 'done']); // a close no later answer line undoes
 
 // The JSON lines of a text that are objects with an ISO `at` and a string `id`, in order. A torn line is skipped.
 export function linesOf(text) {
@@ -26,23 +29,24 @@ export function linesOf(text) {
   });
 }
 
-// Each missed id's answer as it stands: the last decision line for it, and whether a re-run used it. A reasked
-// close is final: the worker asked that call again and a live card or a switch answered it, so an answer written after
-// it (a press on the row as drawn before the close) never allows it a second time.
+// Each missed id's answer as it stands: the last decision line for it, and whether a re-run used it. A reasked or done
+// close is final: the worker asked that call again and a live card or a switch answered it, or it did the work another
+// way (#1111), so an answer written after it (a press on the row as drawn before the close) never allows it.
 export function answersById(answers) {
   const by = new Map();
   for (const r of answers) {
     const was = by.get(r.id) ?? {};
     if (r.used === true) by.set(r.id, { ...was, used: true });
-    else if (typeof r.decision === 'string' && was.decision !== 'reasked') by.set(r.id, { ...r, ...(was.used ? { used: true } : {}) });
+    else if (typeof r.decision === 'string' && !FINAL.has(was.decision)) by.set(r.id, { ...r, ...(was.used ? { used: true } : {}) });
   }
   return by;
 }
 
-// Whether a miss still stands answered at `now`: its allow was used (the call ran; a withdraw written after it never
-// offers it again), or it is denied or merged, or allowed within REOFFER_MS. An allow the worker let lapse unused is
-// no answer: its row shows again.
-const settled = (a, now) => a?.used === true || (ANSWERED.has(a?.decision) && (a.decision !== 'allow' || now - Date.parse(a.at) < REOFFER_MS));
+// Whether a miss still stands answered: its allow was used (the call ran; a withdraw written after it never offers it
+// again), or it is allowed, asked, denied, merged, reasked or done. #1111: an allow stays an answer after it lapses
+// unused (REOFFER_MS): the owner's message went once, and offering the row again sent "run exactly that call again" at
+// every new press, to a worker that had declined it or done the work another way; a re-run it still needs asks live.
+const settled = (a) => a?.used === true || ANSWERED.has(a?.decision);
 
 // The rows the pane offers: the newest unsettled miss of each call (worker and key, else worker and its line) of a
 // worker in `live` (name -> its start, epoch ms) made since that worker started (a name reused after --end never gets
@@ -51,7 +55,7 @@ export function openMissed(missed, answers, live, now) {
   const by = answersById(answers);
   const rows = new Map();
   for (const r of missed) {
-    if (!live.has(r.worker) || !(Date.parse(r.at) >= live.get(r.worker)) || settled(by.get(r.id), now)) continue;
+    if (!live.has(r.worker) || !(Date.parse(r.at) >= live.get(r.worker)) || settled(by.get(r.id))) continue;
     const call = `${r.worker}\n${typeof r.key === 'string' ? r.key : `line ${r.what}`}`;
     const was = rows.get(call);
     rows.set(call, { ...r, older: was ? [...was.older, was.id] : [] });
