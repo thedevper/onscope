@@ -27,13 +27,15 @@ Every change and every release is judged against these five (set by the owner, 2
 
 ## What you get
 
-- **Master and workers.** Say "split this across the repos" in the master; it starts a new session for each worker in its own git worktree (never one of your own open sessions), gives each a brief with its destination, and closes the loop when each one reports. Workers keep their names across restarts, and the master finds them by session id, not by a name that may have drifted.
-- **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away.
-- **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits and plain pushes run freely (say "ask me again before push" to have pushes ask), money and production need your own words, and a plain `rm` is denied, so files go to the Trash with `trash` instead.
+- **Master and workers.** Say "split this across the repos" in the master; it starts a new session for each worker in its own git worktree (never one of your own open sessions), gives each a brief with its destination, and closes the loop when each one reports. Workers run on Sonnet unless the work is risky (approvals, merges, money, auth, migrations), to save tokens. Workers keep their names across restarts, and the master finds them by session id, not by a name that may have drifted. A worker whose context has grown large is restarted fresh from a handoff note (`worker.mjs --fresh`), and a nudge (`--wake`) says "woken" only once the transcript shows it landed. The master chat stays quiet: it speaks only for an approval, a question or one summary when a batch is done.
+- **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away. At 60 columns or fewer (a phone) it switches to a short layout. An approval you missed while away comes back as one row; if the worker did the work another way, it closes the row with `worker.mjs --missed-done`.
+- **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits and plain pushes run freely (say "ask me again before push" to have pushes ask), money and production need your own words, and a plain `rm` is denied, so files go to the Trash with `trash` instead. Hooks also refuse a `pkill` that would reach another Claude Code session, a here-document that ends early, and a secret in a command.
 - **Memory that follows the work.** Each domain (a system, a business) keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits.
 - **Role plugins, each usable alone.** qa (web, backend, app and cli QA in one), dev (web, backend and app in one), dev-ops and product are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations. The optional invest plugin (personal investing analysis with scored calls, never orders) is there too and works with `--role invest`. The optional media plugin (images and short videos through provider APIs, each paid batch behind the owner's yes and a budget cap) works with `--role media`.
+- **Orca.** The optional orca-bridge plugin opens the master in a tab of the [Orca](https://github.com/stablyai/orca) desktop app and adds a read-only sidebar panel. It also ships three read-only bot templates (morning report, unreviewed agent work, weekly workspace cleanup); they install, only after your yes, as scheduled automations and show on Orca's Automations page.
+- **A morning report.** `morning-report.mjs` writes what got stuck since the last report, with no model call. A launchd job at 07:30 is provided; you install it.
 - **Quiet tool calls.** In the terminal each tool call is one dim line (`⏺ Bash · Run the cart tests`) with its output hidden; a call that was refused, failed or did not run is one line too, with what became of it (`⏺ Bash · Deploy the shop · refused: <reason>`, `· failed (exit 1)`, `· not run`); tool rows, call groups, other sessions' messages and task notices sit on one line each with no blank row between them; ctrl+o shows everything. Type `/compact-tools off` to get the full rows back (a slash command: Claude cannot run it for you).
-- **Review that tunes itself.** The `review` skill picks a depth from the diff, fixes real findings in your own change, and logs every outcome so checks that never catch anything get cut.
+- **Review that tunes itself.** The `review` skill picks a depth from the diff, fixes real findings in your own change, and logs every outcome so checks that never catch anything get cut. A worker runs a self-check; the master's review of its pull request is the one full review. The summary shows how often each check misses a bug that was found later. The optional gemini-review plugin adds a second opinion from Google Gemini (through the Antigravity CLI) at depths 1 and 2.
 
 ## Built from real incidents
 
@@ -55,8 +57,7 @@ The full history is in the [release notes](docs/).
 
 From the author's own machine:
 
-- 26 releases and 357 commits in three days (2026-11-01 to 2026-11-03) of building onscope with onscope.
-- 14 workers briefed by the master in those three days.
+- 111 releases and 1,028 commits from 2026-11-01 to 2026-12-14 (counted from this repo's tags and history) of building onscope with onscope.
 - 526 review findings logged across 3 repos from 2026-11-02 to 2026-11-06: 382 real (314 fixed, 32 reported to another change's author, 36 carded), 87 dismissed, 57 missed (a bug the review should have caught).
 
 ## Install
@@ -89,6 +90,12 @@ Next time, a session opened in that folder already knows it is the master's fold
 ## Review
 
 At the end of a code change the `review` skill picks a depth from the diff (0 self-check, 1 quick, 2 deep), runs the bundled reviewers and onscope's review-lens, fixes real findings in your own change, only reports on someone else's, and logs outcomes so the checks tune themselves. It never blocks.
+
+For a second opinion from another model, install the optional gemini-review plugin. It needs the Antigravity CLI (`agy`) signed in once. Installing it is the yes: it is then on in every repo, each repo can switch it off, and it sends the diff to Google:
+
+```
+/plugin install gemini-review@onscope
+```
 
 ## rodu
 
