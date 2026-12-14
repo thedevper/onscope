@@ -1,0 +1,72 @@
+<!-- recommend:start -->
+## Recommended, not carried
+
+onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. An item marked with a role is offered only while that role plugin is installed and enabled. This list is generated from skills/recommend/catalog.json and each role plugin's recommend.json by `node scripts/recommend.mjs readme --write`.
+
+- [context7](https://github.com/upstash/context7) (MIT, everywhere): Current, version-specific library docs looked up before code uses an API.
+- [rodu](https://github.com/thedevper/rodu) (Apache-2.0, everywhere): Backlog cards for the ideas parked outside the current task.
+- [ecc-council](https://github.com/affaan-m/ECC) (MIT, everywhere): Weighing a hard decision from several independent viewpoints.
+- [prompt-master](https://github.com/nidhinjs/prompt-master) (MIT, everywhere): Writing and tightening prompts for AI tools.
+- [security-audit](https://github.com/cloudflare/security-audit-skill) (MIT, everywhere): Security reviews and full audits with independently verified, machine-readable findings.
+- [ddd](https://github.com/svngoku/coding-agents-skills) (MIT, per project): Domain-driven design: bounded contexts, aggregates, ubiquitous language.
+- [marketing-skills](https://github.com/coreyhaines31/marketingskills) (MIT, per project): Marketing work: copy, SEO, CRO, launches, email and ads.
+- [slidev](https://github.com/rhuss/cc-slidev) (MIT, per project): Slide decks written in Markdown with Slidev.
+- [mattpocock-skills](https://github.com/mattpocock/skills) (MIT, everywhere): Matt Pocock's whole skill set: grilling, TDD, codebase design, domain modelling, prototypes, retros and more.
+- [mattpocock-tdd](https://github.com/mattpocock/skills) (MIT, everywhere): Test-first work at seams agreed in advance (tdd, with codebase-design for the seam vocabulary).
+- [mattpocock-codebase-design](https://github.com/mattpocock/skills) (MIT, everywhere): Deep-module design: seams, depth, the deletion test, design it twice.
+- [mattpocock-domain-modeling](https://github.com/mattpocock/skills) (MIT, everywhere): A glossary of the domain's words and ADRs only for hard-to-undo decisions.
+- [mattpocock-improve-architecture](https://github.com/mattpocock/skills) (MIT, everywhere): Modules worth deepening, found from git hot spots, in an HTML report (with the three skills it calls).
+- [mattpocock-prototype](https://github.com/mattpocock/skills) (MIT, everywhere): A throwaway prototype of logic or UI on its own branch, trivial to run.
+- [mattpocock-grilling](https://github.com/mattpocock/skills) (MIT, everywhere): Interviews you, one round of numbered questions at a time, until a plan has no open decision (grill-me and grilling).
+- [mattpocock-retro](https://github.com/mattpocock/skills) (MIT, everywhere): Turns what went wrong in a session into checks and leaner steering files (with writing-for-agents, which it calls).
+- [mattpocock-teach](https://github.com/mattpocock/skills) (MIT, everywhere): Stateful tutoring: a mission, resources, learning records and short HTML lessons.
+- [exa](https://github.com/exa-labs/exa-mcp-server) (MIT, everywhere): Exa web search, page reading and multi-step deep research, used by the research skill when present.
+- [frontend-design](https://github.com/anthropics/claude-plugins-official) (Apache-2.0, everywhere, with the dev role): Distinctive, production-grade web UI instead of generic layouts.
+- [ecc-web](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev role): React and Next.js patterns (react-patterns, nextjs-turbopack).
+- [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere, with the dev role): Monochrome, typographic UI in the Nothing design language.
+- [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (MIT, per project, with the dev role): UI design systems: styles, palettes, font pairings, UX checks.
+- [vercel](https://github.com/vercel/vercel-plugin) (Apache-2.0, per project, with the dev role): Deploying and configuring apps on Vercel.
+- [web-quality-skills](https://github.com/addyosmani/web-quality-skills) (MIT, everywhere, with the dev role): Lighthouse-style audits: performance, Core Web Vitals, accessibility, SEO, best practices.
+- [modern-web-guidance](https://github.com/GoogleChrome/modern-web-guidance) (Apache-2.0, everywhere, with the dev role): Google Chrome's current web platform guidance: Baseline features, forms, legacy-code scan.
+- [svelte](https://github.com/sveltejs/ai-tools) (MIT, per project, with the dev role): Svelte 5 and SvelteKit: official docs and the svelte-autofixer from the Svelte team.
+- [golang-samber](https://github.com/samber/cc-skills-golang) (MIT, everywhere, with the dev role): Go concurrency and testing patterns (golang-concurrency, golang-testing).
+- [golang-eduardo](https://github.com/eduardo-sl/go-agent-skills) (MIT, everywhere, with the dev role): Go error handling and observability (go-error-handling, go-observability).
+- [ecc-go](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev role): Idiomatic Go structure and conventions (golang-patterns).
+- [ecc-backend](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev role): REST API design, safe database migrations and Postgres patterns.
+- [supabase-postgres](https://github.com/supabase/agent-skills) (MIT, per project, with the dev role): Postgres performance and security rules from Supabase: indexes, RLS, connections, locking.
+- [supabase](https://github.com/supabase/agent-skills) (MIT, per project, with the dev role): Supabase products: Auth, RLS, Storage, Edge Functions and the supabase-js and ssr clients.
+- [addy-api-security](https://github.com/addyosmani/agent-skills) (MIT, everywhere, with the dev role): Interface design and security hardening checklists for a service.
+- [pg-aiguide](https://github.com/timescale/pg-aiguide) (Apache-2.0, everywhere, with the dev role): Searchable PostgreSQL docs by version, plus Postgres skills, through an MCP.
+- [stripe-best-practices](https://github.com/stripe/ai) (MIT, per project, with the dev role): Stripe's own rules for payments, webhooks and API versions.
+- [expo](https://github.com/expo/skills) (MIT, per project, with the dev role): Expo's own skills: Expo Router, native UI, data fetching, EAS builds, updates and store submission.
+- [react-native-best-practices](https://github.com/callstackincubator/agent-skills) (MIT, per project, with the dev role): React Native performance (frame rate, startup, bundle, memory) and React Navigation, from Callstack.
+- [flutter-ai-rules](https://github.com/evanca/flutter-ai-rules) (MIT, per project, with the dev role): Flutter widget, unit and integration testing and accessibility skills.
+- [swiftui-pro](https://github.com/twostraws/SwiftUI-Agent-Skill) (MIT, per project, with the dev role): Paul Hudson's SwiftUI review skill: current APIs, data flow, navigation, accessibility, performance.
+- [android-skills](https://github.com/android/skills) (Apache-2.0, per project, with the dev role): Google's Android skills: test setup, permissions and security, Play policy, edge-to-edge.
+- [asc-cli-skills](https://github.com/rorkai/app-store-connect-cli-skills) (MIT, per project, with the dev role): App Store Connect from the command line: TestFlight groups and builds, a submission health check.
+- [firebase](https://github.com/firebase/firebase-tools) (MIT, per project, with the dev role): Firebase's MCP server: projects, Auth, Firestore, security rules, Cloud Messaging.
+- [ecc-terminal-ops](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-ops role): Running commands and fixing CI failures with proof of what ran.
+- [terraform-skill](https://github.com/antonbabenko/terraform-skill) (Apache-2.0, per project, with the dev-ops role): Terraform and OpenTofu module, testing, CI and security practice, read before writing or reviewing IaC.
+- [aws-core](https://github.com/aws/agent-toolkit-for-aws) (Apache-2.0, per project, with the dev-ops role): AWS docs, IaC authoring and read-only account views from AWS's own agent toolkit.
+- [azure](https://github.com/microsoft/azure-skills) (MIT, per project, with the dev-ops role): Azure docs and resource views through Microsoft's Azure MCP server and skills.
+- [grafana-mcp](https://github.com/grafana/ai-marketplace) (Apache-2.0, per project, with the dev-ops role): Grafana dashboards, data sources, alert rules and incidents queried from the session.
+- [datadog](https://github.com/datadog-labs/claude-code-plugin) (Apache-2.0, per project, with the dev-ops role): Datadog logs, metrics, traces and monitors queried from the session.
+- [sentry](https://github.com/getsentry/plugin-claude) (MIT, per project, with the dev-ops role): Sentry issues, stack traces and releases read while fixing an error.
+- [pagerduty](https://github.com/PagerDuty/claude-code-plugins) (Apache-2.0, per project, with the dev-ops role): PagerDuty incidents, on-call schedules and services through PagerDuty's hosted MCP.
+- [incident-io](https://github.com/incident-io/skills) (MIT, per project, with the dev-ops role): incident.io incidents, on-call and follow-ups from the session.
+- [honeycomb](https://github.com/honeycombio/agent-skill) (MIT, per project, with the dev-ops role): Honeycomb queries, traces and SLOs for production investigation.
+- [dynatrace](https://github.com/Dynatrace/dynatrace-for-ai) (Apache-2.0, per project, with the dev-ops role): Dynatrace DQL queries and application and infrastructure monitoring views.
+- [github](https://github.com/github/github-mcp-server) (MIT, everywhere, with the dev-ops role): GitHub issues, pull requests, Actions runs and logs through GitHub's official MCP server.
+- [pm-product-on-purpose](https://github.com/product-on-purpose/pm-skills) (Apache-2.0, per project, with the product role): PRDs, experiment design, OKRs and lean canvas.
+- [pm-wondelai](https://github.com/wondelai/skills) (MIT, per project, with the product role): Customer discovery: Mom Test, jobs to be done, continuous discovery, pricing.
+- [map-user-flow](https://github.com/forsvn-labs/meta-skills) (MIT, per project, with the product role): Mapping user flows screen by screen.
+- [playwright-mcp](https://github.com/microsoft/playwright-mcp) (Apache-2.0, everywhere, with the product role): A real browser for the visual check: resize, screenshot, accessibility tree.
+- [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) (Apache-2.0, everywhere, with the product role): Chrome DevTools for the visual check and page speed: screenshots, DOM, console, performance traces, Lighthouse.
+- [impeccable](https://github.com/pbakaus/impeccable) (Apache-2.0, per project, with the product role): Design critique and audit commands with P0-P3 findings (adds hooks).
+- [taste-skill](https://github.com/Leonxlnx/taste-skill) (MIT, per project, with the product role): Landing-page visual polish with a real-browser gate (adds a Stop hook).
+- [anthropic-design](https://github.com/anthropics/knowledge-work-plugins) (Apache-2.0, everywhere, with the product role): Anthropic's design plugin: critique, handoff, UX copy, research synthesis.
+- [playwright-cli](https://github.com/microsoft/playwright-cli) (Apache-2.0, everywhere, with the qa role): Microsoft's playwright-cli skill: drive a browser from the shell by accessibility-snapshot refs, with tracing and video.
+- [playwright-best-practices](https://github.com/currents-dev/playwright-best-practices-skill) (MIT, per project, with the qa role): A large Playwright reference: flaky-test triage, visual thresholds, Docker baselines, axe options, auth, mocking and CI.
+- [agent-device](https://github.com/callstack/agent-device) (MIT, everywhere, with the qa role): Callstack's agent-device skill: drive an iOS Simulator or Android emulator from the shell by accessibility-tree refs, with screenshots, video and a replay you can export as a Maestro flow.
+- [maestro-testing](https://github.com/eagleisbatman/maestro-skill) (MIT, per project, with the qa role): A Maestro reference skill: writing flows for each framework, with a selector table (React Native testID, Flutter Semantics identifier, iOS accessibilityIdentifier, Compose testTag).
+<!-- recommend:end -->

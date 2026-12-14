@@ -7,9 +7,9 @@
 //   node scripts/recommend.mjs answer <name> yes|no [--dir <project> | --global]
 //   node scripts/recommend.mjs command <name> [--scope user|project] [--dir <project>]
 //   node scripts/recommend.mjs list [--scope user|project] [--dir <project>]
-//   node scripts/recommend.mjs readme
+//   node scripts/recommend.mjs readme [--write]   (prints docs/recommended.md; --write saves it there)
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -23,7 +23,7 @@ failUncaught(fail);
 
 const { values: opt, positionals: [cmd, name, answer] } = parseArgs({
   allowPositionals: true,
-  options: { dir: { type: 'string' }, global: { type: 'boolean' }, scope: { type: 'string' } },
+  options: { dir: { type: 'string' }, global: { type: 'boolean' }, write: { type: 'boolean' }, scope: { type: 'string' } },
 });
 
 function fail(msg) {
@@ -197,8 +197,10 @@ if (cmd === 'match') {
   const { items, notes } = catalogItems(pluginRoot(), roles, (id) => roles[id][0]);
   if (notes.length) fail(notes.join('; '));
   const lines = items.map((it) => `- [${it.name}](${it.source}) (${it.licence}, ${it.scope === 'project' ? 'per project' : 'everywhere'}${it.from === 'onscope' ? '' : `, with the ${it.from} role`}): ${it.for}.`);
-  const intro = "onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. An item marked with a role is offered only while that role plugin is installed and enabled. This list is generated from skills/recommend/catalog.json and each role plugin's recommend.json by `node scripts/recommend.mjs readme`.";
-  console.log(['<!-- recommend:start -->', '## Recommended, not carried', '', intro, '', ...lines, '<!-- recommend:end -->'].join('\n'));
+  const intro = "onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. An item marked with a role is offered only while that role plugin is installed and enabled. This list is generated from skills/recommend/catalog.json and each role plugin's recommend.json by `node scripts/recommend.mjs readme --write`.";
+  const doc = ['<!-- recommend:start -->', '## Recommended, not carried', '', intro, '', ...lines, '<!-- recommend:end -->'].join('\n');
+  if (opt.write) writeFileSync(join(pluginRoot(), 'docs', 'recommended.md'), `${doc}\n`);
+  else console.log(doc);
 } else {
-  fail('usage: recommend.mjs match | answer <name> yes|no | command <name> | list | readme');
+  fail('usage: recommend.mjs match | answer <name> yes|no | command <name> | list | readme [--write]');
 }
