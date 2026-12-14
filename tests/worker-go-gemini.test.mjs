@@ -69,6 +69,10 @@ test('--go refuses a depth 1-2 head Gemini was never tried on, naming the run; a
   const yes = s.go();
   assert.equal(yes.status, 0, yes.stderr);
   assert.match(yes.stdout, /^go recorded for refund/);
+  // #1128: a ready go line that names the exact push, so a worker cannot read the go as a ban on pushing to main.
+  // The line names the rule through a placeholder the master fills, then the final push; no deploy clause when deploys is no.
+  assert.match(yes.stdout, /Go line to send \(#1128\), fill in <RULE> first: "This is your go line: you may push to main now, and you run it yourself at once\. Merge by <RULE> .*; its final push is git push origin feat\/x:main, or gh pr merge/);
+  assert.doesNotMatch(yes.stdout, /It deploys to live/);
   assert.equal(s.gos()[0].head, s.head);
 });
 
