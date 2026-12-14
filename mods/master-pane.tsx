@@ -765,6 +765,7 @@ const armedMissed = new Map<string, number>() // re-offer rows pressed once (des
 // An arm lasts as long as a live card's can (the broker's wait): a row has no expiry of its own, so a confirm pressed
 // later arms it again instead of allowing on a stale arm (PR #982 code-review).
 const MISSED_ARM_MS = 600_000
+const MISSED_CONFIRM_MS = 15_000 // a missed answer's wake is sent once the worker's transcript shows it this soon (#1124)
 const armedFresh = (id: string, now: number) => now - (armedMissed.get(id) ?? -Infinity) < MISSED_ARM_MS
 // The open re-offer rows of the workers still wanting them (in workers.json, thread neither done nor parked), each read
 // as its live card would be. Each file is read and parsed again only when D's listing shows it changed: neither is
@@ -1103,13 +1104,24 @@ async function answerMissed($: EngineInterface, m: Missed, allow: boolean, drawn
     : !m.askOnly
       ? `The owner allowed your call ${call}, which timed out while the owner was away. Run exactly that call again now, unchanged, within ${REOFFER_MS / 60_000} minutes: it runs once without asking. If that work is already done another way, do not run it: run node ${D}/bin/worker.mjs --missed-done ${m.worker} ${m.id} instead. This allow is sent once.`
       : `The owner wants your call ${call}, which timed out while the owner was away, asked again. Run that call again now if you still need it: it asks once more in the pane, with the whole call on its card, and the owner answers it.`
-  const { where, agent } = await findWorker($, m.worker)
-  const sent = await sendAnswer($, m.worker, [`missed\n${m.id}`], said, where, targetAt($, where), agent, { missed: m.id }, undefined, false)
+  const { where, agent, found, old, adopted } = await findWorker($, m.worker)
+  // #1124: no item ever checks a missed answer's landing after, so its wake is sent only once the worker's transcript
+  // shows it (MISSED_CONFIRM_MS, as worker.mjs --wake, #1115); Claude Code's "woke session" words alone were logged
+  // sent for a session that had ended, and the allow then stood with no message read.
+  const t = targetAt($, where)
+  const target = t && { ...t, send: (text: string, stopShell?: boolean) => t.send(text, stopShell, MISSED_CONFIRM_MS) }
+  const sent = await sendAnswer($, m.worker, [`missed\n${m.id}`], said, where, target, agent, { missed: m.id }, undefined, false)
   if (sent.outcome === 'sent' || ('peer' in sent && sent.peer)) return toast($, `onscope: ${!allow ? 'ปฏิเสธ' : m.askOnly ? 'ให้ถามใหม่สำหรับ' : 'อนุมัติ'}คำขอที่หมดเวลาของ ${m.worker} แล้ว และบอก ${m.worker} แล้ว`)
+  // The session woke but its transcript does not show the text: it may still land. A deny stands (nothing runs on it,
+  // and a re-ask of the call asks live), so the owner can close the row; an allow or ask is withdrawn, never left to run
+  // on a message nobody saw arrive (master review of PR #1125).
+  const late = sent.outcome === 'unconfirmed'
+  if (late && !allow) return toast($, `onscope: ปฏิเสธคำขอที่หมดเวลาของ ${m.worker} แล้ว แต่ยังไม่เห็นข้อความใน transcript ของ ${m.worker} ภายใน ${MISSED_CONFIRM_MS / 1000} วินาที อาจถึงช้า ถ้า ${m.worker} ขอใหม่จะถามสดในการ์ด`)
   await writePrivate($, file, [m.id, ...m.older].map(id => line(id, 'withdrawn')).join(''), true).catch(() => undefined)
   missedPressed.delete(m.id)
   $.ui.invalidate('ui.render')
-  toast($, `onscope: ส่งถึง ${m.worker} ไม่ได้ (${sent.outcome}) จึงยังไม่ได้ตอบ แถวนี้ยังอยู่ กดอีกครั้งเมื่อ worker กลับมา`)
+  if (late) return toast($, `onscope: ปลุก ${m.worker} แล้วแต่ยังไม่เห็นข้อความใน transcript ภายใน ${MISSED_CONFIRM_MS / 1000} วินาที จึงถอนคำตอบไว้ก่อน (ถ้าข้อความถึงช้าแล้ว ${m.worker} รันซ้ำ จะถามสดในการ์ด) แถวนี้ยังอยู่ อาจถึงช้า ตรวจที่ ${m.worker} ก่อนกดอีกครั้ง`)
+  toast($, `onscope: ส่งถึง ${m.worker} ไม่ได้ (${whyNot(sent.outcome === 'dropped' ? 'unreached' : sent.outcome, m.worker, where, { found, old, adopted })}) จึงยังไม่ได้ตอบ แถวนี้ยังอยู่ กดอีกครั้งเมื่อ worker กลับมา`)
 }
 
 // Puts one line in the prompt box (an answer the pane could not send, "อื่นๆ", or the n key's new-worker
@@ -1236,7 +1248,8 @@ function whyNot(o: WakeOutcome, worker: string, at: Where | undefined, { old = f
 // --session-id and --settings make every wake fork a copy, spike). One wake per session at a time: a second press
 // meanwhile is held as busy. focus opens `claude attach <job>` in a new cmux workspace, else a Terminal window, for
 // the owner to watch; a stopped worker has nothing to attach to, so เปิด session wakes it first (wakeToOpen).
-type Target = { send: (text: string, stopShell?: boolean) => Promise<WakeOutcome>; focus: (worker: string) => Promise<boolean> }
+// confirm (ms): sent only once the woken session's transcript shows the text within it, else unconfirmed (#1124).
+type Target = { send: (text: string, stopShell?: boolean, confirm?: number) => Promise<WakeOutcome>; focus: (worker: string) => Promise<boolean> }
 const targetAt = ($: EngineInterface, at: Where | undefined): Target | undefined => (at ? bgTarget($, at.bg, at.cwd, at.job) : undefined)
 const waking = new Set<string>()
 // Why an answer is kept (queued), in the toast at the press and on its question alike. shell: its session's turn has
@@ -1365,7 +1378,7 @@ const runBare = ($: EngineInterface, claude: string) => (argv: string[], timeout
   $.process.run(argv[0] === claude ? withoutMaster(argv) : argv, { timeoutMs }).catch(() => undefined)
 function bgTarget($: EngineInterface, session: string, cwd: string | undefined, job: string | undefined): Target {
   return {
-    send: async (text, stopShell = false) => {
+    send: async (text, stopShell = false, confirm) => {
       if (waking.has(session)) return 'busy'
       const claude = await findTool($, 'claude')
       if (!claude) return 'unreached'
@@ -1395,6 +1408,7 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
           // The owner's press only: its session file read fresh at each listing, so a turn begun since is never stopped.
           ...(stopShell ? { status: (pid: number) => sessionStatus($, pid, session) } : {}),
           pidOf: sid => sessionPid($, sid),
+          ...(confirm ? { confirm } : {}),
         })
         await note($, 'wake', { session, outcome: r.outcome, detail: r.detail, ...(stopShell ? { stopShell } : {}) })
         // A shell the stop left running (kill failed, or ps could not list them) is the owner's to know: it may loop for good.

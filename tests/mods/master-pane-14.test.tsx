@@ -1,5 +1,5 @@
 import { expect } from 'claude-code/testing'
-import { type Files, textOf, AGENTS, BG_WORKERS, CLAUDE_BIN, DATA, IDLE_W3, NOW, START, label, pane, test, texts, withStatus, woke, workers, world } from './helpers/master-pane-world'
+import { type Files, type W, textOf, AGENTS, BG_WORKERS, CLAUDE_BIN, DATA, IDLE_W3, NOW, START, eventsOfKind, label, pane, test, texts, withStatus, woke, workers, world } from './helpers/master-pane-world'
 
 // #823 item 4: a call denied while the owner was away is offered again in the รอคุณ box; one press answers it in
 // D/missed-answers.jsonl and tells the worker, and the row leaves.
@@ -22,6 +22,7 @@ for (const allow of [true, false])
     expect(before).toContain('ขอซ้ำ 2 ครั้ง')
     expect(before).not.toContain('worker-9')
     await ui.press({ key: `missed-${allow ? 'allow' : 'deny'}-1700000000000-42` })
+    await land(w)
     await w.clock.advance(5_000)
     expect(answerLines(w).map(l => [l.id, l.decision, l.key, l.by, l.via])).toEqual([
       ['1700000000000-42', allow ? 'allow' : 'deny', KEY, 'owner', 'pane'],
@@ -55,6 +56,7 @@ for (const stored of [{ input: undefined, why: 'no input' }, { key: undefined, w
     expect(await label(ui, 'missed-allow-1700000000000-42')).toBe('ให้ถามใหม่')
     expect(await texts(ui)).toContain('อนุมัติจากที่นี่ไม่ได้')
     await ui.press({ key: 'missed-allow-1700000000000-42' })
+    await land(w)
     await w.clock.advance(5_000)
     expect(answerLines(w).map(l => [l.decision, l.by, l.via])).toEqual([['ask', 'owner', 'pane']])
     expect(answerLines(w).some(l => l.decision === 'allow')).toBe(false)
@@ -107,8 +109,22 @@ test('#823: an answer that reaches no worker is withdrawn, so the row shows agai
   await ui.press({ key: 'missed-allow-1700000000000-42' })
   await w.clock.advance(5_000)
   expect(answerLines(w).map(l => l.decision)).toEqual(['allow', 'withdrawn'])
+  // worker-2 is a terminal worker from before 0.3.11 (no kind): the toast says so, as every other caller's does.
+  expect(w.toasts.join('\n')).toContain('worker-2 เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0.3.11')
   await w.clock.advance(5_000)
   expect(await texts(ui)).toMatch(/worker-2 .*npm run build/)
+  await ui.unmount()
+})
+
+test('#1124: an answer to a worker with no session bound is withdrawn, and the toast says its session was not found', async ($, on) => {
+  const unbound = workers([{ name: 'worker-3', kind: 'bg', session: null, repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() }])
+  const w = world(on, { ...BG_WORKERS(), ...unbound, ...CLAUDE_BIN, ...ledger(miss()) }, { agents: [AGENTS[0]] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'missed-allow-1700000000000-42' })
+  await w.clock.advance(5_000)
+  expect(answerLines(w).map(l => l.decision)).toEqual(['allow', 'withdrawn'])
+  expect(w.toasts.join('\n')).toContain('หา session ของ worker-3 ไม่เจอ')
   await ui.unmount()
 })
 
@@ -119,6 +135,7 @@ test('AC7.11 an allow the worker let lapse unused is delivered once: its row nev
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'missed-allow-1700000000000-42' })
+  await land(w)
   await w.clock.advance(5_000)
   const told = () => woke(w).filter(t => /The owner allowed your call 1700000000000-42/.test(t ?? '')).length
   expect(told()).toBe(1)
@@ -214,5 +231,62 @@ test('#823: a press on a row the broker closed since it was drawn writes no allo
   expect(answerLines(w).map(l => l.decision)).toEqual(['reasked'])
   expect(woke(w).some(t => /1700000000000-42/.test(t ?? ''))).toBe(false)
   expect(w.toasts.join('\n')).toContain('ตอบหรือขอใหม่ไปแล้ว')
+  await ui.unmount()
+})
+
+// #1124: the worker's session had ended (not listed, lookup found no live agent). The pane woke it under its registry
+// id, Claude Code printed "woke session", and the pane logged the allow `sent` on those words alone; the call never ran.
+// A missed answer is sent only once the worker's transcript shows it, as worker.mjs --wake confirms (#1115).
+const missedDelivery = (w: W) => eventsOfKind(w, 'delivery').filter(e => e.missed === '1700000000000-42')
+// The worker's transcript, as a woken session writes it: once the next wake has run, its text as a user message,
+// stamped then. The clock moves half a second at a time until that wake shows (at most 10 s).
+async function land(w: W) {
+  const before = woke(w).length
+  for (let i = 0; i < 20 && woke(w).length === before; i++) await w.clock.advance(500)
+  w.live.transcript = `${JSON.stringify({ type: 'user', timestamp: new Date(await w.clock.now()).toISOString(), message: { role: 'user', content: woke(w).at(-1) } })}\n`
+}
+test('AC7.13 an allow woken into an ended worker session whose transcript never shows it is not logged sent: withdrawn, the toast says why, the row stays', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...ledger(miss()) }, { agents: [AGENTS[0]] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'missed-allow-1700000000000-42' })
+  await w.clock.advance(20_000)
+  expect(woke(w).at(-1)).toMatch(/The owner allowed your call 1700000000000-42/)
+  expect(missedDelivery(w).map(e => e.outcome)).toEqual(['unconfirmed'])
+  expect(answerLines(w).map(l => l.decision)).toEqual(['allow', 'withdrawn'])
+  // It may still land: the toast says so and asks to check the worker first, never that it will not resend.
+  expect(w.toasts.join('\n')).toContain('อาจถึงช้า ตรวจที่ worker-3 ก่อนกดอีกครั้ง')
+  expect(w.toasts.join('\n')).not.toContain('จึงไม่ส่งซ้ำ')
+  await w.clock.advance(5_000)
+  expect(await texts(ui)).toMatch(/worker-3 .*npm run build/)
+  await ui.unmount()
+})
+
+// PR #1125 master review: every unconfirmed answer was withdrawn, a deny too, so a row whose worker never showed the
+// text could not be closed from the pane (deny, withdrawn, deny, withdrawn…). Nothing runs on a deny: it stands.
+test('AC7.13 a deny woken into an ended worker session whose transcript never shows it stands: the row closes', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...ledger(miss()) }, { agents: [AGENTS[0]] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'missed-deny-1700000000000-42' })
+  await w.clock.advance(20_000)
+  expect(missedDelivery(w).map(e => e.outcome)).toEqual(['unconfirmed'])
+  expect(answerLines(w).map(l => l.decision)).toEqual(['deny'])
+  expect(w.toasts.join('\n')).toContain('อาจถึงช้า')
+  await w.clock.advance(5_000)
+  expect(await texts(ui)).not.toContain('npm run build')
+  await ui.unmount()
+})
+
+test('AC7.13 an allow woken into an ended worker session is logged sent once its transcript shows it', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...ledger(miss()) }, { agents: [AGENTS[0]] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'missed-allow-1700000000000-42' })
+  await land(w)
+  await w.clock.advance(5_000)
+  expect(missedDelivery(w).map(e => e.outcome)).toEqual(['sent'])
+  expect(answerLines(w).map(l => l.decision)).toEqual(['allow'])
+  expect(w.toasts.join('\n')).toContain('และบอก worker-3 แล้ว')
   await ui.unmount()
 })
