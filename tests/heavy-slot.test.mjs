@@ -20,11 +20,14 @@ function machine(t) {
   const kids = [];
   t.after(() => Promise.all(kids.map(endChild))); // before tempDir()'s hook, so it runs first
   const config = join(tempDir(), 'config');
-  const env = { PATH: process.env.PATH, HOME: join(config, '..'), CLAUDE_CONFIG_DIR: config };
+  // The memory floor off (#1133): these tests count slots, and the machine's free memory is not theirs to set; the
+  // floor's own tests set it back on and feed takeSlot the free memory they want.
+  const env = { PATH: process.env.PATH, HOME: join(config, '..'), CLAUDE_CONFIG_DIR: config, ONSCOPE_HEAVY_FLOOR: '0' };
   // A check that takes a slot, prints "held" once it has one and holds it until it is sent "release" (or killed).
-  const check = (label, extra = {}) => {
+  // `opts` is more of takeSlot's options, as code (e.g. "freePct: () => 5").
+  const check = (label, extra = {}, opts = '') => {
     const code = `const m = await import(${JSON.stringify(LIB)});
-const release = await m.takeSlot({ label: ${JSON.stringify(label)}, cwd: '/w/${label}', pollMs: 50 });
+const release = await m.takeSlot({ label: ${JSON.stringify(label)}, cwd: '/w/${label}', pollMs: 50, ${opts} });
 console.log('held');
 process.stdin.on('data', () => { release(); console.log('released'); process.exit(0); });`;
     const k = spawn(process.execPath, ['--input-type=module', '-e', code], { env: { ...env, ...extra }, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -35,13 +38,23 @@ process.stdin.on('data', () => { release(); console.log('released'); process.exi
     return k;
   };
   const cli = (...args) => spawnSync(process.execPath, [LIB, ...args], { env, encoding: 'utf8' });
+  // `heavy-slot.mjs run …` as a worker starts it, left running; its output gathers in .out.
+  const run = (args, extra = {}) => {
+    const k = spawn(process.execPath, [LIB, 'run', ...args], { env: { ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
+    k.out = '';
+    k.stdout.on('data', (d) => (k.out += d));
+    k.stderr.on('data', (d) => (k.out += d));
+    k.done = new Promise((res) => k.on('exit', (code) => res(code)));
+    kids.push(k);
+    return k;
+  };
   const file = join(config, 'onscope', 'heavy-slots.json');
   // Writes the slot file as given (an object as JSON, a string as is).
   const seed = (st) => {
     mkdirSync(join(file, '..'), { recursive: true });
     writeFileSync(file, typeof st === 'string' ? st : JSON.stringify(st));
   };
-  return { env, check, cli, file, seed };
+  return { env, check, cli, run, file, seed };
 }
 
 // An entry for this test's own process, with its real start time: alive, and its pid not given out again.
@@ -164,7 +177,7 @@ test('a bad limit is refused and changes nothing', (t) => {
     assert.equal(r.status, 1, bad);
     assert.match(r.stderr, /the limit must be a whole number from 0 to 64/);
   }
-  assert.match(m.cli('limit').stderr, /usage: heavy-slot.mjs \[limit <n>\]/);
+  assert.match(m.cli('limit').stderr, /usage: heavy-slot.mjs \[limit <n> \| floor <percent> \| run \[--label <text>\] -- <command> \[args…\]\]/);
   assert.match(m.cli().stdout, /0 of 2 in use \(limit: default\)/);
   const r = spawnSync(process.execPath, [LIB], { env: { ...m.env, ONSCOPE_HEAVY_SLOTS: 'many' }, encoding: 'utf8' });
   assert.equal(r.status, 1);
@@ -198,4 +211,107 @@ test("a check run inside a slot holder (its child, same slot file) takes no seco
   await until(() => /other waits/.test(other.out), 'other waits');
   const st = JSON.parse(readFileSync(m.file, 'utf8'));
   assert.deepEqual(st.holders.map((e) => e.label), ['a'], 'inner holds nothing of its own');
+});
+
+// #1133: a worker ran two speech-recognition jobs of 6-7 GB at once on a 16 GB Mac; nothing queued them, swap filled
+// and the desktop froze. Any heavy command now queues with `heavy-slot.mjs run -- <command>`, and a grant also needs
+// free memory.
+
+test('AC13.1 AC13.2 `run -- <command>` waits for a slot, then runs the command holding it, and exits with its code', async (t) => {
+  const m = machine(t);
+  const one = { ONSCOPE_HEAVY_SLOTS: '1' };
+  const a = m.check('a', one);
+  await until(() => held(a), 'a holds');
+  // The command prints the slot file as it runs, so the test sees it ran inside its own slot.
+  const job = `const fs = require('fs'); console.log('ran ' + JSON.stringify(JSON.parse(fs.readFileSync(${JSON.stringify(m.file)}, 'utf8')))); process.exit(3)`;
+  const r = m.run(['--label', 'asr big.wav', '--', process.execPath, '-e', job], one);
+  await until(() => /heavy-check slots: 1 of 1 in use .*0 ahead of you; asr big\.wav waits/.test(r.out), 'run says it waits');
+  await wait(300);
+  assert.doesNotMatch(r.out, /ran /, 'the command does not start while the slot is taken');
+  a.stdin.write('release\n');
+  assert.equal(await r.done, 3, r.out);
+  const during = JSON.parse(/ran (.*)/.exec(r.out)[1]);
+  assert.deepEqual(during.holders.map((e) => e.label), ['asr big.wav']);
+  assert.deepEqual(JSON.parse(readFileSync(m.file, 'utf8')).holders, [], 'the slot is free once the command ended');
+});
+
+test('AC13.1 `run` labels a job by its command, says a command that cannot start, and refuses a call without --', async (t) => {
+  const m = machine(t);
+  const r = m.run(['--', process.execPath, '-e', 'console.log(JSON.stringify(process.argv.slice(1)))', 'x y']);
+  assert.equal(await r.done, 0, r.out);
+  assert.match(r.out, /\["x y"\]/, 'arguments reach the command as given, no shell');
+  const missing = m.run(['--', '/no/such/command']);
+  assert.equal(await missing.done, 127);
+  assert.match(missing.out, /heavy-slot: \/no\/such\/command did not start: .*ENOENT/);
+  for (const bad of [['echo', 'hi'], ['--'], ['--label'], []]) {
+    const u = m.cli('run', ...bad);
+    assert.equal(u.status, 1, bad.join(' '));
+    assert.match(u.stderr, /usage: heavy-slot.mjs/);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(m.file, 'utf8')).holders, []);
+});
+
+test('AC13.3 two jobs started together (one worker, two in parallel): the second waits until the first has settled', async (t) => {
+  const m = machine(t);
+  const on = { ONSCOPE_HEAVY_FLOOR: '15' };
+  // 5 s: far more than b's start takes under a loaded suite, so b always looks while a is still settling.
+  const opts = 'freePct: () => 50, settleMs: 5000';
+  const a = m.check('a', on, opts);
+  await until(() => held(a), 'a holds');
+  const b = m.check('b', on, opts);
+  await until(() => /1 of 2 in use .*0 ahead of you; b waits for the newest job's memory to settle/.test(b.out), 'b waits for a to settle');
+  await wait(500);
+  assert.ok(!held(b), 'b does not start in the same breath as a');
+  await until(() => held(b), 'b holds once a has run 5 s');
+  const st = JSON.parse(readFileSync(m.file, 'utf8'));
+  const [x, y] = st.holders.map((e) => Date.parse(e.since));
+  assert.ok(y - x >= 5000, `b took its slot ${y - x} ms after a`);
+});
+
+test('AC13.4 a job waits while free memory is under the floor, and runs once the floor is lowered with `floor <n>`', async (t) => {
+  const m = machine(t);
+  const on = { ONSCOPE_HEAVY_FLOOR: '' }; // unset: the file's floor, else the default 15
+  const a = m.check('a', on, 'freePct: () => 50, settleMs: 0');
+  await until(() => held(a), 'a holds');
+  const b = m.check('b', on, 'freePct: () => 9, settleMs: 0');
+  await until(() => /heavy-check slots: 1 of 2 in use .*0 ahead of you; b waits for free memory \(9% free, floor 15%\)/.test(b.out), 'b waits on memory');
+  await wait(300);
+  assert.ok(!held(b), 'b does not run under the floor though a slot is free');
+  const show = () => spawnSync(process.execPath, [LIB], { env: { ...m.env, ...on }, encoding: 'utf8' }).stdout;
+  assert.match(show(), /\n {2}free memory floor: 15% \(default\), now \d+% free/);
+  assert.equal(m.cli('floor', '5').status, 0);
+  await until(() => held(b), 'b runs under the lower floor');
+  assert.match(show(), /free memory floor: 5% \(.*heavy-slots\.json\)/);
+  for (const bad of ['-1', '101', '7.5', 'low', '']) {
+    const r = m.cli('floor', bad);
+    assert.equal(r.status, 1, bad);
+    assert.match(r.stderr, /the floor must be a whole percent from 0 to 100 \(0 turns it off\)/);
+  }
+  assert.equal(JSON.parse(readFileSync(m.file, 'utf8')).floor, 5);
+});
+
+test('AC13.4 the floor reads the real free memory: at floor 100 a `run` waits for memory and its command does not start', async (t) => {
+  const m = machine(t);
+  const r = m.run(['--label', 'encode', '--', process.execPath, '-e', 'console.log("ran")'], { ONSCOPE_HEAVY_FLOOR: '100' });
+  await until(() => /encode waits for free memory \(\d+% free, floor 100%\)/.test(r.out), 'run waits on the real reading');
+  await wait(300);
+  assert.doesNotMatch(r.out, /ran/);
+  const bad = spawnSync(process.execPath, [LIB], { env: { ...m.env, ONSCOPE_HEAVY_FLOOR: 'lots' }, encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /ONSCOPE_HEAVY_FLOOR must be a whole percent from 0 to 100; got "lots"/);
+});
+
+test('AC13.5 a job alone in the queue that waited out the low-memory limit runs and says why; one behind a holder never does', async (t) => {
+  const m = machine(t);
+  const on = { ONSCOPE_HEAVY_FLOOR: '15' };
+  const a = m.check('a', on, 'freePct: () => 5, lowWaitMs: 3000');
+  await until(() => /a waits for free memory \(5% free, floor 15%\)/.test(a.out), 'a waits on memory');
+  await wait(300);
+  assert.ok(!held(a), 'a waits before the limit');
+  await until(() => held(a), 'a runs after the limit');
+  assert.match(a.out, /heavy-check slot taken: free memory still 5%, under the 15% floor, with no other heavy job running; a runs now/);
+  const b = m.check('b', on, 'freePct: () => 5, lowWaitMs: 100, settleMs: 0');
+  await until(() => /b waits for free memory/.test(b.out), 'b waits on memory');
+  await wait(600);
+  assert.ok(!held(b), 'b waits on: a heavy job of ours holds memory, and its end frees it');
 });

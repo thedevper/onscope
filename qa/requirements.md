@@ -190,6 +190,16 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC12.7 Each finding of a review is one line in the review log (`review-log.jsonl`) with its check, kind and outcome; a review with no findings adds no line.
 - AC12.8 The review never blocks: with a reviewer that errors, the report names it `skipped` and the task still reaches its commit.
 
+## R13 Heavy jobs take turns
+> "heavy jobs (ASR/whisper, ffmpeg encodes, model runs, test suites) go through the heavy-slot queue by default, including two from the same worker in parallel; the slot limit also respects free memory (a job waits when free RAM is below a floor), and the worker brief tells workers to wrap heavy commands in the slot and never run two at once" (the owner, via the master's brief for #1133, 2026-12-15)
+
+- AC13.1 `node <onscope>/scripts/lib/heavy-slot.mjs run [--label <text>] -- <command> [args…]` runs the command (no shell) once it holds a slot, with the command's own output, and exits with the command's exit code; a command that cannot start exits 127 with `heavy-slot: <command> did not start: …`; a call without `--` and a command exits 1 with the usage line.
+- AC13.2 While every slot is taken, such a `run` prints `heavy-check slots: <n> of <limit> in use (…); <k> ahead of you; <label> waits`, its command has not started, and it starts once a slot frees; while it runs, `heavy-slots.json` lists it under `holders` by its label, and after it ends the slot is free.
+- AC13.3 Two jobs started together (one worker's two parallel runs) never both start at once: the second prints `<label> waits for the newest job's memory to settle` and takes its slot no sooner than 20 s after the first took its own.
+- AC13.4 A job whose slot is free still waits while free memory is under the floor, printing `<label> waits for free memory (<n>% free, floor <f>%)`. The floor is 15 % by default, `heavy-slot.mjs floor <n>` (0 to 100) sets it for the machine and 0 turns it off; `heavy-slot.mjs` shows `free memory floor: <f>% (<where from>), now <n>% free`. On macOS free memory is the kernel's free percentage (`memory_pressure`'s figure).
+- AC13.5 A job first in the queue with no heavy job running that has waited 10 minutes on low memory runs and prints `heavy-check slot taken: free memory still <n>%, under the <f>% floor, with no other heavy job running; <label> runs now`; a job behind a running heavy job keeps waiting.
+- AC13.6 A worker's brief tells it to run each heavy command (speech recognition, video encodes, model runs, test suites) through `heavy-slot.mjs run` by its full path, and never to start two heavy commands at once.
+
 ## Roles
 | Action | owner | master | worker | peer |
 |---|---|---|---|---|

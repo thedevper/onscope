@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { DEFAULT_LIMIT } from '../scripts/lib/heavy-slot.mjs';
-import { ROOT } from './helpers.mjs';
+import { ROOT, tempDir } from './helpers.mjs';
+import * as fx from './lib/worker-fixture.mjs';
 
 // The branch rule lives in the git skill only: a copy in the brief drifted once (it accepted fix/a.b).
 test('the brief points at the git skill\'s branch rule instead of carrying its own regex', () => {
@@ -216,4 +217,24 @@ test('a worker runs only the review self-check and the master review is the one 
   assert.match(review, /read its `Runs:` and `Samples:` lines instead of running them again\. Re-run one yourself only when a merge decision rests on it or the line is missing/);
   assert.match(review, /\(1\) `simplify` \(depth 2 only\)/);
   assert.match(rules, /^11\. .*a worker runs only its self-check; the master's review of its PR is the full one\./m);
+});
+
+// #1133: a worker ran two 6-7 GB speech-recognition jobs at once and froze the Mac. AC13.6: the brief, at a start and a
+// rebrief (the two fills), tells it to run each heavy command through heavy-slot.mjs run by a full path that works, and
+// never two at once.
+test('AC13.6 the brief names heavy-slot.mjs run by a working full path, and says never two heavy commands at once', () => {
+  const s = fx.setup();
+  const line = /^- \*\*Heavy jobs take a slot too \(#1133\):\*\* .*whisper.*ffmpeg.*as `node (\/\S+\/scripts\/lib\/heavy-slot\.mjs) run --label "<what>" -- <command> <args…>`.*Never start two heavy commands at once/m;
+  const started = line.exec(fx.briefOf(s, 'heavy-a'));
+  assert.ok(started, 'the started brief has the line with the full path');
+  assert.ok(existsSync(started[1]), started[1]);
+  assert.equal(fx.start(s, 'heavy-b', ['--thread', 'shop-demo/heavy-b']).code, 0);
+  assert.equal(fx.run(s, ['--rebrief', 'heavy-b']).code, 0);
+  assert.equal(line.exec(readFileSync(join(s.data, 'briefs', 'heavy-b.md'), 'utf8'))?.[1], started[1], 'a rebrief fills it too');
+  // The named command runs a job in a slot and passes its exit code back.
+  const config = tempDir();
+  const r = spawnSync(process.execPath, [started[1], 'run', '--label', 'asr', '--', process.execPath, '-e', 'process.exit(4)'], {
+    encoding: 'utf8', timeout: 30000, env: { PATH: process.env.PATH, HOME: config, CLAUDE_CONFIG_DIR: config, ONSCOPE_HEAVY_FLOOR: '0' },
+  });
+  assert.equal(r.status, 4, r.stderr);
 });
