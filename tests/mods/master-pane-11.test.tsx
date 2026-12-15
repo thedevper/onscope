@@ -1,5 +1,5 @@
 import { expect } from 'claude-code/testing'
-import { AGENTS, CHECKOUT, NOW, START, pane, test, thread, threads, workers, world } from './helpers/master-pane-world'
+import { AGENTS, CHECKOUT, eventsOfKind, NOW, START, pane, test, thread, threads, workers, world } from './helpers/master-pane-world'
 
 // #818: a worker wrote two [รีวิว] items in one map.mjs call (two --waiting) into its registered thread, which was done:
 // map.mjs leaves review items open in a done thread. No pane had seen that thread turn done, and the pane hid every
@@ -49,5 +49,36 @@ test('#818: a review item of a done thread no worker holds stays hidden at a rel
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   expect(await flat(ui)).not.toContain('keep the old bucket?')
+  await ui.unmount()
+})
+
+// #1139: a press on a review item's choice reaches the worker like a question answer and the item leaves the list,
+// whatever the thread's status, whether the worker is idle, and whether its session restarted or is gone.
+for (const status of ['done', 'in-progress', 'waiting'])
+  for (const idle of [false, true])
+    for (const [when, agents, session] of SHAPES)
+      test(`#1139: a press on a review item of a ${status} thread (worker ${idle ? 'idle' : 'busy'}, session ${when}) reaches the worker and the item leaves`, async ($, on) => {
+        const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: file(status, session), mtimeMs: NOW - 60_000 } }, { agents, idle, cmux: idle })
+        await $.session.start(START)
+        const ui = await $.ui.mount(pane('terminal'))
+        await ui.press({ key: 'ans-worker-3-0' })
+        expect(w.delivered).toEqual(['QA-5: keep the old route? → keep (แนะนำ)'])
+        const all = await flat(ui)
+        expect(all).not.toContain('QA-5: keep the old route?')
+        expect(all).toContain('QA-7: rename the flag?')
+        await ui.unmount()
+      })
+
+// #1139: a press that arrives leaves a `press` line with its stem, and one that is dropped says why, so a click that did
+// nothing can be told from one that never reached the pane.
+test('#1139: a press on a review item is logged with its stem, and a second press while the first is in flight is logged as dropped', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: file('in-progress', 'sess-w3'), mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await Promise.all([ui.press({ key: 'ans-worker-3-0' }), ui.press({ key: 'ans-worker-3-0' })])
+  await w.clock.advance(11_000) // the poll writes the buffered lines
+  const stem = 'answer:worker-3\n[รีวิว] QA-5: keep the old route?'
+  expect(eventsOfKind(w, 'press').filter(e => e.stem === stem)).toHaveLength(2)
+  expect(eventsOfKind(w, 'press.dropped').map(e => [e.stem, e.why])).toEqual([[stem, 'lock held']])
   await ui.unmount()
 })

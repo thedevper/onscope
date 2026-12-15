@@ -1606,7 +1606,9 @@ async function decideMerge($: EngineInterface, pair: string, join: boolean) {
 async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[], twins: Question[] = []) {
   await note($, 'answer.pressed', { worker: q.worker, question: q.text, option, twins: twins.map(x => x.worker) })
   // A twin whose own answer was already sent (not yet seen), or that the master's chat decided, is not answered twice.
-  for (const x of [q, ...twins.filter(t => !answered.has(keyOf(t)))].filter(x => !chatClosed(x))) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
+  const targets = [q, ...twins.filter(t => !answered.has(keyOf(t)))].filter(x => !chatClosed(x))
+  if (!targets.length) await note($, 'press.dropped', { stem: `answer:${keyOf(q)}`, why: 'every target already answered or decided in the master chat' })
+  for (const x of targets) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
 }
 
 // A question's item id in the pane, by its slot (slotOf): Button keys must be unique per question.
@@ -1678,7 +1680,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     return
   }
   const batch = unsent.length > 1 || partial ? picked : [q]
-  if (!batch.length) return
+  if (!batch.length) return note($, 'press.dropped', { stem: `answer:${keyOf(q)}`, why: 'no picked question left to send' })
   // The owner answers this worker: its ข้อความ rows are seen (here, not in sendAnswer, which a limit wake uses too).
   await seeWorker($, q.worker)
   // ส่งเท่าที่ตอบ: the owner chose to send part of a set; the message says so, and that the rest is still open.
@@ -2743,6 +2745,7 @@ function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string
     void note($, 'press', { stem: stem ?? null }).catch(() => undefined)
     if (stem !== undefined) {
       if (inFlight.has(stem)) {
+        void note($, 'press.dropped', { stem, why: waits ? 'lock held, kept to run after' : 'lock held' }).catch(() => undefined)
         if (waits) queued.set(stem, work)
         toast($, waits ? 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ' : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ')
         return
