@@ -177,11 +177,21 @@ test('--go records a go for the worker at the reviewed head; only in the master,
   assert.equal(g.by, 'master');
   // A go is no decision on any request or question.
   assert.match(run(s, ['--approved', 'refund', g.id]).stdout, /^NOT APPROVED/);
+  // #1134: a worktree on another branch than the one the worker was started on: the go names that branch.
+  assert.equal(typeof a.w.branch, 'string');
+  git('switch', '-q', '-c', 'docs/trial');
+  const moved = run(s, ['--go', 'refund', head, '--deploys', 'no']);
+  assert.equal(moved.code, 0, moved.stderr);
+  assert.match(moved.stdout, new RegExp(`Its branch is docs/trial \\(not ${a.w.branch}, the one it was started on: the go is recorded for docs/trial alone\\)`));
+  assert.equal(a.records().at(-1).branch, 'docs/trial');
+  git('switch', '-q', '-C', a.w.branch);
+  assert.equal(run(s, ['--go', 'refund', head, '--deploys', 'no']).code, 0);
+  assert.equal(a.records().at(-1).branch, undefined, 'on its own branch the go names none');
   assert.match(run(s, ['--go', 'refund', 'no-such-ref', '--deploys', 'no']).stderr, /no-such-ref is no commit in refund's worktree/);
   assert.match(run(s, ['--go', 'nobody', head]).stderr, /no worker named nobody/);
   assert.match(run(s, ['--go', 'refund']).stderr, /--go takes the worker and the reviewed head/);
   assert.match(run(s, ['--go', 'refund', head], { ONSCOPE_MASTER: '' }).stderr, /not an onscope master session/);
-  assert.equal(a.records().length, 1);
+  assert.equal(a.records().length, 3, 'the three goes above, nothing for the refused runs');
 });
 
 // #674: a merge that deploys went live on a go the owner never said yes to (the deploy path was "unknown"). The go says
@@ -238,10 +248,10 @@ test('--go says whether the merge deploys: no, the owner\'s allowed merge questi
   rec({ id: 'a-66666666' });
   const ok = run(s, ['--go', 'refund', head, '--deploys', 'a-66666666']);
   assert.equal(ok.code, 0, ok.stderr);
-  assert.match(ok.stdout, /Its branch is chore\/refund: name that one in the go line, and say it deploys to live on the owner's yes a-66666666\./);
+  assert.match(ok.stdout, /Its branch is chore\/refund \(not feat\/refund, the one it was started on: the go is recorded for chore\/refund alone\): name that one in the go line, and say it deploys to live on the owner's yes a-66666666\./);
   assert.equal(a.records().findLast((r) => r.kind === 'go').deploys, 'a-66666666');
   const no = run(s, ['--go', 'refund', head, '--deploys', 'no']);
-  assert.match(no.stdout, /Its branch is chore\/refund: name that one in the go line\. Send refund/);
+  assert.match(no.stdout, /Its branch is chore\/refund \(not feat\/refund, the one it was started on: the go is recorded for chore\/refund alone\): name that one in the go line\. Send refund/);
   git('switch', '-q', '--detach');
   assert.match(run(s, ['--go', 'refund', head, '--deploys', 'no']).stdout, /on no branch now \(detached HEAD\)/);
 });

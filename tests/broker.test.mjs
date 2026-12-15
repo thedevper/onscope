@@ -360,6 +360,13 @@ test('safety.mjs set/preview and secret-scan asks from a worker always go to the
     const first = start(s.env, input(command));
     const req = await pending(s.queue);
     writeFileSync(join(s.queue, `${req.id}.decision`), `allow ${req.nonce}\n`);
+    // #1132: a push to main is a merge, which runs only on the master's go: the owner's allow denies it, saying so.
+    if (command === 'git push origin main') {
+      const held = decisionOf(await first.done);
+      assert.equal(held.behavior, 'deny', command);
+      assert.match(held.message, /a merge runs only on the master's recorded go/);
+      continue;
+    }
     assert.deepEqual(decisionOf(await first.done), { behavior: 'allow' }, 'the allow carries no updatedPermissions');
     const again = start(s.env, input(command));
     const next = await pending(s.queue);

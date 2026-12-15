@@ -442,18 +442,48 @@ function ownRepoPush(dir, worktree, branch, merge = false, why = {}) {
   if (def === undefined) return merge || no(`the clone's default branch cannot be read (origin/HEAD and the branch's reflog name none): ${SET_HEAD}`);
   return def === '' ? no('the clone\'s origin/HEAD names no branch of origin') : def === branch ? no(`${branch} is the clone's default branch`) : true;
 }
+// #1134: a worker moved to a second branch of its own (git switch -c) and every push of it went to the owner. A branch
+// counts as made by the worker when git's oldest reflog line for it is its creation (`branch: Created from …`), dated at
+// or after the worker's start (to the second, as git dates it), and it is none of: main, master, the clone's default
+// branch, a branch another registered worker was started on, or one whose origin/<branch> ref was there before the
+// worker started (an existing remote branch checked out anew). A reflog that cannot be read counts as not made here.
+let registry = []; // the other workers in workers.json, set before serve
+function madeSince(worker, branch) {
+  const since = startedMs(worker);
+  if (!Number.isFinite(since) || /^(?:main|master)$/.test(branch)) return false;
+  if (registry.some((w) => w !== worker && w?.branch === branch)) return false;
+  const run = (...a) => spawnSync('git', ['-C', worker.worktree, ...a], { encoding: 'utf8', timeout: 5000 });
+  const def = defaultOf((_, ...a) => run(...a), worker.worktree, branch);
+  if (!def || def === branch) return false;
+  // The oldest line of a ref's reflog: { at: epoch ms, what }, or undefined.
+  const first = (ref) => {
+    const r = run('reflog', 'show', '--date=unix', '--format=%gd%x09%gs', ref);
+    const m = r.status === 0 && /@\{(\d+)\}\t(.*)$/.exec(r.stdout.trimEnd().split('\n').at(-1) ?? '');
+    return m ? { at: Number(m[1]) * 1000, what: m[2] } : undefined;
+  };
+  const start = Math.floor(since / 1000) * 1000;
+  const made = first(`refs/heads/${branch}`);
+  if (!made || !/^branch: Created from /.test(made.what) || made.at < start) return false;
+  const remote = run('show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`);
+  if (remote.status === 0) {
+    const seen = first(`refs/remotes/origin/${branch}`);
+    if (!seen || seen.at < start) return false;
+  } else if (remote.status !== 1) return false;
+  return true;
+}
 // The worker's own branch a lease push (or with `re` MERGE, a merge push) sends, or undefined: the branch checked out in its worktree (worktrees share
 // one clone's refs, so another worker's branch is a local branch here too), pushed from the worktree's own repo (not
 // one made inside it, git init sub) to itself (a remote.origin.push mapping would send it to another ref, main, with no
 // :<dst> on the line), and never the clone's default branch.
 // Only the merge push (`merge` true, goPush) passes a clone's default branch it cannot read.
-function ownLease(input, worker, re, merge = false, why = {}) {
+function ownLease(input, worker, re, merge = false, why = {}, goBranch = undefined) {
   const branch = pushedBranch(input, worker.worktree, re);
   if (!branch) return undefined;
   if (headBranch(worker.worktree) !== branch) return (why.text = `${branch} is not the branch checked out in your worktree`), (why.other = true), undefined;
   // #846 item 4: own is the branch the worker was started on (workers.json branch), not one it switched to later (a
-  // shared branch); a record from before 0.4.23 has none, and then HEAD's branch stands in.
-  if (typeof worker.branch === 'string' && worker.branch !== branch) return (why.text = `${branch} is not the branch you were started on (${worker.branch})`), (why.other = true), undefined;
+  // shared branch); a record from before 0.4.23 has none, and then HEAD's branch stands in. #1134: also a branch it
+  // made in its worktree since it started (madeSince), and for the merge push the branch the master's go names.
+  if (typeof worker.branch === 'string' && worker.branch !== branch && !(merge && goBranch === branch) && !madeSince(worker, branch)) return (why.text = `${branch} is not the branch you were started on (${worker.branch})`), (why.other = true), undefined;
   return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, merge, why) ? branch : undefined;
 }
 // The worker's latest go, recorded since it started and spent by no merge yet (a go-merge record carrying its id), or
@@ -481,7 +511,7 @@ const spend = (lib, D, input, worker, go) => lib.record(D, {
 // rules) runs on the master's go as the merge push does, and spends it: one gh call of plain words (no shell operator,
 // quote or expansion, no --admin) that pins the go's reviewed head (gh pr merge --match-head-commit <sha>, or the merge
 // endpoint's sha field), so GitHub itself refuses the merge when the PR's head is not that commit. Any other form,
-// an unpinned merge included, waits for the owner.
+// an unpinned merge included, waits in the pane, where no press runs it (#1132, mergeCall).
 const GH_MERGE = /^gh (?:pr merge|api)(?: [\w./:#=@-]+)*$/;
 async function goMerge(input, worker, D, why = {}) {
   if (input.tool_name !== 'Bash') return false;
@@ -507,21 +537,21 @@ async function goMerge(input, worker, D, why = {}) {
     if (!n.startsWith('-')) positional.push(w);
     else if (VALUED.test(n)) opts.push([n, v ?? words[++i]]);
     else if (FLAGS.test(n) && v === undefined) opts.push([n]);
-    else return no(`${WHY[n] ?? `${n.slice(0, 40)} is no option a go merge takes${/^-[^-]./.test(n) ? ' (write a short option and its value apart)' : ''}`}: it waits for the owner`);
+    else return no(`${WHY[n] ?? `${n.slice(0, 40)} is no option a go merge takes${/^-[^-]./.test(n) ? ' (write a short option and its value apart)' : ''}`}: it is no go merge, and no press in the pane runs it`);
   }
-  if (positional.length !== 1 || (api && !/^\/?repos\/[\w.-]+\/[\w.-]+\/pulls\/\d+\/merge$/.test(positional[0]))) return no(api ? 'a go merge names the endpoint once, as repos/<owner>/<repo>/pulls/<n>/merge: it waits for the owner' : 'a go merge names one PR: it waits for the owner');
+  if (positional.length !== 1 || (api && !/^\/?repos\/[\w.-]+\/[\w.-]+\/pulls\/\d+\/merge$/.test(positional[0]))) return no(api ? 'a go merge names the endpoint once, as repos/<owner>/<repo>/pulls/<n>/merge: it is no go merge, and no press in the pane runs it' : 'a go merge names one PR: it is no go merge, and no press in the pane runs it');
   const named = (re) => opts.filter(([n]) => re.test(n));
   // The merge endpoint takes PUT alone, named once: gh sends POST without -X, which the endpoint refuses (a 404), and
   // a go spent on that call would be lost.
   const method = named(/^(?:-X|--method)$/);
-  if (api && !(method.length === 1 && method[0][1] === 'PUT')) return no('a merge call goes through only with -X PUT, named once: add it, or it waits for the owner');
+  if (api && !(method.length === 1 && method[0][1] === 'PUT')) return no('a merge call goes through only with -X PUT, named once: add it, since no press in the pane runs it');
   // The endpoint's fields: sha, merge_method, commit_title and commit_message, nothing else.
   const fields = named(/^(?:-f|-F|--field|--raw-field)$/).map(([, v]) => v ?? '');
   const odd = fields.find((v) => !/^(?:sha|merge_method|commit_title|commit_message)=/.test(v));
-  if (odd !== undefined) return no(`the field ${odd.split('=')[0].slice(0, 40) || '(empty)'} is none a go merge takes: it waits for the owner`);
+  if (odd !== undefined) return no(`the field ${odd.split('=')[0].slice(0, 40) || '(empty)'} is none a go merge takes: it is no go merge, and no press in the pane runs it`);
   // The pinned sha: --match-head-commit <sha>; on the endpoint, the one field named sha.
   const pinned = api ? fields.filter((v) => /^sha=/.test(v)).map((v) => v.slice(4)) : named(/^--match-head-commit$/).map(([, v]) => v ?? '');
-  if (pinned.length !== 1 || !/^[0-9a-f]{40}$/.test(pinned[0])) return no(`the merge names no head: run it with ${api ? '-X PUT … -f sha=<the reviewed head, 40 hex>' : '--match-head-commit <the reviewed head, 40 hex>'}, the head the master's go names, or it waits for the owner`);
+  if (pinned.length !== 1 || !/^[0-9a-f]{40}$/.test(pinned[0])) return no(`the merge names no head: run it with ${api ? '-X PUT … -f sha=<the reviewed head, 40 hex>' : '--match-head-commit <the reviewed head, 40 hex>'}, the head the master's go names, since no press in the pane runs it`);
   try {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
@@ -537,6 +567,78 @@ async function goMerge(input, worker, D, why = {}) {
   }
 }
 
+// #1132: a worker's merge ran 13 s after the owner pressed merge on its [อนุมัติ] question, with no go recorded: a go-held
+// merge waited in the pane like any request, and an allow there (the owner's press, or the master's --approve) let it
+// run. The owner's press is the deploy yes, not the go, so a merge call never runs on a press, --approve or re-offer:
+// only goPush or goMerge let one through. A merge call is a simple command of the line that is a GitHub-side merge (gh
+// pr merge, gh api naming pulls/<n>/merge, mergePullRequest or PullRequestAutoMerge, as the worker settings' ask rules
+// raise them) or a git push that writes main, master or the clone's default branch (a refspec's destination, HEAD or a
+// bare push while that branch is checked out, --all, --mirror). A line the parser fails on holds nothing (it waits as
+// before). Gives a short reason, or ''.
+async function mergeCall(input, worker) {
+  if (input.tool_name !== 'Bash') return '';
+  try {
+    const { shellWords } = await import('./shell-words.mjs');
+    const cwd = String(input.cwd || worker.worktree || process.cwd());
+    const run = (...a) => spawnSync('git', ['-C', worker.worktree, ...a], { encoding: 'utf8', timeout: 5000 });
+    let defaults;
+    const isDefault = (b) => {
+      const name = b.replace(/^\+/, '').replace(/^(?:refs\/)?heads\//, '');
+      if (/^(?:main|master)$/.test(name)) return true;
+      defaults ??= (worker.worktree && defaultOf((_, ...a) => run(...a), worker.worktree, headBranch(worker.worktree) ?? '')) || '';
+      return Boolean(defaults) && name === defaults;
+    };
+    for (const step of shellWords(String(input.tool_input?.command ?? ''))) {
+      const words = step.w.filter((x, i) => !(x.assign && step.w.slice(0, i).every((y) => y.assign))).map((x) => x.t);
+      if (words[0] === 'env') words.shift();
+      const prog = String(words[0] ?? '').split('/').at(-1);
+      if (prog === 'gh') {
+        // gh takes -R/--repo <repo> before the subcommand too (gh pr -R acme/app merge 7, measured for #1005).
+        const args = words.slice(1).filter((x, k, a) => !x.startsWith('-') && !/^(?:-R|--repo)$/.test(a[k - 1] ?? ''));
+        if (args[0] === 'pr' && args[1] === 'merge') return 'gh pr merge';
+        if (words[1] === 'api' && words.some((x) => /pulls\/[^/\s]+\/merge\b|mergePullRequest|PullRequestAutoMerge/i.test(x))) return 'a merge through gh api';
+        continue;
+      }
+      if (prog !== 'git') continue;
+      // git's own options before the subcommand: -C <dir>, -c <k=v>, --git-dir <p> and the others that take a value
+      // as the next word (master review of #1142), or written --name=value.
+      let i = 1;
+      let dir = cwd;
+      while (i < words.length && words[i].startsWith('-')) {
+        if (words[i] === '-C') dir = resolve(dir, words[++i] ?? '');
+        else if (/^(?:-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--list-cmds)$/.test(words[i])) i++;
+        i++;
+      }
+      const shortName = (spec) => {
+        const dst = spec.includes(':') ? spec.slice(spec.indexOf(':') + 1) : spec;
+        return dst.replace(/^\+/, '').replace(/^(?:refs\/)?heads\//, '');
+      };
+      if (words[i] !== 'push') {
+        // A git line read past (an option this list lacks): fail closed when a later push word names the default.
+        const j = words.indexOf('push', i);
+        const hit = j > 0 && words.slice(j + 1).find((x) => !x.startsWith('-') && isDefault(shortName(x)));
+        if (hit) return `a push to ${shortName(hit)}`;
+        continue;
+      }
+      const rest = words.slice(i + 1);
+      if (rest.some((x) => /^--(?:all|mirror|branches)$/.test(x))) return 'a push of every branch';
+      const VALUED = /^(?:--repo|--receive-pack|--exec|-o|--push-option)$/;
+      const pos = rest.filter((x, k) => !x.startsWith('-') && !VALUED.test(rest[k - 1] ?? ''));
+      // With --repo <remote> (or --repo=<remote>) the remote is that option's, so every positional is a refspec.
+      const specs = rest.some((x) => x === '--repo' || x.startsWith('--repo=')) ? pos : pos.slice(1);
+      const head = () => headBranch(dir) ?? '';
+      if (!specs.length && isDefault(head())) return `a push of ${head()}`;
+      for (const spec of specs) {
+        const dst = spec.includes(':') ? spec.slice(spec.indexOf(':') + 1) : spec;
+        const name = dst.replace(/^\+/, '') === 'HEAD' ? head() : dst;
+        if (name && isDefault(name)) return `a push to ${name.replace(/^\+/, '').replace(/^(?:refs\/)?heads\//, '')}`;
+      }
+    }
+  } catch {}
+  return '';
+}
+const HELD = (what) => `${what} is a merge, and a merge runs only on the master's recorded go (worker.mjs --go), never on a press in the pane or a master --approve: the owner's press is the deploy yes, not the go (#1132). Nothing ran. Report the merge as ready to the master, and run it again as the go line names it once the go is recorded.`;
+
 // #625: the merge rule's last push, `git push origin <branch>:main` after the squash, runs on the master's go
 // (worker.mjs --go, a `go` line in approvals.jsonl): a plain push (no force, no +) of the worker's own branch to main,
 // when the worker's latest go has carried no merge push yet and the push is a fast-forward of the clone's origin/main
@@ -549,17 +651,30 @@ async function goPush(input, worker, D, why = {}) {
   // is the worker's own to fix, as on its own push, so it carries no `by`: only the go rule's own reasons below lead
   // with the go.
   const refused = {};
-  const branch = ownLease(input, worker, MERGE, true, refused);
+  let lib;
+  try {
+    lib = await import('../skills/master/scripts/lib/approve.mjs');
+  } catch {
+    return false; // a library that fails: the request is queued, as any other
+  }
+  // #1134: the branch the latest go names (worker.mjs --go records it when the worktree is on another branch than the
+  // registry's) counts as the worker's own for this push; read again under the lock below, where it must still match.
+  const named = (go) => (typeof go?.branch === 'string' && go.branch ? go.branch : undefined);
+  let goBranch;
+  try {
+    goBranch = named(unspentGo(lib, D, worker, () => {}));
+  } catch {}
+  const branch = ownLease(input, worker, MERGE, true, refused, goBranch);
   if (!branch) {
     if (refused.text) [why.text, why.other, why.by] = [refused.text, refused.other, undefined];
     return false;
   }
   try {
-    const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
     return withLock(join(D, lib.APPROVALS_FILE), () => {
       const go = unspentGo(lib, D, worker, no);
       if (!go) return false;
+      if (named(go) && named(go) !== branch) return no(`the go ${go.id} is for branch ${named(go)}, not ${branch}: push that branch, or ask the master for a go naming ${branch}`);
       if (spawnSync('git', ['-C', worker.worktree, 'merge-base', '--is-ancestor', 'refs/remotes/origin/main', `refs/heads/${branch}`], { stdio: 'ignore', timeout: 5000 }).status !== 0) return no(`${branch} is not a fast-forward of origin/main in your clone: git fetch origin, rebase onto origin/main, run the check, and ask the master for a new --go`);
       spend(lib, D, input, worker, go);
       return true;
@@ -695,7 +810,9 @@ async function serve(input, worker, D) {
   // #823: the owner pressed อนุมัติ on this exact call's re-offer row in the pane after its wait ran out: it runs once.
   // Before the switches, so a re-run a switch would allow too still uses the owner's allow, never leaving it unused to
   // show its row again after the call ran (PR #982 code-review).
-  if (await reoffered(input, worker, D)) answer('allow');
+  // #1132: a merge call runs only on the go (goPush, goMerge below), never on a re-offer or an allow in the queue.
+  const held = await mergeCall(input, worker);
+  if (!held && (await reoffered(input, worker, D))) answer('allow');
   const why = {};
   // Owner 2026-11-27: a worker's own push of its own branch, plain or with a lease (ownPush), runs whatever the push
   // switch says; the switch still rules every other push line (pushRunsBySwitch) and the owner's own sessions.
@@ -790,7 +907,8 @@ async function serve(input, worker, D) {
     // An empty file may be a pane write still in progress: wait for the next poll.
     const text = readText(decisionPath);
     if (text) {
-      if (text === `allow ${nonce}` || text === `allow ${nonce}\n`) answer('allow');
+      if ((text === `allow ${nonce}` || text === `allow ${nonce}\n`) && !held) answer('allow');
+      if (held && text.startsWith('allow')) answer('deny', HELD(held));
       answer('deny', DENIED);
     }
     // Owner 2026-11-27 (#571 deferral removed): a request no one answered is a plain deny, removed from the queue.
@@ -995,6 +1113,7 @@ try {
   }
   const worker = plain && (reg?.workers ?? []).find((w) => w.session === input.session_id);
   if (worker) {
+    registry = reg.workers;
     try {
       await serve(input, worker, D);
     } catch (err) {

@@ -21,7 +21,9 @@ function setup({ switches, config = {}, grants = [], approvals = [], originHead 
     wt = tempDir();
     git(wt, 'init', '-q', '-b', 'main');
     git(wt, 'commit', '-q', '--allow-empty', '-m', 'init');
-    git(wt, 'branch', 'feat/a');
+    // #1134: made before the worker started (git dates its reflog line by GIT_COMMITTER_DATE), so it is no branch the
+    // worker made itself.
+    execFileSync('git', ['branch', 'feat/a'], { cwd: wt, stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_COMMITTER_DATE: '2026-10-01T00:00:00Z' } });
     git(wt, 'switch', '-q', '-c', 'fix/demo');
     git(wt, 'update-ref', 'refs/remotes/origin/main', 'main');
     if (originHead) git(wt, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
