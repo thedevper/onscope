@@ -83,7 +83,7 @@ test('a brief names the plugin-authoring skill only when the worker\'s files tak
   no.forEach((a, i) => {
     const b = briefs[yes.length + i];
     assert.doesNotMatch(b, /plugin-authoring/, a[1]);
-    assert.match(b, /why none applied, in your report\.\n\nHow a worker works:/, a[1]);
+    assert.match(b, /has the whole rule\.\n\nHow a worker works:/, a[1]);
   });
 });
 

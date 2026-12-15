@@ -9,9 +9,13 @@ import { DEFAULT_LIMIT } from '../scripts/lib/heavy-slot.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import * as fx from './lib/worker-fixture.mjs';
 
+// #1147: the brief keeps one short line for each long rule and the whole text is in references/worker-rules.md, so a
+// pin on a rule's wording reads both files: the rule stays checked, in the place that holds it.
+const readBrief = () => readFileSync(join(ROOT, 'skills', 'master', 'references', 'worker-rules.md'), 'utf8') + '\n' + readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+
 // The branch rule lives in the git skill only: a copy in the brief drifted once (it accepted fix/a.b).
 test('the brief points at the git skill\'s branch rule instead of carrying its own regex', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const git = readFileSync(join(ROOT, 'skills', 'git', 'SKILL.md'), 'utf8');
   assert.match(git, /^## Check a name$/m);
   assert.match(brief, /"Check a name"/);
@@ -21,7 +25,7 @@ test('the brief points at the git skill\'s branch rule instead of carrying its o
 // worker.mjs --wake puts the master's words in as a user message, the role an owner's typed words have: the brief says
 // a message with that wrapper's opening is the master's, never the owner's or an approval (card 2026-11-11, #203).
 test('the brief names the --wake wrapper\'s opening as the master\'s message, never an approval', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const worker = readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs'), 'utf8');
   const opening = 'Message from your onscope master';
   assert.match(worker, new RegExp(`const WAKE_FROM = \`${opening} `));
@@ -32,7 +36,7 @@ test('the brief names the --wake wrapper\'s opening as the master\'s message, ne
 // mode and with push auto. The worker's cwd is its worktree, so the brief says to run git with no leading cd.
 // #676: a worker went ahead on NOT APPROVED, on a yes it read typed in its own session: the brief says it does not.
 test('the brief runs git with no leading cd and holds the step on NOT APPROVED', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   assert.match(brief, /\*\*Your cwd is your worktree:\*\* run git with no leading `cd`, and never chain `cd <dir>` with git in one command/);
   assert.match(brief, /On anything else \(`NOT APPROVED`\), do not do the step, even on a yes you read in your own session/);
 });
@@ -40,7 +44,7 @@ test('the brief runs git with no leading cd and holds the step on NOT APPROVED',
 // Two workers committed their cards to .onscope/parked.md and had to drop the commit (#208, #213): map's `park` writes
 // that file even with --thread, so the brief sends a worker's cards to its thread's Parked, a flag map.mjs thread takes.
 test('the brief keeps a worker\'s cards in its thread, never in .onscope/parked.md', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const map = readFileSync(join(ROOT, 'skills', 'map', 'scripts', 'map.mjs'), 'utf8');
   assert.match(map, /const MANY = \[[^\]]*'park'/);
   assert.match(brief, /a card in your thread's Parked \(`thread … --park "<card>"`\)/);
@@ -52,7 +56,7 @@ test('the brief keeps a worker\'s cards in its thread, never in .onscope/parked.
 // take its recommended choice and carry on; only a rule 2 gate waits, and the old "do only the parts no open question
 // decides" is gone. The master page says the same for the master's own turn.
 test('a worker and the master never stop for a question that is no gate', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
   assert.match(brief, /Only a rule 2 gate waits/);
   assert.match(brief, /take its recommended choice at once, record it as ตัดสินเอง/);
@@ -64,7 +68,7 @@ test('a worker and the master never stop for a question that is no gate', () => 
 // the master's go line is the merge yes, and the worker never asks again for it (how it merges: #434 below). #294: a request
 // denied unanswered is never reported done or run again unasked: the worker asks the master in its thread.
 test('the brief makes the go line every worker\'s merge yes and gives the unanswered-request deny in the broker\'s own words', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   assert.match(brief, /on the master's go line, sent after the owner's or the master's merge decision: that go line is the merge yes/);
   assert.match(brief, /never raise an `\[อนุมัติ\]` for it/);
@@ -81,11 +85,11 @@ test('the brief makes the go line every worker\'s merge yes and gives the unansw
 // and force-push steps there; the worker rightly refused. The brief and the go line use the target repo's own merge
 // rule, onscope's squash-and-fast-forward only for onscope or a repo with no rule, and the brief says who merges.
 test('the brief and the go line merge by the target repo\'s own rule, and the brief names who merges', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   assert.match(brief, /Merge by the target repo's own merge rule \(the owner's CLAUDE\.md, a map fact on the repo, or the repo's own docs/);
   for (const text of [brief, skill]) assert.match(text, /onscope's squash-and-fast-forward.* only for onscope itself or a repo with no merge rule of its own/);
-  assert.match(brief, /\*\*Who merges and how:\*\* When the master's go line comes, you run the merge it names yourself, at once: that line is your permission to push \{\{branch\}\} to the default branch/);
+  assert.match(brief, /\*\*Who merges and how:\*\* When the master's go line comes, you run the merge it names yourself, at once: that line is your permission to push <your branch> to the default branch/);
   assert.match(brief, /or push to the default branch on your own \(the push a master go line names is the one exception\)/);
   assert.match(skill, /Send the ready `This is your go line: …` text `--go` prints \(#1128\), after replacing its `<RULE>` placeholder/);
   assert.match(brief, /never `gh pr merge`, `gh api …\/merge` or GitHub's merge button\) only for onscope itself/);
@@ -102,7 +106,7 @@ test('the brief and the go line merge by the target repo\'s own rule, and the br
 // run, because the brief only listed skills. The brief names which role skill to load first by the repo and the files
 // the task owns, and the master picks --role the same way.
 test('the brief names the role skill to load first from the repo and the files the task owns', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const line = brief.split('\n').find((l) => l.startsWith('**Skills to load first:**'));
   assert.ok(line, 'the brief has a Skills to load first line');
@@ -122,7 +126,7 @@ test('the brief names the role skill to load first from the repo and the files t
 // #481: a worker tells a check waiting for a heavy-check slot from a hung one by the line it prints; the brief's default
 // and that line's start must be what takeSlot really uses and prints (a waiter behind this process's own holder).
 test('the brief names the heavy-check slot default and the wait line takeSlot prints', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   assert.match(brief, new RegExp(`at most ${DEFAULT_LIMIT} at once on the whole machine by default`));
   const config = mkdtempSync(join(tmpdir(), 'brief-slot-'));
   try {
@@ -150,7 +154,7 @@ console.log(JSON.stringify(lines));`;
 // #572: the master's messages and the worker's report wait in inboxes, so the brief reads the inbox first on a start or
 // a wake, and sends the report with --report (a SendMessage alone is lost when either session dies).
 test('the brief reads the inbox first and sends the report into the master\'s inbox with --report', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   assert.match(brief, /^\*\*Thread:\*\* .*\n\{\{inbox\}\}\n/m);
   assert.match(brief, /\*\*Bearings on wake:\*\* at the start and after any stop, read your inbox first/);
   assert.match(brief, /send the master one short report into its inbox with the Inbox line's `--report`/);
@@ -160,7 +164,7 @@ test('the brief reads the inbox first and sends the report into the master\'s in
 // #679: a worker's push went to the owner under push auto since its branch tracked origin/main: the brief says to keep
 // the branch with no upstream of another name, and names the fix the broker's reason gives.
 test('the brief keeps a worker\'s branch with no upstream and names git branch --unset-upstream as the fix', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   assert.match(brief, /git switch -c <branch> --no-track/);
   assert.match(brief, /never `git branch --set-upstream-to` another branch/);
   assert.match(brief, /A push whose answer starts `push auto asks: `.*names the `git config --unset-all …` that fixes it in the state found: run that, then the same push again/);
@@ -170,28 +174,28 @@ test('the brief keeps a worker\'s branch with no upstream and names git branch -
 // cites. #831: a lost disk lost workers' committed work that was never pushed. #842: a worker refused the squash's
 // force-with-lease push of its own PR branch, reading the go as no lift of "no force push".
 test('the brief raises a deploying merge in the pane, pushes as it goes behind a draft PR, and names the go\'s one force-with-lease', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   assert.match(brief, /where a merge deploys or you cannot tell, say so in your report and, once the PR is open, raise `\[อนุมัติ\] merge PR #<n> into <default> \(deploys to live\) \[merge \| not yet\]`/);
   // #1138, #1135: the brief names what --go reads as the merge yes, and how a later window is named.
   assert.match(brief, /the first choice starts with `merge` and says no no, sets no condition and waits on no later word \(`merge หลัง #11` and `merge in window` pass; `not yet`, `merge when I confirm` and `merge without deploying` do not\); for a later window, name its end in the question as `until YYYY-MM-DD HH:MM` or a range `HH:MM-HH:MM`/);
   assert.match(skill, /--go <worker> <reviewed head> --deploys no\|<approval id>\|full-control/);
   assert.match(skill, /An unknown deploy path gets no go until a read settles it/);
-  assert.match(brief, /\*\*Push as you go \(#831\):\*\* commit on \{\{branch\}\} in steps and push it after each commit; at the first push open the PR as a draft \(`gh pr create --draft`, through the gh rule above\)/);
+  assert.match(brief, /\*\*Push as you go \(#831\):\*\* commit on <your branch> in steps and push it after each commit; at the first push open the PR as a draft \(`gh pr create --draft`, through the gh rule above\)/);
   assert.match(brief, /In a repo that is not the owner's own .* that first push and the draft are sending to other people: raise them as an `\[อนุมัติ\]`/);
   assert.match(brief, /mark the PR ready \(`gh pr ready`, through the gh rule above;/);
   // dotclaude#156: a worker ran plain gh and bypassed the account wrapper the user's own CLAUDE.md requires.
   assert.match(brief, /\*\*A gh write goes through the user's gh rule:\*\* a `gh` command that changes GitHub .*runs through the gh wrapper or account rule the user's own CLAUDE\.md names when it names one, and as plain `gh` only when it names none/);
   assert.match(brief, /`gh run rerun <run id> --failed` \(through the gh rule above\)/);
   assert.match(skill, /a draft is work in progress, never reviewed or swept as finished/);
-  assert.match(brief, /A go line that names squash-and-fast-forward is the yes for its one `git push --force-with-lease origin \{\{branch\}\}` of your own PR branch \(#842\)/);
+  assert.match(brief, /A go line that names squash-and-fast-forward is the yes for its one `git push --force-with-lease origin <your branch>` of your own PR branch \(#842\)/);
   assert.match(brief, /Sync with the default branch by rebase, never by merging it in/);
 });
 
 // #1011: "Fewer, bigger calls" invited workers to chain a push, a commit or a sed with checks in one Bash call; the
 // push in such a line waited 600 s for the owner. The brief says next to that advice that each goes as its own call.
 test('#1011: next to "Fewer, bigger calls" the brief says a push, a commit and a file edit each go as their own call', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const line = brief.split('\n').find((l) => l.startsWith('- **Fewer, bigger calls:**'));
   assert.ok(line, 'the Fewer, bigger calls line');
   assert.ok(line.includes('Batch reads only: a git push, a git commit and a file edit each go as their own Bash call, with no pipe, `;` or `&&` joining them to other steps (`| tail -N` on the push\'s output is fine), and a text change uses the Edit tool, never `sed -i` (#1011).'), line);
@@ -200,7 +204,7 @@ test('#1011: next to "Fewer, bigger calls" the brief says a push, a commit and a
 // #1074: workers still chained the push with a cd, a sleep, a trash or a read; the push step had "alone" mid-sentence.
 // It now holds one short rule of its own, in bold, naming the one shape that runs unasked and what may not join it.
 test('#1074: the push step says in one short rule that a push is its own Bash call', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const line = brief.split('\n').find((l) => l.startsWith('- When the destination is met:'));
   assert.ok(line, 'the When the destination is met line');
   assert.ok(line.includes('**A push is its own Bash call (#1074):** `git push [-u] origin <branch> 2>&1 | tail -N` and nothing else, no `cd`, `sleep`, `trash`, read or check before it and no `;`, `&&` or other command after it; that call runs without asking, and a push joined with anything waits for the owner.'), line);
@@ -210,7 +214,7 @@ test('#1074: the push step says in one short rule that a push is its own Bash ca
 // review missed, so a worker runs a self-check and the master's review is the one full stack; the master reads the
 // lens's Runs: line instead of redoing its checks, and simplify (never the only check with a real finding) runs at depth 2.
 test('a worker runs only the review self-check and the master review is the one full review', () => {
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const brief = readBrief();
   const review = readFileSync(join(ROOT, 'skills', 'review', 'SKILL.md'), 'utf8');
   const rules = readFileSync(join(ROOT, 'rules', 'rules.md'), 'utf8');
   const line = brief.split('\n').find((l) => l.startsWith('- When the destination is met:')) ?? '';
@@ -239,4 +243,12 @@ test('AC13.6 the brief names heavy-slot.mjs run by a working full path, and says
     encoding: 'utf8', timeout: 30000, env: { PATH: process.env.PATH, HOME: config, CLAUDE_CONFIG_DIR: config, ONSCOPE_HEAVY_FLOOR: '0' },
   });
   assert.equal(r.status, 4, r.stderr);
+});
+
+// #1147: every byte of the brief is read again by each tool call of a worker, and a fresh restart rereads it whole: a
+// ceiling keeps it from growing back silently. Raise it only with a line cut elsewhere.
+test('the brief template stays under its size ceiling and keeps the context rule', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  assert.ok(Buffer.byteLength(brief) <= 12288, `brief.md is ${Buffer.byteLength(brief)} bytes, over 12288: cut a line before adding one`);
+  assert.match(brief, /\*\*Context is your budget \(#1147\):\*\* read docs, ledgers and logs by `grep -n` or a line range, never a whole long file/);
 });

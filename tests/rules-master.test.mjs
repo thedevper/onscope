@@ -97,7 +97,8 @@ test('the master keeps routine events to one line, its open decisions in the pan
   assert.match(keep, /`<onscope data>\/owner-decisions\.md`/);
   const pane = readFileSync(join(ROOT, 'mods', 'lib', 'decisions.ts'), 'utf8');
   assert.match(pane, /export const DECISIONS_FILE = 'owner-decisions\.md'/, 'the file the skill names is the one the pane reads');
-  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  // #1147: the brief's Report line is short; the whole rule is in the references file.
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'references', 'worker-rules.md'), 'utf8');
   assert.match(brief, /send the master one short report[^\n]*what the master must do[^\n]*whether a merge deploys\. Only these[^\n]*goes in your thread \(its decisions/);
 });
 
