@@ -1,0 +1,64 @@
+import { expect } from 'claude-code/testing'
+import { AGENTS, CHECKOUT, eventsOfKind, NOW, START, pane, test, thread, threads, workers, world } from './helpers/master-pane-world'
+
+// #1139: a pane that stopped answering the mouse (the host's mouse mode stuck) must say so and give a way back that
+// needs no mouse and no quit of the host app: a line when no press arrived for 10 minutes while items wait, and the x
+// key (and /master-pane) that draws it again.
+const Q = '[รีวิว] QA-5: keep the old route? [keep (แนะนำ) | drop]'
+const at = new Date(NOW - 60_000).toISOString()
+const file = thread('thread:checkout', 'new checkout page', Q)
+  .replace('waiting_on_owner:', `waiting_at: ${at}\nwaiting_set: ${at}\nwaiting_stamps: ${at}\nwaiting_stamps_at: ${at}\nwaiting_on_owner:`)
+  .replace('session: sess-x', 'session: sess-w3').replace(/^status: .*$/m, 'status: in-progress')
+const flat = async (ui: { findAll: (q: object) => Promise<{ text: string }[]> }) => (await ui.findAll({})).map(n => n.text).join('\n')
+const STALL = 'ไม่มีการกดเข้า pane มา'
+// An [อนุมัติ] item counts as waiting on the owner (a [รีวิว] item never does).
+const ASK = file.replace('[รีวิว] QA-5: keep the old route? [keep (แนะนำ) | drop]', '[อนุมัติ] push main? [push | wait]')
+
+test('#1139: with an item waiting and no press for 10 minutes the pane says how to get it back', { mockedBudgetMs: 12 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: ASK, mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await flat(ui)).not.toContain(STALL)
+  await w.clock.advance(11 * 60_000)
+  const all = await flat(ui)
+  expect(all).toContain(STALL)
+  expect(all).toContain('/master-pane')
+  await ui.unmount()
+})
+
+test('#1139: a press, any button, restarts the 10 minutes', { mockedBudgetMs: 21 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: ASK, mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(9 * 60_000)
+  await ui.press({ key: 'help' })
+  await w.clock.advance(9 * 60_000)
+  expect(await flat(ui)).not.toContain(STALL)
+  await w.clock.advance(2 * 60_000)
+  expect(await flat(ui)).toContain(STALL)
+  await ui.unmount()
+})
+
+test('#1139: nothing waiting, no stall line however long it is quiet', { mockedBudgetMs: 31 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers() }, {})
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(30 * 60_000)
+  expect(await flat(ui)).not.toContain(STALL)
+  await ui.unmount()
+})
+
+test('#1139: x draws the pane again, logs pane.redraw, and clears the line', { mockedBudgetMs: 12 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: ASK, mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(11 * 60_000)
+  expect(await flat(ui)).toContain(STALL)
+  const opens = eventsOfKind(w, 'pane.open').length
+  await ui.press({ key: 'redraw' })
+  await w.clock.advance(11_000) // the poll writes the buffered lines
+  expect(eventsOfKind(w, 'pane.redraw')).toHaveLength(1)
+  expect(eventsOfKind(w, 'pane.open').length).toBe(opens + 1)
+  expect(await flat(ui)).not.toContain(STALL)
+  await ui.unmount()
+})

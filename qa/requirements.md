@@ -149,6 +149,8 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC9.9 `worker.mjs --fresh <name>` with no handoff note from the worker's session exits 1, changes nothing, and prints the exact note command with that session id filled in (#1130).
 - AC9.10 An adopted worker's brief never says `restart me fresh`: it says the master never restarts it fresh and to carry on; `worker.mjs --inbox master` and the broker watch name no `--fresh` for its report and say to tell it to carry on; `--fresh` refuses it saying the same (#1136).
 - AC9.11 A report that only mentions `restart me fresh` (not the whole report nor its end) gets no `--fresh` hint in `worker.mjs --inbox master` or the broker watch (#1130).
+- AC9.12 With an item waiting on the owner and no press (a click or a hotkey) in the pane for 10 minutes, the pane shows one `⚠` line saying how many minutes and that `x` or `/master-pane` draws it again; any press, `x`, `/master-pane`, or nothing waiting removes or withholds the line (#1139).
+- AC9.13 Pressing `x` (the วาดใหม่ button, or the key) in the pane closes and opens it again with the keyboard in it, and logs `pane.redraw` and `pane.open` with `by: x` in the pane's event log (#1139).
 
 **Open:** AC9.3 fails on the developer Mac in a known case (issue #753: after a restart in an Orca tab the pane did not open and `/master-pane` was `Unknown command`); the cause is not yet known.
 

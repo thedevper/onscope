@@ -54,6 +54,7 @@ import type { Thread } from './lib/threads'
 const PANE = 'onscope-master'
 const TITLE = 'onscope master'
 const POLL_MS = 1_000
+const STALL_MS = 10 * 60_000 // #1139: no press for this long while items wait, the pane says how to get it back
 const AGENTS_TTL_MS = 5_000
 const AGENTS_STALE_MS = 60_000
 const REOPEN_HOLD_MS = 60_000 // a reopened session takes a few seconds to show in `claude agents`
@@ -219,6 +220,10 @@ let phoneMore = false // the phone layout's one fold: board, latest, reports and
 const phoneDetails = new Set<string>() // #618: request cards whose reason, push why and cwd the phone layout shows, opened by i
 const phoneAsks = new Set<string>() // #618: [อนุมัติ] questions (itemId) whose whole text and ไม่ทำ/เก็บไว้ทีหลัง/อื่นๆ the phone shows
 let showParked = false // the พักไว้ list, opened from its counter
+let lastPressAt = 0 // #1139: when a press (a click or a key) last reached the pane; 0 until one does
+let pollNow = 0 // the poll's clock: the draw's own `now` is as old as its last read, and the clock alone redraws nothing
+let stallWaiting = false // the last draw had items waiting on the owner
+let paneSeenAt = 0 // when the pane was last drawn fresh (first draw, or after x): a stall is counted from here at the earliest
 const openFeed = new Set<string>() // ข้อความ rows opened in full, by `${worker}\n${at}`
 const openReports = new Set<string>() // workers whose report is opened in the รายงาน tab
 const doneToasted = new Set<string>() // workers whose finish was toasted (a load seeds it silently)
@@ -2737,10 +2742,26 @@ async function reportProblem($: EngineInterface, D: string, surface: RenderSurfa
   toast($, `onscope: บันทึกรายงานปัญหาแล้ว ${path}${copied.isCopied ? ' (คัดลอก path แล้ว)' : ''}`)
 }
 
+// #1139: every press, a click or a hotkey, stamps the time, so the pane can tell that nothing has reached it for a while.
+function stamp($: EngineInterface) {
+  void $.clock.now().then(n => { lastPressAt = n }).catch(() => undefined)
+}
+
+// x: draw the pane again (closed, then opened with the keys). The way out of a pane that no longer answers the mouse
+// without quitting the host app; the slash command /master-pane does the same open from the prompt.
+async function redrawPane($: EngineInterface) {
+  await note($, 'pane.redraw', { sinceLastPress: lastPressAt ? 'known' : 'never' })
+  paneSeenAt = 0
+  await $.ui.close({ id: PANE }).catch(() => undefined)
+  await openPane($, await currentTheme($), true, 'x')
+  $.ui.invalidate('ui.render')
+}
+
 // One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight
 // (its own Button's work, nothing else); any other press meanwhile is refused with a toast.
 function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string, waits = false): () => void {
   return () => {
+    stamp($)
     // A press that reaches the plugin leaves a line, so a press that does nothing shows whether it arrived at all.
     void note($, 'press', { stem: stem ?? null }).catch(() => undefined)
     if (stem !== undefined) {
@@ -3504,7 +3525,9 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   current()
   // #545: the master writing owner-decisions.md redraws too, so a decision it adds shows within a poll.
   const owned = top?.find(x => x.name === DECISIONS_FILE)
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${[...looseGone].join()}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
+  pollNow = now
+  const stallDue = stallWaiting && paneSeenAt > 0 && now - Math.max(lastPressAt, paneSeenAt) >= STALL_MS // #1139: crossing 10 minutes redraws once
+  const sig = `${stallDue}#` + files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${[...looseGone].join()}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -3700,6 +3723,7 @@ export const register: Register = on => {
       $.ui.invalidate('ui.render')
       return { text: `onscope: master pane ใช้ธีม ${theme}` }
     }
+    paneSeenAt = 0 // #1139: opening it again starts a new 10 minutes before the stall line
     await openPane($, await currentTheme($), true, 'command')
     return { text: 'onscope: เปิด master pane แล้ว' }
   })
@@ -3904,7 +3928,7 @@ export const register: Register = on => {
         {counter('ว่าง', count('ว่าง'), P.dim)}
         {counter('เสร็จ', count('เสร็จ'), P.done)}
         <Box key="count-parked" flexDirection="column">
-          <Button key="parked" plain hotkey="p" onPress={() => { showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.dim}>{showParked ? 'พักไว้ ▴' : 'พักไว้ ▾'}</Text></Button>
+          <Button key="parked" plain hotkey="p" onPress={() => { stamp($); showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.dim}>{showParked ? 'พักไว้ ▴' : 'พักไว้ ▾'}</Text></Button>
           <Text bold color={P.text}>{parked}</Text>
         </Box>
       </Box>
@@ -4466,7 +4490,7 @@ export const register: Register = on => {
     }
     const unread = snap.rows.filter(r => r.report && !r.report.read).length
     const tab = (v: View, label: string) => (
-      <Button key={`view-${v}`} plain hotkey={v} dimColor={view !== v} onPress={() => { view = v; $.ui.invalidate('ui.render') }}>{view === v ? <Text bold underline color={P.accent}>{label}</Text> : label}</Button>
+      <Button key={`view-${v}`} plain hotkey={v} dimColor={view !== v} onPress={() => { stamp($); view = v; $.ui.invalidate('ui.render') }}>{view === v ? <Text bold underline color={P.accent}>{label}</Text> : label}</Button>
     )
 
     drawn = items
@@ -4493,11 +4517,16 @@ export const register: Register = on => {
     const hidden = [onBoard ? `รอคุณในบอร์ด ${onBoard}` : '', reviews.length ? `รีวิว ${reviews.length}` : '', fresh ? `ข้อความใหม่ ${fresh}` : '', olds.length ? `คำถามเก่า ${olds.length}` : ''].filter(Boolean).join(' · ')
     const foldKey = (
       <Box key="phone-keys" flexDirection="row" flexWrap="wrap" columnGap={2}>
-        <Button key="phone-more" plain hotkey="o" onPress={() => { phoneMore = !phoneMore; $.ui.invalidate('ui.render') }}><Text color={P.accent} underline>{phoneMore ? 'o  ซ่อนบอร์ด ล่าสุด รายงาน ▴' : `o  บอร์ด ล่าสุด รายงาน${hidden ? ` · ${hidden}` : ''} ▾`}</Text></Button>
-        {(parked > 0 || showParked) && <Button key="parked" plain hotkey="p" onPress={() => { showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.accent} underline>{showParked ? 'p  พักไว้ ▴' : `p  พักไว้ ${parked} ▾`}</Text></Button>}
+        <Button key="phone-more" plain hotkey="o" onPress={() => { stamp($); phoneMore = !phoneMore; $.ui.invalidate('ui.render') }}><Text color={P.accent} underline>{phoneMore ? 'o  ซ่อนบอร์ด ล่าสุด รายงาน ▴' : `o  บอร์ด ล่าสุด รายงาน${hidden ? ` · ${hidden}` : ''} ▾`}</Text></Button>
+        {(parked > 0 || showParked) && <Button key="parked" plain hotkey="p" onPress={() => { stamp($); showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.accent} underline>{showParked ? 'p  พักไว้ ▴' : `p  พักไว้ ${parked} ▾`}</Text></Button>}
       </Box>
     )
     // ON SCOPE's warnings are the only place a worker outside its owns shows: the phone keeps them as lines.
+    if (!paneSeenAt) paneSeenAt = now
+    stallWaiting = waiting > 0
+    const stallAt = Math.max(now, pollNow)
+    const stalled = waiting > 0 && stallAt - Math.max(lastPressAt, paneSeenAt) >= STALL_MS
+    const stallLine = stalled ? <Text key="stalled" wrap="wrap" color={P.warn}>⚠ มีรายการรอคุณ แต่ไม่มีการกดเข้า pane มา {Math.floor((stallAt - Math.max(lastPressAt, paneSeenAt)) / 60_000)} นาทีแล้ว ถ้ากดไม่ติด กด x หรือพิมพ์ /master-pane ใน master เพื่อวาด pane ใหม่ (ไม่ต้องปิด Orca)</Text> : null
     const scopeWarn = problemsInScope.map(s => <Text key={`phone-scope-${s.name}`} wrap="wrap" color={s.owns ? P.warn : P.dim}>{s.owns ? `⚠ ${s.name} นอก owns ${s.inside}/${s.edited}: ${s.outside.slice(0, 2).join(', ')}${s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}` : `${s.name} ไม่มี owns`}</Text>)
     const rows = e.props.scroll?.bodyRows
     const tree = (
@@ -4507,6 +4536,7 @@ export const register: Register = on => {
           <Text color={P.dim}>{clock(now)}</Text>
         </Box>
         {phone ? summary : cockpit}
+        {stallLine}
         {!phone && parkedBox}
         {waitBox}
         {decisionsBox}
@@ -4530,8 +4560,9 @@ export const register: Register = on => {
         <Box flexGrow={1} />
         <Box flexDirection="row" gap={2} flexWrap={phone ? 'wrap' : undefined}>
           <Button key="new-worker" plain hotkey="n" onPress={onPress($, () => answer($, 'เริ่ม worker ใหม่: '))}>worker ใหม่</Button>
-          <Button key="help" plain hotkey="h" onPress={() => { help = !help; $.ui.invalidate('ui.render') }}>ช่วย</Button>
+          <Button key="help" plain hotkey="h" onPress={() => { stamp($); help = !help; $.ui.invalidate('ui.render') }}>ช่วย</Button>
           <Button key="report" plain hotkey="r" onPress={onPress($, () => reportProblem($, D, e.surface))}>รายงานปัญหา</Button>
+          <Button key="redraw" plain hotkey="x" onPress={onPress($, () => redrawPane($))}>วาดใหม่</Button>
         </Box>
         {help && (
           <Box key="help-box" flexDirection="column" borderStyle="round" borderColor={P.dim} paddingX={1}>
@@ -4543,6 +4574,7 @@ export const register: Register = on => {
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>r  รายงานปัญหา: เก็บสิ่งที่ pane เห็นและทำล่าสุดลงไฟล์ใน incidents/ ไว้ให้ตามรอยได้</Text>
             <Text>ทิ้ง / ปิด  ซ่อนรายการนั้นจนกว่าต้นทางจะเปลี่ยน · คืนที่ทิ้งไว้  เอากลับมาทั้งหมด</Text>
+            <Text>x  วาด pane ใหม่ (ใช้เมื่อกดหรือเลือกข้อความใน pane ไม่ได้) · ถ้าคีย์ก็ไม่ติด พิมพ์ /master-pane ในช่องพิมพ์ของ master</Text>
             <Text>Tab  เดินไปตามปุ่ม · Esc  คืนคีย์บอร์ดให้ช่องพิมพ์</Text>
           </Box>
         )}
