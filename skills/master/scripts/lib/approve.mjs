@@ -343,6 +343,67 @@ const ALL = /\ball\b|ทั้งหมด|ทุกตัว|ทุกอัน
 const LIST = /^\s*(?:[-*]\s*)?(\d{1,3})[.)]\s+(.*)$/m;
 export const isMerge = (text) => MERGE.test(String(text));
 export const isStop = (text) => STOP.test(String(text));
+// #1138, #1137: the owner's yes to a worker's [อนุมัติ] merge question, the one check --go and --approved both read: the
+// question's words name a merge, in any language, and the choice pressed (undefined: a typed yes, no choice) starts with
+// the merge word and says no no in it. A condition the owner chose ("merge หลัง #11", "merge in window") is still a yes:
+// the master times the go; a typed earlier order is stricter (--approved adds isStop).
+const MERGE_FIRST = /^(?:merge|squash|เมิร์จ|เมิร์ส)(?![A-Za-z])/i;
+// The self-check's security review of #1138: a choice that waits on the owner ("when I confirm", "รอผมสั่ง", "hold"),
+// sets a condition ("if", "unless", "ถ้า") or leaves part out ("without deploying", "except") is still no yes; only an
+// outside order ("after #11", "หลัง #11") or a window ("in window", "until 12:00") is.
+const NO_IN_CHOICE = /\b(?:no|not|never|don'?t|can'?t|cannot|cancel|stop|skip|wait|hold|later|when|if|unless|without|except|but|once)\b|\?|ไม่|อย่า(?!ง)|ห้าม|ยกเลิก|หยุด|รอ|ถ้า|ยกเว้น|เว้น|เมื่อ|ทีหลัง|ไว้ก่อน/i;
+// The question's own words, without its tag and its trailing [a | b] choices: what it asks, not what it offers.
+const askedWords = (question) => unTagged(String(question ?? '')).replace(/\[[^\]]*\|[^\]]*\][^[]*$/, '');
+export const mergeYes = (question, choice) => isMerge(askedWords(question))
+  && (choice === undefined || (MERGE_FIRST.test(choiceLabel(choice)) && !NO_IN_CHOICE.test(choice)));
+// #1135: when a merge yes lapses, as ms, if its question names a window: a range ("05:00-12:00", "05:00 ถึง 12:00")
+// ends at its end, "until"/"ถึง"/"ก่อน" a time at that time, "at"/"ตอน"/"เวลา" a time an hour after it. Times are the
+// master's local time (as the owner reads the pane), HH:MM only; the day is a YYYY-MM-DD before the time, else a weekday
+// or tomorrow/พรุ่งนี้ in the question, else the next time that clock time comes after the yes. Capped at 24 h after the
+// yes (`at`); null when the question names no window or only one already over: the one-hour rule (RELAY_MS) stays.
+const DAY_MS = 24 * 3_600_000;
+const CLOCK = String.raw`(?<![\d:.])(?:(\d{4})-(\d{2})-(\d{2})[ T])?([01]?\d|2[0-3]):([0-5]\d)(?![\d:])`;
+const WINDOW_FORMS = [
+  [new RegExp(`${CLOCK}\\s*(?:-|–|—|~|\\bto\\b|ถึง)\\s*${CLOCK}`, 'gi'), 'range'],
+  [new RegExp(`(?:\\b(?:until|till|by|before)\\b|ถึง|ก่อน|ภายใน)\\s*${CLOCK}`, 'gi'), 'until'],
+  [new RegExp(`(?:\\bat\\b|ตอน|เวลา)\\s*${CLOCK}`, 'gi'), 'at'],
+];
+const WEEKDAYS = [/\bsun(?:day)?\b|อาทิตย์/i, /\bmon(?:day)?\b|จันทร์/i, /\btue(?:s|sday)?\b|อังคาร/i, /\bwed(?:nesday)?\b|พุธ/i, /\bthu(?:rs|rsday)?\b|พฤหัส/i, /\bfri(?:day)?\b|ศุกร์/i, /\bsat(?:urday)?\b|เสาร์/i];
+export function mergeUntil(question, at) {
+  // A time in a choice ("[merge | wait until 23:00]") is no window the question names (the master's review of #1140).
+  let text = askedWords(question);
+  const yes = new Date(at);
+  if (!Number.isFinite(at)) return null;
+  const week = WEEKDAYS.findIndex((w) => w.test(text));
+  const shift = /\btomorrow\b|พรุ่งนี้/i.test(text) ? 1 : week >= 0 ? (week - yes.getDay() + 7) % 7 : null;
+  // A clock time on its own date, else on the day `day` gives ([y, m, d] of the range's start, or the yes's day shifted).
+  const clock = (m, i, day) => {
+    const [y, mo, d, h, mi] = m.slice(i, i + 5);
+    const [Y, M, D] = y ? [+y, +mo - 1, +d] : day ?? [yes.getFullYear(), yes.getMonth(), yes.getDate() + (shift ?? 0)];
+    // own: its own date; fixed: on a set day (its own or the range start's), so never moved to the next coming.
+    return { t: new Date(Y, M, D, +h, +mi).getTime(), own: !!y, fixed: !!(y || day), ymd: [Y, M, D] };
+  };
+  const ends = [];
+  for (const [form, kind] of WINDOW_FORMS) {
+    for (const m of text.matchAll(form)) {
+      const first = clock(m, 1);
+      // A range's end with no date of its own is on its start's day, dated or not.
+      const end = kind === 'range' ? clock(m, 6, first.own ? first.ymd : undefined) : first;
+      let t = end.t + (kind === 'at' ? RELAY_MS : 0);
+      // Over midnight: an end with no date of its own at or before its start is the next day's when the day is set (a
+      // dated start, a weekday, tomorrow); with no day named it is the next 02:00 after the yes (below), so a yes at
+      // 00:30 inside a 23:00-02:00 window ends that same night.
+      if (kind === 'range' && !end.own && end.t <= first.t && (end.fixed || shift !== null)) t += DAY_MS;
+      // A clock time with no day named is its next coming after the yes.
+      if (!end.fixed && shift === null && t <= at) t += DAY_MS;
+      ends.push(t);
+    }
+    // A range's own words ("ถึง", a time) are no second window.
+    text = text.replace(form, ' ');
+  }
+  const end = Math.max(...ends.filter((t) => t > at));
+  return Number.isFinite(end) ? Math.min(end, at + DAY_MS) : null;
+}
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // What an order points at: PR numbers ("#3", "PR 3") and, apart from them, numbers on the master's list.
 const PR_REF = /(?:\bPR\s*#?|#)(\d{1,5})(?![\w-])/gi;

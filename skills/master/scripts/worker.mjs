@@ -111,7 +111,7 @@ import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/liv
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeUntil, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief } from './lib/role.mjs';
@@ -1583,12 +1583,17 @@ function deployYes(name, w, said) {
   const at = Date.parse(r?.via === 'pane' && r?.promptAt ? r.promptAt : r?.at ?? '');
   if (r && since.some((t) => !(at >= t))) fail(`no go: ${said} is open again for ${name} since ${new Date(Math.max(...since)).toISOString()}, after its last decision (${r.at}): that yes was for an earlier ask. ${how}`);
   const picked = r?.choice ?? choicesOf(r?.what ?? '')[0];
-  if (!r || r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || !isMerge(unTagged(r.what ?? '')) || (picked !== undefined && (!isMerge(picked) || isStop(picked)))) {
+  // #1138: the same merge-yes check --approved reads (mergeYes), so a press it recorded in any language is a go.
+  if (!r || r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || !mergeYes(r.what, picked)) {
     fail(`no go: ${said} is no merge the owner allowed for ${name} (${r ? `its last decision is ${r.decision} by ${r.by}${r.what ? ` on "${String(r.what).slice(0, 80)}"` : ''}` : 'no decision recorded for it'}): ${how}`);
   }
   // #864: once the question has left the thread, its allow counts for an hour, as --approved reads one (RELAY_MS): an
   // older yes may be for an earlier PR asked in the same words.
-  if (!since.length && !(Date.now() - at < RELAY_MS)) fail(`no go: the owner's yes ${said} for ${name} is from ${r.at}, over an hour old, and the question is no longer open: ask the owner again. ${how}`);
+  // #1135: a question that names a window holds its yes until the window's end (at most 24 h), not the hour.
+  // The window's end binds while the question is still open too (the master's review of #1140).
+  const until = mergeUntil(r.what, at);
+  if (until !== null && !(Date.now() < until)) fail(`no go: the owner's yes ${said} for ${name} held until ${new Date(until).toISOString()}, the end of the window its question names, and that has passed: ask the owner again. ${how}`);
+  if (!since.length && until === null && !(Date.now() - at < RELAY_MS)) fail(`no go: the owner's yes ${said} for ${name} is from ${r.at}, over an hour old, and the question is no longer open: ask the owner again. ${how}`);
   return said;
 }
 // Owner 2026-11-30 (gemini-proof): the review skill runs Gemini at depth 1 and 2 when the gemini-review plugin is
@@ -1735,7 +1740,8 @@ async function approve(name, [id, verdict, choice, ...more]) {
   if (allow && !proof.ok && file) {
     const chosen = choice ?? choices[0];
     const mergeQ = q !== undefined && isMerge(unTagged(q));
-    if (mergeQ ? isMerge(chosen ?? 'merge') && !isStop(chosen ?? '') : mergePush(req)) {
+    // #1138: mergeYes, as --go reads the allow; a typed earlier order passes only a plain one (no condition: isStop).
+    if (mergeQ ? mergeYes(q, chosen) && !isStop(chosen ?? '') : mergePush(req)) {
       const o = orderProof(rows, name, Date.now(), { pr: /#(\d+)/.exec(q ?? '')?.[1], since: decidedAt });
       proof = o.ok ? { ...o, via: 'order' } : { ok: false, why: `${proof.why}; nor is there an earlier order: ${o.why}` };
     } else if (mergeQ) proof.why += `; an earlier merge order passes only a plain merge choice, and "${chosen}" is none`;

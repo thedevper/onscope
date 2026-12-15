@@ -173,6 +173,8 @@ test('the brief raises a deploying merge in the pane, pushes as it goes behind a
   const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   assert.match(brief, /where a merge deploys or you cannot tell, say so in your report and, once the PR is open, raise `\[อนุมัติ\] merge PR #<n> into <default> \(deploys to live\) \[merge \| not yet\]`/);
+  // #1138, #1135: the brief names what --go reads as the merge yes, and how a later window is named.
+  assert.match(brief, /the first choice starts with `merge` and says no no, sets no condition and waits on no later word \(`merge หลัง #11` and `merge in window` pass; `not yet`, `merge when I confirm` and `merge without deploying` do not\); for a later window, name its end in the question as `until YYYY-MM-DD HH:MM` or a range `HH:MM-HH:MM`/);
   assert.match(skill, /--go <worker> <reviewed head> --deploys no\|<approval id>\|full-control/);
   assert.match(skill, /An unknown deploy path gets no go until a read settles it/);
   assert.match(brief, /\*\*Push as you go \(#831\):\*\* commit on \{\{branch\}\} in steps and push it after each commit; at the first push open the PR as a draft \(`gh pr create --draft`, through the gh rule above\)/);

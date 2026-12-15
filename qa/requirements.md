@@ -130,6 +130,8 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC8.7 In a repo whose merge to main deploys, the master's merge question says in words that merging deploys to live, and no go is sent without the owner's yes or `FULL CONTROL <project>`.
 - AC8.8 A destination that says "PR, not merged" gets no go: its PR is still open after the master's review.
 - AC8.9 After a go, a worker's `git push origin <branch>:main` of a branch that is not its own (not the one checked out in its worktree, or not the one it was started on) is refused, and the reason names that branch (#942).
+- AC8.10 A worker's `[อนุมัติ]` merge question worded in any language (its words name the merge) whose first choice starts with `merge`, such as `merge หลัง #11`, and that the owner pressed, makes `worker.mjs --go <worker> <head> --deploys <id>` print `go recorded for <worker> at <head>`; a press on `not yet` is refused with `no go: <id> is no merge the owner allowed` (#1138, #1137).
+- AC8.11 When that merge question names a window end (`until YYYY-MM-DD HH:MM`, a range `HH:MM-HH:MM`, a weekday or `tomorrow`), `--go --deploys <id>` passes until that end, at most 24 hours after the press, and after it is refused with `held until <time>, the end of the window its question names`; a question that names no window still passes for one hour after the press once it has left the worker's thread (#1135).
 
 ## R9 Restart and resume, keeping the pane
 > "restart and resume keeping the pane" (the owner, via the master's brief, 2026-11-30)

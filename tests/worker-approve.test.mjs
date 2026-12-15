@@ -577,6 +577,46 @@ test('--go --deploys <id>: an allow over an hour old whose question has left the
   assert.equal(stillOpen.code, 0, stillOpen.stderr);
 });
 
+// #1138, #1137: the owner pressed "merge หลัง #11" on a Thai merge question; --approved recorded it, --go refused it as
+// no merge. #1135: a yes for a later window lapsed after an hour. Both read mergeYes / mergeUntil (approve.mjs).
+test('--go --deploys <id>: AC8.10 a Thai merge question pressed "merge หลัง #N" is a go; AC8.11 a stated window holds the yes until its end (#1138, #1135)', async () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'reviewed');
+  const head = git('rev-parse', 'HEAD');
+  const rec = (id, what, choice, ago) => appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - ago).toISOString(), worker: 'refund', kind: 'question', what, decision: 'allow', choice, by: 'owner', via: 'master', id })}\n`);
+  const thai = '[อนุมัติ] merge PR #12 (tests only) เข้า main ทันทีหลัง #11 เข้าแล้ว; การ merge จะ deploy เว็บอีกรอบ [merge หลัง #11 | not yet]';
+  rec('a-10001000', thai, 'merge หลัง #11', 60_000);
+  const go = run(s, ['--go', 'refund', head, '--deploys', 'a-10001000']);
+  assert.equal(go.code, 0, go.stderr);
+  // The same question pressed "not yet" is still no go.
+  rec('a-10002000', thai, 'not yet', 60_000);
+  assert.match(run(s, ['--go', 'refund', head, '--deploys', 'a-10002000']).stderr, /no go: a-10002000 is no merge the owner allowed for refund/);
+  // A window that ends in two hours, its yes given three hours ago: still good. One that ended ten minutes ago: no go,
+  // and the refusal names the window's end.
+  const local = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+  rec('a-10003000', `[อนุมัติ] merge PR #12 into main only in the window, until ${local(Date.now() + 2 * 3_600_000)} [merge in window | not yet]`, 'merge in window', 3 * 3_600_000);
+  const inWindow = run(s, ['--go', 'refund', head, '--deploys', 'a-10003000']);
+  assert.equal(inWindow.code, 0, inWindow.stderr);
+  rec('a-10004000', `[อนุมัติ] merge PR #12 into main only in the window, until ${local(Date.now() - 10 * 60_000)} [merge in window | not yet]`, 'merge in window', 3 * 3_600_000);
+  const over = run(s, ['--go', 'refund', head, '--deploys', 'a-10004000']);
+  assert.equal(over.code, 1, over.stdout);
+  assert.match(over.stderr, /no go: the owner's yes a-10004000 for refund held until .*, the end of the window its question names, and that has passed: ask the owner again/);
+  assert.equal(a.records().filter((r) => r.kind === 'go').length, 2);
+  // The master's review of #1140: a window's end binds while the question is still open in the thread too.
+  const openQ = `[อนุมัติ] merge PR #13 into main (deploys to live) until ${local(Date.now() - 10 * 60_000)} [merge | not yet]`;
+  const { questionId } = await import('../skills/master/scripts/lib/approve.mjs');
+  rec(questionId(openQ), openQ, 'merge', 3 * 3_600_000);
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: waiting\nowner: ${a.w.session}\nwaiting_on_owner: ${openQ}\nwaiting_at: ${new Date(Date.now() - 4 * 3_600_000).toISOString()}\n---\n# refund\n`);
+  const openOver = run(s, ['--go', 'refund', head, '--deploys', questionId(openQ)]);
+  assert.equal(openOver.code, 1, openOver.stdout);
+  assert.match(openOver.stderr, /held until .*, the end of the window its question names, and that has passed/);
+  assert.equal(a.records().filter((r) => r.kind === 'go').length, 2);
+});
+
 // #864 item 3: a flag where it does not apply was ignored; it is refused, and nothing runs.
 test('--deploys outside --go and --respawn-all with any other flag are refused (#864)', () => {
   const s = setup();
