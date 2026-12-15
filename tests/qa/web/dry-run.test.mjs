@@ -406,3 +406,17 @@ test('dry run: a trace that cannot be saved never fails a bug test; the run name
   const report = qa(dir, env, 'report').json.body;
   assert.match(report, /BUG-7 AC1\.2 a count after a second page.* Playwright could not save its trace .* run again with no trace after the other bug tests, it passes\./);
 });
+
+// #1131: a webServer that exits at once ran no test, and the run still said ok:true with 0 passed, 0 failed and exit 0.
+// qa SKILL rule 4: a product that does not start is "not run", never a pass.
+test('dry run: a webServer that exits at once is "not run": ok false, a non-zero exit, its last output in the summary (#1131)', { skip, timeout: 300_000 }, () => {
+  const dir = sandbox();
+  writeFileSync(join(dir, 'dies.mjs'), "console.log('boot line 1'); console.error('Error: cannot bind port 4173'); process.exit(1);\n");
+  writeFileSync(join(dir, 'playwright.config.ts'), readFileSync(join(dir, 'playwright.config.ts'), 'utf8').replace('node server.mjs', 'node dies.mjs'));
+  const r = qa(dir, {}, 'run');
+  assert.notEqual(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  assert.equal(r.json.ok, false, JSON.stringify(r.json));
+  assert.equal(r.json.ran, false);
+  assert.match(r.json.summary, /^not run: .*server did not start/, r.json.summary);
+  assert.match(r.json.summary, /cannot bind port 4173/, 'the last output lines of the server');
+});

@@ -34,6 +34,7 @@ const print = (v) => process.stdout.write(JSON.stringify(v, null, 2) + '\n');
 const fail = (code, message, extra = {}) => { print({ ok: false, message, ...extra }); process.exit(code); };
 // --repeat-each belongs to bug-test; anywhere else it would be taken and do nothing.
 if (opt['repeat-each'] !== undefined && positionals[0] !== 'bug-test') fail(1, '--repeat-each is for bug-test only: qa.mjs bug-test <file>… --repeat-each N');
+const plainText = (s) => s.replace(/\u001b\[[0-9;]*m/g, '');
 const today = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD, the local date an explorer writes
 
 const CONFIG = 'playwright.qa-web.config.mjs';
@@ -256,13 +257,16 @@ function playwright({ cli, env, qa, meta }, { phase, name, args = [], serverFile
   const e = { ...env, QA_WEB_SETTINGS: JSON.stringify({ ...qa, phase, results, output, serverFile }) };
   // `test:` is a command that already runs `playwright test` and takes more arguments, such as `npm run e2e --`.
   const r = meta.test
-    ? spawnSync(`${meta.test} ${more.map(shellQuote).join(' ')}`, { cwd: root, env: e, stdio: ['ignore', 2, 2], shell: true })
-    : spawnSync(process.execPath, [cli, 'test', ...more], { cwd: root, env: e, stdio: ['ignore', 2, 2] });
+    ? spawnSync(`${meta.test} ${more.map(shellQuote).join(' ')}`, { cwd: root, env: e, stdio: ['ignore', 2, 'pipe'], shell: true })
+    : spawnSync(process.execPath, [cli, 'test', ...more], { cwd: root, env: e, stdio: ['ignore', 2, 'pipe'] });
+  // stderr is passed on once the run ends, and its tail kept: a webServer that never came up says why only there (#1131).
+  const stderr = r.stderr?.toString() ?? '';
+  process.stderr.write(stderr);
   if (!existsSync(results)) {
     if (optional) return null;
     fail(1, `Playwright wrote no results for the ${phase} run (exit ${r.status}); its output is above`);
   }
-  return { exitCode: r.status, results, tests: flatten(JSON.parse(readFileSync(results, 'utf8'))) };
+  return { exitCode: r.status, results, stderr: plainText(stderr).slice(-4000), tests: flatten(JSON.parse(readFileSync(results, 'utf8'))) };
 }
 
 const SERVER_ERROR = /server answered 5xx|\b5\d\d (Internal Server Error|Bad Gateway|Service Unavailable)|status(?: code)?:? 5\d\d/i;
@@ -361,6 +365,14 @@ function run() {
   }
 
   const all = [...main.tests, ...(bugRun?.tests ?? []).filter((t) => t.layer === 'bugs')];
+  // No test ran (#1131): Playwright's webServer never came up, or the config matched nothing. That is "not run", never a
+  // pass with 0 and 0 (qa SKILL rule 4); the run's own errors say why, the server's last output lines among them.
+  if (!update && !all.some((t) => ['passed', 'failed', 'flaky', 'known-bug', 'baseline'].includes(t.status))) {
+    const errors = [...(JSON.parse(readFileSync(main.results, 'utf8')).errors ?? []).map((e) => plainText(e.message ?? e.stack ?? '')), main.stderr].filter(Boolean).join('\n');
+    const lines = [...new Set(errors.split('\n').map((l) => l.trim()).filter(Boolean))].slice(-8).join(' | ');
+    const server = /webServer|\[WebServer\]/.test(errors) ? 'the web server did not start, so no test ran' : 'no test ran';
+    return { ok: false, ran: false, summary: `not run: ${server}${lines ? `. Last output: ${lines}` : ' (Playwright reported no error: check that the config finds tests)'}`, pr: where.pr ?? null, date: today(), exitCode: main.exitCode };
+  }
   // An open bug whose test ran in neither run guards nothing: named in the run and the report, never dropped unseen
   // (#534). A run that only rewrites baselines runs no test of the suite.
   const ran = new Set(all.map((t) => t.file));
