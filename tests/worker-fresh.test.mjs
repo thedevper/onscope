@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { send } from '../scripts/lib/inbox.mjs';
+import { asksFresh, inboxWatch } from '../skills/master/scripts/lib/inbox-watch.mjs';
 import { AS_WORKER, NO_THREAD, gitIn, roles, run, setup, threadFile, workers } from './lib/worker-fixture.mjs';
 
 const TAIL = 'Resume from the handoff in thread:refund.';
@@ -252,23 +253,44 @@ test('--fresh refuses while an approval of the worker is open, its inbox holds a
   assert.equal(bgStarts(old.s).length, 1);
 });
 
-// #1033 (#996 item 2): a handoff its session wrote before later work is stale: the session's newest note must be the
-// handoff. A note by another session (the master's) after it changes nothing.
-test('--fresh refuses a handoff its session wrote before a later note of its own; a later note by another session passes', () => {
-  const stale = started();
-  const file = threadFile(stale.s, 'refund');
-  writeFileSync(file, `${readFileSync(file, 'utf8')}- 2026-12-05 11:00 ${stale.w.session}: H1 ruled out by the CSV probe\n`);
-  const r = run(stale.s, ['--fresh', 'refund']);
-  assert.equal(r.code, 1);
-  assert.match(r.stderr, /refund was not restarted: its thread thread:refund has a note from its session after its last handoff: ask it to write the handoff again \(--note "handoff: …"\), then run --fresh refund again\. Nothing was changed/);
-  assert.deepEqual(workers(stale.s), [stale.w]);
-  assert.equal(bgStarts(stale.s).length, 1);
+// #1130 (was #1033, #996 item 2): a worker wrote its handoff, then one more note of its own, and --fresh refused it three
+// times in a day. The session's last handoff now passes, and the start names the notes its session wrote after it, so
+// their content reaches the new session (the master's condition, 2026-12-15). A note by another session (the master's)
+// after it is no note of the worker's and is not named.
+test('#1130 --fresh takes the session\'s last handoff although later notes of its own follow, and the start names them', () => {
+  const later = started();
+  const file = threadFile(later.s, 'refund');
+  writeFileSync(file, `${readFileSync(file, 'utf8')}- 2026-12-05 11:00 ${later.w.session}: H1 ruled out by the CSV probe\n- 2026-12-05 11:05 abab1212-0000-4000-8000-master: passed on the owner's answer\n- 2026-12-05 11:10 ${later.w.session}: context 160k\n`);
+  const r = run(later.s, ['--fresh', 'refund']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(bgStarts(later.s).length, 2);
+  assert.equal(destinationOf(later.s), `refunds also reach the ledger ${TAIL} Read the 2 notes your earlier session wrote after that handoff too (2026-12-05 11:00, 2026-12-05 11:10).`);
 
   const other = started();
   const f2 = threadFile(other.s, 'refund');
   writeFileSync(f2, `${readFileSync(f2, 'utf8')}- 2026-12-05 11:00 abab1212-0000-4000-8000-master: passed on the owner's answer\n`);
   assert.equal(run(other.s, ['--fresh', 'refund']).code, 0);
   assert.equal(bgStarts(other.s).length, 2);
+  assert.equal(destinationOf(other.s), `refunds also reach the ledger ${TAIL}`);
+});
+
+// #1130: the refusal for a missing handoff prints the exact note command, the worker's session id filled in.
+test('#1130 --fresh with no handoff from the session prints the exact handoff command with its session id', () => {
+  const { s, w } = started({ by: 'nosession' });
+  const r = run(s, ['--fresh', 'refund']);
+  assert.equal(r.code, 1);
+  assert.ok(r.stderr.includes(`map.mjs thread shop-demo refund --session ${w.session} --note "handoff: …"`), r.stderr);
+  assert.equal(bgStarts(s).length, 1);
+});
+
+// #1130: the brief gives the handoff command whole, its session filled in by the shell; a bg worker asks for the restart.
+test('#1130 a started worker\'s brief gives the exact handoff command with its own session id, and says restart me fresh', () => {
+  const { s, w } = started();
+  const brief = readFileSync(w.brief, 'utf8');
+  assert.ok(brief.includes('map.mjs thread shop-demo refund --session "${CLAUDE_CODE_SESSION_ID}" --next "…" --note "handoff: …"'), brief);
+  assert.match(brief, /`--report` `restart me fresh`/);
+  assert.equal(run(s, ['--rebrief', 'refund']).code, 0);
+  assert.ok(readFileSync(w.brief, 'utf8').includes('map.mjs thread shop-demo refund --session "${CLAUDE_CODE_SESSION_ID}"'));
 });
 
 // #1112: a handoff note may start `handoff (context 200k):`; a note of another session or not starting with handoff
@@ -302,7 +324,8 @@ test('--fresh refuses an entry that is no background worker; a start that fails 
   const { s, w } = started();
   const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
   writeFileSync(s.registry, JSON.stringify({ ...reg, workers: [{ ...w, kind: 'adopted' }] }));
-  assert.match(run(s, ['--fresh', 'refund']).stderr, /refund was not restarted: it is an adopted session, the owner's own, and only a background worker is restarted fresh/);
+  // #1136: the refusal says what to do instead.
+  assert.match(run(s, ['--fresh', 'refund']).stderr, /refund was not restarted: it is an adopted session, the owner's own, and only a background worker is restarted fresh; tell refund to keep its handoff in its thread and carry on: Claude Code compacts its context itself/);
   writeFileSync(s.registry, JSON.stringify(reg));
   writeFileSync(join(s.bin, 'mode'), 'untrusted');
   const res = run(s, ['--fresh', 'refund']);
@@ -360,4 +383,36 @@ test('--inbox master names --fresh for no report that is unverified', () => {
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /unverified: written by session not-a-known-sid/);
   assert.doesNotMatch(res.stdout, /asks to restart fresh/);
+});
+
+// The master, 2026-12-15: a report that only mentions the words (an Understanding quoting the brief) named --fresh. Only
+// the request form counts: the report is `restart me fresh`, or ends with it after a `:`, `;`, `.` or `,`.
+test('#1130 asksFresh: the request form names --fresh, a mention of the words does not', () => {
+  for (const t of ['restart me fresh', 'Restart me fresh.', 'handoff written; restart me fresh', 'context 152000: Restart me fresh', 'handoff in thread:refund, restart me fresh!']) assert.equal(asksFresh(t), true, t);
+  for (const t of ['Understanding: the brief says to report restart me fresh once context passes 150k; tests first', 'do not restart me fresh yet', 'restart me fresh later, PR first', '', undefined]) assert.equal(asksFresh(t), false, String(t));
+});
+
+test('#1130 --inbox master names --fresh for no report that only mentions restart me fresh', () => {
+  const { s, w } = started();
+  assert.equal(run(s, ['--report', 'refund', 'Understanding: once context passes 150k I report restart me fresh; tests first'], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: w.session }).code, 0);
+  const res = run(s, ['--inbox', 'master']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /asks to restart fresh/);
+});
+
+// #1136: an adopted worker is the owner's own open session, which --fresh never restarts: no hint names --fresh for it.
+test('#1136 --inbox master and the inbox watch name no --fresh for an adopted worker, and say what to do instead', async () => {
+  const { s, w } = started();
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  writeFileSync(s.registry, JSON.stringify({ ...reg, workers: [{ ...w, kind: 'adopted' }] }));
+  assert.equal(run(s, ['--report', 'refund', 'handoff written; restart me fresh'], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: w.session }).code, 0);
+  const watched = new Map(await inboxWatch({ D: s.data, claude: null, run: async () => ({ exitCode: 1, stdout: '', stderr: '' }), now: () => Date.now() + 3600_000 })());
+  const line = [...watched.values()].find((l) => l.startsWith('report '));
+  assert.ok(line, JSON.stringify([...watched]));
+  assert.doesNotMatch(line, /run worker\.mjs --fresh/);
+  assert.match(line, /refund is an adopted session, which --fresh never restarts: tell it to carry on/);
+  const res = run(s, ['--inbox', 'master']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /run --fresh refund/);
+  assert.match(res.stdout, /refund is an adopted session, which --fresh never restarts: tell it to carry on; Claude Code compacts its context itself/);
 });

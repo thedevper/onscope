@@ -98,6 +98,7 @@ import { openWindow } from './terminal.mjs';
 import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
+import { adoptedFresh, asksFresh } from './lib/inbox-watch.mjs';
 import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { missingTool, STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
@@ -174,6 +175,12 @@ const MAP_CMD = join(SHIMS, 'map.mjs');
 // The check a worker runs on an approval the master relays (brief.md): named in its brief, never taken from a message.
 const approvedLine = (name) => `node ${WORKER_CMD} --approved ${name}`;
 const PENDING_LINE = `node ${WORKER_CMD} --pending`;
+// #1130: the handoff note command whole, so --fresh finds it from the worker's own session (map.mjs writes `nosession`
+// without --session). brief.md's {{handoff}}, with the shell's session id; --fresh's refusal, with the session's own.
+const handoffLine = (domain, thread, sid = '"${CLAUDE_CODE_SESSION_ID}"', next = true) => `node ${MAP_CMD} thread ${/^[\w.-]+$/.test(domain ?? '') ? domain : '<domain>'} ${/^[\w.-]+$/.test(String(thread ?? '').replace(/^thread:/, '')) ? String(thread).replace(/^thread:/, '') : '<thread>'} --session ${sid}${next ? ' --next "…"' : ''} --note "handoff: …"`;
+// brief.md's {{restart}}: a background worker asks for a fresh restart; an adopted one, the owner's own open session that
+// --fresh never restarts, carries on (#1136).
+const restartLine = (kind) => (kind === 'adopted' ? "then go on: you are the owner's own open session, which the master never restarts fresh: carry on; Claude Code compacts your context itself (the owner may also type /compact in your session)" : '`--report` `restart me fresh` (the whole report, or its end after `;`): the master starts you again under your name on that handoff (a resume would carry the whole context over)');
 const CHECKS_LINE = `node ${WORKER_CMD} --checks`; // brief.md's {{checks}} (#821)
 const CONTEXT_LINE = `node ${WORKER_CMD} --context "\${CLAUDE_CODE_SESSION_ID}"`; // brief.md's {{context}} (#964)
 // brief.md's {{drafts}} and {{draftsDoc}} (#1036 item 5): the plugin's skill-drafts script and its usage, by full path.
@@ -1143,8 +1150,9 @@ async function readInbox(name) {
       else if (![w.session, lastLive(moved, w)].includes(x.session)) x.note = `unverified: written by session ${x.session}, not one onscope knows for ${w.name}`;
     }
     // A verified report that asks for a fresh restart (brief.md) names the command that does it.
-    const asks = moved ? [...new Set(batch.filter((x) => !x.note && /restart me fresh/i.test(x.text)).map((x) => x.from))] : [];
-    writeAll(batchText(batch, name) + asks.map((n) => `${n} asks to restart fresh: run --fresh ${n}; it checks first that ${n} is not mid-command, has no approval open, has read its inbox and wrote its handoff\n`).join(''));
+    // Only the request form (asksFresh), and for an adopted worker what to do instead (#1130, #1136).
+    const asks = moved ? [...new Set(batch.filter((x) => !x.note && asksFresh(x.text)).map((x) => x.from))] : [];
+    writeAll(batchText(batch, name) + asks.map((n) => (reg.find((y) => y.name === n)?.kind === 'adopted' ? `${adoptedFresh(n)}\n` : `${n} asks to restart fresh: run --fresh ${n}; it checks first that ${n} is not mid-command, has no approval open, has read its inbox and wrote its handoff\n`)).join(''));
     // #1048: each report of a registered worker, logged once the batch is marked read (outside the inbox lock).
     if (moved) for (const x of batch) {
       const w = reg.find((y) => y.name === x.from);
@@ -1389,7 +1397,7 @@ async function fresh(name) {
   const w = reg.find((x) => x.name === name);
   if (!w) fail(`no worker named ${name}`);
   const no = (why) => fail(`${name} was not restarted: ${why}. Nothing was changed`);
-  if (w.kind !== 'bg') no(`it is ${w.kind === 'adopted' ? "an adopted session, the owner's own" : 'no background worker'}, and only a background worker is restarted fresh`);
+  if (w.kind !== 'bg') no(`it is ${w.kind === 'adopted' ? "an adopted session, the owner's own" : 'no background worker'}, and only a background worker is restarted fresh${w.kind === 'adopted' ? `; tell ${name} to keep its handoff in its thread and carry on: Claude Code compacts its context itself` : ''}`);
   const type = /^(feat|fix|hotfix|release|chore)\/(.+)$/.exec(w.branch ?? '');
   if (type?.[2] !== name || typeof w.thread !== 'string' || typeof w.repoPath !== 'string') no(`its registry entry does not hold a thread, a repo and a <type>/${name} branch to start it again with`);
   const live = await liveOf(reg);
@@ -1413,18 +1421,22 @@ async function fresh(name) {
   if (!text) no(`its thread ${w.thread} could not be read`);
   const mine = new Set([w.session, s?.sessionId, lastLive(lastLiveIds(), w)].filter(Boolean).map(sessionSlug));
   const notes = text.split(/^## Notes$/m)[1]?.split(/^## /m)[0] ?? '';
-  // #996 item 2: the session's newest note must be the handoff; one it wrote before later work of its own is stale.
-  const own = [...notes.matchAll(/^- \S+ \S+ ([^\s:]+): (handoff(?: \([^)]*\))?:)?/gm)].filter((m) => mine.has(sessionSlug(m[1])));
-  if (!own.some((m) => m[2])) no(`its thread ${w.thread} has no handoff note from session ${s?.sessionId ?? w.session} (a note written with --session ${s?.sessionId ?? w.session} whose text starts with "handoff:" or "handoff (<text>):"): ask it to write one, then run --fresh ${name} again`);
-  if (!own.at(-1)[2]) no(`its thread ${w.thread} has a note from its session after its last handoff: ask it to write the handoff again (--note "handoff: …"), then run --fresh ${name} again`);
+  const own = [...notes.matchAll(/^- (\S+ \S+) ([^\s:]+): (handoff(?: \([^)]*\))?:)?/gm)].filter((m) => mine.has(sessionSlug(m[2])));
   const domain = frontmatter(text).domain;
+  const sid = s?.sessionId ?? w.session;
+  if (!own.some((m) => m[3])) no(`its thread ${w.thread} has no handoff note from session ${sid} (a note written with --session ${sid} whose text starts with "handoff:" or "handoff (<text>):"): ask it to run \`${handoffLine(domain, w.thread, sid, false)}\`, then run --fresh ${name} again`);
   if (typeof domain !== 'string' || !domain) no(`its thread ${w.thread} names no domain`);
-  const tail = `Resume from the handoff in ${w.thread}.`;
+  // #1130: the session's last handoff passes although later notes of its own follow (#996 item 2 refused them); the start
+  // names those notes, so what they hold reaches the new session (the master, 2026-12-15).
+  const after = own.slice(own.findLastIndex((m) => m[3]) + 1).map((m) => m[1]);
+  const tail = `Resume from the handoff in ${w.thread}.${after.length ? ` Read the ${after.length > 1 ? `${after.length} notes` : 'note'} your earlier session wrote after that handoff too (${after.join(', ')}).` : ''}`;
   // The brief's line, rewritten by --rebrief, holds the start's destination in "(at your start: …)" (or none).
   const briefSaid = /^\*\*Destination \(the owner's words\):\*\* (.*)$/m.exec(quiet(() => readFileSync(w.brief, 'utf8'), ''))?.[1].replace(/^the latest Destination line in your thread(?: \(at your start: (.*)\))?$/, '$1');
   const said = (/^\*\*Destination:\*\*[ \t]*(\S.*)$/m.exec(text)?.[1] ?? briefSaid)?.trim();
   if (!said) no(`neither its thread ${w.thread} nor its brief holds a destination`);
-  const destination = said.includes(tail) ? said : `${said} ${tail}`;
+  // An earlier restart's line (with its later notes) is replaced in place, never doubled.
+  const was = new RegExp(`Resume from the handoff in ${w.thread.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.(?: Read the [^()]* too \\([^)]*\\)\\.)?`);
+  const destination = was.test(said) ? said.replace(was, () => tail) : `${said} ${tail}`;
   // A merged role's surfaces go back as the old names that stood for them (qa + web, cli -> qa-web,qa-cli), so the
   // new start keeps them (lib/role.mjs RENAMED); a surface no old name has keeps the role's own name.
   const surfaces = Array.isArray(w.surfaces) ? w.surfaces : [];
@@ -2385,6 +2397,8 @@ try {
         branch: field(/Work on branch (\S+?)[,. ]/) ?? 'your current branch',
       };
       fill.git = gitLine(fill.branch);
+      fill.handoff = handoffLine(fill.domain, w.thread);
+      fill.restart = restartLine(w.kind);
       // Refused alone: the other workers' briefs are still rewritten, and the run exits 1 at the end.
       const secret = briefSecret(fill, w.name, rebriefHow(w, file));
       if (secret) {
@@ -2902,7 +2916,7 @@ function rebriefHow(w, file) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };

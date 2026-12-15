@@ -745,6 +745,25 @@ test('a started and an adopted worker\'s brief both say another session\'s messa
   check();
 });
 
+// #1136: --fresh never restarts an adopted worker (the owner's own open session), so its brief never asks for that: it
+// writes the handoff with the exact command and carries on. A started worker's brief still asks; --rebrief keeps both.
+test('#1136 an adopted worker\'s brief never says restart me fresh; it writes the handoff and carries on, on --rebrief too', () => {
+  const s = setup();
+  assert.equal(start(s, 'pay').code, 0);
+  ownSession(s);
+  assert.equal(adopt(s, 'mbp-own').code, 0);
+  const brief = (name) => readFileSync(workers(s).find((w) => w.name === name).brief, 'utf8');
+  const check = () => {
+    assert.doesNotMatch(brief('refund'), /restart me fresh/i);
+    assert.match(brief('refund'), /you are the owner's own open session, which the master never restarts fresh: carry on; Claude Code compacts your context itself/);
+    assert.ok(brief('refund').includes('map.mjs thread shop-demo refund --session "${CLAUDE_CODE_SESSION_ID}" --next "…" --note "handoff: …"'), brief('refund'));
+    assert.match(brief('pay'), /`--report` `restart me fresh`/);
+  };
+  check();
+  assert.equal(run(s, ['--rebrief', 'all']).code, 0);
+  check();
+});
+
 // --rebrief fills the Mods and hooks line from the registry's owns as a start does (owner 2026-11-25).
 test('--rebrief adds the plugin-authoring line once a worker\'s owns take in a plugin\'s hooks/', () => {
   const s = setup();

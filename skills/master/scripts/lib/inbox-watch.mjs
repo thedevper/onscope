@@ -53,6 +53,12 @@ async function openPr(run, D, repo, branch) {
   }
 }
 
+// A report that asks for a fresh restart (brief.md): `restart me fresh` alone or ending it after `:`, `;`, `.` or `,`,
+// so a report that only mentions the words (an Understanding quoting the brief) asks nothing (#1130, the master).
+export const asksFresh = (text) => /(?:^|[:;.,]\s*)restart me fresh\s*[.!]?\s*$/i.test(String(text ?? '').trim());
+// What the master does instead for an adopted worker that asks (#1136): the owner's own open session is never restarted.
+export const adoptedFresh = (name) => `${name} is an adopted session, which --fresh never restarts: tell it to carry on; Claude Code compacts its context itself`;
+
 // One watcher: `inboxLines()` returns the pairs now. `claude` is the found claude (or null), `run` stopAndWake's runner
 // (argv, timeout, cwd). `pr` is cached per worker and head, so gh runs once per commit, not once a pass; a "no PR"
 // only for 10 minutes, so a PR opened later on the same head is still seen, and a failed read not at all.
@@ -70,13 +76,19 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, now = Date.now, g
       boxRead = false;
       out.push([`inbox-unread:${err.code ?? 'error'}`, `the master's inbox could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): reports may wait there unseen; check ${inboxFile(D, MASTER_BOX)}`]);
     }
-    // A report asking for a fresh restart (brief.md) names --fresh too; --inbox verifies who sent it first (#996 item 4).
-    const fresh = (m) => (!m.note && /restart me fresh/i.test(String(m.text ?? '')) ? `; it asks for a fresh restart: once --inbox shows it verified, run worker.mjs --fresh ${m.from}` : '');
-    for (const m of box) if (m.read === null && old(m)) out.push([`inbox:${m.id}`, `report ${m.id} from ${m.from} waits in the master's inbox (sent ${hhmm(m.at)}): read it now with worker.mjs --inbox ${MASTER_BOX}${fresh(m)}`]);
-    let workers = [];
+    let all = [];
     try {
-      workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string');
+      all = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && typeof w.name === 'string');
     } catch {} // a registry being rewritten: the next pass reads it
+    // A report asking for a fresh restart (brief.md) names --fresh too; --inbox verifies who sent it first (#996 item 4).
+    // An adopted worker's never (#1136): --fresh does not restart the owner's own open session.
+    const fresh = (m) => {
+      if (m.note || !asksFresh(m.text)) return '';
+      if (all.some((w) => w.name === m.from && w.kind === 'adopted')) return `; ${adoptedFresh(m.from)}`;
+      return `; it asks for a fresh restart: once --inbox shows it verified, run worker.mjs --fresh ${m.from}`;
+    };
+    for (const m of box) if (m.read === null && old(m)) out.push([`inbox:${m.id}`, `report ${m.id} from ${m.from} waits in the master's inbox (sent ${hhmm(m.at)}): read it now with worker.mjs --inbox ${MASTER_BOX}${fresh(m)}`]);
+    const workers = all.filter((w) => w.kind === 'bg');
     const cands = [];
     for (const w of workers) {
       let mine = [];

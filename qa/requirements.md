@@ -141,6 +141,10 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC9.5 A restart of a master in an Orca tab opens a new tab named `onscope master` on the same conversation, and the old tab's claude has ended.
 - AC9.6 A non-master session asked to restart comes back in the same pane with the same name, model and permission mode it started with; when it cannot, it prints one line starting `restart: skipped:` that names what to type.
 - AC9.7 A new session opened with work pending says in one line where the work stopped and then waits: it makes no change until the owner says to go on.
+- AC9.8 A started worker's brief holds the whole handoff command `node <…>/map.mjs thread <domain> <thread> --session "${CLAUDE_CODE_SESSION_ID}" --next "…" --note "handoff: …"`; once its session wrote a note through it, `worker.mjs --fresh <name>` restarts it on the first run, also when the session wrote more notes after the handoff, and the new start's destination names those notes by time (#1130).
+- AC9.9 `worker.mjs --fresh <name>` with no handoff note from the worker's session exits 1, changes nothing, and prints the exact note command with that session id filled in (#1130).
+- AC9.10 An adopted worker's brief never says `restart me fresh`: it says the master never restarts it fresh and to carry on; `worker.mjs --inbox master` and the broker watch name no `--fresh` for its report and say to tell it to carry on; `--fresh` refuses it saying the same (#1136).
+- AC9.11 A report that only mentions `restart me fresh` (not the whole report nor its end) gets no `--fresh` hint in `worker.mjs --inbox master` or the broker watch (#1130).
 
 **Open:** AC9.3 fails on the developer Mac in a known case (issue #753: after a restart in an Orca tab the pane did not open and `/master-pane` was `Unknown command`); the cause is not yet known.
 
