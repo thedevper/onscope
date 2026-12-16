@@ -531,7 +531,9 @@ const lastAskIs = (reply, q) => {
 // the master's --wake text, typed as the owner's words are) is none.
 const OWNER_STOP = /^(?:n$|no\b|nope|wait|hold|stop|cancel|don'?t|not (?:now|yet)|หยุด|รอ|ยกเลิก|อย่า|ไม่)/;
 const PANE_MS = 2 * 60 * 1000;
-export function paneProof(all, q, name, now = Date.now(), { since, deliveries = [], sessions, others = [] } = {}) {
+// `within`: how old a press may be (the hour by default). Only worker.mjs --pending passes a wider one, to tell the
+// master that a press it can no longer take was made (#1098); it records nothing from it.
+export function paneProof(all, q, name, now = Date.now(), { since, deliveries = [], sessions, others = [], within = RELAY_MS } = {}) {
   const choices = choicesOf(q);
   const shared = new Set(others.flatMap(choicesOf));
   const mine = about(q);
@@ -544,7 +546,7 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
     if (!p) continue;
     const t = Date.parse(p.at);
     if (!Number.isFinite(t)) continue;
-    if (!(now - t < RELAY_MS) || (since !== undefined && !(t > Date.parse(since)))) break;
+    if (!(now - t < within) || (since !== undefined && !(t > Date.parse(since)))) break;
     const later = stopped;
     if (OWNER_STOP.test(plainAnswer(p.text))) stopped = true;
     if (!typedByOwner(p.e) && !(byPane(p.e) && delivered(p))) continue;

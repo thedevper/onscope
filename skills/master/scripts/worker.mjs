@@ -1338,6 +1338,22 @@ function eachLine(file, fn) {
     closeSync(fd);
   }
 }
+// #1098: an open question the owner already pressed in the pane, which the worker never read with --approved (its
+// session ended first). The pane draws it with no choices (a kept answer) or not at all (a woken answer), so it is no
+// "question" waiting in the pane. Within the hour the press still approves once recorded (the master's --approved
+// records it); past it, --approved no longer takes it, so the owner is asked in chat. Only a thread's question (the
+// master's own --ask ones are never pressed in the pane); reads only: nothing is recorded here. Undefined: no press.
+function pressedLines(w, q, last) {
+  if (!w.thread || masterOnly(w, q)) return undefined;
+  const id = questionId(q);
+  const p = quiet(() => pressOf(w.name, id, last, { within: Infinity }), {});
+  if (!p.decision) return undefined;
+  const at = Date.parse(p.entry.timestamp);
+  const said = `${w.name} ${id} pressed ${p.choice ?? p.decision} in the pane at ${hhmm(at)}`;
+  return [Date.now() - at < RELAY_MS
+    ? `${said}, not read by the worker yet; nothing to press in the pane: the pane sends it once ${w.name} is idle; if its session ended, run --approved ${w.name} ${id} to record it, then --wake ${w.name}: ${q}`
+    : `${said}, over an hour ago and never read by the worker; the press no longer approves and the pane has nothing to press: ask it in chat (AskUserQuestion), then --approve and --wake: ${q}`];
+}
 // One worker's --pending lines (`all`: the broker queue, read once for every worker).
 function pendingOf(w, all = queued(D)) {
   return [
@@ -1352,7 +1368,7 @@ function pendingOf(w, all = queued(D)) {
       const when = Date.parse(d?.at);
       const age = Date.now() - when;
       const open = [`${w.name} ${questionId(q)} question ${q}`];
-      if (!(stamp ? when >= Date.parse(stamp) : age < RELAY_MS)) return open;
+      if (!(stamp ? when >= Date.parse(stamp) : age < RELAY_MS)) return pressedLines(w, q, d) ?? open;
       // #994: an allow the worker read with --approved was used: it is no longer listed, nor offered for a resend.
       if (transcriptEntries(join(D, USED_FILE)).some((r) => r?.worker === w.name && r.id === questionId(q) && r.of === d.at)) return [];
       const said = `${w.name} ${questionId(q)} answered ${d.decision}${d.choice ? ` (${d.choice})` : ''} at ${hhmm(when)}`;
@@ -1868,11 +1884,11 @@ function droppedOf(w, open) {
 // The pane's newest line in pane-presses.jsonl (mods/lib/pane-delivery.mjs) for this worker's question, since it was
 // asked and within the hour, as paneProof's answer; a withdrawn press (ทิ้ง) or a choice the question does not offer is
 // none (undefined: the transcript is read as before).
-function heldPress(name, q, asked) {
+function heldPress(name, q, asked, within = RELAY_MS) {
   // The pane appends in press order, so the last line is the newest. A line dated ahead of now (a skewed clock, a
   // hand-written one) is none: it would beat every newer answer typed in the worker's session.
   const now = Date.now();
-  const r = transcriptEntries(join(D, 'pane-presses.jsonl')).filter((x) => x?.by === 'pane' && x.worker === name && x.what === q && Date.parse(x.at) > Date.parse(asked) && now - Date.parse(x.at) < RELAY_MS && Date.parse(x.at) <= now + 5000).at(-1);
+  const r = transcriptEntries(join(D, 'pane-presses.jsonl')).filter((x) => x?.by === 'pane' && x.worker === name && x.what === q && Date.parse(x.at) > Date.parse(asked) && now - Date.parse(x.at) < within && Date.parse(x.at) <= now + 5000).at(-1);
   if (!r || r.withdrawn || typeof r.choice !== 'string') return undefined;
   const choices = choicesOf(q);
   const choice = choiceLabel(r.choice);
@@ -1893,6 +1909,23 @@ function heldTexts(w) {
   return [own, ...more];
 }
 function panePressed(name, id, last) {
+  const p = pressOf(name, id, last);
+  if (!p.decision) return p;
+  const { w, q } = p;
+  const rec = { at: new Date().toISOString(), worker: name, id, kind: 'question', what: q, decision: p.decision, choice: p.choice, by: 'owner', via: 'pane', session: w.session, prompt: p.text.slice(0, 200), promptAt: p.entry.timestamp, promptSource: p.entry.promptSource };
+  try {
+    recordApproval(D, rec);
+  } catch (e) {
+    // A worker that cannot write the data folder: the press stays unrecorded, so nothing is approved; the master,
+    // which may, records it with the same command.
+    return { why: `the owner's press (${p.choice ?? p.decision}) is in ${name}'s session, but this session cannot record it (${e.code ?? e.message}): send the master one line asking it to run --approved ${name} ${id}, which records it` };
+  }
+  return { rec };
+}
+// The owner's press on question `id` since it was asked, in the pane's held presses or the worker's own session
+// (paneProof's { decision, choice, entry, text } plus the worker `w` and the question `q`), or { why }. Reads only.
+// `within`: how old a press may be; only --pending passes more than the hour (#1098), and records nothing from it.
+function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   const texts = w ? heldTexts(w) : [''];
   const text = texts.find((t) => approvalsOf(rawLine(t, 'waiting_on_owner')).some((x) => questionId(x) === id)) ?? texts[0];
@@ -1907,23 +1940,14 @@ function panePressed(name, id, last) {
   const sessions = [...new Set([w.session, lastLive(lastLiveIds(), w)].filter(Boolean))];
   // #693: a press the pane holds for a busy worker is in no transcript yet; the pane wrote it to pane-presses.jsonl.
   // An answer in the transcript newer than that press (the owner's own words in the worker's session) wins over it.
-  const held = heldPress(name, q, asked);
+  const held = heldPress(name, q, asked, within);
   const files = sessions.map(transcriptOf).filter(Boolean);
   if (!files.length && !held) return { why: `no transcript of ${name}'s session ${w.session} under ${join(CFG, 'projects')}` };
   const all = files.flatMap((f) => transcriptEntries(f)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
   const others = open.filter((x) => x !== q);
-  const said = files.length ? paneProof(all, q, name, Date.now(), { since: asked, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others }) : {};
+  const said = files.length ? paneProof(all, q, name, Date.now(), { since: asked, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others, within }) : {};
   const p = held && !(said.decision && Date.parse(said.entry.timestamp) > Date.parse(held.entry.timestamp)) ? held : said;
-  if (!p.decision) return p;
-  const rec = { at: new Date().toISOString(), worker: name, id, kind: 'question', what: q, decision: p.decision, choice: p.choice, by: 'owner', via: 'pane', session: w.session, prompt: p.text.slice(0, 200), promptAt: p.entry.timestamp, promptSource: p.entry.promptSource };
-  try {
-    recordApproval(D, rec);
-  } catch (e) {
-    // A worker that cannot write the data folder: the press stays unrecorded, so nothing is approved; the master,
-    // which may, records it with the same command.
-    return { why: `the owner's press (${p.choice ?? p.decision}) is in ${name}'s session, but this session cannot record it (${e.code ?? e.message}): send the master one line asking it to run --approved ${name} ${id}, which records it` };
-  }
-  return { rec };
+  return p.decision ? { ...p, w, q } : p;
 }
 // #689: --end marks an ended background worker's thread done (through map.mjs as that session, once its session is
 // stopped or gone) when the worker had reported since the thread's last write, it is in progress or waiting, and
