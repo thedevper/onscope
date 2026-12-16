@@ -181,7 +181,9 @@ const cmds = {
   },
 
   show() {
-    process.stdout.write(S.markStale(S.readText(S.nodeFile(domain(), pos[1])) || fail(`no node ${pos[1]}`)));
+    const t = /^thread:(.+)$/.exec(pos[1] || '');
+    const file = t ? join(S.domainDir(domain()), 'threads', `${S.checkName(t[1], 'thread')}.md`) : S.nodeFile(domain(), pos[1]);
+    process.stdout.write(S.markStale(S.readText(file) || fail(t ? `no thread ${pos[1]}: looked for ${file}` : `no node ${pos[1]}`)));
   },
 
   search() {

@@ -480,6 +480,16 @@ test('overview, show and search read the domain', () => {
   assert.match(ok(['search', 'shop-demo', 'PENDING']), /table:orders: .*pending/);
 });
 
+test('show reads a thread by its thread:<name> id, and a missing one names the path it looked for (#1149)', () => {
+  const { ok, map } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--destination', 'one-click refunds', '--next', 'button']);
+  assert.match(ok(['show', 'shop-demo', 'thread:refund-flow']), /one-click refunds/);
+  const res = map(['show', 'shop-demo', 'thread:nope'], '[]');
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /no thread thread:nope: looked for .*threads[\\/]nope\.md/);
+});
+
 test('overview lists the expiring facts of its own domain only', () => {
   const { ok } = setup();
   const now = new Date();
