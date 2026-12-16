@@ -1376,6 +1376,9 @@ function pendingOf(w, all = queued(D)) {
         return age >= RELAY_MS ? open : [`${said}, wake failed: press ส่งซ้ำ in the pane: ${q}`];
       }
       if (age < RELAY_MS) return [];
+      // #1157: the owner pressed it again after that answer expired (a question --fresh carried to a new session).
+      const again = pressedLines(w, q, d);
+      if (again) return again;
       // #1099: read with no mark (an older onscope): never "expired unused", which told the owner nothing ran.
       const read = readByWorker(w, questionId(q), d);
       if (read) return [`${said}, read by the worker with --approved at ${hhmm(read)}; use not tracked: ask the worker before asking again: ${q}`];
@@ -1925,6 +1928,15 @@ function panePressed(name, id, last) {
 // The owner's press on question `id` since it was asked, in the pane's held presses or the worker's own session
 // (paneProof's { decision, choice, entry, text } plus the worker `w` and the question `q`), or { why }. Reads only.
 // `within`: how old a press may be; only --pending passes more than the hour (#1098), and records nothing from it.
+// The pane's newest press on `q` made at or before `before` (its choice and time) with no withdraw line after it in
+// pane-presses.jsonl, or undefined. The pane writes no line when it delivers one: the caller checks the transcripts.
+function keptBefore(name, q, before) {
+  const rows = transcriptEntries(join(D, 'pane-presses.jsonl')).filter((x) => x?.by === 'pane' && x.worker === name && x.what === q);
+  const i = rows.findLastIndex((x) => !x.withdrawn && typeof x.choice === 'string' && Date.parse(x.at) <= Date.parse(before));
+  return i < 0 || rows.slice(i + 1).some((x) => x.withdrawn) ? undefined : { choice: choiceLabel(rows[i].choice), at: rows[i].at };
+}
+// A decision --approved no longer takes: an hour past the press it records (a pane one), else past its own time.
+const expired = (r) => !(Date.now() - Date.parse(r.via === 'pane' ? r.promptAt : r.at) < RELAY_MS);
 function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   const texts = w ? heldTexts(w) : [''];
@@ -1935,17 +1947,38 @@ function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   const asked = askedAt(text, q);
   if (!asked) return { why: `${name}'s thread does not say when ${id} was asked` };
   // A decision recorded since it was asked stands: only the question asked again (a newer stamp) is open to a press.
-  if (last && Date.parse(last.at) >= Date.parse(asked)) return {};
+  // #1157: one past the hour no longer does (--approved refuses it: "ask again"), so a press after it answers this ask
+  // (a question --fresh carried to a new session word for word keeps its stamp). A press before it never does.
+  const decided = last && Date.parse(last.at) >= Date.parse(asked);
+  if (decided && !expired(last)) return {};
+  const since = decided ? last.at : asked;
   // The registry's id and the pane's last live one (a resumed worker runs on under a new id; the pane reaches it there).
   const sessions = [...new Set([w.session, lastLive(lastLiveIds(), w)].filter(Boolean))];
   // #693: a press the pane holds for a busy worker is in no transcript yet; the pane wrote it to pane-presses.jsonl.
   // An answer in the transcript newer than that press (the owner's own words in the worker's session) wins over it.
-  const held = heldPress(name, q, asked, within);
+  const held = heldPress(name, q, since, within);
   const files = sessions.map(transcriptOf).filter(Boolean);
   if (!files.length && !held) return { why: `no transcript of ${name}'s session ${w.session} under ${join(CFG, 'projects')}` };
   const all = files.flatMap((f) => transcriptEntries(f)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
   const others = open.filter((x) => x !== q);
-  const said = files.length ? paneProof(all, q, name, Date.now(), { since: asked, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others, within }) : {};
+  const proof = files.length ? paneProof(all, q, name, Date.now(), { since, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others, within }) : {};
+  // #1159 review: the pane keeps a press for a session that cannot take it yet and delivers it later, so a prompt
+  // dated after the expired record may be a press made before it. One with the decision of such a kept press, still
+  // not withdrawn, is that old press: no proof of a new one. A kept press was used, so it explains no later prompt,
+  // when it is the record's own press (round 3: an --approved that read it from pane-presses.jsonl, #693,
+  // leaves no answer in any transcript), or when its answer reached this session or the recording one before the
+  // record, typed or submitted by the pane (pane-deliveries.jsonl).
+  const row = decided ? keptBefore(name, q, last.at) : undefined;
+  const decisionOf = (choice) => (choice === choicesOf(q)[0] ? 'allow' : 'deny');
+  // Round 4: the record's own press only, the same time and decision (--approved stamps promptAt with the row's time).
+  const recorded = row && Date.parse(row.at) === Date.parse(last.promptAt) && decisionOf(row.choice) === last.decision;
+  const before = row && !recorded && [...new Set([...files, last.session && transcriptOf(last.session)].filter(Boolean))].flatMap((f) => transcriptEntries(f)).filter((e) => Date.parse(e?.timestamp) <= Date.parse(last.at)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
+  const delivered = row && (recorded || paneProof(before, q, name, Date.parse(last.at), { since: row.at, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions: [...sessions, last.session].filter(Boolean), others, within: Infinity }).decision === decisionOf(row.choice));
+  // Round 4: the pane still delivers a kept press the record took from pane-presses.jsonl once the session is idle,
+  // up to LATE_MARGIN_MS before that press's hour (deliverQueued drops one older), and the prompt lands soon after: a
+  // prompt of its decision within the hour is that delivery. The window stays the hour: a press after it is new.
+  const late = recorded && proof.decision === last.decision && Date.parse(proof.entry.timestamp) <= Date.parse(row.at) + RELAY_MS;
+  const said = late || (row && !delivered && proof.decision === decisionOf(row.choice)) ? {} : proof;
   const p = held && !(said.decision && Date.parse(said.entry.timestamp) > Date.parse(held.entry.timestamp)) ? held : said;
   return p.decision ? { ...p, w, q } : p;
 }
@@ -2010,7 +2043,7 @@ function approvedCheck(name, [id, ...more]) {
     process.exit(1);
   }
   const r = pressed.rec ?? last;
-  const recent = r && Date.now() - Date.parse(r.via === 'pane' ? r.promptAt : r.at) < RELAY_MS;
+  const recent = r && !expired(r);
   const ok = recent && r.decision === 'allow' && r.by === 'owner';
   if (recent && r.decision === 'deny') {
     process.stdout.write(`DENIED ${JSON.stringify(r)}\n`);

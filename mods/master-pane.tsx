@@ -36,7 +36,7 @@ import { idsOf, isPair, lastLive, liveAgents, othersOf, remember } from './lib/l
 import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import { scopeGlobs } from '../skills/master/scripts/lib/globs.mjs'
-import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from '../skills/master/scripts/lib/approvals.mjs'
+import { APPROVALS_FILE, LATE_MARGIN_MS, RELAY_MS, WAKE_FAILED } from '../skills/master/scripts/lib/approvals.mjs'
 import { answersById, ANSWERS_FILE, linesOf, MISSED_FILE, openMissed, REOFFER_MS, TAIL, wholeCall } from '../scripts/lib/missed-rows.mjs'
 import type { AnswerLine, MissedLine, OpenMissed } from '../scripts/lib/missed-rows.mjs'
 import type { Scope } from './lib/scope'
@@ -2085,6 +2085,20 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
         await keepAnswers($)
         $.ui.invalidate('ui.render')
         toast($, `onscope: ไม่ส่งคำตอบ "${text}" ที่ค้างไว้ให้ ${worker} เพราะมีคำตอบใหม่กว่าถึงแล้ว (${clock(newer.at)}: ${aboutOf(newer)}) ถ้ายังต้องการคำตอบเดิม กดตอบใหม่ได้`)
+        continue
+      }
+      // #1159 review: a kept [อนุมัติ] answer pressed over an hour ago approves nothing any more (worker.mjs --approved
+      // refuses it): it is withdrawn and its question is open again, never delivered late to read as a press made now.
+      // Round 5: it stops LATE_MARGIN_MS before the hour, so the woken session's prompt still lands inside the hour
+      // worker.mjs reads as this press's late delivery, never past it as a new press.
+      const pressedAt = Math.min(...keys.map(k => answered.get(k)!.pressedAt ?? answered.get(k)!.at))
+      if (approval && (await $.clock.now()) - pressedAt >= RELAY_MS - LATE_MARGIN_MS) {
+        await withdraw($, worker, keys)
+        for (const k of keys) forget(ANSWERS, k)
+        await note($, 'delivery', { what: 'answer', queued: true, trigger, worker, method: methodOf(at), outcome: 'expired', text })
+        await keepAnswers($)
+        $.ui.invalidate('ui.render')
+        toast($, `onscope: ไม่ส่งคำตอบอนุมัติ "${text}" ที่ค้างไว้ให้ ${worker} เพราะกดไว้เกือบหนึ่งชั่วโมงแล้ว ส่งไปตอนนี้จะหมดอายุก่อนใช้ได้ คำถามเปิดให้กดตอบใหม่แล้ว`)
         continue
       }
       const { outcome, peerFailed, older } = await sendAnswer($, worker, keys, said, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text, approval, trigger === 'stop-shell', adopted ? agent?.sessionId : undefined)
