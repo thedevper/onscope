@@ -155,6 +155,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC9.11 A report that only mentions `restart me fresh` (not the whole report nor its end) gets no `--fresh` hint in `worker.mjs --inbox master` or the broker watch (#1130).
 - AC9.12 With an item waiting on the owner and no press (a click or a hotkey) in the pane for 10 minutes, the pane shows one `⚠` line saying how many minutes and that `x` or `/master-pane` draws it again; any press, `x`, `/master-pane`, or nothing waiting removes or withholds the line (#1139).
 - AC9.13 Pressing `x` (the วาดใหม่ button, or the key) in the pane closes and opens it again with the keyboard in it, and logs `pane.redraw` and `pane.open` with `by: x` in the pane's event log (#1139).
+- AC9.14 While a card's earlier press has not finished, a new press on it is dropped (one answer only), and the drop is logged `press.dropped` with `heldSecs`; after 60 s the toast also says how long it has been stuck. `x` never frees that lock and logs it in `pane.redraw` as `locksHeld` (#1139).
 
 **Open:** AC9.3 fails on the developer Mac in a known case (issue #753: after a restart in an Orca tab the pane did not open and `/master-pane` was `Unknown command`); the cause is not yet known.
 

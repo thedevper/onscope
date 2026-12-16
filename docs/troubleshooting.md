@@ -17,7 +17,10 @@ Quitting and reopening Orca fixed it.
 
 **Get it back without quitting Orca** (keyboard only; say it to Claude if you prefer)
 
-1. In the pane press `x` (button วาดใหม่): it closes the pane and opens it again with the keyboard in it.
+1. In the pane press `x` (button วาดใหม่): it closes the pane and opens it again with the keyboard in it. It does not free
+   a card whose earlier press is still running (freeing it could send a second answer): that card drops new presses
+   and the pane log says so (`press.dropped` with `heldSecs`, and `locksHeld` in `pane.redraw`). Whether `Esc` closes
+   whatever the host layers over the pane is unverified.
 2. If no key reaches the pane either, press `Esc`, then type `/master-pane` in the master's prompt.
 3. If the mouse is still dead, tell the master "restart master": it restarts itself in the same tab.
 

@@ -120,7 +120,7 @@ let askedColumns: number | undefined // the dock width last asked for
 let lastDecidedAt = -Infinity // a keyed อนุมัติ pressed this soon (CONFIRM_MS) after a decision is ignored
 let theme: Theme | undefined // read from $.store on first draw
 const armed = new Map<string, number>() // `${stem} ${nonce}` of destructive requests pressed once -> when
-const inFlight = new Set<string>() // stems whose press is still being handled
+const inFlight = new Map<string, number>() // stems whose press is still being handled -> when it began (#1139: a drop says how long)
 const queued = new Map<string, () => Promise<unknown>>() // a Deny pressed while its card's press was in flight
 const deciding = new Set<string>() // stems decide() is writing, marked before its first await
 // `${worker}\n${question}` -> the choice sent to that worker, until its question changes. An answered question
@@ -2750,7 +2750,9 @@ function stamp($: EngineInterface) {
 // x: draw the pane again (closed, then opened with the keys). The way out of a pane that no longer answers the mouse
 // without quitting the host app; the slash command /master-pane does the same open from the prompt.
 async function redrawPane($: EngineInterface) {
-  await note($, 'pane.redraw', { sinceLastPress: lastPressAt ? 'known' : 'never' })
+  // The locks still held are logged, never freed: their work may still be sending, and freeing one would let a second
+  // answer through (#1139).
+  await note($, 'pane.redraw', { sinceLastPress: lastPressAt ? 'known' : 'never', locksHeld: [...inFlight.keys()] })
   paneSeenAt = 0
   await $.ui.close({ id: PANE }).catch(() => undefined)
   await openPane($, await currentTheme($), true, 'x')
@@ -2765,13 +2767,16 @@ function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string
     // A press that reaches the plugin leaves a line, so a press that does nothing shows whether it arrived at all.
     void note($, 'press', { stem: stem ?? null }).catch(() => undefined)
     if (stem !== undefined) {
-      if (inFlight.has(stem)) {
-        void note($, 'press.dropped', { stem, why: waits ? 'lock held, kept to run after' : 'lock held' }).catch(() => undefined)
+      const since = inFlight.get(stem)
+      if (since !== undefined) {
+        // How long the earlier press has run, so a send that never settles shows in the log (and the toast says so).
+        const secs = Math.max(0, Math.round((pollNow - since) / 1000))
+        void note($, 'press.dropped', { stem, why: waits ? 'lock held, kept to run after' : 'lock held', heldSecs: secs }).catch(() => undefined)
         if (waits) queued.set(stem, work)
-        toast($, waits ? 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ' : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ')
+        toast($, `${waits ? 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ' : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ'}${secs >= 60 ? ` (ค้างมา ${secs} วินาทีแล้ว ถ้ายังไม่เสร็จ บอก master)` : ''}`)
         return
       }
-      inFlight.add(stem)
+      inFlight.set(stem, pollNow)
     }
     void work()
       .catch(err => toast($, `onscope: ทำไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`))

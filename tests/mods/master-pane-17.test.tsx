@@ -62,3 +62,26 @@ test('#1139: x draws the pane again, logs pane.redraw, and clears the line', { m
   expect(await flat(ui)).not.toContain(STALL)
   await ui.unmount()
 })
+
+// AC9.14: a press whose send never settles keeps its card's lock (one answer only, never two). x never frees it, but
+// the log shows the lock held, and a press dropped on it logs and toasts how long the earlier one has run.
+test('#1139: a lock held by a send that never settles is never freed by x; a drop and the redraw say so', { mockedBudgetMs: 3 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: file, mtimeMs: NOW - 60_000 } })
+  w.live.wakeHangs = true
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  await w.clock.advance(70_000)
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.press({ key: 'redraw' })
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(11_000)
+  const stem = 'answer:worker-3\n[รีวิว] QA-5: keep the old route?'
+  const drops = eventsOfKind(w, 'press.dropped').filter(e => e.stem === stem)
+  expect(drops).toHaveLength(2) // the redraw freed nothing: both later presses were dropped
+  expect(Number(drops[0]!.heldSecs)).toBeGreaterThanOrEqual(60)
+  expect(eventsOfKind(w, 'toast').some(e => String(e.text).includes('ค้างมา'))).toBe(true)
+  expect(eventsOfKind(w, 'pane.redraw')[0]!.locksHeld).toEqual([stem])
+  expect(w.sends.length).toBe(1) // exactly one send, never a second answer
+  await ui.unmount()
+})
