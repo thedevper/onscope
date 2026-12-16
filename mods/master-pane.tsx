@@ -54,7 +54,8 @@ import type { Thread } from './lib/threads'
 const PANE = 'onscope-master'
 const TITLE = 'onscope master'
 const POLL_MS = 1_000
-const STALL_MS = 10 * 60_000 // #1139: no press for this long while items wait, the pane says how to get it back
+const DEAD_MS = 20 * 60_000 // #1139: no press, hotkey or focus move of the owner's this long while an item waits: the pane adds a hint line
+const STALL_MS = 10 * 60_000// #1139: no press for this long while items wait, the pane says how to get it back
 const AGENTS_TTL_MS = 5_000
 const AGENTS_STALE_MS = 60_000
 const REOPEN_HOLD_MS = 60_000 // a reopened session takes a few seconds to show in `claude agents`
@@ -1668,7 +1669,7 @@ async function moveFocus($: EngineInterface, q: Question, shown: Question[], rin
   const next = [...mine.slice(at),...mine.slice(0, at), ...shown.filter(x => !sameSet(x, q))].find(x => WORKER_NAME.test(x.worker) && pending(x) && keyFor(x))
   if (!next) return
   const key = keyFor(next)!
-  const r: { deny?: unknown } | undefined = await $.ui.focus({ requestId: PANE, key }).catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
+  const r:{ deny?: unknown } | undefined = await $.ui.focus({ requestId: PANE, key }).catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
   await note($, 'focus.next', { worker: next.worker, key, ...(r?.deny ? { deny: r.deny } : {}) })
 }
 
@@ -3286,7 +3287,9 @@ async function tick($: EngineInterface) {
     if (now - aliveAt >= ALIVE_MS || master !== aliveFor) {
       aliveAt = now
       aliveFor = master
-      await note($, 'poll.alive', { ms: POLL_MS, master })
+      // #1139: the age of the last press, hotkey or focus move of the owner's the pane received (null: none yet), so the next incident shows
+      // whether input reaches the pane while drawing and polling go on.
+      await note($, 'poll.alive', { ms: POLL_MS, master, lastInputAgoS: lastPressAt ? Math.max(0, Math.round((now - lastPressAt) / 1000)) : null })
     }
     await tickNow($, () => { if (gen !== tickGen) throw SUPERSEDED }, now)
     pollTroubled = false
@@ -3532,7 +3535,8 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const owned = top?.find(x => x.name === DECISIONS_FILE)
   pollNow = now
   const stallDue = stallWaiting && paneSeenAt > 0 && now - Math.max(lastPressAt, paneSeenAt) >= STALL_MS // #1139: crossing 10 minutes redraws once
-  const sig = `${stallDue}#` + files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${[...looseGone].join()}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
+  const deadDue = stallWaiting && paneSeenAt > 0 && now - Math.max(lastPressAt, paneSeenAt) >= DEAD_MS // crossing 20 minutes redraws once
+  const sig = `${stallDue}${deadDue}#` + files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${[...looseGone].join()}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -3759,7 +3763,13 @@ export const register: Register = on => {
   // `@<worker> <text>` typed in the master goes to that worker (forwardReply); a failure enters it as typed.
   on('prompt.submit', ($, e, next) => forwardReply($, e, next)).catch(($, e, next) => next(e))
 
-  on('ui.focus', { requestId: PANE }, ($, e, next) => ((focusAt = e.element), next(e)))
+  // A focus move the person makes (Tab, an arrow, a click; origin person) is an input that reached the pane (#1139);
+  // one the pane makes itself (keepFocus, focusNext; origin plugin) is not.
+  on('ui.focus', { requestId: PANE }, ($, e, next) => {
+    if (e.origin.kind === 'person') stamp($)
+    focusAt = e.element
+    return next(e)
+  })
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const elements = $.ui.resolve(e)
     const { Box, Text, Button } = elements
@@ -3977,7 +3987,7 @@ export const register: Register = on => {
 
     // #618: the phone's รายละเอียด fold of a request card or an [อนุมัติ] question; i goes to the first one still open.
     const foldChip = (key: string, open: Set<string>, id: string, waits: boolean) => (
-      chip(key, open.has(id) ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { if (!open.delete(id)) open.add(id); $.ui.invalidate('ui.render') }, 'quiet', waits && infoKeyFree ? ((infoKeyFree = false), 'i') : undefined)
+      chip(key, open.has(id) ? 'ซ่อนรายละเอียด ▴' : 'รายละเอียด ▾', () => { stamp($); if (!open.delete(id)) open.add(id); $.ui.invalidate('ui.render') }, 'quiet', waits && infoKeyFree ? ((infoKeyFree = false), 'i') : undefined)
     )
 
     const opened = new Set<string>() // one เปิด session per worker: Button keys must be unique
@@ -4332,7 +4342,7 @@ export const register: Register = on => {
       <Box key="old-questions-box" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} gap={1}>
         <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
           <Text bold color={P.text}>คำถามเก่า {olds.length} ข้อ <Text color={P.dim}>session ปิดไปแล้ว ถามไว้เกิน {OLD_MS / 86_400_000} วัน หรือดูเหมือนตอบไปแล้ว</Text></Text>
-          {chip('old-questions', showOld ? 'ซ่อน' : 'ดู', () => { showOld = !showOld; $.ui.invalidate('ui.render') }, 'quiet')}
+          {chip('old-questions', showOld ? 'ซ่อน' : 'ดู', () => { stamp($); showOld = !showOld; $.ui.invalidate('ui.render') }, 'quiet')}
         </Box>
         {showOld && ruled(olds.map(q => question(q)))}
       </Box>
@@ -4436,7 +4446,7 @@ export const register: Register = on => {
             const last = lastMessages.get(r.name)
             const row = (
               <Box key={`report-${r.name}`} flexDirection="column">
-                <Button key={`report-open-${r.name}`} plain onPress={() => { if (!openReports.delete(r.name)) openReports.add(r.name); $.ui.invalidate('ui.render') }}>
+                <Button key={`report-open-${r.name}`} plain onPress={() => { stamp($); if (!openReports.delete(r.name)) openReports.add(r.name); $.ui.invalidate('ui.render') }}>
                   <Text wrap="truncate-end">{rep.read ? ' ' : <Text color={P.accent}>●</Text>} <Text bold color={nameColor(r.name, P.names)}>{r.name}</Text>  <Text color={P.dim}>{rep.text ? `${clock(rep.at)} · ${ago(now - rep.at)}${rep.sent ? '' : ' · จาก thread'}` : 'ยังไม่มีรายงาน'}</Text>  {clean(rep.text.split('\n')[0] ?? '')}</Text>
                 </Button>
                 {pr ? <Text color={P.accent} wrap="wrap">  {pr}</Text> : null}
@@ -4532,6 +4542,7 @@ export const register: Register = on => {
     const stallAt = Math.max(now, pollNow)
     const stalled = waiting > 0 && stallAt - Math.max(lastPressAt, paneSeenAt) >= STALL_MS
     const stallLine = stalled ? <Text key="stalled" wrap="wrap" color={P.warn}>⚠ มีรายการรอคุณ แต่ไม่มีการกดเข้า pane มา {Math.floor((stallAt - Math.max(lastPressAt, paneSeenAt)) / 60_000)} นาทีแล้ว ถ้ากดไม่ติด กด x หรือพิมพ์ /master-pane ใน master เพื่อวาด pane ใหม่ (ไม่ต้องปิด Orca)</Text> : null
+    const deadLine = waiting > 0 && stallAt - Math.max(lastPressAt, paneSeenAt) >= DEAD_MS ? <Text key="dead" wrap="wrap" color={P.warn}>ปุ่มไม่ตอบ? ลองกดคีย์ลัด หรือปิดเปิด Orca</Text> : null
     const scopeWarn = problemsInScope.map(s => <Text key={`phone-scope-${s.name}`} wrap="wrap" color={s.owns ? P.warn : P.dim}>{s.owns ? `⚠ ${s.name} นอก owns ${s.inside}/${s.edited}: ${s.outside.slice(0, 2).join(', ')}${s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}` : `${s.name} ไม่มี owns`}</Text>)
     const rows = e.props.scroll?.bodyRows
     const tree = (
@@ -4542,6 +4553,7 @@ export const register: Register = on => {
         </Box>
         {phone ? summary : cockpit}
         {stallLine}
+        {deadLine}
         {!phone && parkedBox}
         {waitBox}
         {decisionsBox}

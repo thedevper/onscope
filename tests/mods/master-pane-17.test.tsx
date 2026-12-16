@@ -85,3 +85,70 @@ test('#1139: a lock held by a send that never settles is never freed by x; a dro
   expect(w.sends.length).toBe(1) // exactly one send, never a second answer
   await ui.unmount()
 })
+
+// #1139 probe: poll.alive carries the age of the last input of any kind, so the log shows whether input reaches the pane.
+test('AC9.15 #1139: poll.alive says how long ago the last press reached the pane, null when none did', { mockedBudgetMs: 25 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers() }, {})
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(11 * 60_000)
+  expect(eventsOfKind(w, 'poll.alive').at(-1)?.lastInputAgoS).toBeNull()
+  await ui.press({ key: 'help' })
+  await w.clock.advance(11 * 60_000)
+  const age = eventsOfKind(w, 'poll.alive').at(-1)?.lastInputAgoS as number
+  expect(age).toBeGreaterThanOrEqual(9 * 60)
+  expect(age).toBeLessThanOrEqual(11 * 60 + 15)
+  await ui.unmount()
+})
+
+const DEAD = 'ปุ่มไม่ตอบ? ลองกดคีย์ลัด หรือปิดเปิด Orca'
+
+test('AC9.16 #1139: a question open and no input for 20 minutes adds the hint; an input takes it away', { mockedBudgetMs: 25 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: ASK, mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(15 * 60_000)
+  expect(await flat(ui)).not.toContain(DEAD)
+  await w.clock.advance(6 * 60_000)
+  expect(await flat(ui)).toContain(DEAD)
+  await ui.press({ key: 'help' })
+  expect(await flat(ui)).not.toContain(DEAD)
+  await ui.unmount()
+})
+
+test('AC9.16 #1139: no hint with nothing waiting however long it is quiet', { mockedBudgetMs: 31 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers() }, {})
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(30 * 60_000)
+  expect(await flat(ui)).not.toContain(DEAD)
+  await ui.unmount()
+})
+
+// Review of the probe: every press counts, the phone's details fold (hotkey i) and the old-questions chip included, and
+// so does a focus move the owner makes (Tab, arrow, click) as against one the pane makes itself.
+test('AC9.16 #1139: the i fold of a waiting request restarts the 20 minutes', { mockedBudgetMs: 25 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: ASK, mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const p = pane('terminal', 46)
+  const ui = await $.ui.mount({ ...p, props: { ...p.props, placement: 'inline' as const } })
+  await w.clock.advance(21 * 60_000)
+  expect(await flat(ui)).toContain(DEAD)
+  const fold = (await ui.findAll({})).find(n => n.props.hotkey === 'i' && String(n.key).startsWith('details-'))
+  expect(fold).toBeDefined()
+  await ui.press({ key: String(fold!.key) })
+  expect(await flat(ui)).not.toContain(DEAD)
+  await ui.unmount()
+})
+
+test('AC9.16 #1139: a focus move that is not the pane\'s own restarts the 20 minutes', { mockedBudgetMs: 25 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: ASK, mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(21 * 60_000)
+  expect(await flat(ui)).toContain(DEAD)
+  await $.ui.focus({ component: 'Pane', requestId: 'onscope-master', element: 'help', origin: { kind: 'person' } }).catch(() => undefined) // nothing beneath the plugin answers it here: the plugin's hook has run by then
+  await w.clock.advance(31_000) // the next poll redraws once the hint's condition is gone
+  expect(await flat(ui)).not.toContain(DEAD)
+  await ui.unmount()
+})
