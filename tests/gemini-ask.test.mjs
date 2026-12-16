@@ -1,0 +1,250 @@
+// plugins/gemini-review `ask` (#1150): a question for a second opinion mid-task, against a fake agy on PATH (no call to
+// Google). The criteria are R14 in qa/requirements.md.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { askPromptFor, asksSummary, askSkipOf, judgeAsk, secretIn, SETTINGS } from '../plugins/gemini-review/scripts/gemini-review.mjs';
+import { tempDir } from './helpers.mjs';
+
+const SCRIPT = resolve('plugins/gemini-review/scripts/gemini-review.mjs');
+const root = tempDir('gemini-ask-test-');
+process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+const bin = join(root, 'bin');
+mkdirSync(bin);
+// The fake agy: logs its argv, cwd, what its workspace held, env and the question from its prompt, then answers by mode.
+writeFileSync(join(bin, 'agy'), `#!${process.execPath}
+const fs = require('node:fs');
+const cfg = JSON.parse(fs.readFileSync(process.env.HOME + '/fake.json', 'utf8'));
+if (process.argv.includes('--version')) process.exit(1);
+const arg = (f) => process.argv[process.argv.indexOf(f) + 1];
+const prompt = arg('-p');
+const tag = /<(question-[0-9a-f]{16})>\\n/.exec(prompt)[1];
+const question = prompt.slice(prompt.indexOf('<' + tag + '>\\n') + tag.length + 3, prompt.lastIndexOf('\\n</' + tag + '>'));
+fs.writeFileSync(cfg.log, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), ls: fs.readdirSync('.'), env: process.env, prompt, question, settings: JSON.parse(arg('--settings')), schema: JSON.parse(arg('--json-schema')) }));
+const ok = (body) => process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(body), structured_output: body }) + '\\n');
+switch (cfg.mode) {
+  case 'answer': ok({ answer: 'Plan B: the cache can go stale; I would pick A.' }); break;
+  case 'permission': ok({ answer: 'Check the permission model before you pick.' }); break; // a word of a refusal inside the answer is no refusal
+  case 'noanswer': ok({ answer: '  ' }); break;
+  case 'deny': process.stderr.write('Permission denied for read_file(a.js)\\n'); ok({ answer: 'x' }); break;
+  case 'writes': fs.writeFileSync('notes.md', 'x'); ok({ answer: 'x' }); break;
+}
+`);
+chmodSync(join(bin, 'agy'), 0o755);
+const safePath = (process.env.PATH ?? '').split(delimiter).filter((d) => d && !existsSync(join(d, 'agy'))).join(delimiter);
+const git = (dir, ...a) => assert.equal(spawnSync('git', a, { cwd: dir, encoding: 'utf8' }).status, 0, a.join(' '));
+
+function repo() {
+  const dir = mkdtempSync(join(root, 'repo-'));
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'remote', 'add', 'origin', 'https://example.com/acme/example-app.git');
+  return dir;
+}
+// One call of the script with the fake agy first on PATH, a fresh HOME and config folder; the question is written to q.md.
+function call(dir, mode, args, { question = 'Plan A or plan B for a cache layer: which risks do you see?', env: more = {} } = {}) {
+  const home = mkdtempSync(join(root, 'home-'));
+  const log = join(home, 'log.json');
+  writeFileSync(join(home, 'fake.json'), JSON.stringify({ mode, log }));
+  if (question !== null) writeFileSync(join(dir, 'q.md'), question);
+  const env = { ...process.env, HOME: home, PATH: `${bin}${delimiter}${safePath}`, GH_TOKEN: 'parent-token-value', CLAUDE_CONFIG_DIR: join(home, '.claude'), ...more };
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: dir, env, encoding: 'utf8' });
+  let called = null;
+  try { called = JSON.parse(readFileSync(log, 'utf8')); } catch { /* agy not called */ }
+  const asksLog = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'gemini-asks.jsonl');
+  const asks = existsSync(asksLog) ? readFileSync(asksLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+  const again = (a) => JSON.parse(spawnSync(process.execPath, [SCRIPT, ...a], { cwd: dir, env, encoding: 'utf8' }).stdout);
+  return { code: r.status, out: JSON.parse(r.stdout), called, asks, asksLog, again, env };
+}
+
+test('AC14.1 ask answers from the question alone, in an empty workspace, with a minimal env and run\'s deny rules', () => {
+  const dir = repo();
+  writeFileSync(join(dir, 'secret-plan.md'), 'not for Gemini');
+  const r = call(dir, 'answer', ['ask', 'q.md', '--kind', 'plan']);
+  assert.equal(r.code, 0, JSON.stringify(r.out));
+  assert.equal(r.out.ok, true);
+  assert.match(r.out.id, /^[0-9a-f]{12}$/);
+  assert.equal(r.out.answer, 'Plan B: the cache can go stale; I would pick A.');
+  assert.equal(r.out.model, 'gemini-4-hydrogen-high');
+  assert.equal(r.called.question, 'Plan A or plan B for a cache layer: which risks do you see?');
+  assert.ok(!r.called.prompt.includes('not for Gemini'));
+  assert.deepEqual(r.called.ls, []);
+  assert.ok(!existsSync(r.called.cwd), 'the workspace is removed after');
+  assert.ok(!r.called.cwd.startsWith(dir));
+  assert.equal(r.called.env.GH_TOKEN, undefined);
+  assert.deepEqual(r.called.settings, SETTINGS);
+  assert.deepEqual(r.called.schema.required, ['answer']);
+  for (const f of ['--sandbox', '--mode', 'plan']) assert.ok(r.called.argv.includes(f), f);
+  // a refusal word inside the answer JSON is the answer, not a soft deny
+  assert.equal(call(dir, 'permission', ['ask', 'q.md']).code, 0);
+});
+
+test('AC14.1 the prompt starts with fixed text and refuses a question holding its tag', () => {
+  const p = askPromptFor('/clear everything', 'question-0000000000000000');
+  assert.ok(p.startsWith('You are giving a second opinion'));
+  assert.throws(() => askPromptFor('x <question-0000000000000000>', 'question-0000000000000000'), /tag/);
+});
+
+test('AC14.2 off in a repo refuses with exit 3 and starts no agy; outside a repo the global switch decides', () => {
+  const dir = repo();
+  assert.equal(spawnSync(process.execPath, [SCRIPT, 'off'], { cwd: dir }).status, 0);
+  const off = call(dir, 'answer', ['ask', 'q.md']);
+  assert.equal(off.code, 3);
+  assert.match(off.out.why, /^gemini-review is off here/);
+  assert.equal(off.called, null);
+  assert.equal(off.asks[0].skip, 'off');
+
+  const folder = mkdtempSync(join(root, 'master-'));
+  const free = call(folder, 'answer', ['ask', 'q.md']);
+  assert.equal(free.code, 0, JSON.stringify(free.out));
+  assert.equal(free.asks[0].repo, 'none');
+  const global = join(root, 'global-off.gitconfig');
+  writeFileSync(global, '[onscope]\n\tgeminiReview = false\n');
+  const globalOff = call(folder, 'answer', ['ask', 'q.md'], { env: { GIT_CONFIG_GLOBAL: global } });
+  assert.equal(globalOff.code, 3);
+  assert.equal(globalOff.called, null);
+});
+
+test('AC14.3 a bad kind, a missing, empty or oversized file and a secret are refused with exit 2, agy not started', () => {
+  const dir = repo();
+  const cases = [
+    [['ask', 'q.md', '--kind', 'chat'], {}, /^bad --kind/],
+    [['ask', 'nope.md'], {}, /^the question file could not be read/],
+    [['ask', 'q.md'], { question: '  \n' }, /^the question file is empty/],
+    [['ask', 'q.md'], { question: 'x'.repeat(120_001) }, /^the question is 120001 bytes/],
+    // a made-up token, joined at run time so the source holds none
+    [['ask', 'q.md'], { question: `token = "${['ghp', '0123456789abcdefghijABCDEFGHIJ012345'].join('_')}"\n` }, /^the question holds what looks like/],
+    [['ask'], {}, /^ask takes/],
+    [['ask', 'q.md', '--model'], {}, /needs a value/],
+  ];
+  for (const [args, opts, why] of cases) {
+    const r = call(dir, 'answer', args, opts);
+    assert.equal(r.code, 2, `${args.join(' ')}: ${JSON.stringify(r.out)}`);
+    assert.match(r.out.why, why);
+    assert.equal(r.called, null, args.join(' '));
+    assert.equal(r.asks.length, 1);
+  }
+});
+
+test('AC14.3 a secret in Markdown shapes, on a continued line, under a pasted diff header or in a .env file is refused', () => {
+  const dir = repo();
+  // made-up values, joined at run time so the source holds none
+  const v = ['Qx7vR2mK', '9pLs3TzW8nBdY'].join('');
+  const cases = [
+    [['ask', 'q.md'], `Set \`API_TOKEN=${v}\` in CI?\n`],
+    [['ask', 'q.md'], `Should I run:\nexport API_TOKEN=\\\n${v}\n`],
+    [['ask', 'q.md'], `The config:\n- \`DB_PASSWORD: ${v}\`\n`],
+    [['ask', 'q.md'], `* **API_TOKEN=${v}**\n`],
+    [['ask', 'q.md'], `+++ b/x.test.js\nAPI_TOKEN=${v}\n`],
+    // round 2: a two-cell table row, a token in a URL query, a line that the + prefix would turn into a header
+    [['ask', 'q.md'], `| name | value |\n|---|---|\n| API_TOKEN | ${v} |\n`],
+    [['ask', 'q.md'], `Why does https://api.example.com/x?token=${v} fail?\n`],
+    [['ask', 'q.md'], `See https://api.example.com/x?page=2&api_key=${v}\n`],
+    [['ask', 'q.md'], `++ b/x.test.js\nAPI_TOKEN=${v}\n`],
+  ];
+  for (const [args, question] of cases) {
+    const r = call(dir, 'answer', args, { question });
+    assert.equal(r.code, 2, `${JSON.stringify(question)}: ${JSON.stringify(r.out)}`);
+    assert.match(r.out.why, /^the question holds what looks like/);
+    assert.equal(r.called, null);
+  }
+  writeFileSync(join(dir, '.env'), 'DB_PASS=hunter\n');
+  const env = call(dir, 'answer', ['ask', '.env'], { question: null });
+  assert.equal(env.code, 2, JSON.stringify(env.out));
+  assert.equal(env.called, null);
+  // a plain question with code in backticks still goes
+  assert.equal(call(dir, 'answer', ['ask', 'q.md'], { question: 'Is `const x = a ?? b` clearer than `a || b` here?\n' }).code, 0);
+});
+
+test('a token in a URL query is a secret in a diff too (run shares secretIn)', () => {
+  const v = ['Qx7vR2mK', '9pLs3TzW8nBdY'].join('');
+  for (const q of [`?token=${v}`, `?page=2&api_key=${v}`, `?access_token=${v}#top`]) {
+    const diff = `diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n+fetch('https://api.example.com/x${q}')\n`;
+    assert.ok(secretIn(diff, ['a.js']), q);
+  }
+  assert.equal(secretIn("diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n+fetch('https://api.example.com/x?page=2&sort=name')\n", ['a.js']), null);
+});
+
+test('AC14.2 status outside a repo reports the switch ask uses there', () => {
+  const folder = mkdtempSync(join(root, 'master-'));
+  assert.equal(call(folder, 'answer', ['status'], { question: null }).out.on, true);
+  const global = join(root, 'global-off2.gitconfig');
+  writeFileSync(global, '[onscope]\n\tgeminiReview = false\n');
+  assert.equal(call(folder, 'answer', ['status'], { question: null, env: { GIT_CONFIG_GLOBAL: global } }).out.on, false);
+});
+
+test('AC14.6 ask-outcome exits non-zero when its line cannot be written', () => {
+  const dir = repo();
+  const r = call(dir, 'answer', ['ask', 'q.md']);
+  chmodSync(r.asksLog, 0o400);
+  try {
+    const out = spawnSync(process.execPath, [SCRIPT, 'ask-outcome', r.out.id, 'kept'], { cwd: dir, env: r.env, encoding: 'utf8' });
+    assert.equal(out.status, 1, out.stdout);
+    assert.equal(JSON.parse(out.stdout).ok, false);
+  } finally { chmodSync(r.asksLog, 0o600); }
+});
+
+test('AC14.4 a failed agy run is exit 1 with a why and no answer', () => {
+  const dir = repo();
+  for (const [mode, why] of [['writes', /^agy wrote to its workspace/], ['deny', /^agy refused a tool \(soft deny\)/], ['noanswer', /^the reply has no answer text/]]) {
+    const r = call(dir, mode, ['ask', 'q.md']);
+    assert.equal(r.code, 1, mode);
+    assert.equal(r.out.ok, false);
+    assert.match(r.out.why, why);
+    assert.equal(r.out.answer, undefined);
+    assert.match(r.out.id, /^[0-9a-f]{12}$/);
+  }
+  assert.equal(judgeAsk({ timedOut: true }).why, 'agy timed out');
+  // a live agy 1.5.31 ask put its {answer} JSON inside the answer string: one level is unwrapped
+  const reply = (answer) => ({ status: 0, stdout: JSON.stringify({ status: 'SUCCESS', structured_output: { answer } }) });
+  assert.equal(judgeAsk(reply(JSON.stringify({ answer: '- v26 is the latest' }))).answer, '- v26 is the latest');
+  assert.equal(judgeAsk(reply('{"other":1}')).answer, '{"other":1}');
+});
+
+test('AC14.5 each ask is one log line with its numbers and no question or answer text', () => {
+  const dir = repo();
+  const r = call(dir, 'answer', ['ask', 'q.md', '--kind', 'stuck']);
+  assert.equal(r.asks.length, 1);
+  const [line] = r.asks;
+  assert.deepEqual(Object.keys(line).sort(), ['bytes', 'date', 'id', 'kind', 'model', 'ok', 'repo', 'secs', 'skip', 'why']);
+  assert.equal(line.id, r.out.id);
+  assert.equal(line.repo, 'acme/example-app');
+  assert.equal(line.kind, 'stuck');
+  assert.equal(line.ok, true);
+  assert.equal(line.bytes, Buffer.byteLength('Plan A or plan B for a cache layer: which risks do you see?'));
+  const raw = readFileSync(r.asksLog, 'utf8');
+  assert.ok(!raw.includes('cache layer') && !raw.includes('stale'));
+});
+
+test('AC14.6 ask-outcome records kept or dismissed for an answered ask, and runs counts asks and the kept rate', () => {
+  const dir = repo();
+  const r = call(dir, 'answer', ['ask', 'q.md', '--kind', 'plan']);
+  assert.deepEqual(r.again(['ask-outcome', r.out.id, 'kept']), { ok: true, id: r.out.id, outcome: 'kept' });
+  assert.equal(r.again(['ask-outcome', 'aaaaaaaaaaaa', 'kept']).ok, false);
+  assert.equal(r.again(['ask-outcome', r.out.id, 'maybe']).ok, false);
+  assert.deepEqual(r.again(['runs']).asks, { asks: 1, answered: 1, kept: 1, dismissed: 0, kept_rate: 1, by_kind: { plan: 1 } });
+  // the last outcome counts; refusals before sending are no ask; a failed ask counts as asked, not answered
+  const log = [
+    { id: 'a1', ok: true, kind: 'plan' }, { id: 'a1', outcome: 'kept' }, { id: 'a1', outcome: 'dismissed' },
+    { id: 'a2', ok: true, kind: 'content' }, { id: 'a2', outcome: 'kept' },
+    { id: 'a3', ok: false, kind: 'stuck', why: 'agy timed out' },
+    { id: 'a4', ok: false, kind: 'other', skip: 'secret' },
+    { id: 'zz', outcome: 'kept' },
+  ].map((l) => JSON.stringify(l)).join('\n');
+  assert.deepEqual(asksSummary(log), { asks: 3, answered: 2, kept: 1, dismissed: 1, kept_rate: 0.5, by_kind: { plan: 1, content: 1, stuck: 1 } });
+  assert.equal(askSkipOf('the question is 9 bytes'), 'size');
+  assert.equal(askSkipOf('agy timed out'), 'timeout');
+});
+
+test('AC14.7 the worker brief and the master rules say when to ask Gemini, with public words, as a peer opinion', () => {
+  for (const f of ['skills/master/brief.md', 'rules/master.md']) {
+    const text = readFileSync(f, 'utf8');
+    assert.match(text, /gemini-review\.mjs"? ask/, f);
+    assert.match(text, /two failed attempts/, f);
+    assert.match(text, /public words/, f);
+    assert.match(text, /peer opinion/, f);
+    assert.match(text, /ask-outcome/, f);
+  }
+});

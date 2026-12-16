@@ -24,7 +24,8 @@ config, a worktree's own config, `include.path` files, and a value given for one
 onscope.geminiReview false` turns it off in every repo, and a local `true` turns one repo back on under it: `on` removes
 the clone's own opt-out and, when a global or system false still holds, sets that local `true`. When a scope read after
 the local one (a worktree's config, `-c` or the variables) still says otherwise, `on` and `off` exit 1 naming it.
-Outside a git repo, or in one git refuses to read (dubious ownership), `status` says off. git skips a `~/.gitconfig`
+In a repo git refuses to read (dubious ownership) `status` says off. Outside a git repo it shows the switch `ask` uses
+there (#1150): the global and system value, on when unset; `run` still refuses there. git skips a `~/.gitconfig`
 it cannot read (a folder, no read permission) without an error, so a global false in it does not hold. A new clone of a
 repo is on again until it is turned off there, and a submodule is its own repo, with its own setting. To send nothing
 anywhere, uninstall the plugin.
@@ -263,6 +264,34 @@ nothing. Delete the file to try agy again sooner.
 
 `--disable-slash-commands` is not passed: agy 1.5.17 warns that `--mode plan` has no effect with it, and the prompt
 starts with fixed text, never a slash, so there is nothing to expand.
+
+## Ask for a second opinion mid-task
+
+`scripts/gemini-review.mjs ask <question-file> [--kind plan|stuck|content|other] [--model <id>] [--timeout <seconds>]`
+(#1150) sends one question, with only the context the caller wrote into the file, for a second opinion while a session
+works: before locking a plan or a hard-to-undo choice, after two failed attempts, or on a content choice. A call
+takes 2 to 4 minutes, so it is never for every step.
+
+- **Isolation:** the same agy call as a review part: the same deny rules (`command(*)`, `write_file(*)`,
+  `read_file(*)`, `read_url(*)`, `mcp(*)`), which leave agy's built-in web search to it as they do in a review, an
+  empty temp workspace checked empty afterwards and then removed, `--sandbox --mode plan`, the same hard timeout and
+  process-group kill, the env stripped to the same names, and the same checks of the reply (a soft deny, an error
+  status, a write to the workspace or an answer with no text fails it). The question sits between tags named afresh
+  each ask (`question-<16 hex>`), after fixed text, and the answer comes back through a JSON schema (`{"answer"}`).
+- **The switch:** in a git repo the per-repo switch decides, as for `run` (off: exit 3, nothing sent). Outside a git
+  repo (the master's own folder) the global and system `onscope.geminiReview` decide: on when unset.
+- **Refused before sending (exit 2):** a bad option or `--kind`, a question file that cannot be read, is empty, holds a
+  NUL byte or is over 120,000 bytes, and one holding what looks like a secret (the same check as a diff's). What the
+  caller writes is its own choice: the brief and the master's rules ask for public words only (no secret, private path
+  or client, project or person name), since the text goes to Google.
+- **The reply:** `{"ok":true,"id","model","answer"}` (exit 0), or `{"ok":false,"id","why"}` (exit 1 failed, 2 refused,
+  3 off). A spent quota skips agy as it does for a run. The answer is a peer opinion the caller weighs, not an order.
+- **The log:** each ask adds a line to `<config>/onscope/gemini-asks.jsonl` (beside the run log, apart from it so the
+  merge go's run check reads only reviews): `date, id, repo` (`<owner>/<name>`, or `none` outside a repo), `kind, ok,
+  why, skip, secs, model, bytes`, and agy's version and token counts when known; never the question or the answer.
+  `ask-outcome <id> kept|dismissed` adds the caller's verdict on an answered ask (the last one counts), and `runs`
+  shows `asks: {asks, answered, kept, dismissed, kept_rate, by_kind}`, so after a few weeks an audit can tell whether
+  asking earns its keep. A refusal before sending is logged but counts as no ask.
 
 ## With onscope's review
 

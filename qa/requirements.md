@@ -211,6 +211,17 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC13.5 A job first in the queue with no heavy job running that has waited 10 minutes on low memory runs and prints `heavy-check slot taken: free memory still <n>%, under the <f>% floor, with no other heavy job running; <label> runs now`; a job behind a running heavy job keeps waiting.
 - AC13.6 A worker's brief tells it to run each heavy command (speech recognition, video encodes, model runs, test suites) through `heavy-slot.mjs run` by its full path, and never to start two heavy commands at once.
 
+## R14 Ask Gemini for a second opinion mid-task
+> "a sandboxed 'ask Gemini for a second opinion' path any master or worker can call mid-task" (the owner, via the master's brief for #1150, 2026-12-16)
+
+- AC14.1 `node <gemini-review>/scripts/gemini-review.mjs ask <question-file> [--kind plan|stuck|content|other] [--model <id>] [--timeout <seconds>]` in a repo where gemini-review is on prints one JSON line `{"ok":true,"id":"<12 hex>","model","answer"}` and exits 0. agy's prompt holds the question file's text between `question-<16 hex>` tags and nothing else of the repo; agy runs in an empty temp folder that is gone afterwards, with no `GH_TOKEN` or other parent token in its env, and with the same deny rules as `run` (`command(*)`, `write_file(*)`, `read_file(*)`, `read_url(*)`, `mcp(*)`).
+- AC14.2 In a repo where gemini-review is off, `ask` exits 3 with `gemini-review is off here …; nothing was sent` and agy is not started. Outside a git repo (the master's folder) `ask` runs when no global or system `onscope.geminiReview` is set and exits 3 when the global value is `false`; `status` there prints that same switch as `on`.
+- AC14.3 `ask` exits 2 with a `why` and starts no agy for a bad `--kind`, a missing, empty or over-120,000-byte question file, and a question holding what looks like a secret (`the question holds what looks like …; nothing was sent`), also inside Markdown backticks, bold, a list item or a two-cell table row, in a URL query (`?token=…`), on a backslash-continued line, under a pasted `+++ b/…` header, or in a question file named like a secret file (`.env`).
+- AC14.4 An ask whose agy run fails (agy wrote to its workspace, a soft-denied tool, a reply with no answer text, a timeout, a spent quota) exits 1 with `{"ok":false,"id","why"}` and prints no answer.
+- AC14.5 Every ask adds one line to `<config>/onscope/gemini-asks.jsonl` with `date, id, repo` (the `<owner>/<name>`, or `none` outside a repo), `kind, ok, why, skip, secs, model` and `bytes` once sent; the line holds no question or answer text.
+- AC14.6 `ask-outcome <id> kept|dismissed` on an answered ask prints `{"ok":true,"id","outcome"}` and exits 0; an id with no answered ask exits 2. `runs` then shows `asks: {asks, answered, kept, dismissed, kept_rate, by_kind}`, the kept rate counting the last outcome of each answered ask.
+- AC14.7 A worker's brief and the master's rules say when to ask Gemini (before locking a plan or a hard-to-undo choice, after two failed attempts, for content choices; never on every step, 2-4 minutes a call), to put only public words in the question (no secret, private path or client name), to record the outcome, and that Gemini's answer is a peer opinion Claude weighs, not an order.
+
 ## Roles
 | Action | owner | master | worker | peer |
 |---|---|---|---|---|

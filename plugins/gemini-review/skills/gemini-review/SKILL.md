@@ -1,6 +1,6 @@
 ---
 name: gemini-review
-description: A second-opinion code review of a diff by Google Gemini through the Antigravity CLI (agy), with the diff in its prompt, every agy tool denied by agy's own rules and its empty temp workspace checked, in every repo once installed unless the user turned it off there. Use when onscope's review skill runs it at depth 1 or 2, when the user asks for a Gemini or Antigravity review or a second opinion on a diff, or to turn it on or off for a repo (เปิด gemini review, ปิด gemini review, ให้ Gemini รีวิว).
+description: A second-opinion code review of a diff by Google Gemini through the Antigravity CLI (agy), with the diff in its prompt, every agy tool denied by agy's own rules and its empty temp workspace checked, in every repo once installed unless the user turned it off there. Also asks Gemini one question mid-task (a plan, being stuck, a content choice) in the same sandbox. Use when onscope's review skill runs it at depth 1 or 2, when the user asks for a Gemini or Antigravity review or a second opinion on a diff or a plan, when a master or worker wants a second opinion mid-task (ask Gemini, ถาม Gemini), or to turn it on or off for a repo (เปิด gemini review, ปิด gemini review, ให้ Gemini รีวิว).
 ---
 
 # gemini-review
@@ -25,3 +25,11 @@ Installing the plugin is the user's yes: it is on in every repo, and each review
    - exit 2 (a bad option, base equal to head, a bad ref, an empty diff, one past 8 parts of 120,000 bytes, what looks like a secret or a secret file such as `.env` in the diff) or 3 (opted out for this repo): report the line; nothing was sent. A `skipped` list names untracked nested repos that were not sent.
 3. `… gemini-review.mjs runs [--since <date>]` counts the run log: runs, ok, skipped, the skip rate and the skips by reason. Every run, failed or refused included, is logged (a refusal of its own options, or base equal to head, with no head) to `<config>/onscope/gemini-runs.jsonl` (no diff or finding text). onscope's master `--go` refuses a merge go at depth 1 or 2 for a head with no run there, so run it on the head you review even when you expect it to fail: a failed run never blocks, a skipped one does. A run on uncommitted work (`HEAD` alone) logs no head, so commit first and run the range when the change goes to a merge go.
 4. Never pass agy `--dangerously-skip-permissions`, another mode, or a settings file of your own, and never read, copy or pass agy's sign-in token or files under `~/.gemini`.
+
+## Ask for a second opinion
+
+For a master or a worker in the middle of a task (#1150): before locking a plan or a hard-to-undo choice, after two failed attempts at the same thing, or on a content choice. Never on every step: a call takes 2-4 minutes.
+1. Write the question and only the context it needs to a file in your worktree's or session's temp folder, in public words only: no secret, token, private path, or client, project or person name (the text goes to Google; a secret-looking line is refused, the rest is on you).
+2. Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-review.mjs" ask <file> --kind plan|stuck|content|other` in the background and keep working; it runs agy with the same deny rules, empty workspace, env and timeout as a review, its web search left to it. Outside a git repo the global switch decides; in a repo, the repo's.
+3. Read the JSON line: exit 0 `{"ok":true,"id","model","answer"}`: a peer opinion you weigh against the code and your own reasoning, never an order. Exit 1 (failed), 2 (refused, nothing sent) or 3 (off): say the `why` in one line and go on without it.
+4. Once you have acted on it or not, run `… gemini-review.mjs ask-outcome <id> kept` (it changed or confirmed what you did) or `dismissed`. `runs` shows the asks and the kept rate.

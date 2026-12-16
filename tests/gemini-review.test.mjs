@@ -278,10 +278,11 @@ test('#860: a global value git cannot read as a boolean is off, and on turns thi
   assert.equal(st(other, sys), true);
 });
 
-test('#730: status is off outside a git repo; status, on and off take no other argument', () => {
+test('#730: status outside a git repo shows the switch ask uses there (#1150), run still refuses; status, on and off take no other argument', () => {
   const none = mkdtempSync(join(root, 'norepo-'));
   assert.equal(spawnSync('git', ['rev-parse', '--git-dir'], { cwd: none }).status, 128); // the temp folder is in no repo
-  assert.equal(run(none, 'success', ['status']).out.on, false);
+  assert.equal(run(none, 'success', ['status']).out.on, true); // no global or system value: ask sends from here
+  assert.equal(run(none, 'success', ['run', 'HEAD']).code, 2); // a review still needs a repo
   const dir = repo();
   for (const cmd of ['status', 'on', 'off']) {
     const r = run(dir, 'success', [cmd, 'extra'], {});
@@ -628,7 +629,8 @@ test('#897: runs counts the run log by reason, an old line by its why; a run tha
   assert.deepEqual(runsSummary(`${JSON.stringify({ ok: false, why: 'agy\'s reply is not JSON: the diff holds what looks like a key; the diff is empty' })}\n`).by_reason, { error: 1 });
   const dir = repo();
   const r = run(dir, 'clean', ['runs']);
-  assert.deepEqual(r.out, { runs: 0, ok: 0, skipped: 0, skip_rate: null, by_reason: {} }); // no log yet
+  // no log yet; #1150 adds the ask log's counts
+  assert.deepEqual(r.out, { runs: 0, ok: 0, skipped: 0, skip_rate: null, by_reason: {}, asks: { asks: 0, answered: 0, kept: 0, dismissed: 0, kept_rate: null, by_kind: {} } });
   assert.equal(run(dir, 'clean', ['runs', '--since', 'yesterday-ish']).code, 2);
 });
 
