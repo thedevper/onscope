@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { cleanLine, keptFlags, startLineIn, waitOld } from '../../plugins/orca-bridge/scripts/orca.mjs';
@@ -273,4 +273,66 @@ test('the restart tab starts the new master only once the old one has ended, and
   // Our own pid with another start time: not the old master, so it is left alone and the new one starts.
   const s = await runWait(waitOld(process.pid, 'Mon Jan 1 00:00:00 2001'));
   assert.match(s.out, /^started /);
+});
+
+// onscope #1107: open --resume opens the master in Orca on an earlier conversation.
+// A transcript of the master folder as Claude Code writes it: <config>/projects/<folder as dashes>/<id>.jsonl.
+function transcript(s, id, { title = 'onscope-master', modes = [], age = 0 } = {}) {
+  const dir = join(s.cfg, 'projects', s.desk.replace(/[^A-Za-z0-9]/g, '-'));
+  mkdirSync(dir, { recursive: true });
+  const f = join(dir, `${id}.jsonl`);
+  writeFileSync(f, [`{"type":"custom-title","customTitle":"${title}","sessionId":"${id}"}`, ...modes.map((m) => `{"type":"permission-mode","permissionMode":"${m}","sessionId":"${id}"}`)].join('\n') + '\n');
+  const t = new Date(Date.now() - age * 1000);
+  utimesSync(f, t, t);
+}
+const SID2 = '0a1b2c3d-0000-4000-8000-00000000beef';
+const startOf = (s) => s.calls().at(-1).a;
+const cmdOf = (s) => { const t = startOf(s); return t[t.indexOf('--command') + 1]; };
+
+test('open --resume with no id resumes the conversation master-session.json recorded, with the permission mode it last ran with', () => {
+  const s = setup({ ...READY, 'repo list': { repos: [{ path: '/elsewhere' }] }, 'repo add': { repo: { displayName: 'desk' } }, ...TERMINAL });
+  transcript(s, SID, { modes: ['default', 'bypassPermissions'] });
+  transcript(s, SID2, { modes: ['plan'] });
+  writeFileSync(join(s.cfg, 'onscope', 'master-session.json'), JSON.stringify({ sessionId: SID }));
+  const r = s.open({}, ['open', '--resume']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`^opened the master on session ${SID} \\(--permission-mode bypassPermissions\\) in Orca: tab "onscope master" in project desk`));
+  const line = cmdOf(s);
+  assert.ok(line.includes("exec claude --permission-mode bypassPermissions --strict-mcp-config "), line);
+  assert.ok(line.endsWith(`--resume ${SID} --name onscope-master' sh '${s.cfg}'`), line);
+  assert.ok(line.includes("set -f; p=; IFS=:;"), "Orca's variables are cleaned");
+});
+
+test('open --resume with no recorded conversation takes the newest one titled onscope-master; one id is the one asked for', () => {
+  const s = setup({ ...READY, 'repo list': { repos: [{ path: '/elsewhere' }] }, 'repo add': { repo: { displayName: 'desk' } }, ...TERMINAL });
+  const OTHER = '0a1b2c3d-0000-4000-8000-00000000cafe';
+  transcript(s, SID, { age: 100 });
+  transcript(s, SID2, { age: 10, modes: ['acceptEdits'] });
+  transcript(s, OTHER, { age: 1, title: 'a worker' });
+  let r = s.open({}, ['open', '--resume']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(cmdOf(s).includes(`--resume ${SID2} --name`), cmdOf(s));
+  assert.ok(cmdOf(s).includes('exec claude --permission-mode acceptEdits '));
+  r = s.open({}, ['open', '--resume', SID]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(cmdOf(s).includes(`--resume ${SID} --name`) && !cmdOf(s).includes('--permission-mode'), 'no mode recorded: none passed');
+});
+
+test('open --resume --dry-run prints the plan and calls Orca for nothing; a bad id, an unknown one, a running one or none to resume refuse', () => {
+  const s = setup({});
+  transcript(s, SID, { modes: ['plan'] });
+  let r = s.open({}, ['open', '--resume', SID, '--dry-run']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`^would open the master on session ${SID} \\(--permission-mode plan\\) in Orca, in .*desk, with: /bin/sh -c .*--resume ${SID} --name onscope-master`));
+  assert.deepEqual(s.calls(), []);
+  assert.match(s.open({}, ['open', '--resume', 'x; rm -rf /']).stderr, /is not a session id/);
+  assert.match(s.open({}, ['open', '--resume', SID2]).stderr, new RegExp(`no conversation ${SID2}`));
+  mkdirSync(join(s.cfg, 'sessions'), { recursive: true });
+  writeFileSync(join(s.cfg, 'sessions', 'run.json'), JSON.stringify({ sessionId: SID, kind: 'bg', pid: process.pid }));
+  assert.match(s.open({}, ['open', '--resume', SID]).stderr, /already runs/);
+  const none = setup({});
+  assert.match(none.open({}, ['open', '--resume']).stderr, /no earlier master conversation/);
+  assert.equal(none.open({}, ['open', SID]).code, 1, 'an id needs --resume');
+  assert.equal(none.open({}, ['restart', '--resume']).code, 1);
+  assert.deepEqual(s.calls().concat(none.calls()), []);
 });

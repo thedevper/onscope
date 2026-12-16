@@ -57,6 +57,8 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC3.7 That template's one command runs only `sh`, `date`, `head`, `grep`, `cat` and `echo`, and its prompt says to run only that command and never merge, delete, post, approve or push.
 - AC3.8 Run in a shell, that command prints today's `<config>/onscope/morning-report.md` as it is; with no file it prints `No morning report: <file> does not exist.`, and with an older file `No morning report for today (<date>) yet. The newest is: <its first line>`.
 - AC3.9 `orca.mjs bot install morning-report --dry-run` prints `would run: orca automations create --name 'onscope morning report' …` and calls Orca for nothing; without `--dry-run` it creates that automation once, and leaves one of the same name as it is.
+- AC3.10 `orca.mjs open --resume` (no id) opens the tab on an earlier master conversation of the master folder: the one `<config>/onscope/master-session.json` recorded, else the newest transcript titled `onscope-master`; its command holds `--resume <that session id>` and `--permission-mode <the mode its transcript last recorded>`, and Claude's line starts `opened the master on session <id>`; `open --resume <session id>` opens that one, and `--dry-run` prints `would open the master on session <id> …` and calls Orca for nothing (#1107).
+- AC3.11 `open --resume` refuses, opening nothing, for a session id that is not an id, has no transcript in the master folder, or whose session already runs, and when no earlier master conversation exists (#1107).
 
 **Open:** AC3.5 assumes Orca's agent variables all start `ORCA_`; assumption: check against the list in orca-bridge's `scripts/orca.mjs` before a test pins it.
 

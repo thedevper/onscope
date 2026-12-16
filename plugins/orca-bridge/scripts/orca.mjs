@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // orca-bridge: the onscope master in a tab of Orca's project for the master folder (onscope #616; README.md).
 //   node orca.mjs open [--dry-run]      open the master there; --dry-run prints the tab's command and calls Orca for nothing
+//   node orca.mjs open --resume [<session id>] [--dry-run]   the same on an earlier master conversation (#1107): the id,
+//                                       else the one master-session.json recorded, else the newest titled onscope-master,
+//                                       with the permission mode it last ran with
 //   node orca.mjs restart [--dry-run]   run by the master itself: it comes back in a new tab there on the same conversation
 //   node orca.mjs bot install <template> [--bot <name>] [--dry-run]   a read-only bot template (bots/) as an Orca
 //                                       automation; --dry-run prints the orca call and runs nothing
@@ -15,7 +18,7 @@
 // beside onscope's broker (README, "Who decides a permission request"). So the master's tab drops what Orca adds to its
 // own login environment before claude starts, and keeps the rest: the owner's exports stay as in any terminal.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -155,13 +158,67 @@ function openTab(folder, line) {
   return `tab "${TITLE}" in project ${repo?.displayName ?? folder}${found ? '' : ' (added it to Orca as a folder project)'}${repo?.hiddenAt ? ' (the project is hidden in Orca\'s sidebar: show it there)' : ''}, terminal ${t?.handle ?? 'unknown'}`;
 }
 
-export function open({ dryRun = false } = {}) {
+const SESSION_ID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
+
+// onscope's start line with `flags` and `--resume <sid>` put in: before and after its own words, as a restart does.
+function resumeLine(begin, flags, sid) {
+  const tail = ' --name onscope-master';
+  if (!begin.endsWith(tail) || !/^claude /.test(begin)) throw new Error(`onscope's start line is not claude … --name onscope-master: ${begin}`);
+  return `claude ${[...flags, begin.slice('claude '.length, -tail.length)].join(' ')} --resume ${sid}${tail}`;
+}
+
+// An earlier master conversation of `folder`, from Claude Code's transcripts (<config>/projects/<folder, every
+// character but a letter or digit as "-">/<session id>.jsonl): `id` when given (it must have a transcript there), else
+// the one master-session.json recorded, else the newest transcript titled onscope-master. Its permission mode is the
+// last permission-mode line of the transcript, kept as `--permission-mode <mode>` (a plain word only).
+export function resumeTarget(cfg, folder, master, id) {
+  const dir = join(cfg, 'projects', real(folder).replace(/[^A-Za-z0-9]/g, '-'));
+  const text = (sid) => {
+    try {
+      return readFileSync(join(dir, `${sid}.jsonl`), 'utf8');
+    } catch {}
+  };
+  let sid = id ?? master;
+  let body = sid && text(sid);
+  if (id !== undefined && !SESSION_ID.test(id)) throw new Error(`"${id}" is not a session id`);
+  if (id !== undefined && body === undefined) throw new Error(`no conversation ${id} in ${dir}`);
+  if (body === undefined) {
+    let names = [];
+    try {
+      names = readdirSync(dir).filter((f) => f.endsWith('.jsonl') && SESSION_ID.test(f.slice(0, -6)));
+    } catch {}
+    const newest = names.map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs })).sort((a, b) => b.t - a.t);
+    for (const { f } of newest) {
+      const b = text(f.slice(0, -6));
+      if (b?.includes('"customTitle":"onscope-master"')) {
+        sid = f.slice(0, -6);
+        body = b;
+        break;
+      }
+    }
+  }
+  if (body === undefined) throw new Error(`no earlier master conversation for ${folder} in ${dir}; name one with --resume <session id>`);
+  const at = body.lastIndexOf('"type":"permission-mode","permissionMode":"');
+  const mode = at < 0 ? undefined : /^[A-Za-z]+(?=")/.exec(body.slice(at + 43, at + 80))?.[0];
+  return { sid, flags: mode ? ['--permission-mode', mode] : [] };
+}
+
+// `resume`: true for the last master conversation, or a session id.
+export function open({ dryRun = false, resume } = {}) {
   if (process.env.ONSCOPE_MASTER) throw new Error('this is the master; to bring it back in Orca on this conversation, run orca.mjs restart');
   const { D, folder, live, master } = masterSetup();
   if (master && live.some((s) => s.sessionId === master)) throw new Error(`the master already runs (session ${master}); use it, or quit it first`);
-  const line = cleanLine(startLine(D, folder), process.env.CLAUDE_CONFIG_DIR);
-  if (dryRun) return `would open the master in Orca, in ${folder}, with: ${line}`;
-  return `opened the master in Orca: ${openTab(folder, line)}`;
+  let start = startLine(D, folder);
+  let what = 'the master';
+  if (resume !== undefined && resume !== false) {
+    const { sid, flags } = resumeTarget(configDir(), folder, master, resume === true ? undefined : resume);
+    if (live.some((s) => s.sessionId === sid)) throw new Error(`session ${sid} already runs; use it, or quit it first`);
+    start = resumeLine(start, flags, sid);
+    what = `the master on session ${sid}${flags.length ? ` (${flags.join(' ')})` : ''}`;
+  }
+  const line = cleanLine(start, process.env.CLAUDE_CONFIG_DIR);
+  if (dryRun) return `would open ${what} in Orca, in ${folder}, with: ${line}`;
+  return `opened ${what} in Orca: ${openTab(folder, line)}`;
 }
 
 // The tab's first step for a restart (onscope #644): give the old master 2 s to finish its tool call, end it (TERM, then
@@ -207,15 +264,12 @@ export function restart({ dryRun = false } = {}) {
   }
   if (!own) throw new Error(`no running session record in ${join(configDir(), 'sessions')} names this master's claude process, so it cannot be ended safely; nothing was opened`);
   const sid = own.sessionId;
-  if (!/^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/.test(String(sid))) throw new Error(`this master's session record (pid ${own.pid}) names no session id, so it cannot be resumed; nothing was opened`);
+  if (!SESSION_ID.test(String(sid))) throw new Error(`this master's session record (pid ${own.pid}) names no session id, so it cannot be resumed; nothing was opened`);
   if (master && master !== sid && live.some((s) => s.sessionId === master)) throw new Error(`another master runs (session ${master}); this session is not the recorded master, so nothing was opened`);
   const start = typeof own.procStart === 'string' ? words(own.procStart) : psStart(own.pid);
   if (!/^[A-Za-z0-9: ]+$/.test(start)) throw new Error(`the start time of this master's process (pid ${own.pid}) could not be read, so it cannot be ended safely; nothing was opened`);
   const begin = startLine(D, folder);
-  const tail = ' --name onscope-master';
-  if (!begin.endsWith(tail) || !/^claude /.test(begin)) throw new Error(`onscope's start line is not claude … --name onscope-master: ${begin}`);
-  const flags = keptFlags(psOf(own.pid, 'command'));
-  const resumed = `claude ${[...flags, begin.slice('claude '.length, -tail.length)].join(' ')} --resume ${sid}${tail}`;
+  const resumed = resumeLine(begin, keptFlags(psOf(own.pid, 'command')), sid);
   const line = cleanLine(resumed, process.env.CLAUDE_CONFIG_DIR, waitOld(own.pid, start));
   if (dryRun) return `would restart the master in Orca, in ${folder}, on session ${sid}, with: ${line}`;
   return `restarting the master in Orca: ${openTab(folder, line)}. In about 2 s it ends this master (pid ${own.pid}) and starts it there again with --resume ${sid}; this turn ends here. The old tab stays at its shell: close it once the new one is up.`;
@@ -254,20 +308,23 @@ export function installBot(id, { bot, dryRun = false } = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const usage = 'usage: node orca.mjs open|restart [--dry-run] | bot install <template> [--bot <name>] [--dry-run]\n';
+  const usage = 'usage: node orca.mjs open [--resume [<session id>]] [--dry-run] | restart [--dry-run] | bot install <template> [--bot <name>] [--dry-run]\n';
   let a;
   try {
-    a = parseArgs({ allowPositionals: true, options: { 'dry-run': { type: 'boolean' }, bot: { type: 'string' } } });
+    a = parseArgs({ allowPositionals: true, options: { 'dry-run': { type: 'boolean' }, bot: { type: 'string' }, resume: { type: 'boolean' } } });
   } catch {}
   const [cmd, ...pos] = a?.positionals ?? [];
   const dryRun = !!a?.values['dry-run'];
-  const isBot = cmd === 'bot' && pos[0] === 'install' && pos.length === 2;
-  if (!a || !(isBot || (['open', 'restart'].includes(cmd) && !pos.length && a.values.bot === undefined))) {
+  const resume = a?.values.resume;
+  const isBot = cmd === 'bot' && pos[0] === 'install' && pos.length === 2 && !resume;
+  // open --resume takes one optional session id; nothing else takes a positional.
+  const isOpen = cmd === 'open' && pos.length <= (resume ? 1 : 0);
+  if (!a || !(isBot || isOpen || (cmd === 'restart' && !pos.length && !resume)) || (!isBot && a.values.bot !== undefined)) {
     process.stderr.write(usage);
     process.exit(1);
   }
   try {
-    process.stdout.write(`${isBot ? installBot(pos[1], { bot: a.values.bot, dryRun }) : (cmd === 'open' ? open : restart)({ dryRun })}\n`);
+    process.stdout.write(`${isBot ? installBot(pos[1], { bot: a.values.bot, dryRun }) : cmd === 'open' ? open({ dryRun, resume: resume ? (pos[0] ?? true) : undefined }) : restart({ dryRun })}\n`);
   } catch (e) {
     process.stderr.write(`orca.mjs: ${e.message}\n`);
     process.exit(1);

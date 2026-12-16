@@ -45,6 +45,12 @@ It refuses, and opens nothing, in these cases:
 
 Every call it makes to Orca's CLI runs with a clean environment of its own (`HOME`, `USER`, `PATH=/usr/bin:/bin`).
 
+`open --resume [<session id>]` opens the tab on an earlier master conversation instead of a new one (#1107): the id
+given, else the one onscope's `master-session.json` recorded, else the newest transcript of the master folder
+(`<config>/projects/…`) titled `onscope-master`. It keeps the permission mode that transcript last recorded
+(`--permission-mode <mode>`, as a restart keeps it), and refuses for an unknown id, a session that already runs, or
+when there is no earlier master conversation. `--dry-run` prints the plan.
+
 ## Restarting the master in Orca
 
 The master restarts itself there with `scripts/orca.mjs restart` (`--dry-run` prints the tab's command and opens
