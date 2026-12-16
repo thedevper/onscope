@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // dev's mechanical steps for the app surface. Run from the app's repo root (or pass --root):
-//   app.mjs check [--timeout <minutes>]  the repo's own checks for the app stack at the root: Flutter or Dart
+//   app.mjs check [--timeout <minutes>] [--base <ref>]  the repo's own checks for the app stack at the root: Flutter or Dart
 //       (pubspec.yaml: dart format, analyze, test) and React Native or Expo (package.json scripts: lint, typecheck, test)
 //   app.mjs bugs [--dir qa/bugs]         list QA's bug reports and whether each regression test is still marked to fail
 // Each prints JSON on stdout. check exits 0 when every step found passed, 1 when one failed (or a project file cannot be
@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 // A verbatim copy of qa-web's reader (a test keeps the two equal): dev must work without qa-web installed.
 import { parseBug } from './lib/formats.mjs';
+import { pickBase } from './lib/base.mjs';
 import { takeSlot } from './lib/slot.mjs';
 
 const TAIL = 30;
@@ -101,10 +102,9 @@ const gitOut = (root, minutes, ...args) => {
   return r.stdout;
 };
 
-export function formatBase(root, minutes = 10) {
-  const ref = ['origin/HEAD', 'origin/main', 'origin/master', 'origin/develop', 'main', 'master', 'develop'].find((r) => git(root, minutes, 'rev-parse', '--verify', '--quiet', `${r}^{commit}`).status === 0);
-  const mb = ref && git(root, minutes, 'merge-base', 'HEAD', ref);
-  return mb?.status === 0 ? mb.stdout.trim() : null;
+// With --base, that ref alone; else the candidate ref whose merge base is nearest HEAD (lib/base.mjs).
+export function formatBase(root, minutes = 10, base) {
+  return pickBase(root, base, minutes)?.mergeBase ?? null;
 }
 
 // The line numbers a -U0 diff's hunks touch on one side ('+' new, '-' old). A hunk that only adds or only removes
@@ -157,8 +157,8 @@ function unformattedChanged(root, json, changed) {
   } finally { rmSync(tmp, { recursive: true, force: true }); }
 }
 
-function runStep(root, stack, { step, command, ranNone, noneCode, hint, dirs }, minutes) {
-  let base = dirs && formatBase(root, minutes);
+function runStep(root, stack, { step, command, ranNone, noneCode, hint, dirs }, minutes, baseRef) {
+  let base = dirs && formatBase(root, minutes, baseRef);
   let changed;
   let gitFailed;
   if (base) try { changed = changedDart(root, minutes, dirs, base); } catch (e) { base = null; gitFailed = e.message; }
@@ -186,7 +186,7 @@ function runStep(root, stack, { step, command, ranNone, noneCode, hint, dirs }, 
   if (bad.length) why = `format only these lines you changed (by hand or your editor's format selection), never the whole file: ${bad.join('; ')}`;
   const entry = { stack, step, command: command.join(' '), status: ran && (r.status === 0 || none) && !(changed && why) ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
   if (why) entry.why = why;
-  if (dirs && !base) entry.note = `${gitFailed ? `${gitFailed}: ` : 'no git or no default branch: '}the whole folders were checked, untouched lines too`;
+  if (dirs && !base) entry.note = `${gitFailed ? `${gitFailed}: ` : baseRef ? `base ${baseRef} not found: ` : 'no git or no default branch: '}the whole folders were checked, untouched lines too`;
   if (none || (entry.status === 'passed' && ranNone?.(`${r.stdout}\n${r.stderr}`))) entry.tests = 0;
   // On changed lines, stdout's JSON lines are whole files' source: never in the tail, on any failure.
   const out = changed ? (r.stdout ?? '').split('\n').filter((l) => !l.startsWith('{')).join('\n') : r.stdout;
@@ -197,7 +197,7 @@ function runStep(root, stack, { step, command, ranNone, noneCode, hint, dirs }, 
 const NO_TESTS = 'nothing proves the change; add the tests (test/*_test.dart, or the repo\'s Jest tests and its test script; dev is test first), then run check again';
 const BY_HAND = 'run the checks for this stack by hand, as the dev skill\'s references/app.md lists (build, its tests on a simulator or emulator), and report each one with its result';
 
-function check(root, minutes) {
+function check(root, minutes, baseRef) {
   const found = findStacks(root);
   const manual = manualStacks(root);
   const stacks = found.map((e) => e.stack);
@@ -212,7 +212,7 @@ function check(root, minutes) {
     return done(3, { ok: false, stacks, failed: 0, missing, message: `no test step: ${NO_TESTS}` });
   }
   const steps = [];
-  for (const e of found) for (const s of e.steps) steps.push(s.command ? runStep(root, e.stack, s, minutes) : { stack: e.stack, step: s.step, status: 'missing' });
+  for (const e of found) for (const s of e.steps) steps.push(s.command ? runStep(root, e.stack, s, minutes, baseRef) : { stack: e.stack, step: s.step, status: 'missing' });
   for (const s of steps) if (s.tests === 0) missing.push(`${s.stack}:test (ran no tests)`);
   const failed = steps.filter((s) => s.status === 'failed').length;
   const value = { ok: !failed, stacks, failed, missing, steps };
@@ -293,14 +293,14 @@ function done(code, value) {
   process.exitCode = code;
 }
 
-const USAGE = 'usage: app.mjs check [--root <dir>] [--timeout <minutes>] | app.mjs bugs [--root <dir>] [--dir qa/bugs]\n';
+const USAGE = 'usage: app.mjs check [--root <dir>] [--timeout <minutes>] [--base <ref>] | app.mjs bugs [--root <dir>] [--dir qa/bugs]\n';
 
 // realpath: an install path through a symlink (/tmp on macOS, a linked ~/.claude) must still run the CLI.
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   let positionals = [];
   let o = {};
   try {
-    ({ positionals, values: o } = parseArgs({ allowPositionals: true, options: { root: { type: 'string' }, dir: { type: 'string' }, timeout: { type: 'string' } } }));
+    ({ positionals, values: o } = parseArgs({ allowPositionals: true, options: { root: { type: 'string' }, dir: { type: 'string' }, timeout: { type: 'string' }, base: { type: 'string' } } }));
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
   }
@@ -308,7 +308,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const minutes = Number(o.timeout ?? 20);
   if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) {
     await takeSlot('dev-app check', root);
-    check(root, minutes);
+    check(root, minutes, o.base);
   } else if (positionals[0] === 'bugs') bugs(root, o.dir ?? 'qa/bugs');
   else {
     process.stderr.write(USAGE);

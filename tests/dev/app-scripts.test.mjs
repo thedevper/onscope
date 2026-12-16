@@ -365,3 +365,53 @@ test('flutter in git: an app in a monorepo subfolder, and a default branch found
   assert.ok(log().includes('dart format --output=json lib/a.dart'), log().join('\n'));
   assert.match(format.why, /lib\/a\.dart:1\b/);
 });
+
+test('flutter in git (#1160): a branch cut from develop is charged only on its own lines; --base origin/main charges develop\'s too', () => {
+  const { bin } = dartJson();
+  const dir = flutterApp({ 'lib/a.dart': 'int b() => 2;\n' });
+  const git = gitRepo(dir); // main at A, now on feat/b
+  git('update-ref', 'refs/remotes/origin/main', 'main');
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  // develop = A + a commit with unformatted dart lines.
+  git('switch', '-q', '-c', 'develop');
+  writeFileSync(join(dir, 'lib/a.dart'), 'int   a( ){return 1;}\n\nint b() => 2;\n');
+  git('add', '-A');
+  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'develop work');
+  // The branch cut from develop: one clean change.
+  git('switch', '-q', '-c', 'feat/c');
+  writeFileSync(join(dir, 'lib/a.dart'), 'int   a( ){return 1;}\n\nint b() => 3;\n');
+  const env = { FORMATTED: JSON.stringify({ 'lib/a.dart': 'int a() {\n  return 1;\n}\n\nint b() => 3;\n' }) };
+  let r = app(dir, ['check'], env, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  r = app(dir, ['check', '--base', 'develop'], env, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  r = app(dir, ['check', '--base', 'origin/main'], env, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.match(r.json.steps.find((s) => s.step === 'format').why, /lib\/a\.dart:1\b/);
+  // An explicit base that does not resolve says so, and checks the whole folders.
+  r = app(dir, ['check', '--base', 'nope'], env, bin);
+  assert.match(r.json.steps.find((s) => s.step === 'format').note, /base nope not found/);
+});
+
+test('flutter in git (#1160): local main with unpushed commits is charged against origin/main, not against itself; a tie keeps the order', () => {
+  const { bin } = dartJson();
+  const dir = flutterApp({ 'lib/a.dart': 'int b() => 2;\n' });
+  const git = gitRepo(dir);
+  git('update-ref', 'refs/remotes/origin/main', 'main');
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  git('switch', '-q', 'main');
+  writeFileSync(join(dir, 'lib/a.dart'), 'int   a( ){return 1;}\n\nint b() => 2;\n');
+  git('add', '-A');
+  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'unpushed');
+  const env = { FORMATTED: JSON.stringify({ 'lib/a.dart': 'int a() {\n  return 1;\n}\n\nint b() => 2;\n' }) };
+  let r = app(dir, ['check'], env, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.match(r.json.steps.find((s) => s.step === 'format').why, /lib\/a\.dart:1\b/);
+  // A tie: develop at the same commit as origin/main (HEAD is a later commit on a branch): origin/main keeps first place.
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD~1');
+  git('branch', 'develop', 'HEAD~1');
+  git('switch', '-q', '-c', 'feat/t');
+  git('branch', '-f', 'main', 'HEAD~1');
+  r = app(dir, ['check'], env, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+});

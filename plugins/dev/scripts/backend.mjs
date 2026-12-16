@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { pickBase } from './lib/base.mjs';
 import { takeSlot } from './lib/slot.mjs';
 
 const TAIL = 30;
@@ -446,16 +447,16 @@ function migrationFiles(root, base, all) {
   const g = inGit(root);
   const list = (files) => [...new Set(files)].filter(isMigration).sort(); // ls-files lists a conflicted path once per stage
   if (!all && g) {
-    const ref = (base ? [base] : ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master']).find((r) => git(root, 'rev-parse', '--verify', '--quiet', `${r}^{commit}`).status === 0);
-    const mb = ref && git(root, 'merge-base', 'HEAD', ref);
-    if (mb?.status === 0) {
+    const picked = pickBase(root, base);
+    if (picked) {
+      const { ref, mergeBase } = picked;
       // --relative: a root below the repo's top (services/api in a monorepo) gets paths from itself, only its own.
-      const changed = gitPaths(root, 'diff', '--relative', '--name-only', '--diff-filter=AMR', mb.stdout.trim());
+      const changed = gitPaths(root, 'diff', '--relative', '--name-only', '--diff-filter=AMR', mergeBase);
       return { files: list([...changed, ...gitPaths(root, 'ls-files', '--others', '--exclude-standard')]), against: ref };
     }
     if (base) return { files: [], note: `base ${base} not found` };
     // A shallow CI clone, or a default branch named otherwise (trunk, develop): say why old migrations are checked too.
-    return { files: list(repoFiles(root, g)), against: 'all', note: 'no default branch found (origin/HEAD, origin/main, origin/master, main, master): every migration was checked; pass --base <ref> to check only the changed ones' };
+    return { files: list(repoFiles(root, g)), against: 'all', note: 'no default branch found (origin/HEAD, origin/main, origin/master, origin/develop, main, master, develop): every migration was checked; pass --base <ref> to check only the changed ones' };
   }
   return { files: list(repoFiles(root, g)), against: 'all' };
 }

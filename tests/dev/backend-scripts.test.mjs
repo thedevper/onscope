@@ -519,3 +519,24 @@ test('migrations: an up/down file in Go testdata is a fixture, not a migration; 
   assert.ok(!isMigration('internal/db/testdata/001_bad.up.sql'));
   assert.equal(goFailures('panic: boom\n\ngoroutine 1 [running]:\nmain.f()\nexit status 2\nFAIL\nFAIL\texample.test/x\t0.1s'), 'panic: boom\n\ngoroutine 1 [running]:\nmain.f()\nFAIL\texample.test/x\t0.1s');
 });
+
+test('migrations (#1160): a branch cut from develop is charged only on its own migrations, though origin/HEAD names main; --base overrides', () => {
+  const dir = repo({ 'migrations/0001_old.sql': '-- forward-only: first\nCREATE TABLE t (id int);\n' });
+  const git = gitIn(dir);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('commit', '-qm', 'old');
+  git('update-ref', 'refs/remotes/origin/main', 'main');
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  git('switch', '-qc', 'develop');
+  write(dir, { 'migrations/0002_dev.sql': '-- forward-only: develop work\nALTER TABLE t ADD a int;\n' });
+  git('add', '.');
+  git('commit', '-qm', 'develop work');
+  git('switch', '-qc', 'feat/x');
+  write(dir, { 'migrations/0003_mine.sql': '-- forward-only: mine\nALTER TABLE t ADD b int;\n' });
+  let r = backend(dir, ['migrations']);
+  assert.equal(r.json.against, 'develop');
+  assert.deepEqual(r.json.files, ['migrations/0003_mine.sql']);
+  r = backend(dir, ['migrations', '--base', 'origin/main']);
+  assert.deepEqual(r.json.files, ['migrations/0002_dev.sql', 'migrations/0003_mine.sql']);
+});
