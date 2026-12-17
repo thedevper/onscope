@@ -331,7 +331,7 @@ export function fittedRoleBrief(roles) {
   return [`**Role that fits this repo:** it holds ${what}. ${invokeLine(skills)}`, ...fit.map(doneCheckLine).filter(Boolean)].join('\n');
 }
 // The surfaces in play (web, backend, app, cli) a merged role's skill loads the references of, '' when none is known.
-const surfacesOf = (r) => (r.surfaces?.length ? `; surface${r.surfaces.length > 1 ? 's' : ''} in play: ${r.surfaces.join(', ')}` : '');
+export const surfacesOf = (r) => (r.surfaces?.length ? `; surface${r.surfaces.length > 1 ? 's' : ''} in play: ${r.surfaces.join(', ')}` : '');
 // The role's done-check line, '' when it has none.
 function doneCheckLine(r) {
   const d = r.doneCheck;

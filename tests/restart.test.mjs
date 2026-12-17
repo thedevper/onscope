@@ -319,6 +319,9 @@ test('restart.mjs --self starts a fresh master only once its handoff is in a thr
   // #1163: "handoff <text>:" is a handoff note too; "handoffs:" is not.
   thread(SID, `- ${at(new Date())} ${SID}: handoffs: x`);
   assert.match(restart(['--thread', 'main']).stdout, /skipped: thread main has no handoff: note/);
+  // #1122: nor is a note that only holds a colon further on.
+  thread(SID, `- ${at(new Date())} ${SID}: handoff blocked on thread:main`);
+  assert.match(restart(['--thread', 'main']).stdout, /skipped: thread main has no handoff: note/);
   thread(SID, `- ${at(new Date())} ${SID}: handoff 2026-01-02 03:05Z: nothing running`);
   assert.equal(restart(['--thread', 'main']).code, 143, 'the "handoff <text>:" form respawns');
   // tmux refuses: this master runs on, so the record goes.

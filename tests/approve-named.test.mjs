@@ -329,3 +329,12 @@ test('--approve: a label on a question with no choices says to run it with allow
   assert.ok(r.stderr.includes(String.raw`offers "C:\tmp\x" or "say "hi""; "go" is none of them`), r.stderr);
   assert.ok(r.stderr.includes(String.raw`whose options are exactly "C:\tmp\x" and "say "hi""`), r.stderr);
 });
+
+// #1122 (PR #1116): the master's own question (byName: false). "master" is how the owner calls the master, so the name
+// is no part of a plain yes either, though the reply showed the master's id alone.
+test('#1122: "master อนุมัติ" is no yes for the master\'s own question, even after a reply showing only its id', () => {
+  const all = (said) => [reply(`master asks ${A}`), typed(said)];
+  const o = { others: [], workers: ['worker-a'], owners: { [A]: 'master' }, byName: false };
+  for (const s of ['master อนุมัติ', 'master yes', 'approve master']) assert.equal(ownerProof(all(s), A, 'master', now, o).ok, false, s);
+  for (const s of ['อนุมัติ', `master อนุมัติ ${A}`, `yes ${A}`]) assert.equal(ownerProof(all(s), A, 'master', now, o).ok, true, s);
+});

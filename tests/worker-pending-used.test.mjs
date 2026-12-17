@@ -70,15 +70,15 @@ test('a used allow whose wake had failed is not offered for a resend', () => {
 // the project folder (default one under no worktree, found by its session id); `session`: the transcript's id;
 // `after`: bytes of later entries; `part`: the content part that holds the text.
 const folderOf = (path) => path.replace(/[^A-Za-z0-9]/g, '-');
-function readInTranscript(s, rec, { text = `APPROVED ${JSON.stringify(rec)}`, dir = '-example-app-worktree', session, after = 0, part = 'tool_result' } = {}) {
+function readInTranscript(s, rec, { text = `APPROVED ${JSON.stringify(rec)}`, dir = '-example-app-worktree', session, after = 0, part = 'tool_result', before = [] } = {}) {
   const [w] = workers(s);
   const folder = join(s.cfg, 'projects', dir);
   mkdirSync(folder, { recursive: true });
   const at = new Date(Date.parse(rec.at) + 60e3).toISOString();
-  const content = part === 'tool_result' ? { type: 'tool_result', tool_use_id: 'toolu_read1', content: [{ type: 'text', text }] } : { type: 'text', text };
+  const content = part === 'tool_result' ? { type: 'tool_result', tool_use_id: 'toolu_read1', content: [{ type: 'text', text }] } : part === 'text' ? { type: 'text', text } : { type: part, content: text };
   const rows = [
     { type: 'assistant', timestamp: at, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_read1', name: 'Bash', input: { command: `node worker.mjs --approved refund ${rec.id}` } }] } },
-    { type: part === 'tool_result' ? 'user' : 'assistant', timestamp: at, message: { role: part === 'tool_result' ? 'user' : 'assistant', content: [content] } },
+    { type: part === 'tool_result' ? 'user' : 'assistant', timestamp: at, message: { role: part === 'tool_result' ? 'user' : 'assistant', content: [...before, content] } },
   ];
   // Later work: many 64 KiB entries, as a long session writes after the read.
   const filler = JSON.stringify({ type: 'assistant', timestamp: at, message: { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(64 * 1024) }] } });
@@ -108,7 +108,8 @@ test('the read is found past 4 MiB of later entries, and in an earlier session o
   const { s, id } = allowed();
   const [w] = workers(s);
   timePasses(s, 2 * 3600e3);
-  readInTranscript(s, record(s), { dir: folderOf(w.worktree), session: 'feed0001-0000-4000-8000-earlier' });
+  // An empty item beside the tool result (a null in the content list) stops no read.
+  readInTranscript(s, record(s), { dir: folderOf(w.worktree), session: 'feed0001-0000-4000-8000-earlier', before: [null] });
   assert.match(run(s, ['--pending']).stdout, READ(id), 'a read in an earlier session in its worktree folder');
 });
 
@@ -120,8 +121,8 @@ test('a transcript APPROVED of another id, another decision or another worker is
     assert.match(run(s, ['--pending']).stdout, UNUSED(id), JSON.stringify(change));
   }
   // The record quoted inside other output, not as the APPROVED line itself, is no read either; nor the line in Claude's
-  // own text (no tool result).
-  for (const over of [(r) => ({ text: `NOT APPROVED: say APPROVED ${JSON.stringify(r)}` }), () => ({ part: 'text' })]) {
+  // own text (no tool result), nor in a block of another type that has a content (the master's review of #1175).
+  for (const over of [(r) => ({ text: `NOT APPROVED: say APPROVED ${JSON.stringify(r)}` }), () => ({ part: 'text' }), () => ({ part: 'tool_use' })]) {
     const { s, id } = allowed();
     timePasses(s, 2 * 3600e3);
     readInTranscript(s, record(s), over(record(s)));
@@ -150,12 +151,15 @@ test("the worker's --approved takes the answered question out of its waiting_on_
   assert.doesNotMatch(run(s, ['--pending']).stdout, new RegExp(`refund ${id} `));
 });
 
-test('an allow older than the question\'s current ask (the same words asked again) leaves that ask in waiting_on_owner', () => {
+// #1122: that allow was given for the earlier ask, so it no longer approves this one either (before, it printed
+// APPROVED and only left the question in the thread).
+test('an allow older than the question\'s current ask (the same words asked again) is NOT APPROVED and leaves that ask in waiting_on_owner', () => {
   const { s, id } = allowed();
   const [w] = workers(s);
   mapped(s, PUSH_Q, new Date().toISOString());
   const read = run(s, ['--approved', 'refund', id], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: w.session });
-  assert.match(read.stdout, /^APPROVED /);
+  assert.equal(read.code, 1);
+  assert.match(read.stdout, new RegExp(`^NOT APPROVED: ${id} was asked again at `));
   assert.equal(waitingLine(s), PUSH_Q);
 });
 
@@ -177,10 +181,13 @@ test('a read of an older allow does not count for the same question answered aga
   assert.match(run(s, ['--pending']).stdout, /expired unused/);
 });
 
-test('a re-ask the allow is older than gets a stderr line saying it waits for the owner, never "take it out"', () => {
+// A thread with no stamp of the question's own (an older map.mjs) dates the ask by waiting_at, which every write
+// moves: that cannot refuse the allow (#1122 refuses only on a real stamp), so the question stays for the owner.
+test('a re-ask the allow is older than, dated only by waiting_at, gets a stderr line saying it waits for the owner, never "take it out"', () => {
   const { s, id } = allowed();
   const [w] = workers(s);
-  mapped(s, PUSH_Q, new Date().toISOString());
+  map(s, ['init', 'shop-demo']);
+  writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^waiting_stamps: .*$/m, `waiting_at: ${new Date().toISOString()}`));
   const read = run(s, ['--approved', 'refund', id], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: w.session });
   assert.equal(read.stderr, `${id} stays in thread:refund's waiting_on_owner: it was asked again after this allow, so it waits for the owner's answer to that ask\n`);
 });
@@ -220,4 +227,23 @@ test('--fresh is not held by an allow the worker read with no used mark', () => 
   assert.match(run(s, ['--pending']).stdout, READ(id));
   const ok = run(s, ['--fresh', 'refund']);
   assert.equal(ok.code, 0, ok.stderr);
+});
+
+// #1122 (PR #1101): the id is checked on the record itself, not only somewhere in the line; and the read is found on a
+// transcript's last line though no line break ends it.
+test('#1122 an APPROVED of another id beside a mention of this one is no read; a read on a last line with no line break is', () => {
+  {
+    const { s, id } = allowed();
+    timePasses(s, 2 * 3600e3);
+    const rec = record(s);
+    readInTranscript(s, rec, { text: `${id} waits\nAPPROVED ${JSON.stringify({ ...rec, id: 'a-00000000' })}` });
+    assert.match(run(s, ['--pending']).stdout, UNUSED(id));
+  }
+  const { s, id } = allowed();
+  const [w] = workers(s);
+  timePasses(s, 2 * 3600e3);
+  readInTranscript(s, record(s));
+  const f = join(s.cfg, 'projects', '-example-app-worktree', `${w.session}.jsonl`);
+  writeFileSync(f, readFileSync(f, 'utf8').trimEnd());
+  assert.match(run(s, ['--pending']).stdout, READ(id));
 });

@@ -351,7 +351,10 @@ const MERGE_FIRST = /^(?:merge|squash|เมิร์จ|เมิร์ส)(?![
 // The self-check's security review of #1138: a choice that waits on the owner ("when I confirm", "รอผมสั่ง", "hold"),
 // sets a condition ("if", "unless", "ถ้า") or leaves part out ("without deploying", "except") is still no yes; only an
 // outside order ("after #11", "หลัง #11") or a window ("in window", "until 12:00") is.
-const NO_IN_CHOICE = /\b(?:no|not|never|don'?t|can'?t|cannot|cancel|stop|skip|wait|hold|later|when|if|unless|without|except|but|once)\b|\?|ไม่|อย่า(?!ง)|ห้าม|ยกเลิก|หยุด|รอ|ถ้า|ยกเว้น|เว้น|เมื่อ|ทีหลัง|ไว้ก่อน/i;
+// #1122: รอ is not read inside รอบ when the round is this one or a numbered one ("merge รอบนี้", "รอบ 2", "รอบที่ 2",
+// "รอบแรก", "รอบเดียว", "อีกรอบ"), and only there: รอบอส, รอยืนยัน and รอดู wait, and a later round defers ("รอบหน้า",
+// "รอบถัดไป", "รอบที่ผมสั่ง"), so it is no yes.
+const NO_IN_CHOICE = /\b(?:no|not|never|don'?t|can'?t|cannot|cancel|stop|skip|wait|hold|later|when|if|unless|without|except|but|once)\b|\?|ไม่|อย่า(?!ง)|ห้าม|ยกเลิก|หยุด|รอ(?!บ(?:นี้|แรก|เดียว|(?:ที่)?\s*\d|\s*$))|ถ้า|ยกเว้น|เว้น|เมื่อ|ทีหลัง|ไว้ก่อน/i;
 // The question's own words, without its tag and its trailing [a | b] choices: what it asks, not what it offers.
 const askedWords = (question) => unTagged(String(question ?? '')).replace(/\[[^\]]*\|[^\]]*\][^[]*$/, '');
 export const mergeYes = (question, choice) => isMerge(askedWords(question))
@@ -393,7 +396,13 @@ export function mergeUntil(question, at) {
       // Over midnight: an end with no date of its own at or before its start is the next day's when the day is set (a
       // dated start, a weekday, tomorrow); with no day named it is the next 02:00 after the yes (below), so a yes at
       // 00:30 inside a 23:00-02:00 window ends that same night.
-      if (kind === 'range' && !end.own && end.t <= first.t && (end.fixed || shift !== null)) t += DAY_MS;
+      if (kind === 'range' && !end.own && end.t <= first.t && (end.fixed || shift !== null)) {
+        t += DAY_MS;
+        // #1122: the weekday named was yesterday (shift 6) and the yes came after midnight, before that night's end: the
+        // window is the one that began yesterday, not next week's.
+        const tonight = new Date(first.ymd[0], first.ymd[1], first.ymd[2] - 6, +m[9], +m[10]).getTime();
+        if (!first.own && week >= 0 && shift === 6 && tonight > at) t = tonight;
+      }
       // A clock time with no day named is its next coming after the yes.
       if (!end.fixed && shift === null && t <= at) t += DAY_MS;
       ends.push(t);
@@ -482,7 +491,8 @@ export function mergePush(req) {
   const m = MERGE_PUSH.exec(oneLine(req.input?.command ?? ''));
   if (!m) return false;
   const { lease, lr, src, dst = src } = m.groups;
-  if ([src, dst].some((r) => /^refs\/tags\/|^v?\d+(?:\.\d+)+$/.test(r))) return false;
+  // #1122: git's tags/v1.2 shorthand resolves to refs/tags/v1.2, as heads/main does to the branch below.
+  if ([src, dst].some((r) => /^(?:refs\/)?tags\/|^v?\d+(?:\.\d+)+$/.test(r))) return false;
   // #1033: a branch by its full ref name (refs/heads/main) or git's heads/main shorthand, which a push resolves to
   // refs/heads/main, is that branch, for the main check and the self-push check.
   const [s, d] = [src, dst].map((r) => r.replace(/^(?:refs\/)?heads\//, ''));

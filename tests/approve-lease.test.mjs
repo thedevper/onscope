@@ -57,3 +57,10 @@ test('#962: mergePush refuses the lease forms the broker sends to the owner', ()
     'git push --force origin fix/demo',
   ]) assert.equal(push(c), false, c);
 });
+
+// #1122 (PR #1072): git resolves `tags/v1.2` to refs/tags/v1.2, a release, as it does `heads/main` to the branch.
+test('#1122: a push of git\'s tags/ shorthand is a tag push, never a merge push', () => {
+  for (const c of ['git push origin tags/v1.2', 'git push origin tags/release', 'git push origin fix/demo:tags/demo', 'git push origin refs/tags/release'])
+    assert.equal(push(c), false, c);
+  assert.equal(push('git push origin fix/tags/demo'), true); // a branch whose name holds tags/ further in
+});

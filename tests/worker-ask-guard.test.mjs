@@ -46,6 +46,9 @@ const ASKS = [
   'คุณ คิดว่าควร merge ไหม',
   'คุณคิดว่าควรเช็คว่าตารางครบไหม',
   'ว่าแต่ จะ merge ไหม',
+  // #1122 (PR #1093): a clause of its own after the ว่า one, set off by a space, is a direct ask.
+  'ผมคิดว่าพร้อมแล้ว จะ merge ไหม',
+  'ตรวจแล้วว่าเทสต์ผ่านหมด ให้ผม push เลยหรือเปล่า',
 ];
 const REPORTS = [
   'Done: PR #12 is open, npm test on 1a2b3c4: 212 pass. Nothing waits on the owner.',
@@ -63,6 +66,10 @@ const REPORTS = [
   'พอ check จบจะรัน `npm test` บน `4e6ae7a` แล้วรายงาน master ซึ่งจะตัดสินว่าจะ merge หรือไม่',
   'เก็บตัวเลขไว้ 2 สัปดาห์ แล้วค่อยตัดสินว่าควรเพิ่มกฎไหม',
   'ผมจะเช็คว่าคุณภาพโค้ดผ่านหรือไม่',
+  // #1122: a space beside a Latin word, or a ว่า clause that goes on with หรือ, is still that whether-clause.
+  'ผมจะเช็คว่า API ตอบครบหรือไม่',
+  'รอ master ตัดสินว่าจะทำต่อ หรือจะหยุดไหม',
+  'รอ master ตัดสินว่าจะทำต่อ และจะปิดงานไหม',
   'Pending: the 04:01 run. You will know it finished when the watcher posts here; then I check whether the table filled.',
 ];
 

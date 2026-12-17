@@ -74,3 +74,25 @@ test('#1135 AC8.11: no stated window, or one already over, leaves the one-hour r
     '[อนุมัติ] merge PR #3 [merge | wait until 23:00]',
   ]) assert.equal(mergeUntil(q, mon20), null, q);
 });
+
+// #1122 (PR #1140): รอ was read inside รอบ, so a merge choice naming a round was refused; a wait stays a no.
+test('#1122: a merge choice that names a round (รอบ) is a merge yes; a wait written with รอ is still none', () => {
+  const merge = '[อนุมัติ] merge PR #12 เข้า main [merge รอบนี้ | not yet]';
+  for (const c of ['merge รอบนี้', 'merge รอบ 2', 'merge รอบ2', 'merge รอบที่ 2', 'merge รอบแรก', 'merge รอบเดียว', 'merge อีกรอบ']) assert.equal(mergeYes(merge, c), true, c);
+  for (const c of ['merge รอก่อน', 'merge รอผมสั่ง', 'merge รอบอสสั่ง', 'merge รอยืนยัน', 'merge รอดูก่อน', 'merge รอ']) assert.equal(mergeYes(merge, c), false, c);
+  // The master's review of #1175: a later round defers the merge, so it is no yes (main refused these too).
+  for (const c of ['merge รอบหน้า', 'merge รอบถัดไป', 'merge รอบต่อไป', 'merge รอบหน้าค่อยทำ', 'merge รอบที่ผมสั่ง', 'merge รอบ หน้า']) assert.equal(mergeYes(merge, c), false, c);
+});
+
+// #1122 (PR #1140): the weekday named was yesterday's, the window began then; the yes ran to the 24 h cap.
+test('#1122: a yes after midnight inside a weekday-named overnight window ends at that window\'s end', () => {
+  const q = '[อนุมัติ] merge PR #1 into main in window Tue 23:00-02:00 [merge | not yet]';
+  assert.equal(mergeUntil(q, at(2026, 12, 16, 0, 30)), at(2026, 12, 16, 2, 0)); // Wednesday 00:30
+  // Once that window is over the next one is a week away: the cap, as before.
+  assert.equal(mergeUntil(q, at(2026, 12, 16, 2, 0)), at(2026, 12, 16, 2, 0) + 24 * HOUR);
+  // On the named day itself, before the window, it still ends the day after.
+  assert.equal(mergeUntil(q, at(2026, 12, 15, 22, 0)), at(2026, 12, 16, 2, 0));
+  // A window with its own date next Tuesday is not tonight's, though the weekday named was yesterday's: the cap.
+  const dated = '[อนุมัติ] merge PR #1 into main in window Tue 2026-12-22 23:00-02:00 [merge | not yet]';
+  assert.equal(mergeUntil(dated, at(2026, 12, 16, 0, 30)), at(2026, 12, 16, 0, 30) + 24 * HOUR);
+});

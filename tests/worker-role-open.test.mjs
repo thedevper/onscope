@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { contextOf, ROOT, run as runScript, tempDir } from './helpers.mjs';
 import { PANE_PRESSES, pressLine } from '../mods/lib/pane-delivery.mjs';
-import { WORKER, gitIn, setup, run, start, workers, listAgents, resumes, fakeTrash, skill, plugins, roles, briefOf, fitLine, withOrca, orcaCalls, threadFile, PUSH_Q, approvals, pressed, peerSays, QA_WEB, rolePlugins, qaWeb, fakeRole, roleStart, reEscape, tmuxEntry, openMaster, tmuxPanes, DESK_SID, deskEnv, deskTranscript, inboxRows, AS_WORKER } from './lib/worker-fixture.mjs';
+import { WORKER, gitIn, setup, run, start, workers, listAgents, resumes, fakeTrash, skill, plugins, roles, briefOf, fitLine, withOrca, orcaCalls, threadFile, PUSH_Q, approvals, pressed, peerSays, QA_WEB, rolePlugins, qaWeb, fakeRole, roleStart, reEscape, tmuxEntry, openMaster, tmuxPanes, DESK_SID, deskEnv, deskTranscript, inboxRows, AS_WORKER, adopt, ownSession } from './lib/worker-fixture.mjs';
 
 test('a refused allow on an accepted suggestion tells the master to have the owner type the yes in full', () => {
   const s = setup();
@@ -582,6 +582,32 @@ test('--role with an old role name: read as the merged role, the surface it name
   assert.doesNotMatch(reBrief, /\*\*Helper role/);
 });
 
+test('#1122: an old helper name keeps its surface in the brief and the entry, and its note is said at the start and on --rebrief', () => {
+  const s = setup();
+  roles(s, 'qa', 'dev');
+  mkdirSync(join(s.repo, 'qa'), { recursive: true });
+  writeFileSync(join(s.repo, 'qa', 'requirements.md'), '# Requirements\n');
+  const helper = /^\*\*Helper role:\*\* dev \(from the dev plugin; surfaces in play: web, backend\); the rules/m;
+  const note = (name, surface) => `Helper role dev: note: role ${name} is now role dev (surface ${surface})`;
+  const dry = roleStart(s, 'help-dry', 'qa,dev-web,dev-backend');
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.match(dry.out.brief, helper);
+  // The entry keeps the old names, which hold the surfaces: --rebrief and --fresh read them back.
+  assert.deepEqual([dry.out.entry.role, dry.out.entry.helpers], ['qa', ['dev-web', 'dev-backend']]);
+  // A helper given by its new name stays as it is, with no surface and no note.
+  const plain = roleStart(s, 'help-plain', 'qa,dev');
+  assert.deepEqual(plain.out.entry.helpers, ['dev']);
+  assert.match(plain.out.brief, /^\*\*Helper role:\*\* dev \(from the dev plugin\); the rules/m);
+  const began = start(s, 'help-re', ['--role', 'qa,dev-web,dev-backend', '--thread', 'help-re']);
+  assert.equal(began.code, 0, began.stderr);
+  assert.ok(began.stdout.includes(note('dev-web', 'web')), began.stdout);
+  assert.doesNotMatch(start(s, 'help-no', ['--role', 'qa,dev', '--thread', 'help-no']).stdout, /Helper role dev: note/);
+  const re = run(s, ['--rebrief', 'help-re']);
+  assert.equal(re.code, 0, re.stderr);
+  assert.ok(re.stdout.includes(note('dev-web', 'web')) && re.stdout.includes('role dev-backend is now role dev (surface backend)'), re.stdout);
+  assert.match(readFileSync(join(s.data, 'briefs', 'help-re.md'), 'utf8'), helper);
+});
+
 test('--role: a role not installed, turned off or only in another repo stops the start, naming how to install it', () => {
   const s = setup();
   rolePlugins(s, {});
@@ -686,6 +712,11 @@ test('--rebrief reads a worker\'s role again: a role plugin update reaches its b
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /Role probe from probe 9\.9\.9: review\./);
   assert.equal(workers(s)[0].role, 'probe');
+  // An adoption says its role as a start does (the master's review of #1175).
+  ownSession(s);
+  const adopted = adopt(s, 'mbp-own', 'probe-own', ['--role', 'probe', '--thread', 'shop-demo/probe-own']);
+  assert.equal(adopted.code, 0, adopted.stderr);
+  assert.match(adopted.stdout, /^adopted session .* Role probe from probe 9\.9\.9: review\./);
   const file = workers(s)[0].brief;
   assert.match(readFileSync(file, 'utf8'), /1\. First question\?/);
   writeFileSync(join(s.home, 'plugin-cache', 'probe@x', 'onscope-role.json'), JSON.stringify({ role: 'probe', review: { v: 1, questions: ['Second question?'] } }));
@@ -923,6 +954,31 @@ test('a start owns the tests of its owned files outside --owns and says so, and 
   assert.match(narrowed.stdout, /Tests of owned files not owned: tests\/app\/odd tab\.test\.tsx, tests\/app\/returns-tab\.spec\.tsx; widen/);
   const widened = run(s, ['--scope', 'ord-b', '--owns', 'src/app/orders/** tests/app/**']);
   assert.doesNotMatch(widened.stdout, /Tests of owned files not owned/);
+});
+
+// #1122 (PR #1170): the tests added are those of the --owns files; a shared file's test stays shared work.
+test('#1122: a start does not own the test of a file it only shares', () => {
+  const s = setup();
+  for (const f of ['src/app/orders/summary.tsx', 'src/shared/catalog.ts', 'tests/app/summary.test.tsx', 'tests/shared/catalog.test.ts']) {
+    mkdirSync(dirname(join(s.repo, f)), { recursive: true });
+    writeFileSync(join(s.repo, f), 'x\n');
+  }
+  gitIn(s.repo, 'add', '.');
+  gitIn(s.repo, 'commit', '-qm', 'app');
+  const dry = start(s, 'ord-s', ['--owns', 'src/app/orders/**', '--shares', 'src/shared/catalog.ts', '--dry-run']);
+  assert.equal(dry.code, 0, dry.stderr);
+  const out = JSON.parse(dry.stdout);
+  assert.deepEqual(out.ownedTests, ['tests/app/summary.test.tsx']);
+  assert.equal(out.entry.owns, 'src/app/orders/**,tests/app/summary.test.tsx');
+  // The master's review of #1175: nor is that test named as one to widen to, on a dry run, a start or a --scope.
+  assert.deepEqual(out.unownedTests, []);
+  const real = start(s, 'ord-u', ['--owns', 'src/app/orders/**', '--shares', 'src/shared/catalog.ts', '--thread', 'shop-demo/ord-u']);
+  assert.equal(real.code, 0, real.stderr);
+  assert.doesNotMatch(real.stdout, /Tests of owned files not owned/);
+  assert.doesNotMatch(run(s, ['--scope', 'ord-u', '--shares', 'src/shared/**']).stdout, /Tests of owned files not owned/);
+  // A test the worker already shares is not added to its owns either.
+  const shared = start(s, 'ord-t', ['--owns', 'src/app/orders/**', '--shares', 'tests/app/summary.test.tsx', '--thread', 'shop-demo/ord-t', '--dry-run']);
+  assert.deepEqual(JSON.parse(shared.stdout).ownedTests, []);
 });
 
 // The master open from a session in Orca (owner 2026-11-25): a new Orca tab, as --trust's; cut off, no start line, so no

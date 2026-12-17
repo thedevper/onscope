@@ -17,7 +17,8 @@ export const ASK_IN_PANE = 'onscope: your turn ends on a question for the owner,
 // line ("ผมจะเช็คว่าตารางครบหรือไม่", "รอ master ตัดสินว่าจะทำต่อไหม") is an indirect question, a status note's
 // "whether" (#1082). It still asks when it carries a polite particle (…ไหมครับ), asks leave (ได้ไหม, เลยไหม), names the
 // owner after the ว่า (ว่าคุณ…, อนุมัติ, ยืนยัน), or the reader is the one asked to judge (คุณคิดว่า…ไหม, ช่วยดูว่า…ไหม).
-// Limit: an ask with no question shape, or a bare one after an earlier ว่า ("ผมคิดว่าพร้อมแล้ว จะ merge ไหม"), passes.
+// A clause of its own after the ว่า one asks too ("ผมคิดว่าพร้อมแล้ว จะ merge ไหม", #1122). Limit: an ask with no
+// question shape passes; a status note that names the owner after ว่า is sent back once (noise, never a hold).
 const ASK = /\?|？/;
 const THAI_END = /^(.*)(?:ไหม|มั้ย|หรือไม่|หรือเปล่า)((?:ครับ|คะ|ค่ะ|นะ)*)\s*$/;
 // ว่า as "that/whether", not กว่า, หว่า, ผู้ว่า, ว่าง, ว่าย, ว่าว, ว่าแต่ or ว่าไง; คุณ the pronoun, not คุณภาพ or ขอบคุณ.
@@ -32,6 +33,9 @@ function thaiAsks(line) {
   const whether = [...head.matchAll(WHETHER)];
   const at = whether.at(-1);
   if (!at || polite || /(?:ได้|เลย)\s*$/.test(head) || OWNER.test(head.slice(at.index))) return true;
+  // #1122: a clause of its own after the ว่า one, set off by a space between Thai words ("ผมคิดว่าพร้อมแล้ว จะ merge
+  // ไหม"), is a direct ask; a space beside a Latin word, or a clause that goes on with หรือ or และ, is none.
+  if (/[\u0E00-\u0E7F]\s+(?!หรือ|และ)[\u0E00-\u0E7F]/.test(head.slice(at.index))) return true;
   return whether.some((m, i) => READER_JUDGES.test(head.slice(i ? whether[i - 1].index + 3 : 0, m.index)));
 }
 const lead = (q) => /^(?:\s*\[(?:อนุมัติ|รีวิว)\])+/.exec(q)?.[0] ?? '';

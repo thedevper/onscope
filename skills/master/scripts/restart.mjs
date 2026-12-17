@@ -159,7 +159,7 @@ const psOut = (args) => spawnSync('ps', args, { encoding: 'utf8', env: { ...proc
 // notes as `- <date> <time> <session>: <text>`, local time), so the note the master skill asks for is there before
 // the context goes. Any other write to the thread does not count. Returns { domain, thread } or { error }.
 const HANDOFF_MINUTES = 30;
-const HANDOFF_NOTE = /^- (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}) ([A-Za-z0-9_-]+): handoff(?: \([^)]*\)| [^:\n]*)?:/;
+const HANDOFF_NOTE = /^- (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}) ([A-Za-z0-9_-]+): handoff(?::| (?:[^:\n]|(?<=\d):(?=\d{2}))*:(?= |$))/;
 export function findHandoff(name, sid, now = Date.now()) {
   const how = 'write the handoff to it first (master skill: running, waiting, decided, next), or restart with --resume-same';
   name = String(name).replace(/^thread:/, ''); // the id form, as the notes print it

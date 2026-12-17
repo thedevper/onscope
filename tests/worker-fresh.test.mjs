@@ -84,6 +84,8 @@ test('--fresh restarts a worker whose worktree has another branch checked out, t
     assert.ok(existsSync(join(w.worktree, 'csv.md')));
     const brief = readFileSync(n.brief, 'utf8');
     assert.match(brief, /on branch feat\/refund-csv, a branch it switched to after its own branch feat\/refund/);
+    // #1122 (PR #1095): the registry keeps the worker's own branch, so the broker asks about a push of this one.
+    assert.match(brief, /it stays checked out as it is, and a push of it asks the owner in the pane \(your registered branch is still feat\/refund\) unless a master go names it/);
     assert.match(brief, /Work on branch feat\/refund-csv,/);
     assert.match(brief, /git push --force-with-lease origin feat\/refund-csv`/);
     // Session of the new start, so the next round's handoff is its own.
@@ -324,14 +326,14 @@ test('--fresh accepts "handoff (…):" from its session; refuses another session
   const o = run(old.s, ['--fresh', 'refund']);
   assert.equal(o.code, 1);
   assert.match(o.stderr, new RegExp(`no handoff note from session ${old.w.session}`));
-  assert.match(o.stderr, /starts with "handoff:", "handoff \(<text>\):" or "handoff <text>:"/);
+  assert.match(o.stderr, /starts with "handoff:" or "handoff <text>:"/);
 
   const plain = started();
   const f3 = threadFile(plain.s, 'refund');
   writeFileSync(f3, readFileSync(f3, 'utf8').replace(': handoff: the endpoint', ': my handoff: the endpoint'));
   const p = run(plain.s, ['--fresh', 'refund']);
   assert.equal(p.code, 1);
-  assert.match(p.stderr, /starts with "handoff:", "handoff \(<text>\):" or "handoff <text>:"/);
+  assert.match(p.stderr, /starts with "handoff:" or "handoff <text>:"/);
   assert.equal(bgStarts(plain.s).length, 1);
 });
 
@@ -344,14 +346,22 @@ test('--fresh accepts "handoff <text>:" from its session; "handoffs:" and "hando
   const r = run(ok.s, ['--fresh', 'refund']);
   assert.equal(r.code, 0, r.stderr);
   assert.equal(bgStarts(ok.s).length, 2);
+  // The master's review of #1175: the shapes real handoff notes take, which main accepts.
+  for (const good of ['handoff 2: x', 'handoff D2: x', 'handoff addendum: x', 'handoff update: x', 'handoff final (2nd session): x', 'handoff a1b2c3 (context ~160k): x', 'handoff 03:05:']) {
+    const p = started();
+    const f2 = threadFile(p.s, 'refund');
+    writeFileSync(f2, readFileSync(f2, 'utf8').replace(': handoff: the endpoint', `: ${good}`));
+    assert.equal(run(p.s, ['--fresh', 'refund']).code, 0, good);
+  }
 
-  for (const bad of ['handoffs: x', 'handoffX: x']) {
+  // #1122: a note that only holds a colon further on ("thread:main") is no handoff: its colon ends no word.
+  for (const bad of ['handoffs: x', 'handoffX: x', 'handoff blocked on thread:main', 'handoff see thread:main: x', 'handoff 2026-01-02 03:05Zx']) {
     const p = started();
     const f2 = threadFile(p.s, 'refund');
     writeFileSync(f2, readFileSync(f2, 'utf8').replace(': handoff: the endpoint', `: ${bad}`));
     const o = run(p.s, ['--fresh', 'refund']);
     assert.equal(o.code, 1, bad);
-    assert.match(o.stderr, /"handoff:", "handoff \(<text>\):" or "handoff <text>:"/);
+    assert.match(o.stderr, /"handoff:" or "handoff <text>:"/);
     assert.equal(bgStarts(p.s).length, 1, bad);
   }
 });

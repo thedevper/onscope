@@ -114,7 +114,7 @@ import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MI
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeUntil, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
-import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief } from './lib/role.mjs';
+import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 import { effective, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
@@ -534,12 +534,14 @@ const sharesOf = (v) => {
 // widens --owns before the worker meets them (2026-11-17: owns gave a feature's folders and missed two of its tests
 // kept elsewhere); never widened here.
 const TEST_FILE = /(?:^|\/)(?:__tests__\/.+|[^/]+\.(?:test|spec)\.[^/]+)$/;
-function unownedTests(repoDir, owns) {
+// `from`: the globs whose files' tests are meant, when fewer than `owns` (#1122: a start's --owns, not its --shares).
+function unownedTests(repoDir, owns, from = owns) {
   const files = quiet(() => git(['-C', repoDir, 'ls-files', '-z'], true).split('\0').filter(Boolean), []);
   const match = ownsMatcher(globsOf(owns));
   const owned = (f) => match(f) || match(join(repoDir, f));
   const stem = (f) => basename(f).replace(/\.(?:test|spec)(?=\.)/, '').replace(/\.[^.]+$/, '');
-  const stems = new Set(files.filter((f) => owned(f) && !TEST_FILE.test(f)).map(stem));
+  const source = ownsMatcher(globsOf(from));
+  const stems = new Set(files.filter((f) => (source(f) || source(join(repoDir, f))) && !TEST_FILE.test(f)).map(stem));
   return files.filter((f) => TEST_FILE.test(f) && !owned(f) && stems.has(stem(f)));
 }
 // #1167: the model tiers a start's --model is picked from (the master skill's Model paragraph says the same).
@@ -548,7 +550,7 @@ const MODEL_TIERS = 'haiku: mechanical, small, low-risk (a version bump, docs on
 // --scope about 8 times a day). Returns what was added; o.owns and the brief carry it.
 const widenTests = (repoDir) => {
   // A name owns would read as more than that file (a space or comma splits it, a wildcard widens it) is left out.
-  const added = unownedTests(repoDir, scopeGlobs(o)).filter((f) => /^[^\s,*?]+$/.test(f));
+  const added = unownedTests(repoDir, scopeGlobs(o), globsOf(o.owns)).filter((f) => /^[^\s,*?]+$/.test(f));
   if (added.length) o.owns = `${o.owns},${added.join(',')}`;
   return added;
 };
@@ -557,8 +559,10 @@ const ownedLine = (added, owns) => {
   const dirs = globsOf(owns).split(' ').filter((g) => g.endsWith('/**') && g.length > 3).map((g) => g.slice(0, -2));
   return `${added.length ? ` Owned too, as tests of owned files: ${added.slice(0, 10).join(', ')}${added.length > 10 ? ` and ${added.length - 10} more` : ''}.` : ''}${dirs.length ? ` New files under ${dirs.slice(0, 5).join(', ')}${dirs.length > 5 ? ` and ${dirs.length - 5} more` : ''} are owned by its /** globs.` : ''}`;
 };
-const testsLine = (repoDir, owns) => {
-  const t = unownedTests(repoDir, owns);
+// The tests of the worker's owned files (its --owns, never its --shares: a shared file's test stays shared work) that
+// neither list holds.
+const testsLine = (repoDir, w) => {
+  const t = unownedTests(repoDir, scopeGlobs(w), globsOf(w.owns));
   return t.length ? ` Tests of owned files not owned: ${t.slice(0, 10).join(', ')}${t.length > 10 ? ` and ${t.length - 10} more` : ''}; widen with --scope.` : '';
 };
 // Workers in one repo share its local services (2026-11-17: two workers in one web repo met each other's seed data,
@@ -712,10 +716,17 @@ function readRoles(names, repoDir, leadSurfaces, bad) {
 // What the start says of a role: the plugin, the points it took and the notes (a point skipped as newer, a skill left out).
 const rolePoints = (r) => Object.keys(POINTS).filter((k) => r[k]);
 const roleSummary = (r) => r ? { name: r.role, plugin: r.plugin, version: r.version, points: rolePoints(r), notes: r.notes } : undefined;
-const roleLine = (r) => {
+// A helper with a note (an old name read as its merged role, #1122) is said after the lead.
+const roleLine = (r, hs = []) => {
   if (!r) return '';
   const points = rolePoints(r);
-  return ` Role ${r.role} from ${r.plugin}${r.version ? ` ${r.version}` : ''}: ${points.length ? points.join(', ') : 'no point this onscope reads'}${r.notes.length ? `; note: ${r.notes.join('; ')}` : ''}.`;
+  return ` Role ${r.role} from ${r.plugin}${r.version ? ` ${r.version}` : ''}: ${points.length ? points.join(', ') : 'no point this onscope reads'}${r.notes.length ? `; note: ${r.notes.join('; ')}` : ''}.${hs.filter((h) => h.notes?.length).map((h) => ` Helper role ${h.role}: note: ${h.notes.join('; ')}.`).join('')}`;
+};
+// The names an entry keeps for a helper: the old names that stood for its surfaces (dev + web -> dev-web), so
+// --rebrief and --fresh read the surfaces back (#1122); a helper with none keeps its own name.
+const helperNames = (r) => {
+  const olds = Object.keys(RENAMED).filter((k) => RENAMED[k][0] === r.role && r.surfaces?.includes(RENAMED[k][1]));
+  return olds.length ? olds : [r.role];
 };
 // What a start without --role says of the roles that fit its repo (fitRoles): the master sees the pick, which the brief
 // alone hid (#381), and can give the role's rules and review questions with --role; its done-check is in the brief
@@ -1259,7 +1270,13 @@ function asksOf(w) {
 function openQuestions(w) {
   const held = heldTexts(w).flatMap((text) => approvalsOf(rawLine(text, 'waiting_on_owner')).map((what) => ({ what, at: askedAt(text, what), stamp: stampOf(text, what) })));
   const mine = held.map((x) => x.what);
-  return [...held, ...asksOf(w).filter((r) => !mine.includes(r.what)).map((r) => ({ ...r, stamp: r.at }))];
+  const asks = asksOf(w).filter((r) => !mine.includes(r.what));
+  // #1122: a question the thread asked again after the master's --ask and then let go was last asked at that thread
+  // stamp (map.mjs logs it with the drop), so a yes from between the two asks is from before it.
+  // A drop log that cannot be read leaves that last ask unknown: it is taken as asked now, so no earlier yes answers it.
+  const { rows: dropped, unread } = asks.length ? droppedOf(w, mine) : { rows: [] };
+  const lastAsk = (r) => (unread ? new Date().toISOString() : [r.at, ...dropped.filter((d) => d.id === r.id).map((d) => d.asked)].reduce((x, y) => (Date.parse(y) > Date.parse(x) ? y : x)));
+  return [...held, ...asks.map((r) => ({ ...r, at: lastAsk(r), stamp: lastAsk(r) }))];
 }
 // The master's own --ask question the worker's thread does not hold, so the pane does not show it (#1031: an ask of a
 // held question is recorded too).
@@ -1270,6 +1287,11 @@ const questionsOf = (w) => openQuestions(w).map((x) => x.what);
 // session or worktree, so only D/asks.jsonl holds its questions. --ask, --approve and --pending see it.
 const withMaster = (reg) => (reg.some((x) => x.name === MASTER_BOX) ? reg : [...reg, { name: MASTER_BOX }]);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
+// HH:MM, with its local date before it when that is not today (#1122: a days-old press read as today's).
+const dayTime = (t) => {
+  const d = new Date(t);
+  return d.toDateString() === new Date().toDateString() ? hhmm(t) : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hhmm(t)}`;
+};
 function pendingList() {
   const all = queued(D);
   const lines = withMaster(readRegistry().workers ?? []).flatMap((w) => pendingOf(w, all));
@@ -1364,10 +1386,24 @@ function pressedLines(w, q, last) {
   const p = quiet(() => pressOf(w.name, id, last, { within: Infinity }), {});
   if (!p.decision) return undefined;
   const at = Date.parse(p.entry.timestamp);
-  const said = `${w.name} ${id} pressed ${p.choice ?? p.decision} in the pane at ${hhmm(at)}`;
+  // #1122: one line whatever the choice holds (a ไม่ทำ: reason with a line break would print as a row of its own).
+  const flat = (x) => String(x).replace(/\s+/g, ' ').trim();
+  const word = flat(p.choice ?? p.decision);
+  // A plain yes or no the owner typed in the worker's own session (paneProof, #676) is no press in the pane: the
+  // pane's wake is typed too, but its text is the choice itself or a `<question> → <choice>` item.
+  const typed = p.entry.promptSource === 'typed' && choiceLabel(flat(p.text)) !== choiceLabel(word) && !p.text.includes(' → ');
+  // A typed answer never went through the pane, so its line says nothing of the pane (the master's review of #1175):
+  // the worker's session got it and did not read it with --approved, so the master records it and wakes the worker.
+  const said = typed ? `${w.name} ${id} answered ${p.decision}${p.choice ? ` (${word})` : ''}, typed in its own session at ${dayTime(at)}` : `${w.name} ${id} pressed ${word} in the pane at ${dayTime(at)}`;
+  // The owner's no is an answer too: recorded within the hour as an allow is, and never asked again after it.
+  if (p.decision === 'deny') {
+    return [Date.now() - at < RELAY_MS
+      ? `${said}, a no, not read by the worker yet; ${typed ? '' : `nothing to press in the pane: the pane sends it once ${w.name} is idle; if its session ended, `}run --approved ${w.name} ${id} to record it (it prints DENIED), then --wake ${w.name}: ${q}`
+      : `${said}, a no, over an hour ago and never read by the worker; the owner's no stands${typed ? '' : ' and the pane has nothing to press'}: do not ask it again, --wake ${w.name} to tell it the answer: ${q}`];
+  }
   return [Date.now() - at < RELAY_MS
-    ? `${said}, not read by the worker yet; nothing to press in the pane: the pane sends it once ${w.name} is idle; if its session ended, run --approved ${w.name} ${id} to record it, then --wake ${w.name}: ${q}`
-    : `${said}, over an hour ago and never read by the worker; the press no longer approves and the pane has nothing to press: ask it in chat (AskUserQuestion), then --approve and --wake: ${q}`];
+    ? `${said}, not read by the worker yet; ${typed ? '' : `nothing to press in the pane: the pane sends it once ${w.name} is idle; if its session ended, `}run --approved ${w.name} ${id} to record it, then --wake ${w.name}: ${q}`
+    : `${said}, over an hour ago and never read by the worker; ${typed ? 'that answer no longer approves' : 'the press no longer approves and the pane has nothing to press'}: ask it in chat (AskUserQuestion), then --approve and --wake: ${q}`];
 }
 // One worker's --pending lines (`all`: the broker queue, read once for every worker).
 function pendingOf(w, all = queued(D)) {
@@ -1390,7 +1426,8 @@ function pendingOf(w, all = queued(D)) {
       if (transcriptEntries(join(D, APPROVALS_FILE)).some((r) => r?.kind === WAKE_FAILED && r.worker === w.name && typeof r.text === 'string' && Date.parse(r.of) === when)) {
         return age >= RELAY_MS ? open : [`${said}, wake failed: press ส่งซ้ำ in the pane: ${q}`];
       }
-      if (age < RELAY_MS) return [];
+      // #1122: the hour --approved counts (expired: from the press, for a pane record), so the two never disagree.
+      if (!expired(d)) return [];
       // #1157: the owner pressed it again after that answer expired (a question --fresh carried to a new session).
       const again = pressedLines(w, q, d);
       if (again) return again;
@@ -1457,10 +1494,12 @@ async function fresh(name) {
   if (!text) no(`its thread ${w.thread} could not be read`);
   const mine = new Set([w.session, s?.sessionId, lastLive(lastLiveIds(), w)].filter(Boolean).map(sessionSlug));
   const notes = text.split(/^## Notes$/m)[1]?.split(/^## /m)[0] ?? '';
-  const own = [...notes.matchAll(/^- (\S+ \S+) ([^\s:]+): (handoff(?: \([^)]*\)| [^:\n]*)?:)?/gm)].filter((m) => mine.has(sessionSlug(m[2])));
+  // #1122: after "handoff " free text up to a colon that ends a word ("handoff 2:", "handoff update:", "handoff
+  // (context ~160k):"); a colon inside a time (03:05) is text. "handoff blocked on thread:main" is none.
+  const own = [...notes.matchAll(/^- (\S+ \S+) ([^\s:]+): (handoff(?::| (?:[^:\n]|(?<=\d):(?=\d{2}))*:(?= |$)))?/gm)].filter((m) => mine.has(sessionSlug(m[2])));
   const domain = frontmatter(text).domain;
   const sid = s?.sessionId ?? w.session;
-  if (!own.some((m) => m[3])) no(`its thread ${w.thread} has no handoff note from session ${sid} (a note written with --session ${sid} whose text starts with "handoff:", "handoff (<text>):" or "handoff <text>:"): ask it to run \`${handoffLine(domain, w.thread, sid, false)}\`, then run --fresh ${name} again`);
+  if (!own.some((m) => m[3])) no(`its thread ${w.thread} has no handoff note from session ${sid} (a note written with --session ${sid} whose text starts with "handoff:" or "handoff <text>:"): ask it to run \`${handoffLine(domain, w.thread, sid, false)}\`, then run --fresh ${name} again`);
   if (typeof domain !== 'string' || !domain) no(`its thread ${w.thread} names no domain`);
   // #1130: the session's last handoff passes although later notes of its own follow (#996 item 2 refused them); the start
   // names those notes, so what they hold reaches the new session (the master, 2026-12-15).
@@ -1618,7 +1657,9 @@ function deployYes(name, w, said) {
   const r = panePressed(name, said, last).rec ?? last;
   // An allow from before the question's current ask (the same words asked again for a later PR: a question's id is its
   // text's hash) is no yes for this one; nor is any while that ask is still open.
-  const since = openQuestions(w).filter((x) => questionId(x.what) === said).map((x) => Date.parse(x.at ?? '')).filter(Number.isFinite);
+  // #1122: the master's own --ask of it counts too when the thread holds the same words (openQuestions lists that
+  // one once, by the thread's stamp): an ask made after the allow is still unanswered, as --approved reads it.
+  const since = [...openQuestions(w).filter((x) => questionId(x.what) === said).map((x) => x.at), ...asksOf(w).filter((x) => x.id === said).map((x) => x.at)].map((x) => Date.parse(x ?? '')).filter(Number.isFinite);
   const at = Date.parse(r?.via === 'pane' && r?.promptAt ? r.promptAt : r?.at ?? '');
   if (r && since.some((t) => !(at >= t))) fail(`no go: ${said} is open again for ${name} since ${new Date(Math.max(...since)).toISOString()}, after its last decision (${r.at}): that yes was for an earlier ask. ${how}`);
   const picked = r?.choice ?? choicesOf(r?.what ?? '')[0];
@@ -2059,6 +2100,14 @@ function approvedCheck(name, [id, ...more]) {
     process.stdout.write(`NOT APPROVED: ${id} was asked again at ${again.at}, after its last decision; do not do the step: wait for the owner's answer to it\n`);
     process.exit(1);
   }
+  // #1122: so did its thread (the same words, a newer stamp of the question's own) with no press since: an allow
+  // from before this ask was given for the earlier one. Only a real stamp counts (waiting_at moves on every write).
+  // The newest stamp across the threads that hold it: an older thread's stamp must not hide a later re-ask in another.
+  const stamp = w && !pressed.rec && last ? heldTexts(w).map((t) => stampOf(t, approvalsOf(rawLine(t, 'waiting_on_owner')).find((x) => questionId(x) === id))).filter(Boolean).sort((x, y) => Date.parse(y) - Date.parse(x))[0] : undefined;
+  if (stamp && Date.parse(stamp) > Date.parse(last.at)) {
+    process.stdout.write(`NOT APPROVED: ${id} was asked again at ${stamp}, after its last decision (${last.at}); do not do the step: wait for the owner's answer to this ask\n`);
+    process.exit(1);
+  }
   const r = pressed.rec ?? last;
   const recent = r && !expired(r);
   const ok = recent && r.decision === 'allow' && r.by === 'owner';
@@ -2394,7 +2443,7 @@ try {
       : ` and ${w.shares !== was.shares ? 'now ' : ''}shares ${w.shares ? hide(w.shares) : 'nothing'}${sharesNote}`;
     const again = ownsTo.kept || sharesTo.kept ? ' To set a new list instead, add --replace.' : '';
     const head = `${o.scope} ${owned}${shared}.${again}`;
-    process.stdout.write(`${head}${typeof w.repoPath === 'string' ? testsLine(w.repoPath, scopeGlobs(w)) : ''} Run --rebrief ${o.scope} so its brief says so.\n`);
+    process.stdout.write(`${head}${typeof w.repoPath === 'string' ? testsLine(w.repoPath, w) : ''} Run --rebrief ${o.scope} so its brief says so.\n`);
     process.exit(0);
   }
   if (o.who) {
@@ -2466,7 +2515,7 @@ try {
           roleObj = r;
           helperObjs = hs;
           roleText = `${roleBrief(r)}${helperBrief(helperObjs)}`;
-          roleNote = roleLine(r);
+          roleNote = roleLine(r, hs);
           if (missed) roleNote += ` A helper role of it could not be read, so the brief leaves it out.`;
         } catch (err) {
           roleNote = ` Its role ${w.role} could not be read (${err.message.split('\n')[0].slice(0, 200)}), so the brief has no role part now.`;
@@ -2645,7 +2694,7 @@ if (o.role !== undefined) {
   [role, ...helpers] = readRoles(given, repo, [], (name, err) => fail(`--role ${name}: ${err.message}`));
 }
 function helperBrief(hs) {
-  return (hs.length ? `\n**Helper role${hs.length > 1 ? 's' : ''}:** ${hs.map((r) => `${r.role} (from the ${r.plugin} plugin)`).join(', ')}; the rules, done-check and review questions are the lead role's.${hs.some((r) => r.brief?.skills.length) ? ` ${invokeLine(hs.flatMap((r) => r.brief?.skills ?? []))}` : ''}` : '');
+  return (hs.length ? `\n**Helper role${hs.length > 1 ? 's' : ''}:** ${hs.map((r) => `${r.role} (from the ${r.plugin} plugin${surfacesOf(r)})`).join(', ')}; the rules, done-check and review questions are the lead role's.${hs.some((r) => r.brief?.skills.length) ? ` ${invokeLine(hs.flatMap((r) => r.brief?.skills ?? []))}` : ''}` : '');
 }
 const addedTests = o.trust === undefined ? widenTests(repo) : [];
 if (o.adopted) await adopt(o.adopted);
@@ -2734,7 +2783,7 @@ const tree = join(repo, '.claude', 'worktrees', o.name);
 const reopen = existsSync(tree);
 const reopened = reopen ? reopenAt(repo, tree) : undefined;
 o.onBranch = reopened?.branch ?? o.branch;
-const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_CMD} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
+const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner in the pane (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_CMD} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
 let { fill, peers, brief, briefFile, fitted } = briefFor(startIn);
 const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
@@ -2777,7 +2826,7 @@ const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', 
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}), ...(o.model ? { model: o.model } : {}) };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}) };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -2803,7 +2852,7 @@ try {
 }
 
 if (o['dry-run']) {
-  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o), globsOf(o.owns)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -3215,7 +3264,7 @@ async function adopt(s) {
   if (existsSync(tree)) fail(`${tree} already exists: nothing adopted. Adopt it under another --name, or ask the owner about that folder`);
   const adoptIn = `your own git worktree ${tree} of ${repo}, made when the master adopted the owner's own open session ${who} as this worker. That session opened in the owner's checkout ${top}: never edit, commit, stash or switch branches there. Enter your worktree first (the EnterWorktree tool with path ${tree}) and work only in it. ${WORKTREE_GUARD(repo)}`;
   let { fill, peers, brief, briefFile, fitted } = briefFor(adoptIn, 'adopted');
-  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}) };
+  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}) };
   const to = sendTo(s);
   // Before the name is reserved: a fetch cut off (a timeout, a killed Bash) leaves no entry behind.
   let base;
@@ -3245,7 +3294,7 @@ async function adopt(s) {
       : `session ${who} is on ${branch || 'a detached HEAD'} in ${top}, ${ahead} commit${ahead > 1 ? 's' : ''} ahead of ${base.ref} whose changes it lacks: the worker's worktree starts from ${base.ref}, so ${ahead > 1 ? 'they' : 'it'} would be missing there. Its work may already be in ${base.ref} with later edits there: the owner can check that before pushing. Nothing adopted.${stale} Ask the owner in one line: ${way}, then adopt it again, or start a new worker instead`);
   }
   if (o['dry-run']) {
-    process.stdout.write(JSON.stringify({ dryRun: true, adopt: { session: s.sessionId, cwd: top, worktree: tree, branch: o.branch, base: base.ref, ...(base.failed ? { fetchFailed: base.failed } : {}), sendTo: to }, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ dryRun: true, adopt: { session: s.sessionId, cwd: top, worktree: tree, branch: o.branch, base: base.ref, ...(base.failed ? { fetchFailed: base.failed } : {}), sendTo: to }, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o), globsOf(o.owns)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
     process.exit(0);
   }
   // As a start does: once reserved, a step that throws or a stop signal takes the entry back out.
@@ -3297,7 +3346,7 @@ async function adopt(s) {
   }
   bound = true;
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}${deps}`);
+  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}${deps}`);
   process.exit(0);
 }
 
@@ -3401,7 +3450,7 @@ try {
     writeJsonAtomic(marker, { worker: o.name });
   }
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${roleLine(role)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
 } catch (err) {
   try {
     drop();

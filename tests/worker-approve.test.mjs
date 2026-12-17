@@ -1,7 +1,7 @@
 // worker.mjs tests, part of the split of tests/worker.test.mjs (#873); the shared fakes and helpers are in tests/lib/worker-fixture.mjs.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setup, run, workers, listAgents, resumes, threadFile, NO_THREAD, PUSH_Q, approvals, pressRows, peerReady, MERGE_Q, inboxRows } from './lib/worker-fixture.mjs';
@@ -714,4 +714,86 @@ test('--go with --scope or any other command flag is refused in either order, an
   }
   assert.equal(JSON.stringify(workers(s)), before);
   assert.deepEqual(a.records(), []);
+});
+
+// #1122 (PR #1040): the master asked a question the worker's thread holds, after the owner's allow of it. --approved
+// refused that allow ("asked again"); --go read only the thread's stamp and took it.
+test('#1122 --go refuses an allow from before the master\'s own --ask of a question the thread holds', async () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('switch', '-q', '-c', 'chore/refund');
+  git('commit', '-q', '--allow-empty', '-m', 'reviewed');
+  const head = git('rev-parse', 'HEAD');
+  const merge = '[อนุมัติ] merge PR #12 into main (deploys to live) [merge | not yet]';
+  const { questionId } = await import('../skills/master/scripts/lib/approve.mjs');
+  const qid = questionId(merge);
+  const ago = (min) => new Date(Date.now() - min * 60e3).toISOString();
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: waiting\nowner: ${a.w.session}\nwaiting_on_owner: ${merge}\nwaiting_at: ${ago(10)}\nwaiting_stamps: ${ago(10)}\nwaiting_stamps_at: ${ago(10)}\n---\n# refund\n`);
+  appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: ago(7), id: qid, worker: 'refund', kind: 'question', what: merge, decision: 'allow', choice: 'merge', by: 'owner', via: 'master' })}\n`);
+  // The allow answers the thread's ask: a go.
+  assert.equal(run(s, ['--go', 'refund', head, '--deploys', qid]).code, 0);
+  // The master asks it again, five minutes ago: that allow is from before this ask.
+  appendFileSync(join(s.data, 'asks.jsonl'), `${JSON.stringify({ at: ago(5), worker: 'refund', id: qid, what: merge, master: null })}\n`);
+  const r = run(s, ['--go', 'refund', head, '--deploys', qid]);
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stderr, new RegExp(`no go: ${qid} is open again for refund since .*that yes was for an earlier ask`));
+  assert.match(run(s, ['--approved', 'refund', qid]).stdout, /^NOT APPROVED: .* was asked again/);
+});
+
+// #1122 (PR #1040): the worker asked the master's --ask question again (a newer thread stamp), then its thread let it
+// go. The ask line still said the older time, so a yes typed between the two asks approved the question asked after it.
+test('#1122 --approve reads the ask time of a dropped master question from its last thread stamp, not the older --ask line', () => {
+  const Q = '[อนุมัติ] create the alert? [yes | no]';
+  const ago = (min) => new Date(Date.now() - min * 60e3).toISOString();
+  const s = setup();
+  const a = approvals(s, { question: Q });
+  listAgents(s, []);
+  const id = /^refund (a-[0-9a-f]{8})/.exec(run(s, ['--ask', 'refund', 'create the alert?', 'yes', 'no']).stdout)[1];
+  const file = join(s.data, 'asks.jsonl');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/"at":"[^"]+"/, `"at":"${ago(30)}"`));
+  writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^waiting_on_owner: .*$/m, 'waiting_on_owner: null'));
+  // The thread held it again 5 minutes ago and dropped it 2 minutes ago (map.mjs logs the drop with that stamp); the
+  // worker started an hour ago (a drop from before its start is an earlier worker's).
+  const reg = JSON.parse(readFileSync(join(s.data, 'workers.json'), 'utf8'));
+  writeFileSync(join(s.data, 'workers.json'), JSON.stringify({ ...reg, workers: reg.workers.map((x) => ({ ...x, started: ago(60) })) }));
+  writeFileSync(join(s.data, 'domains', 'shop-demo', 'dropped-asks.jsonl'), `${JSON.stringify({ at: ago(2), thread: 'thread:refund', what: Q, asked: ago(5), session: a.w.session })}\n`);
+  const log = join(s.data, 'domains', 'shop-demo', 'dropped-asks.jsonl');
+  const yes = (min) => a.say([a.reply(`refund ${id} waits`), a.prompt(`อนุมัติ ${id} yes`, { timestamp: ago(min) })]);
+  yes(10);
+  const old = run(s, ['--approve', 'refund', id, 'allow', 'yes']);
+  assert.equal(old.code, 1, old.stdout);
+  assert.match(old.stderr, new RegExp(`from before ${id} was asked`));
+  assert.deepEqual(a.records(), []);
+  // The master's review of #1175: the drop is matched by the question's id (the thread's copy may differ in its outer
+  // spaces), and a drop log that cannot be read leaves the last ask unknown, so even a yes just typed approves nothing.
+  writeFileSync(log, readFileSync(log, 'utf8').replace(JSON.stringify(Q), JSON.stringify(`${Q} `)));
+  assert.equal(run(s, ['--approve', 'refund', id, 'allow', 'yes']).code, 1);
+  chmodSync(log, 0);
+  yes(1);
+  const unread = run(s, ['--approve', 'refund', id, 'allow', 'yes']);
+  chmodSync(log, 0o600);
+  assert.equal(unread.code, 1, unread.stdout);
+  assert.match(unread.stderr, new RegExp(`from before ${id} was asked`));
+  assert.deepEqual(a.records(), []);
+  // A yes typed after that last ask approves it.
+  yes(1);
+  const res = run(s, ['--approve', 'refund', id, 'allow', 'yes']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(a.records().map((r) => [r.id, r.decision, r.by]), [[id, 'allow', 'owner']]);
+});
+
+// #1122 (PR #1116): no CLI test held that a worker's name beside อนุมัติ still picks its one open item.
+test('#1122 --approve allow takes "<worker> อนุมัติ" for the worker\'s one open item', () => {
+  const s = setup();
+  const a = approvals(s);
+  rmSync(join(s.data, 'queue', `${a.req.id}.json`));
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  listAgents(s, []);
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), a.prompt('refund อนุมัติ')]);
+  const r = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual([a.records()[0].by, a.records()[0].decision], ['owner', 'allow']);
 });

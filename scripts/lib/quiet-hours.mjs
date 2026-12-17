@@ -78,5 +78,8 @@ export function quietSince(D, since) {
   // an earlier report, so only those after it count (the ledger is append-only and never trimmed).
   const lines = text.split('\n').filter((l) => l.trim()).map((l) => linesOf(l)[0]);
   const old = lines.findLastIndex((r) => r && Date.parse(r.at) < since);
-  return { rows: lines.filter((r) => r?.kind === KIND && Date.parse(r.at) >= since), torn: lines.slice(old + 1).filter((r) => !r).length };
+  // #1122: a call asked again inside the window was queued again: one row per call (worker and what), the newest.
+  const rows = lines.filter((r) => r?.kind === KIND && Date.parse(r.at) >= since);
+  const newest = new Map(rows.map((r) => [`${r.worker}\n${r.what}`, r]));
+  return { rows: rows.filter((r) => newest.get(`${r.worker}\n${r.what}`) === r), torn: lines.slice(old + 1).filter((r) => !r).length };
 }
