@@ -384,7 +384,7 @@ test('--fresh refuses an entry that is no background worker; a start that fails 
 test('--fresh takes only a registered worker name', () => {
   const s = setup();
   assert.match(run(s, ['--fresh', 'nobody']).stderr, /no worker named nobody/);
-  assert.match(run(s, ['--fresh', 'refund', '--model', 'opus']).stderr, /--fresh takes only the worker name/);
+  assert.match(run(s, ['--fresh', 'refund', '--check', 'x']).stderr, /--fresh takes only the worker name and --model/);
 });
 
 test('--inbox master names --fresh under a verified report that asks for a fresh restart', () => {
@@ -461,4 +461,37 @@ test('#1136 --inbox master and the inbox watch name no --fresh for an adopted wo
   assert.equal(res.code, 0, res.stderr);
   assert.doesNotMatch(res.stdout, /run --fresh refund/);
   assert.match(res.stdout, /refund is an adopted session, which --fresh never restarts: tell it to carry on; Claude Code compacts its context itself/);
+});
+
+// #1185: a worker that went back twice restarts on a bigger tier: --fresh <name> --model <tier> records it and the new
+// session starts on it; without --model the recorded tier stays; a bad tier is refused like at a start.
+test('--fresh <name> --model fable records the new tier in the entry and starts the fresh session on it', () => {
+  const { s } = started();
+  assert.equal(workers(s)[0].model, 'sonnet');
+  const res = run(s, ['--fresh', 'refund', '--model', 'fable']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(workers(s)[0].model, 'fable');
+  const again = bgStarts(s).at(-1).argv;
+  assert.equal(again[again.indexOf('--model') + 1], 'fable');
+});
+
+test('--fresh without --model keeps the recorded tier', () => {
+  const { s } = started();
+  assert.equal(run(s, ['--fresh', 'refund']).code, 0);
+  const again = bgStarts(s).at(-1).argv;
+  assert.equal(again[again.indexOf('--model') + 1], 'sonnet');
+  assert.equal(workers(s)[0].model, 'sonnet');
+});
+
+test('--fresh --model with a bad tier is refused before anything is ended, and no other flag joins --fresh', () => {
+  const { s, w } = started();
+  const bad = run(s, ['--fresh', 'refund', '--model', 'turbo']);
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /--model takes /);
+  assert.equal(bgStarts(s).length, 1);
+  assert.deepEqual(workers(s), [w]);
+  const other = run(s, ['--fresh', 'refund', '--check', 'x']);
+  assert.notEqual(other.code, 0);
+  assert.match(other.stderr, /--fresh takes only/);
+  assert.deepEqual(workers(s), [w]);
 });

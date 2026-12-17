@@ -182,3 +182,13 @@ test('--context: the brief names the command at a start and a rebrief; the comma
   assert.match(fx.run(s, ['--context', 'not a session']).stderr, /--context takes a session id/);
   assert.match(fx.run(s, ['--context', sid, '--model', 'opus']).stderr, /--context takes only the session id/);
 });
+
+// #1184: a worker piped or joined its push and the push became an owner ask. Every place the brief tells a worker to
+// push says the push is its own Bash call: no pipe (but `| tail -N`), no redirect into another command, no joined step.
+test('#1184: the generated brief says each push, its --force-with-lease push included, is its own Bash call', () => {
+  const s = fx.setup();
+  const brief = fx.briefOf(s, 'push-a');
+  const lines = brief.split('\n').filter((l) => /push after each commit|When the destination is met|--force-with-lease/.test(l));
+  assert.equal(lines.length, 3, 'the three lines that tell a worker to push');
+  for (const l of lines) assert.match(l, /its own Bash call.*no (other )?pipe.*redirect.*joined.*owner ask/s, l.slice(0, 120));
+});

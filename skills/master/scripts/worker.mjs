@@ -482,7 +482,7 @@ if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
 if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
-if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name');
+if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185)', ['model']);
 if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
 // #864, the master's review of #903: --go with --scope was dropped (the --scope run exits before --go is read).
 if (o.go !== undefined) {
@@ -1523,7 +1523,7 @@ async function fresh(name) {
   if (at?.why) no(`its worktree ${w.worktree} ${at.why}, so a start again would not reopen it: run --fresh ${name} again once it is the worker's worktree on a work branch`);
   // #1167: a start needs --model; an entry started before that has none and ran on Claude Code's default model, which
   // `--model default` keeps.
-  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', w.model || 'default'], ['--master', w.master]];
+  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', o.model || w.model || 'default'], ['--master', w.master]];
   // --flag=value: a value starting with - (a destination "- refunds …") is no option to parseArgs then.
   const args = [['--repo', w.repoPath], ['--name', name], ['--domain', domain], ['--thread', w.thread], ['--destination', destination], ['--type', type[1]], ['--owns', w.owns], ...given].flatMap(([f, v]) => (v ? [`${f}=${v}`] : []));
   // A `reported` mark would let --end mark its thread done (closeEndedThread): the work goes on in the new session. It
@@ -2252,7 +2252,7 @@ try {
   // --model (#659): the worker's model, a Claude Code alias or a claude-* id, passed to its claude and kept in its entry;
   // only a start chooses it (an adopted session already runs its own).
   if (o.model !== undefined) {
-    if (o.name === undefined || o.adopt !== undefined || o.trust !== undefined || o.rebrief || o.rethread || o.bind || o.end || o.who || o.scope) fail('--model is read only when a worker starts (--repo … --name …)');
+    if (o.fresh === undefined && (o.name === undefined || o.adopt !== undefined || o.trust !== undefined || o.rebrief || o.rethread || o.bind || o.end || o.who || o.scope)) fail('--model is read only when a worker starts (--repo … --name …) or restarts fresh (--fresh <name> --model <tier>)');
     o.model = o.model.trim();
     if (!isModel(o.model)) fail(`--model takes ${MODEL_HINT}, not ${JSON.stringify(o.model.slice(0, 60))}`);
   }

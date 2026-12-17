@@ -31,7 +31,7 @@ On "เปิด master", `/onscope:master` or "not an onscope master session": 
    - **Model** (#956, #1167): you pick it from the task; a start without `--model` is refused. Complex work gets a smart model, simple work a small one:
      - `haiku`: mechanical, small, low-risk (a version bump, docs only, a rename, a data move).
      - `sonnet`: a normal code change.
-     - `opus`: a riskiest row (an approval check or code that matches, dedupes or relays the owner's answers or approvals; a guard or hook that allows or blocks a merge, push, deploy or delete; money; auth, login, sessions, passwords, tokens or secrets), SQL or other queries built from input, a migration, deletes of user data, code that spawns, waits on or kills processes, a lock; or a PR that went back twice on review.
+     - `opus`: a riskiest row (an approval check or code that matches, dedupes or relays the owner's answers or approvals; a guard or hook that allows or blocks a merge, push, deploy or delete; money; auth, login, sessions, passwords, tokens or secrets), SQL or other queries built from input, a migration, deletes of user data, code that spawns, waits on or kills processes, a lock; or a PR that went back twice on review (a worker already running restarts on a higher tier with `--fresh <name> --model fable`, #1185).
      - `fable`: the hardest work: a wide or cross-module design, a subtle race, a rewrite, or opus failed twice.
    - A guard destination ends with `Threat model: stops <what>; does not stop <what> (<the layer that does>)`.
    - A worker cannot run git in the main clone: brief the change on its branch and run main-clone steps yourself.
