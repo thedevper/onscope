@@ -102,10 +102,8 @@ const gitOut = (root, minutes, ...args) => {
   return r.stdout;
 };
 
-// With --base, that ref alone; else the candidate ref whose merge base is nearest HEAD (lib/base.mjs).
-export function formatBase(root, minutes = 10, base) {
-  return pickBase(root, base, minutes)?.mergeBase ?? null;
-}
+// The format step charges against --base alone, else the candidate ref whose merge base is nearest HEAD (lib/base.mjs);
+// its entry names that ref in `against`.
 
 // The line numbers a -U0 diff's hunks touch on one side ('+' new, '-' old). A hunk that only adds or only removes
 // (count 0) touches the lines on both sides of where it sits.
@@ -158,12 +156,13 @@ function unformattedChanged(root, json, changed) {
 }
 
 function runStep(root, stack, { step, command, ranNone, noneCode, hint, dirs }, minutes, baseRef) {
-  let base = dirs && formatBase(root, minutes, baseRef);
+  const pick = dirs && pickBase(root, baseRef, minutes);
+  let base = pick?.mergeBase ?? null;
   let changed;
   let gitFailed;
   if (base) try { changed = changedDart(root, minutes, dirs, base); } catch (e) { base = null; gitFailed = e.message; }
   if (base) {
-    if (!changed.size) return { stack, step, command: `dart format (no .dart file changed since ${base.slice(0, 7)})`, status: 'passed', code: 0, seconds: 0 };
+    if (!changed.size) return { stack, step, command: `dart format (no .dart file changed since ${base.slice(0, 7)})`, status: 'passed', code: 0, seconds: 0, against: pick.ref };
     command = ['dart', 'format', '--output=json', ...changed.keys()];
     hint = 'dart format could not read a changed file: fix the error in the tail, then run check again (never format whole folders)';
   }
@@ -186,6 +185,7 @@ function runStep(root, stack, { step, command, ranNone, noneCode, hint, dirs }, 
   if (bad.length) why = `format only these lines you changed (by hand or your editor's format selection), never the whole file: ${bad.join('; ')}`;
   const entry = { stack, step, command: command.join(' '), status: ran && (r.status === 0 || none) && !(changed && why) ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
   if (why) entry.why = why;
+  if (base) entry.against = pick.ref;
   if (dirs && !base) entry.note = `${gitFailed ? `${gitFailed}: ` : baseRef ? `base ${baseRef} not found: ` : 'no git or no default branch: '}the whole folders were checked, untouched lines too`;
   if (none || (entry.status === 'passed' && ranNone?.(`${r.stdout}\n${r.stderr}`))) entry.tests = 0;
   // On changed lines, stdout's JSON lines are whole files' source: never in the tail, on any failure.

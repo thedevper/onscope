@@ -15,7 +15,7 @@ Workers propose skills from merged work. The master reviews each draft before it
      - when the draft was written
 3. `write` refuses in these cases:
    - The PR is not merged, or one of its checks failed or is still pending. It reads the PR with `gh pr view <url> --json state,mergedAt,statusCheckRollup`.
-   - The description is over 1024 characters, or is no cue (it holds none of when, whenever, before, after, if, while, use, for).
+   - The description is over 1024 characters, or is no cue (it holds none of when, whenever, before, after, if, while).
    - The steps and what didn't work together are over 200 lines.
    - 20 drafts already wait.
    - The text holds a credential shape (`scripts/lib/redact.mjs` `hasCredential`).

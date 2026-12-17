@@ -5,7 +5,7 @@
 // Android Gradle build) -> app.mjs; backend (go.mod, here or in a subfolder, pyproject.toml, composer.json,
 // Cargo.toml, a JVM, .NET, Ruby or Elixir project, or a server or database package in package.json) -> backend.mjs,
 // which runs the package.json steps too, so a web frontend beside its server runs each step once. An app beside a
-// server runs both. Neither, with a package.json -> build.mjs; nothing found -> backend.mjs, which says what it looked
+// server runs both, so stdout then holds two JSON documents, one after the other, app first. Neither, with a package.json -> build.mjs; nothing found -> backend.mjs, which says what it looked
 // for. One stderr line per script names the pick and why. Exit: the first failure that is not "not automated" (2),
 // else 2 if any said so, else 0.
 import { spawnSync } from 'node:child_process';

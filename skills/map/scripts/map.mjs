@@ -602,7 +602,7 @@ const FORMS = {
   unbind: [1, 'unbind <domain> --folder <path>', ['folder']],
   bind: [1, 'bind <domain> --session <id>', ['session']],
   overview: [1, 'overview <domain>', []],
-  show: [2, 'show <domain> <node>', []],
+  show: [2, 'show <domain> <node | thread:<name>>', []],
   search: [Infinity, 'search <domain> <words>…', []],
   thread: [2, 'thread <domain> <name> --session <id> [--next "<text>"] [--decision "<text>"] … (each value goes after its flag, quoted)', THREAD_OPTS],
   propose: [1, 'propose <domain> (the items as JSON on stdin or --items)', ['items', 'session']],

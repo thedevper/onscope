@@ -414,4 +414,11 @@ test('flutter in git (#1160): local main with unpushed commits is charged agains
   git('branch', '-f', 'main', 'HEAD~1');
   r = app(dir, ['check'], env, bin);
   assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.equal(r.json.steps.find((s) => s.step === 'format').against, 'origin/HEAD', 'the tie goes to the first candidate, origin/HEAD, and the step says so');
+  // #1122: a detached HEAD has no current branch; a local main at HEAD is still not its own base.
+  git('switch', '-q', '--detach');
+  git('branch', '-f', 'main', 'HEAD');
+  r = app(dir, ['check'], env, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.equal(r.json.steps.find((s) => s.step === 'format').against, 'origin/HEAD');
 });

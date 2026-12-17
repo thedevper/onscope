@@ -20,7 +20,7 @@ Run every step with `node "<onscope data>/bin/map.mjs" <command>`, where `<onsco
 
 ## Read before acting
 - `overview <domain>`: most-linked things, open threads, facts expiring soon, inbox count.
-- `show <domain> <type:name>`, `search <domain> <words>`.
+- `show <domain> <type:name>` (a work thread too: `thread:<name>`), `search <domain> <words>`.
 - Read the map before a change across modules or folders. Show stale or struck facts as old, never as current truth.
 
 ## Work thread (autosaved by you, never asks)

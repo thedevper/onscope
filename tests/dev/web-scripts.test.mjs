@@ -78,6 +78,15 @@ test('check: all found steps pass → exit 0, failed 0', () => {
   assert.deepEqual(r.json.missing, ['typecheck', 'build']);
 });
 
+test('check: --base is accepted (check.mjs passes it to every surface) and changes nothing (#1122)', () => {
+  const dir = repo({ test: node('') });
+  const r = build(dir, 'check', '--base', 'origin/main');
+  assert.equal(r.code, 0, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.ok, true);
+  const viaCheck = run('plugins/dev/scripts/check.mjs', { args: ['--surface', 'web', '--base', 'origin/main'], cwd: dir, env: { HOME: tempDir('onscope-dev-web-home-') } });
+  assert.equal(viaCheck.code, 0, viaCheck.stderr + viaCheck.stdout);
+});
+
 test('check: no package.json is exit 2; none of the scripts is exit 3, never a pass', () => {
   assert.equal(build(tempDir('onscope-dev-web-'), 'check').code, 2);
   const r = build(repo({ dev: 'next dev', test: 'echo "Error: no test specified" && exit 1' }), 'check');

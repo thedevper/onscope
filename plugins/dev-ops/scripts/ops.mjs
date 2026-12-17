@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { pickBase } from './lib/base.mjs';
 import { takeSlot } from './lib/slot.mjs';
 
 const print = (v) => process.stdout.write(JSON.stringify(v, null, 2) + '\n');
@@ -45,11 +46,10 @@ function isLink(root, f) {
   try { return lstatSync(join(root, f)).isSymbolicLink(); } catch { return false; }
 }
 
-// The branch a change is measured against: origin's default branch, else a local main or master.
+// The branch a change is measured against: the candidate nearest HEAD (lib/base.mjs, a copy of dev's, which a test keeps equal).
 function defaultBase(root) {
-  const head = git(root, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
-  if (head.status === 0 && head.stdout.trim()) return head.stdout.trim();
-  for (const b of ['origin/main', 'main', 'origin/master', 'master']) if (git(root, ['rev-parse', '--verify', '--quiet', `${b}^{commit}`]).status === 0) return b;
+  const pick = pickBase(root);
+  if (pick) return pick.ref;
   throw new Error('--changed: no origin/HEAD, main or master to compare with; pass --base BRANCH');
 }
 

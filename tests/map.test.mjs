@@ -825,7 +825,7 @@ test('every command that takes positionals refuses extra ones with its usage lin
     [['unbind', 'shop-demo', 'extra', '--folder', home], /usage: map\.mjs unbind <domain> --folder/],
     [['bind', 'shop-demo', 'extra', '--session', 's1'], /usage: map\.mjs bind <domain> --session/],
     [['overview', 'shop-demo', 'extra'], /usage: map\.mjs overview <domain>$/m],
-    [['show', 'shop-demo', 'table:orders', 'extra'], /usage: map\.mjs show <domain> <node>$/m],
+    [['show', 'shop-demo', 'table:orders', 'extra'], /usage: map\.mjs show <domain> <node \| thread:<name>>$/m],
     [['thread', 'shop-demo', 'promo', 'Wire the endpoint', '--session', 's1'], /usage: map\.mjs thread <domain> <name> --/],
     [['propose', 'shop-demo', 'extra'], /usage: map\.mjs propose <domain>/],
     [['inbox', 'shop-demo', 'extra'], /usage: map\.mjs inbox <domain>$/m],

@@ -70,7 +70,7 @@ const MAX_LINES = 200;
 const MAX_OPEN = 20;
 // A description is a cue: it says when to use the skill, so it holds one of these words.
 // Thai has no word breaks, so its cue words match as plain substrings (a heuristic: หลังคา also passes).
-const CUE = /\b(when|whenever|before|after|if|while|use|used|for)\b|เมื่อ|ก่อน|หลัง|ถ้า|ใช้|สำหรับ|ตอนที่/i;
+const CUE = /\b(when|whenever|before|after|if|while)\b|เมื่อ|ก่อน|หลัง|ถ้า|ใช้|สำหรับ|ตอนที่/i;
 // Similarity to an existing skill: plain word overlap (Jaccard) of the lower-case words of at least 3 letters.
 const NAME_NEAR = 0.6;
 const DESC_NEAR = 0.3;
@@ -82,7 +82,17 @@ const overlap = (a, b) => {
 };
 const frontmatter = (text) => /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[1] ?? '';
 const field = (fm, key) => {
-  const v = new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(fm)?.[1]?.trim() ?? '';
+  const m = new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(fm);
+  let v = m?.[1]?.trim() ?? '';
+  // A block scalar (`>` or `|`): its text is the indented lines under the key.
+  if (/^[>|][+-]?$/.test(v)) {
+    const body = [];
+    for (const l of fm.slice(m.index + m[0].length).split(/\r?\n/).slice(1)) {
+      if (l.trim() && !/^[ \t]/.test(l)) break;
+      if (l.trim()) body.push(l.trim());
+    }
+    return body.join(' ');
+  }
   try {
     return v.startsWith('"') ? JSON.parse(v) : v.replace(/^'(.*)'$/, '$1');
   } catch {

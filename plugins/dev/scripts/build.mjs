@@ -162,14 +162,15 @@ function done(code, value) {
   process.exitCode = code;
 }
 
-const USAGE = 'usage: build.mjs check [--root <dir>] [--timeout <minutes>] | build.mjs bugs [--root <dir>] [--dir qa/bugs]\n';
+// --base is accepted and unused: check.mjs passes its options to every surface, and a web check runs the whole repo.
+const USAGE = 'usage: build.mjs check [--root <dir>] [--timeout <minutes>] [--base <ref>] | build.mjs bugs [--root <dir>] [--dir qa/bugs]\n';
 
 // realpath: an install path through a symlink (/tmp on macOS, a linked ~/.claude) must still run the CLI.
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   let positionals = [];
   let o = {};
   try {
-    ({ positionals, values: o } = parseArgs({ allowPositionals: true, options: { root: { type: 'string' }, dir: { type: 'string' }, timeout: { type: 'string' } } }));
+    ({ positionals, values: o } = parseArgs({ allowPositionals: true, options: { root: { type: 'string' }, dir: { type: 'string' }, timeout: { type: 'string' }, base: { type: 'string' } } }));
   } catch (e) {
     positionals = [];
     process.stderr.write(`${e.message}\n`);

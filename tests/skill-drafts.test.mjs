@@ -280,3 +280,79 @@ test('retire refuses a skills folder that does not exist, and counts only the sk
   writeFileSync(join(s.cfg, 'onscope', 'skill-usage.jsonl'), JSON.stringify({ at: now, skill: 'onscope:review', id: 'r1' }) + '\n');
   assert.match(run(SCRIPT, { env: s.env, args: ['retire', '--from', into] }).stdout, /review .*no run in 30 days/);
 });
+
+// #1122: the cue list held `for` and `use`, so "a clock helper for tests" passed as a cue.
+test('#1122: a description with only for/use is no cue', () => {
+  const s = setup();
+  for (const d of ['a clock helper for tests', 'use the clock helper', 'a helper used by tests']) {
+    const r = run(SCRIPT, { env: s.env, args: ['write', '--name', 'freeze-clock', '--description', d, '--pr', PR, '--checks', 'c', '--steps', s.steps] });
+    assert.equal(r.code, 1, d);
+    assert.match(r.stderr, /says when to use the skill/, d);
+  }
+  assert.equal(run(SCRIPT, { env: s.env, args: ['write', '--name', 'freeze-clock', '--description', 'Use when a test fails near midnight', '--pr', PR, '--checks', 'c', '--steps', s.steps] }).code, 0);
+});
+
+// #1122: field() read one line, so a YAML block-scalar description (`>` or `|`) scored 0% similarity.
+test('#1122: a block-scalar description is read for the similarity warning', () => {
+  const s = setup();
+  const repo = join(s.home, 'work', 'example-app');
+  for (const [name, mark] of [['folded-skill', '>'], ['literal-skill', '|-']]) {
+    mkdirSync(join(repo, '.claude', 'skills', name), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'skills', name, 'SKILL.md'), `---\nname: ${name}\ndescription: ${mark}\n  when a test fails\n  near midnight\n\n  freeze the clock\nlicense: x\n---\n# x\n`);
+  }
+  const r = write(s, ['--repo', repo]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /near an existing skill: folded-skill \([^;]+; name \d+%, description (?!0%)\d+% alike\)/);
+  assert.match(r.stderr, /near an existing skill: literal-skill/);
+});
+
+// #1122: the similarity filter is name OR description; the installed plugins' skills are searched too.
+test('#1122: a near skill is warned by name alone or by description alone, and installed plugins\' skills count', () => {
+  const s = setup();
+  const repo = join(s.home, 'work', 'example-app');
+  const skill = (root, name, description) => {
+    mkdirSync(join(root, name), { recursive: true });
+    writeFileSync(join(root, name, 'SKILL.md'), `---\nname: ${name}\ndescription: "${description}"\n---\n# x\n`);
+  };
+  const local = join(repo, '.claude', 'skills');
+  skill(local, 'freeze-test-clock', 'something else entirely');
+  skill(local, 'midnight-guard', 'when a test fails near midnight');
+  skill(local, 'unrelated-tool', 'pack parcels quickly');
+  const plugin = join(s.home, 'plugin-cache', 'p');
+  skill(join(plugin, 'skills'), 'clock-freeze', 'zzz');
+  mkdirSync(join(s.cfg, 'plugins'), { recursive: true });
+  writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'p@m': [{ installPath: plugin }] } }));
+  const r = write(s, ['--repo', repo]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /near an existing skill: freeze-test-clock \(/);
+  assert.match(r.stderr, /near an existing skill: midnight-guard \(/);
+  assert.doesNotMatch(r.stderr, /unrelated-tool/);
+  assert.match(r.stderr, /near an existing skill: clock-freeze \(/);
+});
+
+// #1122: the 30-day window and the 10-run floor of retire, one day / one run either side.
+test('#1122: retire counts 30 days and 10 known runs exactly', () => {
+  const s = setup();
+  const into = join(s.home, 'work', 'example-app', '.claude', 'skills');
+  const day = (n) => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+  const adopted = (name, adoptedOn) => {
+    mkdirSync(join(into, name), { recursive: true });
+    writeFileSync(join(into, name, 'SKILL.md'), `---\nname: ${name}\ndescription: "when x"\nsource-pr: ${PR}\nsource-version: 1\nadopted: ${adoptedOn}\n---\n`);
+  };
+  const now = new Date().toISOString();
+  const rows = [];
+  const runs = (skill, n, bad) => { for (let i = 0; i < n; i++) rows.push({ at: now, skill, id: `${skill}-${i}` }, { signal: `${skill}-${i}`, at: now, correction: i < bad, error: false, exit: false }); };
+  adopted('day-29', day(29));
+  adopted('day-31', day(31));
+  // Rated skills adopted today (never "unused"): 10 runs with 5 corrections and 10 runs with 1 are rated; 9 runs with 9 are not.
+  adopted('ten-bad', day(0)); runs('ten-bad', 10, 5);
+  adopted('ten-good', day(0)); runs('ten-good', 10, 1);
+  adopted('nine-worst', day(0)); runs('nine-worst', 9, 9);
+  mkdirSync(join(s.cfg, 'onscope'), { recursive: true });
+  writeFileSync(join(s.cfg, 'onscope', 'skill-usage.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const r = run(SCRIPT, { env: s.env, args: ['retire', '--from', into] });
+  assert.equal(r.code, 0, r.stderr);
+  const due = r.stdout.split('\n').filter((l) => /^\S+  https:/.test(l)).map((l) => l.split('  ')[0]).sort();
+  assert.deepEqual(due, ['day-31', 'ten-bad']);
+  assert.match(r.stdout, /ten-bad .*highest correction rate 50% over 10 runs/);
+});

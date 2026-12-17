@@ -206,6 +206,27 @@ test('--changed checks only what the branch changed since main: committed, uncom
   assert.match(ops(root, ['check', '--changed', '--base=--output=x'], { bin }).out.message, /not an option/);
 });
 
+test('--changed picks its base like dev does (#1122): a branch cut from develop is measured against develop; lib/base.mjs is dev\'s byte for byte', () => {
+  assert.equal(readFileSync(join(PLUGIN, 'scripts', 'lib', 'base.mjs'), 'utf8'), readFileSync(join(ROOT, 'plugins', 'dev', 'scripts', 'lib', 'base.mjs'), 'utf8'));
+  const { bin, calls } = fakes(['shellcheck']);
+  const root = repo({ 'keep.sh': 'echo\n' });
+  g(root, 'init', '-q', '-b', 'main');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'base');
+  g(root, 'switch', '-qc', 'develop');
+  writeFileSync(join(root, 'dev-work.sh'), 'echo\n');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'develop work');
+  g(root, 'switch', '-qc', 'feat/y');
+  writeFileSync(join(root, 'mine.sh'), 'echo\n');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'mine');
+  const { code, out } = ops(root, ['check', '--changed'], { bin });
+  assert.equal(code, 0, JSON.stringify(out));
+  assert.equal(out.changedSince, 'develop');
+  assert.deepEqual(calls(), ['shellcheck --severity=warning mine.sh']);
+});
+
 test('--changed reaches a folder target through any file inside it; a name starting with "-" goes as ./name', () => {
   const { bin, calls } = fakes(['helm', 'terraform', 'docker', 'hadolint', 'shellcheck']);
   const root = repo({
