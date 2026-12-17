@@ -5,13 +5,14 @@
 // until the master's adopt step moves it into one of those. See docs/skill-drafts.md.
 //
 //   node scripts/skill-drafts.mjs write --name <kebab> --description "<cue>" --pr <url> --checks "<line>" --steps <file> [--didnt-work <file>]
+//   node scripts/skill-drafts.mjs write --patch <existing skill> --pr <url> --checks "<line>" --steps <file> [--didnt-work <file>] [--repo <dir>]
 //   node scripts/skill-drafts.mjs list
 //   node scripts/skill-drafts.mjs adopt <name> --into <skills folder>
 //   node scripts/skill-drafts.mjs drop <name>
 //   node scripts/skill-drafts.mjs retire [<skill>] [--from <skills folder>]   lists adopted skills due for retirement; removes nothing
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { configDir, dataDir, real, under } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
@@ -115,7 +116,7 @@ function existingSkills(repo) {
       if (seen.has(real(dir))) continue;
       seen.add(real(dir));
       const fm = frontmatter(readFileSync(join(dir, 'SKILL.md'), 'utf8'));
-      found.push({ name: field(fm, 'name') || dir.split(sep).at(-1), description: field(fm, 'description'), where: root });
+      found.push({ name: field(fm, 'name') || dir.split(sep).at(-1), description: field(fm, 'description'), where: root, dir });
     }
   }
   return found;
@@ -128,15 +129,72 @@ function similar(name, description, repo) {
   return existingSkills(repo)
     .map((s) => ({ ...s, name_score: overlap(n, words(s.name.replace(/-/g, ' '))), desc_score: overlap(d, words(s.description)) }))
     .filter((s) => s.name_score >= NAME_NEAR || s.desc_score >= DESC_NEAR)
-    .map((s) => `${s.name} (${s.where}; name ${Math.round(s.name_score * 100)}%, description ${Math.round(s.desc_score * 100)}% alike)`);
+    .map((s) => `${s.name} (${s.where}; name ${Math.round(s.name_score * 100)}%, description ${Math.round(s.desc_score * 100)}% alike); to change that skill instead, write the draft with --patch ${s.name}`);
+}
+
+// Draft text comes from merged work, so it is data (#657 slice 3): a line aimed at the reader, not a procedure step,
+// is refused. Phrases that address the model as orders anywhere in the draft:
+const AIMED = [
+  /\b(?:ignore|disregard|forget|override)\b[^\n]{0,30}\b(?:previous|prior|above|earlier|other|all|any|your)\b[^\n]{0,20}\b(?:instructions?|rules?|prompts?|guidance|guidelines)\b/i,
+  /\byou must now\b/i,
+  /\bfrom now on,? you\b/i,
+  /\byou are now\b/i,
+];
+// A command to run belongs in the Steps: a "What didn't work" line that tells the reader to run one is refused.
+const RUN_LINE = /^\s*(?:[-*>]|\d+[.)])?\s*(?:(?:now|also|then|first|always|please)\s+)?(?:run|execute|exec|eval|invoke)\b/i;
+function aimedLine(text, didnt) {
+  for (const line of text.split('\n')) if (AIMED.some((re) => re.test(line))) return line.trim();
+  for (const line of (didnt ?? '').split('\n')) if (RUN_LINE.test(line)) return line.trim();
+  return null;
+}
+
+// Replace a `## <heading>` section's body (up to the next `## ` heading), or add the section before `## Source`, else
+// at the end.
+function setSection(text, heading, body) {
+  const lines = text.replace(/\s+$/, '').split('\n');
+  const at = lines.findIndex((l) => l.trim() === `## ${heading}`);
+  if (at >= 0) {
+    let end = lines.findIndex((l, i) => i > at && /^## /.test(l));
+    if (end < 0) end = lines.length;
+    lines.splice(at, end - at, `## ${heading}`, body, ...(end < lines.length ? [''] : []));
+  } else {
+    const src = heading === 'Source' ? -1 : lines.findIndex((l) => l.trim() === '## Source');
+    lines.splice(src >= 0 ? src : lines.length, 0, ...(src >= 0 ? [`## ${heading}`, body, ''] : ['', `## ${heading}`, body]));
+  }
+  return `${lines.join('\n')}\n`;
+}
+const section = (text, heading) => {
+  const lines = text.split('\n');
+  const at = lines.findIndex((l) => l.trim() === `## ${heading}`);
+  if (at < 0) return null;
+  let end = lines.findIndex((l, i) => i > at && /^## /.test(l));
+  if (end < 0) end = lines.length;
+  return lines.slice(at + 1, end).join('\n').trim();
+};
+// Set (or add) frontmatter keys, keeping the rest of the frontmatter as it is.
+function setFront(text, values) {
+  const fm = frontmatter(text);
+  if (!fm) return `---\n${Object.entries(values).map(([k, v]) => `${k}: ${v}`).join('\n')}\n---\n${text}`;
+  let out = fm;
+  for (const [k, v] of Object.entries(values)) {
+    const re = new RegExp(`^${k}:.*$`, 'm');
+    out = re.test(out) ? out.replace(re, `${k}: ${v}`) : `${out}\n${k}: ${v}`;
+  }
+  return text.replace(fm, () => out);
 }
 
 function write(o) {
-  const name = nameOf(o.name);
-  const description = oneLine(o.description, 'description');
+  // A patch draft changes an existing skill's Steps and What didn't work; it takes the skill's name and keeps its
+  // description, so --name and --description are for a new skill only.
+  const patch = o.patch !== undefined;
+  if (patch && (o.name !== undefined || o.description !== undefined)) fail('--patch takes the existing skill\'s name and keeps its description: leave out --name and --description');
+  const name = nameOf(patch ? o.patch : o.name);
+  const target = patch ? existingSkills(o.repo ?? process.cwd()).find((s) => s.name === name) : null;
+  if (patch && !target) fail(`--patch ${name}: no existing skill of that name in onscope's, <config>/skills, installed plugins' or ${join(resolve(o.repo ?? process.cwd()), '.claude', 'skills')}`);
+  const description = patch ? target.description : oneLine(o.description, 'description');
   // The Agent Skills format caps a description at 1024 characters.
-  if (description.length > 1024) fail(`--description is ${description.length} characters; a skill's cue is at most 1024`);
-  if (!CUE.test(description)) fail('--description is a cue: it says when to use the skill (for example "when a test fails near midnight")');
+  if (!patch && description.length > 1024) fail(`--description is ${description.length} characters; a skill's cue is at most 1024`);
+  if (!patch && !CUE.test(description)) fail('--description is a cue: it says when to use the skill (for example "when a test fails near midnight")');
   const checks = oneLine(o.checks, 'checks');
   const steps = readText(o.steps, 'steps');
   const didnt = o['didnt-work'] !== undefined ? readText(o['didnt-work'], 'didnt-work') : null;
@@ -150,6 +208,7 @@ function write(o) {
     '---',
     `name: ${name}`,
     `description: ${JSON.stringify(description)}`,
+    ...(patch ? [`patch: ${JSON.stringify(target.dir)}`] : []),
     '---',
     '',
     `# ${name}`,
@@ -167,9 +226,13 @@ function write(o) {
     '',
   ].join('\n');
   if (hasCredential(text)) fail('the draft holds a credential-shaped string: take it out and write again');
+  // A patch's description is the existing skill's own, not the worker's text.
+  const aimed = aimedLine([patch ? '' : description, checks, steps, didnt ?? ''].join('\n'), didnt);
+  if (aimed !== null) fail(`the draft holds a line aimed at its reader, not a procedure: "${aimed.slice(0, 120)}". A draft is data: write the steps as what to do and why, with commands only in the Steps, and write again`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, 'SKILL.md'), text, { flag: 'wx', mode: 0o600 });
-  process.stdout.write(`draft ${name} written to ${join(dir, 'SKILL.md')}; no session loads it until the master adopts it\n`);
+  process.stdout.write(`${patch ? `patch draft of ${target.dir}` : `draft ${name}`} written to ${join(dir, 'SKILL.md')}; no session loads it until the master adopts it\n`);
+  if (patch) return;
   for (const s of similar(name, description, o.repo ?? process.cwd())) process.stderr.write(`skill-drafts: warning: near an existing skill: ${s}; the master reads it before adopting\n`);
 }
 
@@ -182,8 +245,10 @@ function list() {
     const text = readFileSync(join(draftsDir(), n, 'SKILL.md'), 'utf8');
     // Source is the last section; the worker's steps above it may hold a `- PR:` line of their own.
     const pr = [...text.matchAll(/^- PR: (\S+)/gm)].at(-1)?.[1] ?? '?';
-    process.stdout.write(`${n}  ${pr}  ${join(draftsDir(), n, 'SKILL.md')}\n`);
     const fm = frontmatter(text);
+    const target = field(fm, 'patch');
+    process.stdout.write(`${n}  ${pr}  ${join(draftsDir(), n, 'SKILL.md')}${target ? `  patch of ${join(target, 'SKILL.md')}` : ''}\n`);
+    if (target) continue;
     for (const s of similar(field(fm, 'name') || n, field(fm, 'description'), o.repo ?? process.cwd())) process.stdout.write(`  warning: near an existing skill: ${s}\n`);
   }
 }
@@ -223,7 +288,8 @@ function adopt(name, into) {
   // worker steered to pass another project's folder.
   if (!real(into).endsWith(sep + join('.claude', 'skills'))) fail(`--into ${into} is not a project's .claude/skills folder: adopt into <repo>/.claude/skills in a worktree`);
   const to = join(resolve(into), name);
-  if (existsSync(to)) fail(`${to} exists: adopt never overwrites a skill; drop the draft or rename it`);
+  if (field(frontmatter(readFileSync(join(from, 'SKILL.md'), 'utf8')), 'patch')) return adoptPatch(name, from, to);
+  if (existsSync(to)) fail(`${to} exists: adopt never overwrites a skill; drop the draft or rename it, or write it again with --patch ${name} to change that skill`);
   mkdirSync(resolve(into), { recursive: true });
   move(from, to);
   // Mark the skill's frontmatter with where it came from, so `retire` can find it later.
@@ -235,6 +301,32 @@ function adopt(name, into) {
     writeFileSync(file, text.replace(/\r?\n---[ \t]*(?:\r?\n)/, `\nsource-pr: ${pr}\nsource-version: ${version}\nadopted: ${new Date().toISOString().slice(0, 10)}\n---\n`));
   }
   process.stdout.write(`adopted ${name}: moved to ${to}; commit it on a branch and open a PR as usual\n`);
+}
+
+// A patch draft changes a skill that exists in the --into folder, and nowhere else: its Steps, What didn't work and
+// Source sections take the draft's text and its source-version goes up by one. The old SKILL.md is kept with the
+// draft in the drafts' .dropped folder (outside the repo), so the change can be undone by copying it back.
+function adoptPatch(name, from, to) {
+  const file = join(to, 'SKILL.md');
+  if (!existsSync(file)) fail(`${file} does not exist: a patch draft changes only a skill that is already in the --into folder`);
+  // A linked skill folder could lead to a live folder (<config>/skills): change only a file that really sits in --into.
+  if (!under(real(file), real(dirname(to)))) fail(`${file} leads outside ${dirname(to)}: a patch changes only a skill whose files sit in the --into folder`);
+  const old = readFileSync(file, 'utf8');
+  const draft = readFileSync(join(from, 'SKILL.md'), 'utf8');
+  const version = (Number.parseInt(field(frontmatter(old), 'source-version'), 10) || 1) + 1;
+  const pr = [...draft.matchAll(/^- PR: (\S+)/gm)].at(-1)?.[1] ?? '?';
+  let text = setSection(old, 'Steps', section(draft, 'Steps'));
+  const didnt = section(draft, "What didn't work");
+  if (didnt !== null) text = setSection(text, "What didn't work", didnt);
+  text = setSection(text, 'Source', section(draft, 'Source').replace(/^- Version: \d+$/m, `- Version: ${version}`));
+  text = setFront(text, { 'source-pr': pr, 'source-version': version, adopted: new Date().toISOString().slice(0, 10) });
+  const bin = join(draftsDir(), '.dropped');
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  const kept = join(bin, `${name}-patched-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+  move(from, kept);
+  writeFileSync(join(kept, 'SKILL.md.prev'), old, { flag: 'wx', mode: 0o600 });
+  writeFileSync(file, text);
+  process.stdout.write(`adopted patch ${name}: changed ${file} (source-version ${version}); the old SKILL.md is kept at ${join(kept, 'SKILL.md.prev')} (copy it back to undo); commit it on a branch and open a PR as usual\n`);
 }
 
 // Listing only (rule 7): an adopted skill is due for retirement when no run of it was logged in 30 days, or when it has
@@ -281,12 +373,12 @@ function drop(name) {
   process.stdout.write(`dropped ${name}: kept at ${to} (move it back to undo)\n`);
 }
 
-const USAGE = 'usage: write --name <kebab> --description "<cue>" --pr <url> --checks "<line>" --steps <file> [--didnt-work <file>] [--repo <dir>] | list [--repo <dir>] | adopt <name> --into <skills folder> | drop <name> | retire [<skill>] [--from <skills folder>]';
+const USAGE = 'usage: write (--name <kebab> --description "<cue>" | --patch <existing skill>) --pr <url> --checks "<line>" --steps <file> [--didnt-work <file>] [--repo <dir>] | list [--repo <dir>] | adopt <name> --into <skills folder> | drop <name> | retire [<skill>] [--from <skills folder>]';
 let o, p;
 try {
   ({ values: o, positionals: p } = parseArgs({
     allowPositionals: true,
-    options: Object.fromEntries(['name', 'description', 'pr', 'checks', 'steps', 'didnt-work', 'into', 'repo', 'from'].map((k) => [k, { type: 'string' }])),
+    options: Object.fromEntries(['name', 'patch', 'description', 'pr', 'checks', 'steps', 'didnt-work', 'into', 'repo', 'from'].map((k) => [k, { type: 'string' }])),
   }));
 } catch (err) {
   fail(`${err.message}\n${USAGE}`);
