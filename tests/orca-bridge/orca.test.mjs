@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { cleanLine, keptFlags, startLineIn, waitOld } from '../../plugins/orca-bridge/scripts/orca.mjs';
+import { cleanLine, keptFlags, resumeTarget, startLineIn, waitOld } from '../../plugins/orca-bridge/scripts/orca.mjs';
 import { ROOT, run, tempDir } from '../helpers.mjs';
 
 const SCRIPT = 'plugins/orca-bridge/scripts/orca.mjs';
@@ -316,6 +316,46 @@ test('open --resume with no recorded conversation takes the newest one titled on
   r = s.open({}, ['open', '--resume', SID]);
   assert.equal(r.code, 0, r.stderr);
   assert.ok(cmdOf(s).includes(`--resume ${SID} --name`) && !cmdOf(s).includes('--permission-mode'), 'no mode recorded: none passed');
+});
+
+// #1122: the ids read are session ids, the last title counts, a broken entry does not stop the scan, and a transcript is
+// read from its end (a live master's reaches hundreds of MB).
+test('resumeTarget reads only session ids, takes the last title and mode, and skips a dangling transcript link', () => {
+  const s = setup({});
+  const dir = join(s.cfg, 'projects', s.desk.replace(/[^A-Za-z0-9]/g, '-'));
+  transcript(s, SID, { age: 100, modes: ['a;b'] });
+  // a recorded id that is no session id is never read: it names a file outside the folder
+  writeFileSync(join(s.cfg, 'projects', 'evil.jsonl'), '{"type":"custom-title","customTitle":"onscope-master"}\n');
+  assert.deepEqual(resumeTarget(s.cfg, s.desk, '../evil'), { sid: SID, flags: [] }, 'a mode that is not a plain word gives no flag');
+  // newest first: a dangling link, a name that is no id, a conversation renamed away from onscope-master
+  symlinkSync(join(dir, 'gone.jsonl'), join(dir, '0a1b2c3d-0000-4000-8000-00000000dead.jsonl'));
+  writeFileSync(join(dir, 'notes.jsonl'), '{"type":"custom-title","customTitle":"onscope-master"}\n');
+  transcript(s, SID2, { age: 1 });
+  appendFileSync(join(dir, `${SID2}.jsonl`), `{"type":"custom-title","customTitle":"a worker","sessionId":"${SID2}"}\n`);
+  assert.equal(resumeTarget(s.cfg, s.desk).sid, SID);
+  // the last title and mode are found past a long tail (more than one read chunk)
+  const big = join(dir, `${SID2}.jsonl`);
+  appendFileSync(big, `{"type":"custom-title","customTitle":"onscope-master","sessionId":"${SID2}"}\n{"type":"permission-mode","permissionMode":"plan","sessionId":"${SID2}"}\n${`{"type":"user","text":"${'x'.repeat(1000)}"}\n`.repeat(3000)}`);
+  assert.deepEqual(resumeTarget(s.cfg, s.desk), { sid: SID2, flags: ['--permission-mode', 'plan'] });
+  assert.throws(() => resumeTarget(s.cfg, s.desk, undefined, '../evil'), /is not a session id/);
+});
+
+test('resumeTarget passes over a recorded id with no transcript and a title that only holds onscope-master, and reads a title across a chunk edge (#1122 round 2)', () => {
+  const s = setup({});
+  const dir = join(s.cfg, 'projects', s.desk.replace(/[^A-Za-z0-9]/g, '-'));
+  transcript(s, SID, { age: 100 });
+  // a recorded session id whose transcript is gone falls to the scan
+  assert.equal(resumeTarget(s.cfg, s.desk, '0a1b2c3d-0000-4000-8000-0000000000aa').sid, SID);
+  // newer conversations titled onscope-master-old or old onscope-master are no master
+  transcript(s, '0a1b2c3d-0000-4000-8000-0000000000b1', { age: 10, title: 'onscope-master-old' });
+  transcript(s, '0a1b2c3d-0000-4000-8000-0000000000b2', { age: 5, title: 'old onscope-master' });
+  assert.equal(resumeTarget(s.cfg, s.desk).sid, SID);
+  // the newest one's title starts 5 bytes before the edge of the last 1 MB read: only the chunks' overlap finds it
+  const edge = '0a1b2c3d-0000-4000-8000-0000000000b3';
+  const head = `{"type":"custom-title","customTitle":"onscope-master","sessionId":"${edge}"}\n`;
+  const after = head.length - head.indexOf('"customTitle":"') - 5;
+  writeFileSync(join(dir, `${edge}.jsonl`), `${head}${'x'.repeat((1 << 20) - after - 1)}\n`);
+  assert.equal(resumeTarget(s.cfg, s.desk).sid, edge);
 });
 
 test('open --resume --dry-run prints the plan and calls Orca for nothing; a bad id, an unknown one, a running one or none to resume refuse', () => {

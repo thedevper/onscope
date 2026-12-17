@@ -16,7 +16,7 @@ const load = (id) => JSON.parse(readFileSync(join(ROOT, `plugins/orca-bridge/bot
 
 // The programs a template's command may run, all of which only read; anything else in it fails the test.
 const READ_ONLY = new Set(['/bin/sh', 'date', 'head', 'grep', 'cat', 'echo', 'awk', '[']);
-const WRITES = /\b(rm|mv|cp|tee|touch|mkdir|chmod|sed|git|gh|node|curl|wget|orca|merge|delete|post|approve|push|kill|system|getline|print|close)\b|>|`/;
+const WRITES = /\b(rm|mv|cp|tee|touch|mkdir|chmod|sed|git|gh|node|curl|wget|orca|merge|delete|post|approve|push|kill|system|getline|printf?|close)\b|\bawk\b[^;|&]*\s(?:-f|--file)|>|`/;
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', '!']);
 const programs = (cmd) => {
   const inner = /^\/bin\/sh -c '([^']*)'$/.exec(cmd)?.[1];
@@ -62,6 +62,8 @@ for (const [id, { cron, section }] of Object.entries(BOTS)) {
       assert.notEqual(cmd, t.command);
       assert.ok(programs(cmd).some((p) => !READ_ONLY.has(p)) || WRITES.test(cmd), bad);
     }
+    // awk runs a program through a pipe in printf too, and a program file with -f (#1122).
+    for (const bad of [`awk 'BEGIN{printf "x" | "sh"}'`, 'awk -f prog.awk "$f"', 'awk -F: -f prog.awk "$f"', 'awk -fprog.awk "$f"', 'awk --file=prog.awk "$f"', 'awk --file prog.awk "$f"']) assert.match(bad, WRITES, bad);
     assert.equal(t.prompt.split('{command}').length, 2, 'the prompt holds the command once');
     assert.match(t.prompt, /Run this one command, exactly as written, and nothing else/);
     for (const w of ['merge', 'delete', 'post', 'approve', 'push']) assert.match(t.prompt, new RegExp(`never [^.]*\\b${w}\\b`), w);
@@ -149,7 +151,7 @@ test('bot install refuses a bot name that is not a plain name, and a template th
   for (const D of [`/tmp/it's`, '/tmp/a"b', '/tmp/$x', '/tmp/a\nb']) assert.throws(() => botArgs('morning-report', { folder: '/tmp', D }), /cannot hold/, D);
 });
 
-test('AC3.9 bot install --dry-run prints each template\'s own schedule and name, and calls Orca for nothing', () => {
+test('#1106 bot install --dry-run prints each template\'s own schedule and name, and calls Orca for nothing', () => {
   const s = setup({});
   const env = { HOME: s.cfg, CLAUDE_CONFIG_DIR: s.cfg, ONSCOPE_ORCA: 'unused', TZ: 'Asia/Bangkok' };
   for (const [id, { cron }] of Object.entries(BOTS)) {

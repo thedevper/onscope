@@ -18,7 +18,7 @@
 // beside onscope's broker (README, "Who decides a permission request"). So the master's tab drops what Orca adds to its
 // own login environment before claude starts, and keeps the rest: the owner's exports stay as in any terminal.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -170,37 +170,54 @@ function resumeLine(begin, flags, sid) {
 // An earlier master conversation of `folder`, from Claude Code's transcripts (<config>/projects/<folder, every
 // character but a letter or digit as "-">/<session id>.jsonl): `id` when given (it must have a transcript there), else
 // the one master-session.json recorded, else the newest transcript titled onscope-master. Its permission mode is the
-// last permission-mode line of the transcript, kept as `--permission-mode <mode>` (a plain word only).
+// last permission-mode line of the transcript, kept as `--permission-mode <mode>` (a plain word only). Only a session
+// id is read (a recorded one that is not is passed over), and a transcript only from its end (#1122): a live master's
+// passes 300 MB, more than one string holds.
 export function resumeTarget(cfg, folder, master, id) {
   const dir = join(cfg, 'projects', real(folder).replace(/[^A-Za-z0-9]/g, '-'));
-  const text = (sid) => {
-    try {
-      return readFileSync(join(dir, `${sid}.jsonl`), 'utf8');
-    } catch {}
-  };
-  let sid = id ?? master;
-  let body = sid && text(sid);
+  const file = (sid) => join(dir, `${sid}.jsonl`);
   if (id !== undefined && !SESSION_ID.test(id)) throw new Error(`"${id}" is not a session id`);
-  if (id !== undefined && body === undefined) throw new Error(`no conversation ${id} in ${dir}`);
-  if (body === undefined) {
+  if (id !== undefined && !existsSync(file(id))) throw new Error(`no conversation ${id} in ${dir}`);
+  let sid = id ?? (SESSION_ID.test(master ?? '') && existsSync(file(master)) ? master : undefined);
+  if (sid === undefined) {
     let names = [];
     try {
       names = readdirSync(dir).filter((f) => f.endsWith('.jsonl') && SESSION_ID.test(f.slice(0, -6)));
     } catch {}
-    const newest = names.map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs })).sort((a, b) => b.t - a.t);
-    for (const { f } of newest) {
-      const b = text(f.slice(0, -6));
-      if (b?.includes('"customTitle":"onscope-master"')) {
-        sid = f.slice(0, -6);
-        body = b;
-        break;
-      }
-    }
+    const newest = names
+      .map((f) => {
+        try {
+          return { f, t: statSync(join(dir, f)).mtimeMs };
+        } catch {} // a dangling link, or removed mid-scan
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.t - a.t);
+    sid = newest.map(({ f }) => f.slice(0, -6)).find((s) => lastAfter(file(s), '"customTitle":"')?.startsWith('onscope-master"'));
   }
-  if (body === undefined) throw new Error(`no earlier master conversation for ${folder} in ${dir}; name one with --resume <session id>`);
-  const at = body.lastIndexOf('"type":"permission-mode","permissionMode":"');
-  const mode = at < 0 ? undefined : /^[A-Za-z]+(?=")/.exec(body.slice(at + 43, at + 80))?.[0];
+  if (sid === undefined) throw new Error(`no earlier master conversation for ${folder} in ${dir}; name one with --resume <session id>`);
+  const mode = /^[A-Za-z]+(?=")/.exec(lastAfter(file(sid), '"type":"permission-mode","permissionMode":"') ?? '')?.[0];
   return { sid, flags: mode ? ['--permission-mode', mode] : [] };
+}
+
+// The text just after the last `needle` (ASCII) in a file, read backwards in 1 MB chunks, else undefined.
+function lastAfter(path, needle, n = 80) {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const size = fstatSync(fd).size;
+    const keep = needle.length + n;
+    for (let end = size; end > 0; ) {
+      const start = Math.max(0, end - (1 << 20));
+      const buf = Buffer.alloc(Math.min(size, end + keep) - start);
+      readSync(fd, buf, 0, buf.length, start);
+      const at = buf.toString('latin1').lastIndexOf(needle);
+      if (at >= 0) return buf.subarray(at + needle.length, at + keep).toString('utf8');
+      end = start;
+    }
+  } catch {
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 // `resume`: true for the last master conversation, or a session id.

@@ -201,7 +201,8 @@ today's report is missing. None of them acts.
   **Gap:** the report does not record whether the master reviewed a PR, so a reviewed PR that is not merged yet still
   shows as waiting. The bot lists; it never reviews or merges.
 - `bots/workspace-cleanup.json`, Mondays at 08:00: the report's "worktree ที่ค้างไว้" section, the worktrees left behind,
-  each with its branch and state (merged and clean, uncommitted or untracked changes, ignored files). The bot only
+  each with its branch and state (merged and clean, uncommitted or untracked changes, ignored files). A merged and clean
+  one carries the report's own hint that `worker.mjs --sweep` can remove it; the bot shows it as written. The bot only
   lists. It removes nothing and moves nothing to the Trash: a removal goes through the master and the owner's yes.
 
 Both name a section title the morning report writes, and `tests/orca-bots.test.mjs` fails when the report renames it.

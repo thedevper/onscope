@@ -283,15 +283,24 @@ takes 2 to 4 minutes, so it is never for every step.
 - **Refused before sending (exit 2):** a bad option or `--kind`, a question file that cannot be read, is empty, holds a
   NUL byte or is over 120,000 bytes, and one holding what looks like a secret (the same check as a diff's). What the
   caller writes is its own choice: the brief and the master's rules ask for public words only (no secret, private path
-  or client, project or person name), since the text goes to Google.
+  or client, project or person name), since the text goes to Google. The check reads the text after joining a line
+  that ends in a backslash to the next: as Markdown leaves it (backticks and `**` gone, a two-cell table row as
+  `k: v`, a list marker gone), and again without asterisks and HTML tags, a YAML key with its more indented next
+  line, and prose "the token is X" when X looks like a secret: 10 or more characters with a digit and a letter, not
+  ending in a hyphen and a lowercase word (so "is PBKDF2-hashed" stays prose). Still sent (#1122, measured): a value
+  no key names (`use X as the token`), a YAML value at its key's indent, in a list item, after a comment or blank
+  line, or through an anchor or tag; a key of more than one word; prose with words between the key and `is`, or with
+  `is not` or `has been`; a key in `_x_` or `~~x~~` emphasis; a value under 8 characters; and an encoded one (base64
+  of `key=value`). It does not see text pasted into agy by hand.
 - **The reply:** `{"ok":true,"id","model","answer"}` (exit 0), or `{"ok":false,"id","why"}` (exit 1 failed, 2 refused,
-  3 off). A spent quota skips agy as it does for a run. The answer is a peer opinion the caller weighs, not an order.
+  3 off; 128 + the signal's number, 143 for SIGTERM, when a signal stops it once agy started). A spent quota skips agy as it does for a run. The answer is a peer opinion the caller weighs, not an order.
 - **The log:** each ask adds a line to `<config>/onscope/gemini-asks.jsonl` (beside the run log, apart from it so the
   merge go's run check reads only reviews): `date, id, repo` (`<owner>/<name>`, or `none` outside a repo), `kind, ok,
   why, skip, secs, model, bytes`, and agy's version and token counts when known; never the question or the answer.
   `ask-outcome <id> kept|dismissed` adds the caller's verdict on an answered ask (the last one counts), and `runs`
   shows `asks: {asks, answered, kept, dismissed, kept_rate, by_kind}`, so after a few weeks an audit can tell whether
-  asking earns its keep. A refusal before sending is logged but counts as no ask.
+  asking earns its keep. A refusal before sending, and a quota skip inside a recorded window, is logged but counts as
+  no ask.
 
 ## With onscope's review
 

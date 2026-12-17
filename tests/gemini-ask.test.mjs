@@ -1,11 +1,11 @@
 // plugins/gemini-review `ask` (#1150): a question for a second opinion mid-task, against a fake agy on PATH (no call to
 // Google). The criteria are R14 in qa/requirements.md.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { askPromptFor, asksSummary, askSkipOf, judgeAsk, secretIn, SETTINGS } from '../plugins/gemini-review/scripts/gemini-review.mjs';
+import { askPromptFor, asksSummary, askSkipOf, judgeAsk, questionSecret, secretIn, SETTINGS } from '../plugins/gemini-review/scripts/gemini-review.mjs';
 import { tempDir } from './helpers.mjs';
 
 const SCRIPT = resolve('plugins/gemini-review/scripts/gemini-review.mjs');
@@ -31,6 +31,15 @@ switch (cfg.mode) {
   case 'noanswer': ok({ answer: '  ' }); break;
   case 'deny': process.stderr.write('Permission denied for read_file(a.js)\\n'); ok({ answer: 'x' }); break;
   case 'writes': fs.writeFileSync('notes.md', 'x'); ok({ answer: 'x' }); break;
+  // prose beside the answer JSON that says a read failed: a soft deny
+  case 'prosedeny': process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'I could not read the file.\\n{"answer":"x"}', structured_output: { answer: 'x' } }) + '\\n'); break;
+  // agy 1.5.28's spent-quota reply (ids made up)
+  case 'quota':
+    process.stdout.write(JSON.stringify({ status: 'ERROR', response: '', error: 'Individual quota reached. Resets in 2h.' }) + '\\n');
+    process.stderr.write('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\\n');
+    process.exitCode = 1;
+    break;
+  case 'slow': setTimeout(() => ok({ answer: 'late' }), 60_000); break;
 }
 `);
 chmodSync(join(bin, 'agy'), 0o755);
@@ -156,6 +165,178 @@ test('AC14.3 a secret in Markdown shapes, on a continued line, under a pasted di
   assert.equal(env.called, null);
   // a plain question with code in backticks still goes
   assert.equal(call(dir, 'answer', ['ask', 'q.md'], { question: 'Is `const x = a ?? b` clearer than `a || b` here?\n' }).code, 0);
+});
+
+test('AC14.3 a secret in emphasis, an HTML tag, a YAML value on the next line, prose or a CRLF continuation is refused (#1122)', () => {
+  const dir = repo();
+  // made-up values, joined at run time so the source holds none
+  const v = ['Qx7vR2mK', '9pLs3TzW8nBdY'].join('');
+  const cases = [
+    `*API_TOKEN*: ${v}\n`,
+    `**API_TOKEN**: ${v}\n`,
+    `<code>API_TOKEN=${v}</code>\n`,
+    `db:\n  password:\n    ${v}\n`,
+    `db:\n  password: |\n    ${v}\n`,
+    `Why 401? the token is ${v}\n`,
+    `My API key is ${v}, why 401?\n`,
+    `Should I run:\r\nexport API_TOKEN=\\\r\n${v}\r\n`,
+  ];
+  for (const question of cases) {
+    const r = call(dir, 'answer', ['ask', 'q.md'], { question });
+    assert.equal(r.code, 2, `${JSON.stringify(question)}: ${JSON.stringify(r.out)}`);
+    assert.match(r.out.why, /^the question holds what looks like/);
+    assert.equal(r.called, null);
+  }
+  // a long line with a word boundary at every character is read in linear time (the prose reading once took 70 s)
+  const t0 = Date.now();
+  assert.equal(call(dir, 'answer', ['ask', 'q.md'], { question: 'a-'.repeat(59_000) }).code, 0);
+  assert.ok(Date.now() - t0 < 20_000, `${Date.now() - t0} ms`);
+  // look-alikes that still go: prose with "is", a YAML key on its own line that names no secret, a placeholder
+  for (const question of [
+    'The problem is somewhere in the cache layer: v2 or v3?\n',
+    'steps:\n  run:\n    npm test --coverage=8x\n',
+    'The token is <your-token>; where should it live?\n',
+    'Is *this* <b>bold</b> enough?\n',
+  ]) assert.equal(call(dir, 'answer', ['ask', 'q.md'], { question }).code, 0, JSON.stringify(question));
+});
+
+test('AC14.3 the question check reads each line raw and stripped, and its YAML and prose readings take no look-alike (#1122 round 2)', () => {
+  // made-up values, joined at run time so the source holds none: V is 11 mixed characters
+  const v = ['Qx7vR2m', 'K9pL'].join('');
+  const gh = `ghp_${'aB3'.repeat(12)}`;
+  for (const question of [
+    // a secret inside a tag's attributes, or beside a < that is no tag: the stripped reading loses it, the raw keeps it
+    `<user name="bob" password="${v}" />`, `<add key="x" apiToken="${v}"/>`, `<input type="hidden" value="${gh}">`,
+    `<a href="https://bob:${v}@db.example.io/x">`, `<img src="https://h.example.io/x?token=${v}">`,
+    `if a <b and DB_PASSWORD=${v} > /tmp/example/out`, 'password = "abc<de>1"',
+    // a value that holds an asterisk
+    'DB_PASSWORD=p*ssw0rd', 'password: Summer*Time', 'api_token: abc*1234', 'export DB_PASS=Winter*Is*Here',
+    // YAML and prose neighbours
+    `- password:\n    ${v}`, `password :\n  ${v}`, `password: # prod\n  ${v}`, `the password is: ${v}`,
+    `The password was ${v}`, `The tokens are ${v}`, `**db_password**:\n    ${v}`, `the <b>token</b> is ${v}`,
+    // a CRLF continuation, read by the scanner's own backslash join once the text is split at CRLF
+    `Should I run:\r\nexport API_TOKEN=\\\r\n${v}\r\n`,
+  ]) assert.ok(questionSecret(question, 'q.md'), JSON.stringify(question));
+  for (const question of [
+    'The token is short-lived (15m), why does refresh fail?', 'The password is bcrypt-hashed before saving.',
+    'The API key is server-side only.', 'secret:\n  secretName: app-tls', 'token:\n  expiresIn: 3600',
+    'credentials:\n  username: example',
+    // a next line at the key's own indent is no value of it
+    `db:\n  password:\n  ${v}`,
+  ]) assert.equal(questionSecret(question, 'q.md'), null, JSON.stringify(question));
+  // a key with a long run of spaces after its colon is read in linear time (two adjacent \s* took 26 s)
+  const t0 = Date.now();
+  assert.equal(questionSecret(`k:${' '.repeat(119_000)}x`, 'q.md'), null);
+  assert.ok(Date.now() - t0 < 2_000, `${Date.now() - t0} ms`);
+});
+
+test('AC14.3 the question check keeps #1150 reading whole beside its new ones; prose takes a value that looks like a secret (#1122 round 3)', () => {
+  const v = ['Qx7vR2m', 'K9pL'].join('');
+  for (const question of [
+    // refused by #1150 reading (backticks and ** go, the table row, the backslash join), missed by the raw and stripped ones
+    '`DB_PASSWORD=p*ssw0rd`', '`export DB_PASS=Winter*Is*Here`', '**DB_PASSWORD**: p*ssw0rd', '**password**: Summer*Time',
+    `\`| password | ${v} |\``, `**| password | ${v} |**`, `++ export API_TOKEN=\\\n${v}`, `| password | \\\n${v} |`,
+    // YAML block markers, a commented key, a tag with attributes around a key
+    `password: |-\n    ${v}`, `password: >\n    ${v}`, `#token:\n  ${v}`, `<h1>password</h1>: ${v}`,
+    `<span class="k">password</span>:\n  ${v}`,
+  ]) assert.ok(questionSecret(question, 'q.md'), JSON.stringify(question));
+  for (const question of [
+    // prose whose value is hyphenated words, too short, or has no digit or no letter
+    'The token is JWT-based and expires in 15m.', 'The token is base64url-encoded, why does decode fail?',
+    'The password is PBKDF2-hashed with 600k rounds.', 'The API key is OAuth2-scoped to read.',
+    'The secret is KMS-encrypted at rest.', 'the password is 12-characters minimum', 'The token is Base64-encoded.',
+    'The token is ES256K-signed.', 'The password is Argon2id.', 'The secret is AES/GCM/NoPadding.',
+    'The token was 2026-12-18.', 'The secret is 10.0.0.1/24.', 'secret:\n  - name: app-tls',
+  ]) assert.equal(questionSecret(question, 'q.md'), null, JSON.stringify(question));
+  // a long chain of backslash-newlines is joined once: the scanner's own join carried each line into the next (91 s)
+  for (const question of ['a\\\n'.repeat(40_000), '\\\\\n'.repeat(40_000)]) {
+    const t0 = Date.now();
+    questionSecret(question, 'q.md');
+    assert.ok(Date.now() - t0 < 2_000, `${Date.now() - t0} ms`);
+  }
+});
+
+test('AC14.3 an unknown option, a NUL byte, a bad --timeout or --model are refused; the log keeps no option text (#1122)', () => {
+  const dir = repo();
+  const cases = [
+    [['ask', 'q.md', '--fo=/Users/someone/private-plan.md'], {}, /^unknown option --fo=\/Users/, 'input'],
+    [['ask', 'q.md'], { question: 'a\0b' }, /^the question holds a NUL byte/, 'size'],
+    [['ask', 'q.md', '--timeout', '0'], {}, /^--timeout takes whole seconds/, null],
+    [['ask', 'q.md', '--timeout', '3601'], {}, /^--timeout takes whole seconds/, null],
+    [['ask', 'q.md', '--timeout', '1.5'], {}, /^--timeout takes whole seconds/, null],
+    [['ask', 'q.md', '--model', 'a b'], {}, /^bad --model: a b/, null],
+  ];
+  for (const [args, opts, why, skip] of cases) {
+    const r = call(dir, 'answer', args, opts);
+    assert.equal(r.code, 2, `${args.join(' ')}: ${JSON.stringify(r.out)}`);
+    assert.match(r.out.why, why);
+    assert.equal(r.called, null, args.join(' '));
+    if (skip) assert.equal(r.asks[0].skip, skip);
+    assert.ok(!readFileSync(r.asksLog, 'utf8').includes('/Users/someone'), 'no option text in the log');
+  }
+});
+
+test('AC14.2 a .git that git refuses to read keeps ask off, though the global switch is on (#1122)', () => {
+  const folder = mkdtempSync(join(root, 'badgit-'));
+  writeFileSync(join(folder, '.git'), 'not a gitfile\n');
+  const r = call(folder, 'answer', ['ask', 'q.md']);
+  assert.equal(r.code, 3, JSON.stringify(r.out));
+  assert.equal(r.called, null);
+});
+
+test('AC14.4 a spent quota is recorded, and an ask inside its window skips agy and counts as no ask (#1122)', () => {
+  const dir = repo();
+  const config = mkdtempSync(join(root, 'config-'));
+  const spent = call(dir, 'quota', ['ask', 'q.md'], { env: { CLAUDE_CONFIG_DIR: config } });
+  assert.equal(spent.code, 1);
+  assert.match(spent.out.why, /^quota spent until /);
+  const until = JSON.parse(readFileSync(join(config, 'onscope', 'gemini-quota.json'), 'utf8')).until;
+  assert.equal(spent.out.why, `quota spent until ${until}`);
+  const skipped = call(dir, 'answer', ['ask', 'q.md'], { env: { CLAUDE_CONFIG_DIR: config } });
+  assert.equal(skipped.code, 1);
+  assert.equal(skipped.out.why, `quota spent until ${until}`);
+  assert.equal(skipped.called, null);
+  // the ask that met the quota was sent; the one skipped inside the window was not
+  assert.equal(skipped.again(['runs']).asks.asks, 1);
+});
+
+test('AC14.4 prose beside the answer that says a read failed is a soft deny (#1122)', () => {
+  const r = call(repo(), 'prosedeny', ['ask', 'q.md']);
+  assert.equal(r.code, 1, JSON.stringify(r.out));
+  assert.match(r.out.why, /^agy refused a tool \(soft deny\): .*could not read/);
+});
+
+test('AC14.4 a SIGTERM during an ask stops agy, logs the stop and exits 143 (#1122)', async () => {
+  const dir = repo();
+  const home = mkdtempSync(join(root, 'home-'));
+  const log = join(home, 'log.json');
+  writeFileSync(join(home, 'fake.json'), JSON.stringify({ mode: 'slow', log }));
+  writeFileSync(join(dir, 'q.md'), 'Plan A or plan B?');
+  const env = { ...process.env, HOME: home, PATH: `${bin}${delimiter}${safePath}`, CLAUDE_CONFIG_DIR: join(home, '.claude') };
+  const child = spawn(process.execPath, [SCRIPT, 'ask', 'q.md'], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  const exited = new Promise((ok) => child.on('close', (code) => ok(code))); // close: stdout is read to its end
+  for (let i = 0; i < 200 && !existsSync(log); i++) await new Promise((ok) => setTimeout(ok, 50));
+  assert.ok(existsSync(log), 'agy started');
+  child.kill('SIGTERM');
+  assert.equal(await exited, 143);
+  assert.match(JSON.parse(out).why, /^stopped by SIGTERM/);
+  const [line] = readFileSync(join(home, '.claude', 'onscope', 'gemini-asks.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(line.skip, 'signal');
+  assert.ok(!existsSync(JSON.parse(readFileSync(log, 'utf8')).cwd), 'the workspace is removed');
+});
+
+test('AC14.6 runs --since counts only the asks made since then', () => {
+  const config = mkdtempSync(join(root, 'config-'));
+  mkdirSync(join(config, 'onscope'));
+  writeFileSync(join(config, 'onscope', 'gemini-asks.jsonl'), [
+    { date: '2026-01-01T00:00:00Z', id: 'b1', ok: true, kind: 'plan', bytes: 9 },
+    { date: '2026-03-01T00:00:00Z', id: 'b2', ok: true, kind: 'stuck', bytes: 9 },
+  ].map((l) => `${JSON.stringify(l)}\n`).join(''));
+  const runs = (a) => JSON.parse(spawnSync(process.execPath, [SCRIPT, 'runs', ...a], { env: { ...process.env, CLAUDE_CONFIG_DIR: config }, encoding: 'utf8' }).stdout);
+  assert.equal(runs([]).asks.asks, 2);
+  assert.deepEqual(runs(['--since', '2026-02-01']).asks.by_kind, { stuck: 1 });
 });
 
 test('a token in a URL query is a secret in a diff too (run shares secretIn)', () => {

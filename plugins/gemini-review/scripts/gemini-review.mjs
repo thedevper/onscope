@@ -1034,15 +1034,41 @@ function appendAsk(entry, env = process.env) {
     return e.message;
   }
 }
-// A secret in a question (#1150 review): the diff scanner on the text as Markdown leaves it, each line made an added
-// line. Backticks and ** go, so `KEY=value` ends where the value does; a list marker goes; a line ending in a backslash
-// is joined to the next; a two-cell table row `| k | v |` reads as `k: v`. The text goes under a fixed file header and
-// hunk line, so no line of it (a pasted `+++ b/x.test.js`) is read as a header that would turn the generic shapes off;
-// the file's own name is judged too (.env and the like).
+// A secret in a question (#1150 review): the diff scanner on the text, each line made an added line, after a line
+// ending in a backslash is joined to the next (once, here: the scanner's own join carried each line into the next).
+// The text is read in blocks, and refused when any block is. The first is #1150's reading as it was: backticks and **
+// go, so `KEY=value` ends where the value does; a two-cell table row `| k | v |` reads as `k: v`; a list marker goes.
+// #1122 adds: each line without backticks, asterisks and HTML tags (`<code>KEY=v</code>`, `*KEY*: v`), while the
+// first block keeps a value that holds one (`p*ss`, `password="v"` in an attribute). Two derived readings, of each
+// line as written and as stripped: a key alone on its line (`- key :`, with | or > or a # comment) with its more
+// indented next line when that is no key itself, as YAML reads it, and prose "the token is X" / "my API key was: X"
+// as `the_token: X` when X looks like a secret: 10 or more characters with a digit and a
+// letter, not ending in a hyphen and a lowercase word (so "is PBKDF2-hashed" stays prose). The text goes under a fixed
+// file header and hunk line, so no line of it (a pasted `+++ b/x.test.js`) is read as a header that would turn the
+// generic shapes off; the file's own name is judged too (.env and the like). It stops a secret in a question file
+// from leaving for Google, not text pasted into agy by hand.
 export function questionSecret(text, file) {
-  const lines = text.replace(/\\\r?\n/g, '').split('\n')
-    .map((l) => `+${l.replace(/`|\*\*/g, '').replace(/^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$/, '$1: $2').replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')}`);
-  return secretIn(`diff --git a/question b/question\n@@ -0,0 +1 @@\n${lines.join('\n')}`, [file]);
+  const joined = text.replace(/\\\r?\n/g, '');
+  const main = joined.split('\n')
+    .map((l) => l.replace(/`|\*\*/g, '').replace(/^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$/, '$1: $2').replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''));
+  const raw = joined.split('\n').map((l) => l.replace(/^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$/, '$1: $2'));
+  const stripped = raw.map((l) => l.replace(/`|\*|<\/?[A-Za-z]+\d?(?:\s[^<>]*)?>/g, ''));
+  const derived = (ls) => ls.flatMap((l, i) => {
+    const out = [];
+    const key = /^(\s*)(?:-\s+)?([^\s:]+)\s*:\s*(?:[|>][-+]?\s*)?(?:#.*)?$/.exec(l);
+    const next = ls[i + 1];
+    if (key && next && /^\s*/.exec(next)[0].length > key[1].length && !/^\s*[^\s:]+\s*:(?:\s|$)/.test(next)) out.push(`${key[2]}: ${next}`);
+    // bounded words: unbounded ones took 70 s on a 118 KB line of a-a-a- (a boundary at every dash)
+    const prose = l.replace(/\b(?:([A-Za-z][\w-]{0,40})\s{1,20})?([A-Za-z][\w-]{0,40})\s{1,20}(?:is|was|are):?\s{1,20}/g, (m, a, b, at, s) => {
+      const v = /^[^\s,;]{0,200}/.exec(s.slice(at + m.length))[0].replace(/[.:!?)]+$/, '');
+      return v.length >= 10 && /\d/.test(v) && /[A-Za-z]/.test(v) && !/-[a-z]+$/.test(v) ? `${a ? `${a}_` : ''}${b}: ` : m;
+    });
+    if (prose !== l) out.push(prose);
+    return out;
+  });
+  const changed = stripped.some((l, i) => l !== raw[i]);
+  const lines = [...main, '', ...(changed ? [...stripped, ''] : []), ...derived(raw), ...(changed ? derived(stripped) : [])];
+  return secretIn(`diff --git a/question b/question\n@@ -0,0 +1 @@\n${lines.map((l) => `+${l}`).join('\n')}`, [file]);
 }
 const ASK_USAGE = 'ask takes <question-file> [--kind plan|stuck|content|other] [--model <id>] [--timeout <seconds>]';
 
@@ -1080,7 +1106,8 @@ async function ask(rest, cwd, say) {
     const { agy: _v, tokens: _t, ...shown } = o;
     return say({ ...shown, id }, code);
   };
-  if (bad) return end({ ok: false, why: `${bad}: ${ASK_USAGE}` }, 2);
+  // the log keeps no option text: an unknown option may be a path (#1122)
+  if (bad) return end({ ok: false, why: `${bad}: ${ASK_USAGE}` }, 2, bad.startsWith('unknown option') ? 'unknown option' : bad);
   if (!goodModel) return end({ ok: false, why: `bad --model: ${model}` }, 2);
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) return end({ ok: false, why: '--timeout takes whole seconds, 1 to 3600' }, 2);
   if (!KINDS.includes(kind)) return end({ ok: false, why: `bad --kind: ${String(kind).slice(0, 40)}: ${ASK_USAGE}` }, 2);
@@ -1126,7 +1153,8 @@ function askOutcome(rest, say) {
   return say({ ok: true, id, outcome }, 0);
 }
 // The ask log counted: asks Gemini was sent (ok or failed), answered, kept, dismissed, the kept rate of those with an
-// outcome, and the asks by kind. A refusal before sending (off, input, size, secret) is no ask of Gemini.
+// outcome, and the asks by kind. A refusal before sending (off, input, size, secret) is no ask of Gemini, nor is a quota
+// skip inside a recorded window (its line has no bytes: nothing was sent, #1122).
 export function asksSummary(text, since = null) {
   const out = { asks: 0, answered: 0, kept: 0, dismissed: 0, kept_rate: null, by_kind: {} };
   const outcome = new Map();
@@ -1137,7 +1165,8 @@ export function asksSummary(text, since = null) {
     if (!r || typeof r !== 'object' || typeof r.id !== 'string') continue;
     if (['kept', 'dismissed'].includes(r.outcome)) { outcome.set(r.id, r.outcome); continue; }
     if (typeof r.ok !== 'boolean' || (since && !(Date.parse(r.date) >= since))) continue;
-    if (!r.ok && ['off', 'input', 'size', 'secret'].includes(r.skip ?? askSkipOf(r.why))) continue;
+    const skip = r.ok ? null : r.skip ?? askSkipOf(r.why);
+    if (['off', 'input', 'size', 'secret'].includes(skip) || (skip === 'quota' && r.bytes == null)) continue;
     out.asks++;
     out.by_kind[r.kind ?? 'other'] = (out.by_kind[r.kind ?? 'other'] ?? 0) + 1;
     if (r.ok) { out.answered++; answered.add(r.id); }
