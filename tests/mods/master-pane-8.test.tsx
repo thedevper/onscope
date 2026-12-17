@@ -210,6 +210,29 @@ test('a wait of its own is looked at again only after 30 s, and leaves the row o
   await ui.unmount()
 })
 
+// #1075 item: the stall pass keeps the time a wait of its own was checked; after a clock set back 10 minutes that time is
+// 10 minutes ahead, so the recheck must run from now (stallPass clamps it) and not wait the set-back out. (10 minutes, not
+// an hour: the worker's files are 20 minutes old, and a longer set-back would put them in the future, so no stall at all.)
+test('a clock set back 10 minutes: a wait of its own is looked at again within 30 s, not after the set-back', { mockedBudgetMs: 3 * 60_000 }, async ($, on) => {
+  const w = world(on, quiet(), { agents: IDLE })
+  w.live.ptree = '   12     1 /usr/local/bin/claude\n   41     1 sleep\n'
+  w.live.cwds = { 41: TREE }
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('รองานเบื้องหลัง')
+  await ui.unmount()
+  w.live.skew = 600_000 // set back; the sleep ends
+  w.live.ptree = '   12     1 /usr/local/bin/claude\n'
+  w.live.cwds = {}
+  await w.clock.advance(5_000) // the pane sees the set-back
+  await w.clock.advance(40_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('⚠ ค้าง')
+  expect(stallsOf(w)).toHaveLength(1)
+  await ui.unmount()
+})
+
 // #779: the kit lays nothing out, so the props that decide the wide row are pinned: the counters keep their own width
 // (no shrink), and ON SCOPE starts from no width (width 0) with its 18-column floor, so its truncate-end lines cut to
 // what is left and it never falls to its border near 90 columns.

@@ -86,6 +86,26 @@ test('#1139: a lock held by a send that never settles is never freed by x; a dro
   await ui.unmount()
 })
 
+// #1122 (PR #1154): heldSecs ran on the poll's clock, which stands still while a look never answers, so a drop in that
+// state read a few seconds however long the send had run. It reads the engine's clock.
+test('#1139: heldSecs is the clock\'s time, though the poll is stuck on a look that never answers', { mockedBudgetMs: 3 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: file, mtimeMs: NOW - 60_000 } })
+  w.live.wakeHangs = true
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  w.live.onStat = (path) => (!path.includes('pane-events') ? new Promise<void>(() => undefined) : Promise.resolve()) // the looks of the poll hang: it stops
+  await w.clock.advance(5_000)
+  await w.clock.advance(70_000)
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(1_000)
+  // The log is flushed by the poll, which is stuck: the toast shows the age.
+  const told = w.toasts.filter(t => t.includes('ค้างมา'))
+  expect(told).toHaveLength(1)
+  expect(Number(/ค้างมา (\d+) วินาที/.exec(told[0]!)?.[1])).toBeGreaterThanOrEqual(70)
+  await ui.unmount()
+})
+
 // #1139 probe: poll.alive carries the age of the last input of any kind, so the log shows whether input reaches the pane.
 test('AC9.15 #1139: poll.alive says how long ago the last press reached the pane, null when none did', { mockedBudgetMs: 25 * 60_000 }, async ($, on) => {
   const w = world(on, { ...workers() }, {})

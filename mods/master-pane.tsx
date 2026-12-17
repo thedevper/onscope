@@ -2785,13 +2785,18 @@ function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string
       const since = inFlight.get(stem)
       if (since !== undefined) {
         // How long the earlier press has run, so a send that never settles shows in the log (and the toast says so).
-        const secs = Math.max(0, Math.round((pollNow - since) / 1000))
-        void note($, 'press.dropped', { stem, why: waits ? 'lock held, kept to run after' : 'lock held', heldSecs: secs }).catch(() => undefined)
+        // The clock itself, not the poll's: the poll's stands still while polls stall (#1122, PR #1154), the time the log is read for.
         if (waits) queued.set(stem, work)
-        toast($, `${waits ? 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ' : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ'}${secs >= 60 ? ` (ค้างมา ${secs} วินาทีแล้ว ถ้ายังไม่เสร็จ บอก master)` : ''}`)
+        void $.clock.now().catch(() => pollNow).then(n => {
+          const secs = Math.max(0, Math.round((n - since) / 1000))
+          void note($, 'press.dropped', { stem, why: waits ? 'lock held, kept to run after' : 'lock held', heldSecs: secs }).catch(() => undefined)
+          toast($, `${waits ? 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ' : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ'}${secs >= 60 ? ` (ค้างมา ${secs} วินาทีแล้ว ถ้ายังไม่เสร็จ บอก master)` : ''}`)
+        })
         return
       }
+      // Set at once (the lock cannot wait), then moved to the clock's own time as soon as it answers.
       inFlight.set(stem, pollNow)
+      void $.clock.now().then(n => { if (inFlight.has(stem)) inFlight.set(stem, n) }).catch(() => undefined)
     }
     void work()
       .catch(err => toast($, `onscope: ทำไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`))
