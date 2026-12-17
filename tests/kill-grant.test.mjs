@@ -3,7 +3,7 @@
 // processes are never killed, grant or not; any other kill of the user's own processes runs as before.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
@@ -385,8 +385,8 @@ async function raced(s, args, input, meanwhile) {
   const lock = join(s.data, 'kill-grants.jsonl.lock');
   writeFileSync(lock, `${process.pid} held-by-test`);
   const w = watch(s.data);
+  let over = false;
   try {
-    const tried = new Promise((res) => w.on('change', (_, f) => /^kill-grants\.jsonl\.lock\..*\.new$/.test(String(f)) && res()));
     const child = spawn(process.execPath, args, { env: s.env, cwd: tempDir() });
     let stdout = '';
     let stderr = '';
@@ -394,11 +394,26 @@ async function raced(s, args, input, meanwhile) {
     child.stderr.on('data', (d) => (stderr += d));
     const done = new Promise((res) => child.on('close', (code) => res({ code, stdout, stderr })));
     child.stdin.end(input);
+    // Two ways in, whichever sees the child's try first (#1183). A readdir sees a .new only for the microseconds it lives,
+    // so it can miss every try on a busy CPU; fs.watch on macOS sees every create but first replays the dir's earlier
+    // events, here the one .new of the --ask run that just ended. A replay brings back that one old name, and each retry
+    // of the child (every 20-50 ms) makes a new one, so a second distinct name is the child's own try.
+    const names = new Set();
+    const tried = new Promise((res) => {
+      w.on('change', (_, f) => /^kill-grants\.jsonl\.lock\..*\.new$/.test(String(f)) && names.add(String(f)).size >= 2 && res());
+      (async () => {
+        while (!over) {
+          if (readdirSync(s.data).some((f) => /^kill-grants\.jsonl\.lock\..*\.new$/.test(f))) return res();
+          await new Promise((r) => setImmediate(r));
+        }
+      })();
+    });
     await Promise.race([tried, done.then((r) => Promise.reject(new Error(`ended without waiting on the lock: ${JSON.stringify(r)}`)))]);
     meanwhile();
     rmSync(lock);
     return await done;
   } finally {
+    over = true;
     w.close();
     rmSync(lock, { force: true });
   }
@@ -422,5 +437,19 @@ test('--grant of an ask granted by another run while it waited on the lock recor
   const r = await raced(s, [CLI, '--grant', id], '', () => appendFileSync(join(s.data, 'kill-grants.jsonl'), `${JSON.stringify(grantOf(live(helper.pid)))}\n`));
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stderr, new RegExp(`${id} was granted meanwhile`));
+  assert.doesNotMatch(r.stderr, /no open kill-grant ask/);
+  assert.equal(records(s).filter((x) => x.kind === 'grant').length, 1);
+});
+
+// The other verdict, apart: the grant line is already there before --grant reads, so it stops at its first check.
+test('--grant of an ask granted before it started says there is no open ask and records nothing', () => {
+  const s = setup();
+  const id = idOf(cli(s, ['--ask', String(helper.pid)]).stdout);
+  said(s, reply(`${id} kill grant: one kill of pid ${helper.pid}. Yes?`), typed('yes'));
+  appendFileSync(join(s.data, 'kill-grants.jsonl'), `${JSON.stringify(grantOf(live(helper.pid)))}\n`);
+  const r = cli(s, ['--grant', id]);
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, new RegExp(`no open kill-grant ask ${id}`));
+  assert.doesNotMatch(r.stderr, /granted meanwhile/);
   assert.equal(records(s).filter((x) => x.kind === 'grant').length, 1);
 });
