@@ -50,6 +50,21 @@ test('--fresh ends the worker and starts it again with the same arguments, the t
   assert.match(readFileSync(threadFile(s, 'refund'), 'utf8'), /^status: in-progress$/m, 'the thread stays open');
 });
 
+// #1167: a start needs --model; a worker started before that has no model in its entry and still restarts, on Claude
+// Code's default model as before.
+test('--fresh restarts a worker whose entry has no model (started before --model was required) on --model default', () => {
+  const { s } = started();
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  delete reg.workers[0].model;
+  writeFileSync(s.registry, JSON.stringify(reg));
+  const res = run(s, ['--fresh', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /restarted refund fresh/);
+  assert.equal(workers(s)[0].model, 'default');
+  const again = bgStarts(s).at(-1).argv;
+  assert.equal(again[again.indexOf('--model') + 1], 'default');
+});
+
 // #1088: a worker on stacked PRs switched its worktree to a second branch; --fresh ended it, then the start again
 // refused the worktree as "not on feat/refund", leaving it ended with no session.
 test('--fresh restarts a worker whose worktree has another branch checked out, there, and tells it that branch', () => {

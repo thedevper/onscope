@@ -36,7 +36,8 @@ function setup() {
 }
 const BASE = ['--domain', 'shop-demo', '--destination', 'a customer can request a refund', '--owns', 'api/refunds/**', '--master', 'master-sid', '--dry-run'];
 const briefOf = (s, args) => {
-  const res = spawnSync(process.execPath, [WORKER, ...args, ...BASE], { env: s.env, cwd: s.cwd, encoding: 'utf8' });
+  // A start picks its model (#1167); an adopted session runs its own.
+  const res = spawnSync(process.execPath, [WORKER, ...args, ...BASE, ...(args.includes('--repo') ? ['--model', 'sonnet'] : [])], { env: s.env, cwd: s.cwd, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
   return JSON.parse(res.stdout).brief;
 };
@@ -71,7 +72,7 @@ test('a brief names the plugin-authoring skill only when the worker\'s files tak
   gitIn(plugin.repo, 'commit', '-qm', 'plugin');
   const plain = setup(); // a repo with no plugin in it
   const brief = async (s, owns, ...more) => {
-    const args = [WORKER, '--repo', s.repo, '--name', 'refund', '--thread', 'shop-demo/refund-flow', ...BASE.slice(0, -1), '--owns', owns, ...more, '--dry-run'];
+    const args = [WORKER, '--repo', s.repo, '--name', 'refund', '--thread', 'shop-demo/refund-flow', ...BASE.slice(0, -1), '--model', 'sonnet', '--owns', owns, ...more, '--dry-run'];
     const { stdout } = await promisify(execFile)(process.execPath, args, { env: s.env, cwd: s.cwd, encoding: 'utf8' });
     return JSON.parse(stdout).brief;
   };

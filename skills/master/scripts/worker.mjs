@@ -542,6 +542,21 @@ function unownedTests(repoDir, owns) {
   const stems = new Set(files.filter((f) => owned(f) && !TEST_FILE.test(f)).map(stem));
   return files.filter((f) => TEST_FILE.test(f) && !owned(f) && stems.has(stem(f)));
 }
+// #1167: the model tiers a start's --model is picked from (the master skill's Model paragraph says the same).
+const MODEL_TIERS = 'haiku: mechanical, small, low-risk (a version bump, docs only, a rename, a data move); sonnet: a normal code change; opus: the riskiest rows (approvals, guards, auth, money, spawn or kill, locks, migrations, data deletes) or a PR that went back twice; fable: the hardest work (a wide or cross-module design, a subtle race, a rewrite, or opus failed twice)';
+// #1167 item 6: a start owns the tests of its owned files itself (before, only warned, so the master widened by
+// --scope about 8 times a day). Returns what was added; o.owns and the brief carry it.
+const widenTests = (repoDir) => {
+  // A name owns would read as more than that file (a space or comma splits it, a wildcard widens it) is left out.
+  const added = unownedTests(repoDir, scopeGlobs(o)).filter((f) => /^[^\s,*?]+$/.test(f));
+  if (added.length) o.owns = `${o.owns},${added.join(',')}`;
+  return added;
+};
+// The start line's note: the tests added, and the folders whose new files a /** glob already owns.
+const ownedLine = (added, owns) => {
+  const dirs = globsOf(owns).split(' ').filter((g) => g.endsWith('/**') && g.length > 3).map((g) => g.slice(0, -2));
+  return `${added.length ? ` Owned too, as tests of owned files: ${added.slice(0, 10).join(', ')}${added.length > 10 ? ` and ${added.length - 10} more` : ''}.` : ''}${dirs.length ? ` New files under ${dirs.slice(0, 5).join(', ')}${dirs.length > 5 ? ` and ${dirs.length - 5} more` : ''} are owned by its /** globs.` : ''}`;
+};
 const testsLine = (repoDir, owns) => {
   const t = unownedTests(repoDir, owns);
   return t.length ? ` Tests of owned files not owned: ${t.slice(0, 10).join(', ')}${t.length > 10 ? ` and ${t.length - 10} more` : ''}; widen with --scope.` : '';
@@ -1467,7 +1482,9 @@ async function fresh(name) {
   // other (reopenAt): checked here before --end, so that refusal changes nothing. A missing folder is made again.
   const at = typeof w.worktree === 'string' && existsSync(w.worktree) ? reopenAt(w.repoPath, w.worktree) : undefined;
   if (at?.why) no(`its worktree ${w.worktree} ${at.why}, so a start again would not reopen it: run --fresh ${name} again once it is the worker's worktree on a work branch`);
-  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', w.model], ['--master', w.master]];
+  // #1167: a start needs --model; an entry started before that has none and ran on Claude Code's default model, which
+  // `--model default` keeps.
+  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', w.model || 'default'], ['--master', w.master]];
   // --flag=value: a value starting with - (a destination "- refunds …") is no option to parseArgs then.
   const args = [['--repo', w.repoPath], ['--name', name], ['--domain', domain], ['--thread', w.thread], ['--destination', destination], ['--type', type[1]], ['--owns', w.owns], ...given].flatMap(([f, v]) => (v ? [`${f}=${v}`] : []));
   // A `reported` mark would let --end mark its thread done (closeEndedThread): the work goes on in the new session. It
@@ -2579,6 +2596,9 @@ try {
   if (o.trust === undefined) {
     if (o.adopt !== undefined && o.repo !== undefined) fail("--adopt finds the repo from the session's own folder: leave out --repo");
     for (const k of [o.adopt === undefined ? 'repo' : 'adopt', 'name', 'domain', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
+    // #1167: a start with no --model ran on the master's own top model (94-99% of worker output on two Macs), so the
+    // master picks one from the task. An adopted session already runs its own.
+    if (o.adopt === undefined && !o.model) fail(`--model is required: pick it from the task. ${MODEL_TIERS}`);
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
     if (o.name === MASTER_BOX) fail(`--name ${MASTER_BOX} is the master's own inbox (--inbox ${MASTER_BOX}): pick another name`);
     if (o.type !== undefined && !/^(feat|fix|hotfix|release|chore)$/.test(o.type)) fail('--type must be feat, fix, hotfix, release or chore (skills/git)');
@@ -2627,6 +2647,7 @@ if (o.role !== undefined) {
 function helperBrief(hs) {
   return (hs.length ? `\n**Helper role${hs.length > 1 ? 's' : ''}:** ${hs.map((r) => `${r.role} (from the ${r.plugin} plugin)`).join(', ')}; the rules, done-check and review questions are the lead role's.${hs.some((r) => r.brief?.skills.length) ? ` ${invokeLine(hs.flatMap((r) => r.brief?.skills ?? []))}` : ''}` : '');
 }
+const addedTests = o.trust === undefined ? widenTests(repo) : [];
 if (o.adopted) await adopt(o.adopted);
 
 // A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
@@ -2782,7 +2803,7 @@ try {
 }
 
 if (o['dry-run']) {
-  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -3224,7 +3245,7 @@ async function adopt(s) {
       : `session ${who} is on ${branch || 'a detached HEAD'} in ${top}, ${ahead} commit${ahead > 1 ? 's' : ''} ahead of ${base.ref} whose changes it lacks: the worker's worktree starts from ${base.ref}, so ${ahead > 1 ? 'they' : 'it'} would be missing there. Its work may already be in ${base.ref} with later edits there: the owner can check that before pushing. Nothing adopted.${stale} Ask the owner in one line: ${way}, then adopt it again, or start a new worker instead`);
   }
   if (o['dry-run']) {
-    process.stdout.write(JSON.stringify({ dryRun: true, adopt: { session: s.sessionId, cwd: top, worktree: tree, branch: o.branch, base: base.ref, ...(base.failed ? { fetchFailed: base.failed } : {}), sendTo: to }, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ dryRun: true, adopt: { session: s.sessionId, cwd: top, worktree: tree, branch: o.branch, base: base.ref, ...(base.failed ? { fetchFailed: base.failed } : {}), sendTo: to }, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
     process.exit(0);
   }
   // As a start does: once reserved, a step that throws or a stop signal takes the entry back out.
@@ -3276,7 +3297,7 @@ async function adopt(s) {
   }
   bound = true;
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role)}${fittedLine(fitted)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}${deps}`);
+  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}${deps}`);
   process.exit(0);
 }
 
@@ -3380,7 +3401,7 @@ try {
     writeJsonAtomic(marker, { worker: o.name });
   }
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${roleLine(role)}${fittedLine(fitted)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${roleLine(role)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
 } catch (err) {
   try {
     drop();

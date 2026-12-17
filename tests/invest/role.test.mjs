@@ -91,7 +91,7 @@ test('--role invest --dry-run: the brief carries its skills and rules, its block
   writeFileSync(join(data, 'master-session.json'), JSON.stringify({ sessionId: 'master-sid', at: '2026-11-16T00:00:00.000Z' }));
   writeFileSync(join(cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'invest@onscope': [{ scope: 'user', installPath: INVEST, version: '0.1.0' }] } }));
 
-  const res = spawnSync(process.execPath, [WORKER, '--repo', realpathSync(repo), '--name', 'invest-one', '--domain', 'notes-demo', '--thread', 'notes-demo/acme', '--destination', 'an ACME earnings analysis with a call', '--owns', 'invest/**', '--master', 'master-sid', '--role', 'invest', '--dry-run'], { env, cwd, encoding: 'utf8' });
+  const res = spawnSync(process.execPath, [WORKER, '--repo', realpathSync(repo), '--name', 'invest-one', '--domain', 'notes-demo', '--thread', 'notes-demo/acme', '--destination', 'an ACME earnings analysis with a call', '--owns', 'invest/**', '--master', 'master-sid', '--model', 'sonnet', '--role', 'invest', '--dry-run'], { env, cwd, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
   const { brief, entry, role } = JSON.parse(res.stdout);
   assert.match(brief, /^\*\*Role: invest\*\* \(from the invest plugin 0\.1\.0\)\. Use its skills: invest:invest, invest:calls\.$/m);

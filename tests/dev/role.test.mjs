@@ -161,7 +161,7 @@ test('--role dev --dry-run: the brief carries its skill and rules, its blocking 
   writeFileSync(join(data, 'master-session.json'), JSON.stringify({ sessionId: 'master-sid', at: '2026-11-16T00:00:00.000Z' }));
   writeFileSync(join(cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'dev@onscope': [{ scope: 'user', installPath: PLUGIN, version: '0.2.0' }] } }));
 
-  const res = spawnSync(process.execPath, [WORKER, '--repo', realpathSync(repo), '--name', 'build-one', '--domain', 'shop-demo', '--thread', 'shop-demo/booking', '--destination', 'a customer can book a slot', '--owns', 'app/book/**', '--master', 'master-sid', '--role', 'dev', '--dry-run'], { env, cwd, encoding: 'utf8' });
+  const res = spawnSync(process.execPath, [WORKER, '--repo', realpathSync(repo), '--name', 'build-one', '--domain', 'shop-demo', '--thread', 'shop-demo/booking', '--destination', 'a customer can book a slot', '--owns', 'app/book/**', '--master', 'master-sid', '--model', 'sonnet', '--role', 'dev', '--dry-run'], { env, cwd, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
   const { brief, entry, role } = JSON.parse(res.stdout);
   // 1: its skill, as plugin:skill, and the rules file as written.

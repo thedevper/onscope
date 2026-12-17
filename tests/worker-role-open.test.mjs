@@ -895,11 +895,11 @@ test('--scope --shares adds like --owns; --replace sets it and names what was dr
   assert.match(clear.stdout, /shares nothing \(replaced: dropped src\/b\.ts src\/c\.ts\)/);
 });
 
-// --owns gave a feature's folders and missed two of its tests kept in another folder (2026-11-17): the start and
-// --scope name them, and never widen owns themselves.
-test('tests of owned files outside --owns are named at the start and on --scope, never owned by it', () => {
+// --owns gave a feature's folders and missed two of its tests kept in another folder (2026-11-17), and the master widened
+// by --scope about 8 times a day (#1167): a start owns them itself and says so; --scope still names one left out.
+test('a start owns the tests of its owned files outside --owns and says so, and names the folders whose new files it owns; --scope names one left out', () => {
   const s = setup();
-  for (const f of ['src/app/orders/refunds-tab.tsx', 'src/app/orders/returns-tab.tsx', 'src/app/orders/summary.tsx', 'tests/app/refunds-tab.test.tsx', 'tests/app/returns-tab.spec.tsx', 'tests/app/other.test.tsx', 'src/app/orders/summary.test.tsx']) {
+  for (const f of ['src/app/orders/refunds-tab.tsx', 'src/app/orders/returns-tab.tsx', 'src/app/orders/summary.tsx', 'tests/app/refunds-tab.test.tsx', 'tests/app/returns-tab.spec.tsx', 'tests/app/other.test.tsx', 'src/app/orders/summary.test.tsx', 'src/app/orders/odd tab.tsx', 'tests/app/odd tab.test.tsx']) {
     mkdirSync(dirname(join(s.repo, f)), { recursive: true });
     writeFileSync(join(s.repo, f), 'x\n');
   }
@@ -908,13 +908,19 @@ test('tests of owned files outside --owns are named at the start and on --scope,
   const dry = start(s, 'ord-a', ['--owns', 'src/app/orders/**', '--dry-run']);
   assert.equal(dry.code, 0, dry.stderr);
   const out = JSON.parse(dry.stdout);
-  assert.deepEqual(out.unownedTests, ['tests/app/refunds-tab.test.tsx', 'tests/app/returns-tab.spec.tsx']);
-  assert.equal(out.entry.owns, 'src/app/orders/**', 'owns is never widened');
+  assert.deepEqual(out.ownedTests, ['tests/app/refunds-tab.test.tsx', 'tests/app/returns-tab.spec.tsx']);
+  assert.deepEqual(out.unownedTests, ['tests/app/odd tab.test.tsx'], 'a name owns would split is left out, and named');
+  assert.equal(out.entry.owns, 'src/app/orders/**,tests/app/refunds-tab.test.tsx,tests/app/returns-tab.spec.tsx');
+  assert.match(out.brief, /src\/app\/orders\/\*\*,tests\/app\/refunds-tab\.test\.tsx,tests\/app\/returns-tab\.spec\.tsx/, 'the brief names them as owned');
   const started = start(s, 'ord-b', ['--owns', 'src/app/orders/**']);
   assert.equal(started.code, 0, started.stderr);
-  assert.match(started.stdout, /Tests of owned files not owned: tests\/app\/refunds-tab\.test\.tsx, tests\/app\/returns-tab\.spec\.tsx; widen with --scope\./);
-  const narrowed = run(s, ['--scope', 'ord-b', '--owns', 'src/app/orders/** tests/app/refunds-tab.test.tsx']);
-  assert.match(narrowed.stdout, /Tests of owned files not owned: tests\/app\/returns-tab\.spec\.tsx; widen/);
+  assert.match(started.stdout, /Owned too, as tests of owned files: tests\/app\/refunds-tab\.test\.tsx, tests\/app\/returns-tab\.spec\.tsx\. New files under src\/app\/orders\/ are owned by its \/\*\* globs\./);
+  assert.match(started.stdout, /Tests of owned files not owned: tests\/app\/odd tab\.test\.tsx; widen with --scope\./);
+  // Nothing to add: no note on tests; a file glob names no folder.
+  const plain = start(s, 'ord-c', ['--owns', 'tests/app/other.test.tsx', '--thread', 'shop-demo/ord-c', '--dry-run']);
+  assert.deepEqual(JSON.parse(plain.stdout).ownedTests, []);
+  const narrowed = run(s, ['--scope', 'ord-b', '--owns', 'src/app/orders/** tests/app/refunds-tab.test.tsx', '--replace']);
+  assert.match(narrowed.stdout, /Tests of owned files not owned: tests\/app\/odd tab\.test\.tsx, tests\/app\/returns-tab\.spec\.tsx; widen/);
   const widened = run(s, ['--scope', 'ord-b', '--owns', 'src/app/orders/** tests/app/**']);
   assert.doesNotMatch(widened.stdout, /Tests of owned files not owned/);
 });

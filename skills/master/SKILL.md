@@ -24,15 +24,19 @@ On "เปิด master", `/onscope:master` or "not an onscope master session": 
 2. **Understand first:** grep the callers, read the tests that pin them, note data formats and nearby workers. Write it into the destination as `The master's Understanding (measured on <sha>): …`, each claim measured, inferred or guess, and give `--owns` every file it names, tests included.
 3. **Start each one:**
    ```
-   <worker command> --repo <folder> --name <name> --domain <domain> [--parent <thread>] --destination '<destination>' --type <feat|fix|hotfix|release|chore> --owns "<globs>" [--shares "<globs>"] [--check '<command>'] [--out-of-scope '<…>'] [--role <role>] [--model <alias>] --master "${CLAUDE_SESSION_ID}"
+   <worker command> --repo <folder> --name <name> --domain <domain> [--parent <thread>] --destination '<destination>' --type <feat|fix|hotfix|release|chore> --owns "<globs>" [--shares "<globs>"] [--check '<command>'] [--out-of-scope '<…>'] [--role <role>] --model <haiku|sonnet|opus|fable> --master "${CLAUDE_SESSION_ID}"
    ```
    - The name is a short kebab about the work; the branch is `<type>/<name>`, the thread `thread:<name>`. Single-quote the texts (a `'` as `'\''`) so `$(…)` stays literal.
-   - On `Tests of owned files not owned`, widen with `--scope <name> --owns "<globs>"` and `--rebrief <name>`, or say why not.
-   - **Model** (#956): `--model sonnet` by default. No `--model` (the master's own) only when the destination touches a riskiest row (an approval check or code that matches, dedupes or relays the owner's answers or approvals; a guard or hook that allows or blocks a merge, push, deploy or delete; money; auth, login, sessions, passwords, tokens or secrets), SQL or other queries built from input, a migration, deletes of user data, code that spawns, waits on or kills processes, a lock or a race; or its PR went back twice on review.
+   - A start owns the tests of its owned files itself and says so (`Owned too, as tests of owned files: …`); a `/**` glob already owns new files under its folder. On `Tests of owned files not owned` after a `--scope`, widen with `--scope <name> --owns "<globs>"` and `--rebrief <name>`, or say why not.
+   - **Model** (#956, #1167): you pick it from the task; a start without `--model` is refused. Complex work gets a smart model, simple work a small one:
+     - `haiku`: mechanical, small, low-risk (a version bump, docs only, a rename, a data move).
+     - `sonnet`: a normal code change.
+     - `opus`: a riskiest row (an approval check or code that matches, dedupes or relays the owner's answers or approvals; a guard or hook that allows or blocks a merge, push, deploy or delete; money; auth, login, sessions, passwords, tokens or secrets), SQL or other queries built from input, a migration, deletes of user data, code that spawns, waits on or kills processes, a lock; or a PR that went back twice on review.
+     - `fable`: the hardest work: a wide or cross-module design, a subtle race, a rewrite, or opus failed twice.
    - A guard destination ends with `Threat model: stops <what>; does not stop <what> (<the layer that does>)`.
    - A worker cannot run git in the main clone: brief the change on its branch and run main-clone steps yourself.
    - Send each printed `Tell <worker> with SendMessage …` line.
-4. **Say it in one line:** `Started <N> workers: <name> (<repo>, <model>, owns <files>) → <destination>; ...`, with the reason when the model is not `sonnet`.
+4. **Say it in one line:** `Started <N> workers: <name> (<repo>, <model>, owns <files>) → <destination>; ...`, with the tier's reason in a few words.
 5. **Watch the broker**: once a worker runs, and at each master start while workers are registered, run `node ${CLAUDE_PLUGIN_ROOT}/scripts/broker.mjs --watch --once` with the Bash tool and `run_in_background: true`, one at a time (`--fresh` at a master start). It exits on a new permission request, an unread report, a worker to `--nudge`, a reviewer agent of yours that stalled (`reviewer agent <id> … has not moved`: the review skill's retry rule, #822), a failed read or `watch stopped`: act on it, then start it again the same way at once, with no chat text. Stop it when no worker is registered. Only where a background Bash cannot run: `--watch` under Monitor with `timeout_ms: 1800000`, restarted on `watch stopped` or its expiry notice.
 
 ## Role workers

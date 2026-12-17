@@ -33,7 +33,7 @@ test('starts a background session by default: claude --bg in a worktree it made,
   assert.equal(gitIn(tree, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim(), 'feat/refund');
   assert.equal(gitIn(tree, 'rev-parse', 'HEAD').stdout, gitIn(s.repo, 'rev-parse', 'HEAD').stdout);
   const settings = join(realpathSync(s.data), 'worker-settings', 'refund.json');
-  assert.deepEqual(argv.slice(0, -1), ['--bg', '--permission-mode', 'bypassPermissions', '--settings', settings, '--name', 'refund']);
+  assert.deepEqual(argv.slice(0, -1), ['--bg', '--permission-mode', 'bypassPermissions', '--settings', settings, '--name', 'refund', '--model', 'sonnet']);
   assert.match(argv.at(-1), /^Read your onscope worker brief at .*briefs\/refund\.md and start\.$/);
   // The master's own variables never reach the worker: it must not read as a master.
   assert.deepEqual(env, {});
@@ -214,18 +214,22 @@ test('a master in bypass leaves crossSessionInbound unset (mode parity); one in 
   assert.deepEqual(accepted.hooks, written.hooks);
 });
 
-test('--model starts the worker on that model and keeps it in its entry; a start without it names none; a bad one or one outside a start is refused (#659)', () => {
+test('--model starts the worker on that model and keeps it in its entry; a start without it is refused naming the tiers (#1167); a bad one or one outside a start is refused (#659)', () => {
   const s = setup();
-  const dry = (more) => run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run', ...more]);
+  const NO_MODEL = BASE.slice(0, BASE.indexOf('--model'));
+  const dry = (more) => run(s, ['--repo', s.repo, '--name', 'refund', ...NO_MODEL, '--dry-run', ...more]);
   const on = dry(['--model', 'sonnet']);
   assert.equal(on.code, 0, on.stderr);
   const { open, entry } = JSON.parse(on.stdout);
   assert.match(open.command, / --model sonnet /);
   assert.equal(entry.model, 'sonnet');
   assert.equal(JSON.parse(dry(['--model', 'claude-opus-5-5[1m]']).stdout).entry.model, 'claude-opus-5-5[1m]');
-  const plain = JSON.parse(dry([]).stdout);
-  assert.doesNotMatch(plain.open.command, /--model/);
-  assert.equal('model' in plain.entry, false);
+  for (const alias of ['haiku', 'opus', 'fable']) assert.match(JSON.parse(dry(['--model', alias]).stdout).open.command, new RegExp(` --model ${alias} `), alias);
+  const none = dry([]);
+  assert.equal(none.code, 1);
+  assert.match(none.stderr, /--model is required: pick it from the task\. haiku: mechanical.*; sonnet: a normal code change; opus: the riskiest rows.*; fable: the hardest work/);
+  assert.equal(none.stdout, '', 'nothing started');
+  assert.deepEqual(workers(s), []);
   for (const bad of ['gpt-5', 'sonnet; rm -rf ~', '', '-claude', `${'a'.repeat(115)}claude`]) assert.match(dry([`--model=${bad}`]).stderr, /--model takes a Claude Code model alias/, bad);
   assert.equal(JSON.parse(dry(['--model', `${'a'.repeat(114)}claude`]).stdout).entry.model.length, 120, 'at the cap: taken');
   assert.equal(start(s, 'refund', ['--model', 'sonnet']).code, 0);
