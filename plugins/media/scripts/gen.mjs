@@ -135,18 +135,21 @@ const open = (j) => j.actualUsd == null && (j.state === 'running' || j.state ===
 const held = (j) => (open(j) ? (j.estUsd ?? 0) * HEADROOM : charged(j));
 // A job held longer than this since its submit (heldSince; a record from before it: its approval, else its last write)
 // is named by status and cost, never released: what is held is the owner's to change. Not the last write first: a
-// failed poll writes too. A time that does not parse is named as well (since null): its age is unknown.
+// failed poll writes too. A time that does not parse, or lies in the future (a wrong clock), is named as well
+// (since null): its age is unknown.
 const STUCK_MS = 60 * 60 * 1000;
 const stuck = (jobs) => {
   const since = (j) => j.heldSince ?? j.approvedAt ?? j.at;
+  const age = (j) => Date.now() - Date.parse(since(j));
+  const known = (j) => age(j) >= -60 * 1000;
   const list = jobs
-    .filter((j) => open(j) && !(Date.now() - Date.parse(since(j)) <= STUCK_MS))
+    .filter((j) => open(j) && !(known(j) && age(j) <= STUCK_MS))
     .map((j) => {
       const heldUsd = cents(held(j));
       const next = j.elsewhere ? `held under another repo or assets root (only the spend ledger has it here): run status ${j.id} there`
         : j.state === 'running' ? `still running after an hour: poll it with status ${j.id} --wait 600`
         : `a submit was cut mid-call: billed or not is unknown, so it stays held at $${heldUsd.toFixed(2)}; ask the owner`;
-      return { id: j.id, worker: j.worker, state: j.state, since: Number.isNaN(Date.parse(since(j))) ? null : since(j), heldUsd, next };
+      return { id: j.id, worker: j.worker, state: j.state, since: Number.isNaN(age(j)) || !known(j) ? null : since(j), heldUsd, next };
     });
   return list.length ? list : undefined;
 };
@@ -294,12 +297,16 @@ async function submit() {
   const ask = askText({ batch: spec.batch, hash, jobs: pending.length, usd: estUsd, upToUsd: needUsd });
   const rowState = (j) => (final.has(j.id) ? `refused ${MAX_REFUSALS} times by the provider (4xx): failed for good, not sent again` : known.has(j.id) ? 'already submitted' : 'to send');
   const nothingLeft = all.some((j) => final.has(j.id)) ? `no job left to send: ${all.filter((j) => final.has(j.id)).map((j) => j.id).join(', ')} failed for good after ${MAX_REFUSALS} 4xx refusals (change the batch, which asks a new yes), the rest are submitted already` : 'every job of this batch is submitted already';
-  const plan = { batch: spec.batch, hash, provider: a.name, jobs: all.map((j) => ({ ...view(j), prompt: j.prompt, params: j.params, state: rowState(j) })), estUsd, needUsd, ask };
+  const plan = { batch: spec.batch, hash, provider: a.name, jobs: all.map((j) => ({ ...view(j), prompt: j.prompt, params: j.params, state: rowState(j) })), estUsd, needUsd, ask: pending.length ? ask : null };
   const cap = o.worker ? budget(p, o.worker) : null;
   const over = cap && spent() + need > cap.capUsd + 1e-9;
   const headroom = `each job is sent only while what is left of the yes and of the cap covers its estimate x ${HEADROOM}`;
   if (o['dry-run']) return say({ dryRun: true, sent: 'nothing', ...plan, headroom, budget: cap, overBudget: !!over, next: pending.length ? 'ask the owner: put the ask line in your thread\'s waiting_on_owner as is; after worker.mjs --approved prints APPROVED, run the same submit with --worker <you> --approval <its a- id>; the master\'s own batch: worker.mjs --ask master "<the ask line>", the owner\'s press, worker.mjs --approve master <id> allow สร้าง, then --worker master --approval <id>' : `${nothingLeft}: run status` });
-  if (!pending.length) return say({ ...plan, sent: `nothing: ${nothingLeft}` });
+  if (!pending.length) {
+    // Every job failed for good: no exit 0, a caller reading the code must not take the batch for sent.
+    if (all.some((j) => final.has(j.id))) process.exitCode = 1;
+    return say({ ...plan, sent: `nothing: ${nothingLeft}` });
+  }
   if (over) throw new Exit(4, { refused: `over budget: ${o.worker} has spent or holds $${cap.spentUsd.toFixed(2)} of $${cap.capUsd.toFixed(2)}, and this batch needs up to $${needUsd.toFixed(2)} (est. $${estUsd.toFixed(2)}; ${headroom}). Raising the cap in ${cap.file} is the owner's [อนุมัติ]`, budget: cap, estUsd, needUsd });
   const proof = await checkApproval({ worker: o.worker, id: o.approval, batch: spec.batch, hash, needUsd });
   if (!proof.ok) throw new Exit(4, { refused: `not approved: ${proof.why}`, ask, estUsd, needUsd });

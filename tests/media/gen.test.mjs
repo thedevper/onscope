@@ -429,11 +429,15 @@ test('a job the provider refused with a 4xx is sent again once; a second 4xx mak
   // The same yes again, here or under another assets root (the ledger holds the count): never a third call.
   for (const where of [{}, { assets: join(s.dir, 'other-root') }]) {
     const again = await gen(s, paid, { base: api.url, ...where });
-    assert.equal(again.code, 0, again.out);
+    assert.equal(again.code, 1, 'a batch whose jobs all failed for good is no success: ' + again.out);
     assert.match(again.json.sent, /^nothing: no job left to send: hero-[0-9a-f]{6}-1 failed for good after 2 4xx refusals \(change the batch, which asks a new yes\)/);
     assert.match(again.json.jobs[0].state, /^refused 2 times by the provider \(4xx\): failed for good/);
   }
   assert.equal(api.seen.length, 2);
+  // The dry run of such a batch asks for nothing: no ask line for 0 jobs.
+  const dryAgain = (await gen(s, [...IMG, '--dry-run', '--worker', s.worker], { base: api.url })).json;
+  assert.equal(dryAgain.ask, null);
+  assert.match(dryAgain.next, /^no job left to send/);
   // A sent:false record from before the count (no refused field) counts as one refusal: one more call at most.
   const t2 = setup();
   const api2 = await fake(t, { 'POST /v1beta/interactions': () => [400, { error: { message: 'no' } }] });
@@ -516,7 +520,7 @@ test('a job that failed after it was sent is not sent again; one the provider re
     // Under any other assets root too: the ledger holds the failed job (a twice-refused 4xx job is final there too).
     const moved = await gen(s, paid, { base: api.url, assets: join(s.dir, 'other-root') });
     assert.equal(api.seen.length, resent ? 2 : 1, `${status} under a new assets root`);
-    assert.equal(moved.code, 0);
+    assert.equal(moved.code, resent ? 1 : 0, 'a 4xx job failed for good is no success; a 5xx one is submitted already');
   }
 });
 
@@ -810,7 +814,7 @@ test("a 4xx under a new worker name adds to the other name's count: one refusal 
   const rec = openStore(s.money, { name: 'spend.jsonl' }).get(`pics-two:${id}`);
   assert.equal(rec.refused, 2, 'the new name starts from the 1 recorded under pics');
   const again = await gen(s, paid, { base: api.url, assets: join(s.dir, 'other-root') });
-  assert.equal(again.code, 0, again.out);
+  assert.equal(again.code, 1, again.out);
   assert.equal(api.seen.length, 1, 'never sent a third time');
 });
 
@@ -858,4 +862,36 @@ test('status and cost name a job held over an hour (submitting or running) with 
   // Nothing held long: no stuck list at all.
   const none = await gen(s, ['cost', '--batch', 'nope'], { base: api.url });
   assert.equal(none.json.stuck, undefined);
+});
+
+test('a future heldSince (a wrong clock) is listed as stuck with an unknown age, not hidden', async (t) => {
+  const s = setup();
+  const future = new Date(Date.now() + 5 * 3600 * 1000).toISOString();
+  mkdirSync(s.money, { recursive: true });
+  writeFileSync(join(s.money, 'spend.jsonl'), ledgerLine({ worker: 'pics', job: 'future-1', estUsd: 0.2, state: 'submitting', sent: null, heldSince: future }) + ledgerLine({ worker: 'pics', job: 'now-1', estUsd: 0.2, state: 'submitting', sent: null, heldSince: new Date().toISOString() }));
+  const api = await fake(t, {});
+  const c = await gen(s, ['cost', '--worker', 'pics'], { base: api.url });
+  assert.deepEqual(c.json.stuck.map((j) => [j.id, j.since]), [['future-1', null]]);
+});
+
+test('cost --worker lists a hold held elsewhere only for that worker, and not when a batch or ids narrow it', async (t) => {
+  const s = setup();
+  const old = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+  mkdirSync(s.money, { recursive: true });
+  writeFileSync(join(s.money, 'spend.jsonl'), ledgerLine({ worker: 'pics', job: 'mine-1', estUsd: 0.2, state: 'submitting', sent: null, at: old }) + ledgerLine({ worker: 'other', job: 'theirs-1', estUsd: 0.2, state: 'submitting', sent: null, at: old }));
+  const api = await fake(t, {});
+  const ids = async (args) => ((await gen(s, args, { base: api.url })).json.stuck ?? []).map((j) => j.id);
+  assert.deepEqual(await ids(['cost', '--worker', 'pics']), ['mine-1']);
+  assert.deepEqual(await ids(['cost', '--worker', 'other']), ['theirs-1']);
+  assert.deepEqual(await ids(['cost']), [], 'no --worker: only this repo\'s jobs');
+  assert.deepEqual(await ids(['cost', '--worker', 'pics', '--batch', 'nope']), [], 'a batch narrows to its own jobs');
+});
+
+test('a hold of a fraction of a cent x 1.5 is counted up to the cent', async (t) => {
+  const s = setup();
+  mkdirSync(s.money, { recursive: true });
+  writeFileSync(join(s.money, 'spend.jsonl'), ledgerLine({ worker: 'pics', job: 'tiny-1', estUsd: 0.0033, state: 'submitting', sent: null }));
+  const api = await fake(t, {});
+  const r = await gen(s, [...IMG, '--dry-run', '--worker', s.worker], { base: api.url });
+  assert.equal(r.json.budget.spentUsd, 0.01, '$0.0033 x 1.5 = $0.00495, up to the cent');
 });
