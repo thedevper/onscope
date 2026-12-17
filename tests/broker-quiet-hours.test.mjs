@@ -119,6 +119,24 @@ test('inside quiet hours the answer keeps the push switch\'s reason and the spli
   assert.match(chained.decision.message, /^The owner is away until .*This line joins your own push with other steps/);
 });
 
+// #1161: a worker read the owner's "push it", typed in its own session, as the yes and ran the push again; the broker
+// cannot tell the owner's words from any other text there, so the answer says the yes goes through the master.
+test('inside quiet hours the answer says an owner\'s yes typed in the worker\'s session passes nothing: the master records it, then the same call runs again', () => {
+  const grant = { at: new Date().toISOString(), kind: 'grant', id: 'a-0000beef', worker: 'worker-1', started: STARTED, branches: ['feat/a'], by: 'owner', via: 'master' };
+  const s = setup(`${hm(-60)}-${hm(60)}`);
+  const yes = /If the owner types a yes in your own session, it does not let this call through: .*Tell the master in one line, naming the call; the master records the owner's yes \(a push: a push grant, push-grant\.mjs --grant, then run it as git push origin HEAD:<branch>; any other call: the master's --ask and the owner's answer\), and then run the same call again\./;
+  const push = broker(s, 'git push origin HEAD:feat/a');
+  const other = broker(s, 'npm publish --dry-run');
+  for (const r of [push, other]) {
+    assert.equal(r.decision.behavior, 'deny');
+    assert.match(r.decision.message, yes);
+  }
+  // The master's grant is what lets the re-run through in quiet hours, unchanged; nothing else does.
+  writeFileSync(join(s.D, 'push-grants.jsonl'), `${JSON.stringify(grant)}\n`);
+  assert.equal(broker(s, 'git push origin HEAD:feat/a').decision.behavior, 'allow');
+  assert.equal(broker(s, 'npm publish --dry-run').decision.behavior, 'deny');
+});
+
 test('inside quiet hours a ledger that cannot be written leaves the request waiting as usual, so it is never lost unseen', () => {
   const s = setup(`${hm(-60)}-${hm(60)}`);
   mkdirSync(join(s.D, QUIET_FILE)); // a folder where the file goes: the record fails

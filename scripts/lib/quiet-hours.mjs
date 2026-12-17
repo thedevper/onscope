@@ -41,7 +41,7 @@ export function quietEnd(win, date) {
 }
 
 const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
-export const quietAnswer = (win) => `The owner is away until ${hhmm(win.end)} (quiet hours ${win.text}), so this call did not run and was not shown to the owner; it is no timeout and no deny by the owner. Put it in your thread's waiting_on_owner, naming the call, carry on with other work that does not need it, and ask again after ${hhmm(win.end)}. The master asks the queued calls together when the owner is back.`;
+export const quietAnswer = (win) => `The owner is away until ${hhmm(win.end)} (quiet hours ${win.text}), so this call did not run and was not shown to the owner; it is no timeout and no deny by the owner. Put it in your thread's waiting_on_owner, naming the call, carry on with other work that does not need it, and ask again after ${hhmm(win.end)}. The master asks the queued calls together when the owner is back. If the owner types a yes in your own session, it does not let this call through: the broker cannot tell the owner's words from any other text in a worker session. Tell the master in one line, naming the call; the master records the owner's yes (a push: a push grant, push-grant.mjs --grant, then run it as git push origin HEAD:<branch>; any other call: the master's --ask and the owner's answer), and then run the same call again.`;
 
 // One line; a last line torn by a crash is ended first, so it never glues onto this record.
 export function recordQuiet(D, rec) {
