@@ -97,7 +97,7 @@ const CONTEXT_TAIL = 400_000;
 export function contextOf(session, { cwd, config = configDir() } = {}) {
   if (!ID.test(session ?? '')) throw new Error(`--context takes a session id, not ${JSON.stringify(String(session ?? '').slice(0, 60))}`);
   const file = cwd ? transcriptFile(config, session, resolve(cwd)) : list(join(config, 'projects')).map((d) => join(config, 'projects', d, `${session}.jsonl`)).filter((f) => existsSync(f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
-  if (!file || !existsSync(file)) throw new Error(`no transcript of session ${session} under ${join(config, 'projects')}${cwd ? ` for ${cwd}` : ''}`);
+  if (!file || !existsSync(file)) throw Object.assign(new Error(`no transcript of session ${session} under ${join(config, 'projects')}${cwd ? ` for ${cwd}` : ''}`), { code: 'NO_TRANSCRIPT' });
   const fd = openSync(file, 'r');
   let text;
   try {
@@ -123,6 +123,38 @@ export function contextOf(session, { cwd, config = configDir() } = {}) {
   return null;
 }
 export const contextLine = (n) => (n === null ? 'context unknown: no usage line read' : `context ${n}`);
+
+// #1167: the broker watch's context lines. Each registered background worker (D/workers.json) whose context (contextOf,
+// the number worker.mjs --context prints) is past `limit` is a [key, line] pair keyed by its session, so the watch's
+// seen keys name it once; under the limit the key drops, and a later crossing names it again. A read that throws is its
+// own line, never silence; null (no usage line yet, or a compaction just ran) is under the limit, and so is a worker
+// just started: no session in its entry yet (worker.mjs writes session: null) or no transcript of it yet.
+export const CONTEXT_LIMIT = 150_000;
+export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id) }) {
+  const n = Number(limit);
+  const max = Number.isFinite(n) && n > 0 ? n : CONTEXT_LIMIT;
+  const k = `${Math.round(max / 1000)}k`;
+  let workers;
+  try {
+    workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string');
+  } catch (err) {
+    return [['context-read-failed', `the watch could not read workers.json (${String(err.message).split('\n')[0].slice(0, 160)}): no worker's context is checked against ${k} until it reads`]];
+  }
+  const lines = [];
+  for (const w of workers) {
+    if (!w.session) continue;
+    let c;
+    try {
+      c = read(w.session);
+    } catch (err) {
+      if (err?.code === 'NO_TRANSCRIPT') continue;
+      lines.push([`context-read-failed:${w.name}:${w.session}`, `${w.name}'s context could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): it is not checked against ${k}; read it with worker.mjs --context ${w.session}`]);
+      continue;
+    }
+    if (c !== null && c > max) lines.push([`context:${w.name}:${w.session}`, `${w.name} context ${Math.round(c / 1000)}k past ${k}: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${w.name}`]);
+  }
+  return lines;
+}
 
 function add(a, b) {
   for (const k of SUMS) a[k] += b[k];

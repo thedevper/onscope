@@ -1045,12 +1045,28 @@ async function watch(args) {
       .catch((err) => (change = [...change.filter(([k]) => k !== 'change-watch-failed'), ['change-watch-failed', `the change watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): a red default branch or a dead worker may go unseen`]]))
       .finally(() => (changeReading = null));
   };
-  const allLines = () => [...lines(), ...box, ...pr, ...change, ...readStalls()];
+  // #1167: a worker past contextLimitTokens (broker.json, default 150000) is named once per crossing, read every
+  // contextPollMs (10 s to an hour, default a minute); its cost.mjs contextWatch says how.
+  const { contextWatch } = await import('../skills/master/scripts/cost.mjs');
+  const ctxEvery = Math.min(Math.max(Number(cfg.contextPollMs) || 60_000, 10_000), 3_600_000);
+  let ctx = [];
+  let ctxAt = 0;
+  const readContexts = () => {
+    if (Date.now() < ctxAt) return;
+    ctxAt = Date.now() + ctxEvery;
+    try {
+      ctx = contextWatch({ D, limit: cfg.contextLimitTokens });
+    } catch (err) {
+      ctx = [['context-watch-failed', `the context watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): a worker past its context limit may go unseen`]];
+    }
+  };
+  const allLines = () => [...lines(), ...box, ...pr, ...change, ...ctx, ...readStalls()];
   const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
   // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
   const late = new Set();
   readBoxes();
+  readContexts();
   if (once && !fresh) {
     let old;
     try {
@@ -1065,6 +1081,7 @@ async function watch(args) {
     readBoxes();
     readPrs();
     readChanges();
+    readContexts();
     for (const [key, line] of allLines()) {
       if (seen.has(key)) continue;
       seen.add(key);
