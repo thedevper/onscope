@@ -169,6 +169,9 @@ function add() {
     }
   }
   if (unknown.size) console.error(`review log: logged as check 'other', the name kept as kind: ${[...unknown].join(', ')} (checks: ${CHECKS.join(', ')})`);
+  // A miss under 'other' hides which lens should have caught it: the 14-day logs hold more of them than of any lens.
+  const missedOther = rows.filter((r) => r.outcome === 'missed' && r.check === 'other').length;
+  if (missedOther) console.error(`review log: ${missedOther} missed finding(s) logged under check 'other': ${missedOther > 1 ? 'these rows are' : 'this row is'} kept; next time name the check that should have caught it (${CHECKS.filter((c) => c !== 'other').join(', ')})`);
   if (dropped) console.error(`review log: ${dropped} finding(s) dropped: they held a credential shape`);
   if (!rows.length) return;
   try {

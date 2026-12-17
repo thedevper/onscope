@@ -23,6 +23,13 @@ First run `node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/depth.mjs" <base> [
 
 **A worker's own review** (a session started from a master's brief) is a self-check at the depth the table picks: the related tests (the full suite at depth 2), your own manual pass over the diff (step 3) against the destination, and `security-review` at depth 2; no lens, `simplify`, `code-review` or Gemini, since the master's review of the PR is the one full review. Steps 4 to 6 still apply; its report says `Reviewers: self-check` (depth 2: `Reviewers: self-check, security-review ran`). A session with no master runs the rows in full.
 
+**Self-check questions** (the five kinds the logs miss most; answer each against the diff in your own pass, one line each for a hit, none for a clear one):
+1. **Text:** does any doc, comment, message, label or test name the diff leaves untouched still say the old thing, or contradict the new one? Grep the old wording.
+2. **Other path:** is the fix one of several copies, callers, shapes or spellings (another option order, quoting, case, a second entry point)? Name each and tick it.
+3. **Test:** does each new test fail with the fix removed, on a fresh state (no shared setup or memory the fix would otherwise provide), and in every shell or version the suite runs under?
+4. **Failure:** when this step fails, times out or is cut off, is the state, count and retry still right (not counted as the caller's failure, not stuck, not half written, lock and flag released)?
+5. **Boundary:** run it on null, 0, empty, the last item, and across a wrap (midnight, a range ending before its start). Is any output claimed as sent or done without reading the final state?
+
 Open the report with the depth as its own plain line (no markup): `Review depth <n> (<name>): <the reason, read from the diff>`, even in a plain-words reply.
 
 ## 3. Run it

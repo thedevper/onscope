@@ -667,3 +667,18 @@ test('a check with only dismissed findings has rate null; a malformed cause on a
   // A hand-edited line whose depth is not 0-2 counts under unknown, not under its text.
   assert.deepEqual(escapes.depths, { 2: { missed: 1, withCause: 0 }, unknown: { missed: 1, withCause: 0 } });
 });
+
+test('a missed finding logged under other gets one hint to name the check that should have caught it', () => {
+  const { env } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'other', finding: 'a', outcome: 'missed' },
+    { check: 'other', finding: 'b', outcome: 'missed' },
+    { check: 'other', finding: 'c', outcome: 'fixed' },
+    { check: 'guards', finding: 'd', outcome: 'missed' },
+  ]);
+  const hint = res.stderr.trim().split('\n');
+  assert.equal(hint.length, 1);
+  assert.match(hint[0], /2 missed finding\(s\) logged under check 'other': these rows are kept; next time name the check that should have caught it/);
+  assert.doesNotMatch(hint[0], /again/, 'the rows are already written: asking for a second add would duplicate them');
+  assert.equal(add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: 'd', outcome: 'missed' }]).stderr, '');
+});
