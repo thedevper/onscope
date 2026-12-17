@@ -309,15 +309,36 @@ test('--fresh accepts "handoff (…):" from its session; refuses another session
   const o = run(old.s, ['--fresh', 'refund']);
   assert.equal(o.code, 1);
   assert.match(o.stderr, new RegExp(`no handoff note from session ${old.w.session}`));
-  assert.match(o.stderr, /starts with "handoff:" or "handoff \(<text>\):"/);
+  assert.match(o.stderr, /starts with "handoff:", "handoff \(<text>\):" or "handoff <text>:"/);
 
   const plain = started();
   const f3 = threadFile(plain.s, 'refund');
   writeFileSync(f3, readFileSync(f3, 'utf8').replace(': handoff: the endpoint', ': my handoff: the endpoint'));
   const p = run(plain.s, ['--fresh', 'refund']);
   assert.equal(p.code, 1);
-  assert.match(p.stderr, /starts with "handoff:" or "handoff \(<text>\):"/);
+  assert.match(p.stderr, /starts with "handoff:", "handoff \(<text>\):" or "handoff <text>:"/);
   assert.equal(bgStarts(plain.s).length, 1);
+});
+
+// #1163: "handoff <text>:" (the text may hold colons after its first one's end) is a handoff too; "handoffs:" and
+// "handoffX:" are not, and the refusal names all three forms.
+test('--fresh accepts "handoff <text>:" from its session; "handoffs:" and "handoffX:" stay refused', () => {
+  const ok = started();
+  const f = threadFile(ok.s, 'refund');
+  writeFileSync(f, readFileSync(f, 'utf8').replace(': handoff: the endpoint', ': handoff 2026-01-02 03:05Z: nothing running'));
+  const r = run(ok.s, ['--fresh', 'refund']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(bgStarts(ok.s).length, 2);
+
+  for (const bad of ['handoffs: x', 'handoffX: x']) {
+    const p = started();
+    const f2 = threadFile(p.s, 'refund');
+    writeFileSync(f2, readFileSync(f2, 'utf8').replace(': handoff: the endpoint', `: ${bad}`));
+    const o = run(p.s, ['--fresh', 'refund']);
+    assert.equal(o.code, 1, bad);
+    assert.match(o.stderr, /"handoff:", "handoff \(<text>\):" or "handoff <text>:"/);
+    assert.equal(bgStarts(p.s).length, 1, bad);
+  }
 });
 
 test('--fresh refuses an entry that is no background worker; a start that fails after the end names the full start line', () => {

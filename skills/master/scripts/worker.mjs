@@ -1442,10 +1442,10 @@ async function fresh(name) {
   if (!text) no(`its thread ${w.thread} could not be read`);
   const mine = new Set([w.session, s?.sessionId, lastLive(lastLiveIds(), w)].filter(Boolean).map(sessionSlug));
   const notes = text.split(/^## Notes$/m)[1]?.split(/^## /m)[0] ?? '';
-  const own = [...notes.matchAll(/^- (\S+ \S+) ([^\s:]+): (handoff(?: \([^)]*\))?:)?/gm)].filter((m) => mine.has(sessionSlug(m[2])));
+  const own = [...notes.matchAll(/^- (\S+ \S+) ([^\s:]+): (handoff(?: \([^)]*\)| [^:\n]*)?:)?/gm)].filter((m) => mine.has(sessionSlug(m[2])));
   const domain = frontmatter(text).domain;
   const sid = s?.sessionId ?? w.session;
-  if (!own.some((m) => m[3])) no(`its thread ${w.thread} has no handoff note from session ${sid} (a note written with --session ${sid} whose text starts with "handoff:" or "handoff (<text>):"): ask it to run \`${handoffLine(domain, w.thread, sid, false)}\`, then run --fresh ${name} again`);
+  if (!own.some((m) => m[3])) no(`its thread ${w.thread} has no handoff note from session ${sid} (a note written with --session ${sid} whose text starts with "handoff:", "handoff (<text>):" or "handoff <text>:"): ask it to run \`${handoffLine(domain, w.thread, sid, false)}\`, then run --fresh ${name} again`);
   if (typeof domain !== 'string' || !domain) no(`its thread ${w.thread} names no domain`);
   // #1130: the session's last handoff passes although later notes of its own follow (#996 item 2 refused them); the start
   // names those notes, so what they hold reaches the new session (the master, 2026-12-15).

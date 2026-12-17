@@ -316,6 +316,11 @@ test('restart.mjs --self starts a fresh master only once its handoff is in a thr
   assert.ok(!args[6].includes('--resume'), 'a new session');
   const h = JSON.parse(readFileSync(handoff, 'utf8'));
   assert.deepEqual({ ...h, at: undefined }, { from: SID, domain: 'work', thread: 'thread:main', at: undefined });
+  // #1163: "handoff <text>:" is a handoff note too; "handoffs:" is not.
+  thread(SID, `- ${at(new Date())} ${SID}: handoffs: x`);
+  assert.match(restart(['--thread', 'main']).stdout, /skipped: thread main has no handoff: note/);
+  thread(SID, `- ${at(new Date())} ${SID}: handoff 2026-01-02 03:05Z: nothing running`);
+  assert.equal(restart(['--thread', 'main']).code, 143, 'the "handoff <text>:" form respawns');
   // tmux refuses: this master runs on, so the record goes.
   const refused = restart(['--thread', 'main'], { FAKE_REFUSE: '1' });
   assert.equal(refused.code, 1);
