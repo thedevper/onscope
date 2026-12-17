@@ -35,7 +35,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import { readJson, readStdin } from './lib/io.mjs';
 import { dataDir, home, pluginRoot, real, under } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
-import { GRANTS_FILE, grantsOf, isClaudeExe, liveGrants, neverWhy, processOf, record, sameProcess } from './lib/kill-grant.mjs';
+import { GRANTS_FILE, grantsOf, isClaudeExe, liveGrants, neverWhy, pid1Why, processOf, record, sameProcess } from './lib/kill-grant.mjs';
 import { CODE, CODE_ATTACHED, codeWords, INTERP, SCRIPT, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
@@ -602,7 +602,15 @@ export function killPids(line, depth = 0) {
   if (depth && (depth > 8 || !mayKill(line))) return out;
   for (const c of shellWords(line)) {
     const r = skipWrapper(c.w, () => true);
-    const w = r.uncertain ? undefined : r.w;
+    let w = r.uncertain ? undefined : r.w;
+    // coproc runs the command after it, or after a NAME its { … } or ( … ) follows (coproc X { kill 1; }).
+    if (w?.[0]?.t === 'coproc' && !w[0].dyn) {
+      const rest = w.slice(/^[A-Za-z_]\w*$/.test(w[1]?.t ?? '') && /^[({]/.test(w[2]?.t ?? '') ? 2 : 1);
+      const r2 = skipWrapper(rest, () => true);
+      w = r2.uncertain ? undefined : r2.w;
+    }
+    // sudo -s, sudo -i: the wrapper's own shell reads the here-document or here-string (sudo -s <<< 'kill 1').
+    if (w && !w.length && c.body && c.w.some((x) => Object.hasOwn(WRAPPERS, basename(x.t)))) out.push(...killPids(c.body, depth + 1));
     if (!w?.length || w[0].dyn) continue;
     for (const t of runText(w)) out.push(...killPids(t, depth + 1));
     // A shell's here-document or here-string is its script (sh <<EOF … kill 1 … EOF).
@@ -617,8 +625,8 @@ export function killPids(line, depth = 0) {
     // Signal 0 only asks whether the process is alive.
     if ((i === 2 ? a[1]?.t : i === 1 ? a[0].t.slice(1) : '') === '0') continue;
     if (a[i]?.t === '--') i++;
-    // The shell reads +690 as 690.
-    out.push(...a.slice(i).filter((x) => !x.dyn && !x.sub && /^[+-]?\d+$/.test(x.t)).map((x) => Number(x.t)));
+    // The shell reads +690 as 690, and a quoted ' 1' or '1 ' as 1.
+    out.push(...a.slice(i).filter((x) => !x.dyn && !x.sub && /^\s*[+-]?\d+\s*$/.test(x.t)).map((x) => Number(x.t)));
   }
   return out;
 }
@@ -629,14 +637,17 @@ const GRANTED_FORM = /^\s*kill(?:\s+-[A-Za-z0-9]+)?\s+([1-9]\d*)\s*$/;
 // #1025: { deny } for a kill of a process never killed (pid 1, -1, launchd, claude daemon run, a claude process, another
 // user's) or of a granted pid now held by another process (pid reuse); { allow, grant } for the master's one kill a live
 // grant names; null for any other kill, which runs as before. D: the onscope data folder; session: the hook's session.
-export function killPid(command, { session, D = dataDir(), uid = process.getuid() } = {}) {
+// agent: the hook's agent_id, which Claude Code sets only on a sub-agent's call; a sub-agent shares the master's
+// session id but never spends its grant.
+export function killPid(command, { session, agent, D = dataDir(), uid = process.getuid() } = {}) {
   if (!mayKill(command)) return null;
   const pids = [...new Set(killPids(command))];
   if (!pids.length) return null;
   if (pids.includes(-1)) return { deny: 'kill -1 reaches every process of this user, the claude ones too' };
   if (pids.includes(0)) return { deny: 'kill 0 reaches every process in the shell\'s process group, which may hold claude' };
   // Before any read: a ps that reads pid 1 as gone must not let its kill through.
-  if (pids.includes(1)) return { deny: "kill would reach pid 1, the system's first process: never killed from a session, grant or not" };
+  const first = pids.map(pid1Why).find(Boolean);
+  if (first) return { deny: `kill would reach ${first}: never killed from a session, grant or not` };
   // A process group (-<pgid>) is read by its leader, the process whose pid is the group's id.
   let procs;
   try {
@@ -659,7 +670,7 @@ export function killPid(command, { session, D = dataDir(), uid = process.getuid(
   }
   const m = GRANTED_FORM.exec(command);
   const g = m && live.find((x) => x.pid === Number(m[1]) && sameProcess(x, new Map(procs).get(x.pid)));
-  if (!g || !session || session !== readJson(join(D, 'master-session.json'))?.sessionId) return null;
+  if (!g || agent || !session || session !== readJson(join(D, 'master-session.json'))?.sessionId) return null;
   // Used once: a second hook run for the same grant, or a kill racing it, finds it used.
   const spent = withLock(join(D, GRANTS_FILE), () => {
     if (!liveGrants(grantsOf(D)).some((x) => x.id === g.id)) return false;
@@ -674,7 +685,7 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   const command = input?.tool_input?.command;
   if (typeof command !== 'string') process.exit(0);
   const why = check(command);
-  const k = why ? null : killPid(command, { session: input.session_id });
+  const k = why ? null : killPid(command, { session: input.session_id, agent: input.agent_id });
   if (k?.deny) {
     // Name the grant path only where a grant can lift the refusal.
     const reason = k.grantable

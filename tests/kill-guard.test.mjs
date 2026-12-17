@@ -355,6 +355,9 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
     `python3 -m mymod bin/x.py --note "a; pkill -f ${OUT}"`,
     `node tools/x.mjs --note "a; pkill -f ${OUT}"`,
     `node node_modules/.bin/x.js --note "a; pkill -f ${OUT}"`,
+    // #1122: a repo script's prose word that expands ($HOME, a backquote) is read whole as a command line, not as prose.
+    `node bin/x.mjs --note "a; pkill -f ${OUT} $HOME"`,
+    `node bin/x.mjs --note "a \`echo b\`; pkill -f ${OUT}"`,
     // #944 review round 4: only node's or python3's first word is the script, never after a cd or named for a runner;
     // a word holding a substitution is no prose.
     `bun x concurrently bin/dev -- "npm run a; pkill -f ${OUT}"`,

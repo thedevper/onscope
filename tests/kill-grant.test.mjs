@@ -3,7 +3,7 @@
 // processes are never killed, grant or not; any other kill of the user's own processes runs as before.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
@@ -104,8 +104,14 @@ test('a plain kill is read in the words a program runs as a command; a reader\'s
     // A body with an expansion, a nested shell's words kept whole, a flag xargs does not know (code review of #1073).
     'sh -c "kill 690 $X"', "xargs sh -c 'kill 690'", 'find . -exec sh -c "kill 690" \\;', 'xargs --null -n 1 kill 690',
     // eval's -- and flock's command after its lock file (the master's review of #1073).
-    'eval -- kill 690', 'flock /tmp/l kill 690', 'flock -w 5 /tmp/l kill -9 690'])
+    'eval -- kill 690', 'flock /tmp/l kill 690', 'flock -w 5 /tmp/l kill -9 690',
+    // #1122: bash reads a quoted ' 690' or '690 ' as 690; coproc runs its command, after a NAME before { or (; sudo -s
+    // and sudo -i run their here-string or here-document in their own shell.
+    "kill ' 690'", "kill -9 '690 '", 'kill "\t690"', 'coproc kill 690', 'coproc X { kill 690; }', 'coproc { kill 690; }', 'coproc X (kill 690)',
+    "sudo -s <<< 'kill 690'", "sudo -i <<'EOF'\nkill 690\nEOF", 'echo a && sudo -s <<< "kill 690"'])
     assert.deepEqual(killPids(line), [690], line);
+  for (const line of ["kill ' 690x'", "echo ' 690'", 'coproc X echo kill 690', "sudo -s <<< 'echo kill 690'", "cat <<< 'kill 690'", "sudo -u x cat <<< 'kill 690'"])
+    assert.deepEqual(killPids(line), [], line);
   for (const line of ["echo 'kill 690'", 'grep "kill 690" notes.txt', 'git commit -m "sh -c kill 690"', 'find . -name kill -print', "sh -c 'echo kill 690'", 'watch -n 1 date', 'flock /tmp/l npm test -- kill 690', 'flock -n 9',"tmux send-keys 'echo kill 690' Enter"])
     assert.deepEqual(killPids(line), [], line);
   const s = setup();
@@ -115,7 +121,7 @@ test('a plain kill is read in the words a program runs as a command; a reader\'s
   // A shell's here-document is its script; a backslash-newline inside the word joins it (k\<newline>ill).
   assert.deepEqual(killPids("bash <<'EOF'\nkill 690\nEOF"), [690]);
   assert.deepEqual(killPids('cat <<EOF\nkill 690\nEOF'), []);
-  for (const line of ['sh -c "kill 1"', 'xargs kill 1', 'find . -exec kill 1 \\;', "trap 'kill 1' EXIT", 'watch kill 1', 'eval kill -9 -1', 'sh <<EOF\nkill 1\nEOF', 'k\\\nill 1'])
+  for (const line of ['sh -c "kill 1"', 'xargs kill 1', 'find . -exec kill 1 \\;', "trap 'kill 1' EXIT", 'watch kill 1', 'eval kill -9 -1', 'sh <<EOF\nkill 1\nEOF', 'k\\\nill 1', "kill ' 1'", 'coproc kill 1', "sudo -s <<< 'kill 1'"])
     assert.ok(killPid(line, { session: MASTER, D: s.data, uid: UID })?.deny, line);
 });
 
@@ -226,6 +232,8 @@ test('the master\'s one kill of the granted process passes once; then it meets t
   const opts = { session: MASTER, D: s.data, uid: UID };
   // A worker's or another session's kill of it gets no allow (and no new refusal: an own-user kill runs as before).
   assert.equal(killPid(`kill ${p.pid}`, { ...opts, session: 'session-worker-1' }), null);
+  // #1122: a sub-agent of the master shares its session id; Claude Code names it by agent_id, and it spends no grant.
+  assert.equal(killPid(`kill ${p.pid}`, { ...opts, agent: 'agent-1' }), null);
   // Only the one command alone: with another step, a second pid, or as pkill or killall, no allow.
   for (const line of [`kill ${p.pid}; echo done`, `echo x; kill ${p.pid}`, `true && kill ${p.pid}`, `kill ${p.pid} ${spawnSync('true').pid}`, `sh -c 'kill ${p.pid}'`, `pkill -f exampled`, `killall node`]) assert.equal(killPid(line, opts), null, line);
   const ok = killPid(`kill -TERM ${p.pid}`, opts);
@@ -334,9 +342,9 @@ test('a ps that fails refuses the kill; a pid with no process is gone', () => {
 });
 
 // Through the real hooks.json entry (its sh prefilter too), as Claude Code runs it.
-const hook = (s, command, session) =>
+const hook = (s, command, session, more = {}) =>
   spawnSync(entry.command, entry.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT)), {
-    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, tool_name: 'Bash', tool_input: { command, description: 'stop it' } }),
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, tool_name: 'Bash', tool_input: { command, description: 'stop it' }, ...more }),
     env: s.env,
     encoding: 'utf8',
     timeout: entry.timeout * 1000,
@@ -351,6 +359,8 @@ test('the hook allows the master\'s granted kill once, refuses pid 1, and leaves
   rmSync(join(s.data, 'master-session.json'));
   assert.equal(killPid(`kill ${p.pid}`, { session: undefined, D: s.data, uid: UID }), null);
   writeFileSync(join(s.data, 'master-session.json'), JSON.stringify({ sessionId: MASTER }));
+  // #1122: the master's sub-agent (the hook input names its agent_id) gets no allow, and the grant stays live.
+  assert.equal(decision(hook(s, `kill -HUP ${p.pid}`, MASTER, { agent_id: 'agent-1', agent_type: 'general-purpose' })), 'none');
   assert.equal(decision(hook(s, `kill -HUP ${p.pid}`, MASTER)), 'allow');
   assert.equal(decision(hook(s, `kill -HUP ${p.pid}`, MASTER)), 'none');
   assert.equal(decision(hook(s, 'kill 1', MASTER)), 'deny');
@@ -366,4 +376,51 @@ test('the hook allows the master\'s granted kill once, refuses pid 1, and leaves
   assert.equal(decision(hook(s, 'ls;\tkill 1', MASTER)), 'deny');
   assert.equal(decision(hook(s, 'echo `kill 1`', MASTER)), 'deny');
   assert.ok(existsSync(join(s.data, 'kill-grants.jsonl')));
+});
+
+// #1122: the re-checks made under the grants file's lock. The test holds the lock; once the child tries to take it (its
+// create of a .new temp beside the lock, made only after its reads), the test writes what another run would have
+// written meanwhile, then lets the lock go.
+async function raced(s, args, input, meanwhile) {
+  const lock = join(s.data, 'kill-grants.jsonl.lock');
+  writeFileSync(lock, `${process.pid} held-by-test`);
+  const w = watch(s.data);
+  try {
+    const tried = new Promise((res) => w.on('change', (_, f) => /^kill-grants\.jsonl\.lock\..*\.new$/.test(String(f)) && res()));
+    const child = spawn(process.execPath, args, { env: s.env, cwd: tempDir() });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    const done = new Promise((res) => child.on('close', (code) => res({ code, stdout, stderr })));
+    child.stdin.end(input);
+    await Promise.race([tried, done.then((r) => Promise.reject(new Error(`ended without waiting on the lock: ${JSON.stringify(r)}`)))]);
+    meanwhile();
+    rmSync(lock);
+    return await done;
+  } finally {
+    w.close();
+    rmSync(lock, { force: true });
+  }
+}
+
+test('a grant used by another run while the hook waited on the lock is not used twice', async () => {
+  const p = live(helper.pid);
+  const g = grantOf(p);
+  const s = setup({ grants: [g] });
+  const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: MASTER, tool_name: 'Bash', tool_input: { command: `kill ${p.pid}` } });
+  const r = await raced(s, [join(ROOT, 'scripts', 'kill-guard.mjs')], input, () =>
+    appendFileSync(join(s.data, 'kill-grants.jsonl'), `${JSON.stringify({ at: ago(0), kind: 'used', id: g.id, pid: g.pid, session: MASTER, command: `kill ${p.pid}` })}\n`));
+  assert.equal(decision(r), 'none', r.stderr);
+  assert.deepEqual(records(s).map((x) => x.kind), ['grant', 'used']);
+});
+
+test('--grant of an ask granted by another run while it waited on the lock records nothing', async () => {
+  const s = setup();
+  const id = idOf(cli(s, ['--ask', String(helper.pid)]).stdout);
+  said(s, reply(`${id} kill grant: one kill of pid ${helper.pid}. Yes?`), typed('yes'));
+  const r = await raced(s, [CLI, '--grant', id], '', () => appendFileSync(join(s.data, 'kill-grants.jsonl'), `${JSON.stringify(grantOf(live(helper.pid)))}\n`));
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stderr, new RegExp(`${id} was granted meanwhile`));
+  assert.equal(records(s).filter((x) => x.kind === 'grant').length, 1);
 });

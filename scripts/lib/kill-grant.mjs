@@ -52,9 +52,12 @@ function exeOf(pid) {
 }
 const isClaude = (p) => [p.comm, p.command.split(/\s/)[0]].some((x) => /(^|\/)claude$/i.test(x) || isClaudeExe(x)) || isClaudeExe(exeOf(p.pid));
 
+// The one pid-1 check: kill-guard.mjs asks it before any ps read, neverWhy after one.
+export const pid1Why = (pid) => (pid === 1 ? "pid 1, the system's first process" : '');
+
 // Why the process is never killed from a session, grant or not, or ''. uid is the session's own user.
 export function neverWhy(p, uid = process.getuid()) {
-  if (p.pid === 1) return 'pid 1 is the system\'s first process';
+  if (pid1Why(p.pid)) return pid1Why(p.pid);
   if (p.uid !== uid) return `${p.pid} (${p.comm}) belongs to another user (uid ${p.uid})`;
   if (basename(p.comm) === 'launchd') return `${p.pid} is launchd`;
   if (/(^|\/)claude\s+daemon\s+run\b/.test(p.command)) return `${p.pid} is claude daemon run, Claude Code's shared background supervisor`;
