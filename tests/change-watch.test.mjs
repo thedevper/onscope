@@ -260,14 +260,51 @@ test('a worker back to running before the settle time is not named', async () =>
   assert.deepEqual(await lines(), [], 'its settle time starts again');
 });
 
-test('a failed listing is said; no bg worker runs no listing', async () => {
+// #1122: a failed listing is debounced like a failed CI read: one failure is no wake; 15 min of failures is, across watchers.
+test('a listing that keeps failing is said at 15 min, read again sooner; no bg worker runs no listing', async () => {
   const D = tempDir();
   registry(D, [bg('refund')]);
-  assert.deepEqual(keys(await changeWatch({ D, run: runner({ agents: null }), claude: '/bin/claude' })()), ['dead-list-failed']);
-  registry(D, []);
+  const c = clock();
   const calls = [];
-  assert.deepEqual(await changeWatch({ D, run: runner({}, calls), claude: '/bin/claude' })(), []);
-  assert.equal(calls.length, 0);
+  const watch = () => changeWatch({ D, run: runner({ agents: null }, calls), claude: '/bin/claude', everyMs: 5 * MIN, now: c.now });
+  const first = watch();
+  assert.deepEqual(await first(), [], 'one failed listing says nothing');
+  c.t += 31_000;
+  await first();
+  assert.equal(calls.length, 2, 'a failed listing is read again after 30 s, not in everyMs');
+  for (const min of [5, 10]) {
+    c.t += 5 * MIN;
+    assert.deepEqual(await watch()(), [], `failing for ${min} min: nothing yet`);
+  }
+  const lines = watch();
+  c.t += 5 * MIN;
+  const [[key, line]] = await lines();
+  assert.equal(key, 'dead-list-failed');
+  assert.match(line, /every read failed for 16 min/);
+  registry(D, []);
+  const none = [];
+  assert.deepEqual(await changeWatch({ D, run: runner({}, none), claude: '/bin/claude' })(), []);
+  assert.equal(none.length, 0);
+});
+
+// #1122 (master review): short --once runs with master turns of 12 min between them, one listing read each, so no gap is
+// within two polls: a listing that always fails is still said once its reads span 15 min, never sooner.
+test('a listing failing in short watches with 12 min gaps between is said once its reads span 15 min', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  const c = clock();
+  const t0 = c.t;
+  const watch = () => changeWatch({ D, run: runner({ agents: null }), claude: '/bin/claude', everyMs: 5 * MIN, now: c.now });
+  for (;;) {
+    const out = await watch()();
+    if (out.length) {
+      assert.deepEqual(keys(out), ['dead-list-failed']);
+      break;
+    }
+    assert.ok(c.t - t0 < 15 * MIN, `failing for ${(c.t - t0) / MIN} min: said by now`);
+    c.t += 12 * MIN;
+  }
+  assert.ok(c.t - t0 >= 15 * MIN, 'not before 15 min');
 });
 
 // #1001 item 1: a failed listing between two reads must not drop an open dead: key (the same worker would be announced again).
@@ -283,14 +320,51 @@ test('a failed listing keeps the dead worker already named, so it is not announc
   assert.deepEqual(keys(await lines()), ['dead:refund:sid-refund']);
   agents = null;
   c.t += 5 * MIN;
-  assert.deepEqual(keys(await lines()), ['dead-list-failed', 'dead:refund:sid-refund'], 'the open key stays through the failed read');
+  assert.deepEqual(keys(await lines()), ['dead:refund:sid-refund'], 'the open key stays through the failed read');
   registry(D, [bg('other')]);
   c.t += 5 * MIN;
-  assert.deepEqual(keys(await lines()), ['dead-list-failed'], 'a worker no longer registered is not carried over');
+  assert.deepEqual(keys(await lines()), [], 'a worker no longer registered is not carried over');
   registry(D, [bg('refund')]);
   agents = [listed('refund')];
   c.t += 5 * MIN;
   assert.deepEqual(await lines(), [], 'a read that works and shows it running closes it');
+});
+
+// #1122: every --once is a new process, so the verdict is saved in D; a job read that is not JSON keeps it too (the
+// catch branch); a run no longer red drops its verdict, so the file does not grow.
+test('a run said did not run stays so through a failed or garbled job read in a new watcher; a green branch drops it', async () => {
+  const D = tempDir();
+  let view = ok({ jobs: [{ conclusion: 'cancelled', steps: [] }] });
+  let runs = [ghRun(8, 'test', 'failure')];
+  const run = async (argv) => (argv[2] === 'view' ? view : ok(runs));
+  const watch = () => changeWatch({ D, run, claude: null, repos: ['/x'], ...one });
+  assert.deepEqual(keys(await watch()()), ['main-norun:acme/app:8']);
+  view = { exitCode: 1, stdout: '', stderr: 'HTTP 502' };
+  assert.deepEqual(keys(await watch()()), ['main-norun:acme/app:8'], 'a new watcher keeps the saved verdict');
+  view = { exitCode: 0, stdout: 'not json', stderr: '' };
+  assert.deepEqual(keys(await watch()()), ['main-norun:acme/app:8'], 'a garbled read keeps it too');
+  const saved = () => JSON.parse(readFileSync(join(D, 'change-watch-runs.json'), 'utf8'));
+  assert.deepEqual(saved(), { 'acme/app:8': true });
+  runs = [ghRun(9, 'test', 'success'), ghRun(8, 'test', 'failure')];
+  assert.deepEqual(await watch()(), []);
+  assert.deepEqual(saved(), {}, 'a run no longer red drops its verdict');
+});
+
+// #1122 (master review): a new watcher whose first run list fails has read no red runs yet, so it must not prune the
+// saved verdicts, or a third watcher whose job read fails says the run red.
+test('a watcher whose run list fails keeps the saved did-not-run verdicts for the next one', async () => {
+  const D = tempDir();
+  let list = ok([ghRun(8, 'test', 'failure')]);
+  let view = ok({ jobs: [{ conclusion: 'cancelled', steps: [] }] });
+  const run = async (argv) => (argv[2] === 'view' ? view : list);
+  const watch = () => changeWatch({ D, run, claude: null, repos: ['/x'], ...one });
+  assert.deepEqual(keys(await watch()()), ['main-norun:acme/app:8']);
+  list = { exitCode: 1, stdout: '', stderr: 'HTTP 502' };
+  assert.deepEqual(await watch()(), [], 'one failed list read says nothing');
+  assert.deepEqual(JSON.parse(readFileSync(join(D, 'change-watch-runs.json'), 'utf8')), { 'acme/app:8': true });
+  list = ok([ghRun(8, 'test', 'failure')]);
+  view = { exitCode: 1, stdout: '', stderr: 'HTTP 502' };
+  assert.deepEqual(keys(await watch()()), ['main-norun:acme/app:8'], 'not flipped to red');
 });
 
 // #1069: a failed gh run view on a run already said "did not run" must not turn it red for one refresh.
@@ -420,7 +494,7 @@ test('broker --watch --once keeps a seen red key its change read has not reached
   git('init', '-q', '-b', 'main');
   git('remote', 'add', 'origin', 'https://github.com/acme/app.git');
   git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
-  const once = (ghSleep) => {
+  const once = (ghSleep, saved = ['main-red:acme/app:8']) => {
     const cfg = tempDir();
     const data = join(cfg, 'onscope');
     const bin = join(cfg, 'bin');
@@ -430,7 +504,7 @@ test('broker --watch --once keeps a seen red key its change read has not reached
     chmodSync(join(bin, 'gh'), 0o755);
     writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [clone] }));
     writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
-    writeFileSync(join(data, 'watch-seen.json'), JSON.stringify(['main-red:acme/app:8']));
+    writeFileSync(join(data, 'watch-seen.json'), JSON.stringify(saved));
     const env = { PATH: `${bin}:${process.env.PATH}`, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000ab' };
     const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'broker.mjs'), '--watch', '--once', '--for', '2'], { env, encoding: 'utf8', timeout: 20_000 });
     assert.equal(r.status, 0, r.stderr);
@@ -438,4 +512,9 @@ test('broker --watch --once keeps a seen red key its change read has not reached
   };
   assert.deepEqual(once(5),['main-red:acme/app:8'], 'gh still reading at the end: kept');
   assert.deepEqual(once(0), [], 'gh read green: dropped');
+  // #1122: the change watch's failed-read keys are its lines too; dropped before a read lands, the next --once says them again.
+  const failed = [`main-read-failed:${clone}`, 'dead-list-failed'];
+  assert.deepEqual(once(5, failed), failed, 'failed-read keys a read has not reached: kept');
+  // Master review of #1173: "CI did not run" is a red line too; dropped, the next --once says it again.
+  assert.deepEqual(once(5, ['main-norun:acme/app:8']), ['main-norun:acme/app:8'], 'a did-not-run key a read has not reached: kept');
 });

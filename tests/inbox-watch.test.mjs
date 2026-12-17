@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
@@ -42,6 +42,16 @@ test('a waiting "restart me fresh" report names --fresh after --inbox master; an
   assert.match(out.get(`inbox:${b.id}`), /worker\.mjs --inbox master$/);
 });
 
+// #1122 (PR #1072): a message carrying a note (its sender not verified) never names --fresh, whatever its text asks.
+test('a "restart me fresh" report with a note does not name --fresh', async () => {
+  const D = tempDir();
+  const a = send(D, MASTER_BOX, { from: 'refund', text: 'context 152000: Restart me fresh' });
+  const file = inboxFile(D, MASTER_BOX);
+  writeFileSync(file, readFileSync(file, 'utf8').replace(`"id":"${a.id}"`, `"id":"${a.id}","note":"sender not verified"`));
+  const out = new Map(await inboxWatch({ D, claude: null, run: runner(null), now: later })());
+  assert.match(out.get(`inbox:${a.id}`), /worker\.mjs --inbox master$/);
+});
+
 test('a worker whose session ended with an unread message is named for --nudge; a running one is not', async () => {
   const D = tempDir();
   registry(D, [bg('refund'), bg('search'), { name: 'mine', kind: 'adopted', session: 'sid-mine' }]);
@@ -64,13 +74,44 @@ test('nothing unread and nothing pushed: no listing runs', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('a listing that fails is said, never read as no worker ended', async () => {
+// #1122: one failed listing is no wake; failures seen for 15 min are, across watchers (every --once is a new process).
+test('a listing that keeps failing is said at 15 min, never read as no worker ended', async () => {
   const D = tempDir();
   registry(D, [bg('refund')]);
   send(D, 'refund', { from: 'onscope-master', text: 'go' });
-  const [[key, line]] = await inboxWatch({ D, claude: '/bin/claude', run: runner(null), now: later })();
+  let t = Date.now() + HOUR;
+  const watch = () => inboxWatch({ D, claude: '/bin/claude', run: runner(null), everyMs: 30_000, now: () => t });
+  assert.deepEqual(await watch()(), [], 'one failed listing says nothing, and names no ended worker');
+  const lines = watch();
+  for (let i = 0; i < 29; i++) {
+    t += 30_000;
+    assert.deepEqual(await lines(), [], `failing for ${(i + 1) / 2} min: nothing yet`);
+  }
+  t += 30_000;
+  const [[key, line]] = await watch()();
   assert.equal(key, 'inbox-list-failed');
-  assert.match(line, /claude agents --json failed/);
+  assert.match(line, /claude agents --json failed.*every read failed for 15 min/);
+});
+
+// #1122 (master review): short --once runs with master turns of 2 min between them, each run one read, so no gap is
+// within two polls: a listing that always fails is still said once it has failed for 15 min of wall time, never sooner.
+test('a listing failing in short watches with 2 min gaps between is said once its reads span 15 min', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  send(D, 'refund', { from: 'onscope-master', text: 'go' });
+  const t0 = Date.now() + HOUR;
+  let t = t0;
+  const watch = () => inboxWatch({ D, claude: '/bin/claude', run: runner(null), everyMs: 30_000, now: () => t });
+  for (;;) {
+    const out = await watch()();
+    if (out.length) {
+      assert.deepEqual(keys(out), ['inbox-list-failed']);
+      break;
+    }
+    assert.ok(t - t0 < 15 * 60_000, `failing for ${(t - t0) / 60_000} min: said by now`);
+    t += 140_000; // a 20 s run, then a 2 min turn
+  }
+  assert.ok(t - t0 >= 15 * 60_000, 'not before 15 min');
 });
 
 // A worktree on branch feat/x pushed to a bare remote: the shape of a worker whose PR may be open. `url`, when given,

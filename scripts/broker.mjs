@@ -483,7 +483,7 @@ function ownLease(input, worker, re, merge = false, why = {}, goBranch = undefin
   // #846 item 4: own is the branch the worker was started on (workers.json branch), not one it switched to later (a
   // shared branch); a record from before 0.4.23 has none, and then HEAD's branch stands in. #1134: also a branch it
   // made in its worktree since it started (madeSince), and for the merge push the branch the master's go names.
-  if (typeof worker.branch === 'string' && worker.branch !== branch && !(merge && goBranch === branch) && !madeSince(worker, branch)) return (why.text = `${branch} is not the branch you were started on (${worker.branch})`), (why.other = true), undefined;
+  if (typeof worker.branch === 'string' && worker.branch !== branch && !(merge && goBranch === branch) && !madeSince(worker, branch)) return (why.text = `${branch} is not the branch you were started on (${worker.branch})`), (why.other = true), (why.started = true), undefined;
   return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, merge, why) ? branch : undefined;
 }
 // The worker's latest go, recorded since it started and spent by no merge yet (a go-merge record carrying its id), or
@@ -675,6 +675,15 @@ async function goPush(input, worker, D, why = {}) {
       const go = unspentGo(lib, D, worker, no);
       if (!go) return false;
       if (named(go) && named(go) !== branch) return no(`the go ${go.id} is for branch ${named(go)}, not ${branch}: push that branch, or ask the master for a go naming ${branch}`);
+      // #1122: the own-branch check again with this go: one recorded with no branch since the read above never carries
+      // the branch only the earlier go named.
+      // Its own reason when it has one (HEAD moved, a git read that failed), as the read above says it (#942: no `by`).
+      const again = {};
+      if (named(go) !== branch && goBranch === branch && !ownLease(input, worker, MERGE, true, again)) {
+        if (!again.text || again.started) return no(`the go ${go.id} names no branch, and ${branch} is not the branch you were started on (${worker.branch}): ask the master for a go naming ${branch}`);
+        [why.text, why.other, why.by] = [again.text, again.other, undefined];
+        return false;
+      }
       if (spawnSync('git', ['-C', worker.worktree, 'merge-base', '--is-ancestor', 'refs/remotes/origin/main', `refs/heads/${branch}`], { stdio: 'ignore', timeout: 5000 }).status !== 0) return no(`${branch} is not a fast-forward of origin/main in your clone: git fetch origin, rebase onto origin/main, run the check, and ask the master for a new --go`);
       spend(lib, D, input, worker, go);
       return true;
@@ -978,7 +987,7 @@ async function watch(args) {
         res(err && typeof err.code !== 'number' ? undefined : { exitCode: err ? err.code : 0, stdout: stdout ?? '', stderr: stderr ?? '' }),
       ),
     );
-  const inboxLines = inboxWatch({ D, claude, run, graceMs: grace });
+  const inboxLines = inboxWatch({ D, claude, run, graceMs: grace, everyMs: boxEvery });
   // PR care: each background worker's open PR, read with gh every prPollMs (default 3 minutes, 30 s to an hour); an
   // event goes to the worker's inbox and wakes it (worker.mjs --nudge, with the master's own environment, which --nudge
   // checks), and only a failed read or a wake that did not land is a line here. prWatch: false in broker.json turns it off.
@@ -1055,9 +1064,10 @@ async function watch(args) {
     if (Date.now() < ctxAt) return;
     ctxAt = Date.now() + ctxEvery;
     try {
-      ctx = contextWatch({ D, limit: cfg.contextLimitTokens });
+      ctx = contextWatch({ D, limit: cfg.contextLimitTokens, prev: ctx });
     } catch (err) {
-      ctx = [['context-watch-failed', `the context watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): a worker past its context limit may go unseen`]];
+      // #1122: as a failed read inside it, a pass that throws keeps the workers already named.
+      ctx = [...ctx.filter(([k]) => k.startsWith('context:')), ['context-watch-failed', `the context watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): a worker past its context limit may go unseen`]];
     }
   };
   const allLines = () => [...lines(), ...box, ...pr, ...change, ...ctx, ...readStalls()];
@@ -1096,8 +1106,8 @@ async function watch(args) {
   // the owner again; only ids a pass saw, so a request queued after the last pass is still new to that --once.
   try {
     const open = openIds();
-    // A --once that ends before its first change read lands keeps the saved red and dead keys it could not read yet.
-    const notRead = changeLanded ? [] : [...late].filter((id) => /^(?:main-red|dead):/.test(id));
+    // A --once that ends before its first change read lands keeps the saved red, did-not-run, dead and failed-read keys it could not read yet.
+    const notRead = changeLanded ? [] : [...late].filter((id) => /^(?:(?:main-red|main-norun|dead|main-read-failed):|dead-list-failed$)/.test(id));
     writeJsonAtomic(seenFile, [...[...seen].filter((id) => open.has(id)), ...notRead]);
   } catch (err) {
     process.stderr.write(`onscope broker: could not save ${seenFile} (${err.message}); the next --once may show these again\n`);

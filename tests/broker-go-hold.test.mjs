@@ -167,6 +167,66 @@ test('AC8.13 #1134: the go naming a branch carries that branch, and only it', as
   assert.match(r.queued?.pushAsks ?? '', /^the go g-1 is for branch docs\/other, not docs\/trial/);
 });
 
+// The merge push `command` with a git on PATH that holds the broker at its first `symbolic-ref HEAD` (ownLease, after
+// the go push's first go read) until `during` has run; with `after`, that git reads HEAD before it waits, so a change
+// `during` makes is seen only by the own-branch check under the approvals lock. Returns the broker's stdout and its
+// queued request (the test ends the broker there), or null when it answered.
+async function heldPush(s, command, during, { after = false } = {}) {
+  const bin = tempDir();
+  const hold = tempDir();
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const wait = `while [ ! -e "${hold}/go" ]; do sleep 0.05; done`;
+  // `held` is made only once the read is done, so `during` never runs before it.
+  const held = after ? `out=$("${real}" "$@"); rc=$?; mkdir "${hold}/held"; ${wait}; [ -n "$out" ] && printf '%s\\n' "$out"; exit $rc` : `mkdir "${hold}/held"; ${wait}`;
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *"symbolic-ref --quiet --short HEAD"*) if mkdir "${hold}/taken" 2>/dev/null; then ${held}; fi;; esac\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  const child = spawn(process.execPath, [BROKER], { env: { ...s.env, PATH: `${bin}:${process.env.PATH}` } });
+  let stdout = '';
+  child.stdout.on('data', (d) => (stdout += d));
+  let ended = false;
+  const done = new Promise((r) => child.on('close', () => ((ended = true), r())));
+  child.stdin.end(JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd: s.wt, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } }));
+  const end = Date.now() + 60_000;
+  while (!existsSync(join(hold, 'held')) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(existsSync(join(hold, 'held')), 'the push reached its own-branch check');
+  during();
+  writeFileSync(join(hold, 'go'), '');
+  const mine = (n) => n.endsWith(`-${child.pid}.json`);
+  let f;
+  while (!ended && !(f = existsSync(s.queue) && readdirSync(s.queue).find(mine)) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  const queued = f ? JSON.parse(readFileSync(join(s.queue, f), 'utf8')) : null;
+  if (!ended) child.kill('SIGTERM');
+  await done;
+  return { stdout, queued };
+}
+const goTwo = (s) => () => writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify(goRec({ id: 'g-2', at: new Date(Date.now() + 1000).toISOString() }))}\n`, { flag: 'a' });
+
+test('#1122 (PR #1142): a go recorded with no branch after the go push read the go naming a branch never carries that branch', async () => {
+  // Go g-1 names feat/old, there before the worker started; its merge push reads that go outside the approvals lock and
+  // is held until go g-2, recorded with no branch, is in approvals.jsonl: the read under the lock then finds g-2.
+  const s = setup({ approvals: [goRec({ branch: 'feat/old' })] });
+  git(s.wt, ['switch', '-q', 'feat/old']);
+  const { stdout } = await heldPush(s, 'git push origin feat/old:main', goTwo(s));
+  assert.doesNotMatch(stdout, /"behavior":"allow"/, 'the push of feat/old ran on g-2');
+  assert.doesNotMatch(readFileSync(join(s.data, 'approvals.jsonl'), 'utf8'), /"proof":"go-merge"/, 'a go was spent');
+});
+
+test('#1122 (master review of #1173): a branch made since the start still merges on a branchless go recorded mid-push, spending it', async () => {
+  const s = setup({ approvals: [goRec({ branch: 'feat/new' })] });
+  git(s.wt, ['switch', '-q', '-c', 'feat/new']);
+  const { stdout } = await heldPush(s, 'git push origin feat/new:main', goTwo(s));
+  assert.match(stdout, /"behavior":"allow"/, 'its own branch, so g-2 carries it');
+  const spent = readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.proof === 'go-merge');
+  assert.deepEqual(spent.map((r) => r.carried), ['g-2']);
+});
+
+test('#1122 (master review of #1173): the check under the lock says its own reason, HEAD moved mid-push', async () => {
+  const s = setup({ approvals: [goRec({ branch: 'feat/old' })] });
+  git(s.wt, ['switch', '-q', 'feat/old']);
+  const { stdout, queued } = await heldPush(s, 'git push origin feat/old:main', () => (goTwo(s)(), git(s.wt, ['switch', '-q', 'fix/demo'])), { after: true });
+  assert.doesNotMatch(stdout, /"behavior":"allow"/);
+  assert.match(queued?.pushAsks ?? '', /^feat\/old is not the branch checked out in your worktree/);
+});
+
 test('AC8.13 #1134: never the default branch, another worker\'s branch, or a branch there before the worker started', async () => {
   // A local branch from before the start (a shared one switched to).
   const s = setup();

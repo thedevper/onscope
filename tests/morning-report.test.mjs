@@ -90,6 +90,10 @@ test('workers: a session list that failed says idle was not judged, and lists no
 test('denied on timeout: only those since the mark; no ledger is none, an unreadable one is FAIL', () => {
   const D = data();
   writeFileSync(join(D, 'missed.jsonl'), lines([{ at: '2026-12-04T00:00:00Z', worker: 'old', id: '1', what: 'Bash: x', why: 'no answer within 600 s' }, { at: '2026-12-05T20:00:00Z', worker: 'w', id: '2', what: 'Bash: git push', why: 'no answer within 600 s' }]) + 'not json\n');
+  // #1122: a torn line is counted, as pane-events.jsonl's are, never dropped without a word.
+  assert.deepEqual(deniedOnTimeout(D, SINCE), { rows: ['w: Bash: git push (no answer within 600 s)'], notes: ['missed.jsonl: 1 line could not be read and was skipped'] });
+  assert.match(render({ ...empty(), denied: deniedOnTimeout(D, SINCE) }, { since: SINCE, now: NOW }), /- FAIL: missed\.jsonl: 1 line could not be read/);
+  writeFileSync(join(D, 'missed.jsonl'), lines([{ at: '2026-12-05T20:00:00Z', worker: 'w', id: '2', what: 'Bash: git push', why: 'no answer within 600 s' }]));
   assert.deepEqual(deniedOnTimeout(D, SINCE), { rows: ['w: Bash: git push (no answer within 600 s)'] });
   assert.deepEqual(deniedOnTimeout(data(), SINCE), { rows: [] });
   chmodSync(join(D, 'missed.jsonl'), 0o000);
@@ -393,6 +397,9 @@ test('a spent time budget starts no git call; main reads each repo as unreadable
   main(['--out', join(config, 'r.md')], { now: NOW, repos: [repo], live: [], gh: () => [], slug: () => 'o/app', totalMs: -1 });
   assert.match(readFileSync(join(config, 'r.md'), 'utf8'), /- FAIL: .*: could not read \(the report's time budget was spent before this read\)/);
   assert.match(git(['--version']), /^git version/, 'main leaves no deadline behind');
+  // #1122: nor when it throws after setting it (an in-process caller's next git call would be skipped).
+  assert.throws(() => main(['--out', join(config, 'r.md')], { now: NOW, repos: [repo], get live() { throw new Error('agents read threw'); }, gh: () => [], slug: () => 'o/app', totalMs: -1 }), /agents read threw/);
+  assert.match(git(['--version']), /^git version/, 'a throwing main leaves no deadline behind');
 });
 
 test('workers (#1167): idle over 24 h and a PR merged or closed after 3 days name the step to take', () => {
@@ -411,6 +418,10 @@ test('skill-usage settle (#1167): the report settles first; FAIL only when that 
   // A quiet day: the settle runs, finds nothing overdue afterwards, no FAIL.
   assert.deepEqual(settledRows(NOW, { settle: () => { settled++; }, pending: none }), { rows: [] });
   assert.equal(settled, 1);
+  // #1122: with force, so a settle stamp under its 20 h age never leaves a run past 24 h to read as overdue.
+  let args;
+  settledRows(NOW, { settle: (a) => { args = a; }, pending: none });
+  assert.deepEqual(args, { now: new Date(NOW), force: true });
   assert.match(settledRows(NOW, { settle: () => { throw new Error('EACCES: log'); }, pending: none }).fail, /^skill-usage settle ไม่สำเร็จ: EACCES: log$/);
   const left = settledRows(NOW, { settle: () => {}, pending: () => ({ runs: 3, overdue: 2 }) });
   assert.match(left.fail, /มี 2 run เก่าเกิน 24 ชม\./);

@@ -6,14 +6,60 @@
 // - A background worker whose session ended with its branch pushed, an open PR on it and no report in the master's
 //   inbox since its last commit: the master wakes it to send the report.
 // The listing of sessions (claude agents --json) and gh run only when a worker could be one of these, so an idle
-// master costs a file read. A listing that fails is said once and never read as "none ended".
+// master costs a file read. A listing that fails is never read as "none ended", and is said once it has
+// failed for FAIL_WAKE_MS (failStreaks).
 import { join } from 'node:path';
-import { readJson } from '../../../../scripts/lib/io.mjs';
+import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
 import { inboxFile, MASTER_BOX, messages, unread } from '../../../../scripts/lib/inbox.mjs';
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
 import { ended, listAgents, stalled } from '../../../../scripts/lib/wake.mjs';
 import { git } from './worktrees.mjs';
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
+
+export const RETRY_MS = 30_000; // a failed read is read again after 30 s, doubling up to everyMs
+export const FAIL_WAKE_MS = 900_000; // a read that keeps failing this long is said, once
+// #1080, #1122: a transient failure is no wake. Each read's failing streak ({ last, failed, key, msg }) is saved in `file`,
+// since every --once is a new process; its line shows only once its reads have failed for FAIL_WAKE_MS, under the
+// streak's first key, so the broker's seen ids keep it to one wake until a read works and ends the streak. `failed`
+// counts only time a watch saw failing: a gap of more than `maxGap` (two polls, `everyMs`, by default) with no read adds
+// nothing, so an old saved streak never wakes on one failure, and ends nothing. A read made once per --once (a
+// session listing) passes FAIL_WAKE_MS as its maxGap, so short runs with long master turns between still add up and
+// a listing that never works is said (master review of #1173).
+export function failStreaks(file, everyMs) {
+  const s = {};
+  try {
+    for (const [d, v] of Object.entries(readJson(file) ?? {})) if (Number.isFinite(v?.last) && Number.isFinite(v.failed) && typeof v.key === 'string' && typeof v.msg === 'string') s[d] = v;
+  } catch {} // missing or damaged: no streak yet
+  let dirty = false;
+  return {
+    // One read of `id` at `t`: `fail` its [key, line] when it failed, else nothing. Returns the wait before the next read.
+    step(id, fail, t, maxGap = 2 * everyMs) {
+      dirty ||= Boolean(fail || s[id]);
+      if (!fail) {
+        delete s[id];
+        return everyMs;
+      }
+      let v = s[id];
+      if (!v || v.last > t) v = s[id] = { last: t, failed: 0, key: fail[0] };
+      const gap = t - v.last;
+      if (gap <= maxGap) v.failed += gap;
+      Object.assign(v, { last: t, msg: fail[1] });
+      return Math.min(everyMs, Math.max(RETRY_MS, v.failed));
+    },
+    line(id) {
+      const v = s[id];
+      return v && v.failed >= FAIL_WAKE_MS ? [[v.key, `${v.msg} (every read failed for ${Math.round(v.failed / 60_000)} min, still retried)`]] : [];
+    },
+    // Saves the streaks whose id `keep` accepts, when one changed; an unwritable folder keeps them in this process only.
+    save(keep) {
+      if (!dirty) return;
+      dirty = false;
+      try {
+        writeJsonAtomic(file, Object.fromEntries(Object.entries(s).filter(([d]) => keep(d))));
+      } catch {}
+    },
+  };
+}
 
 // The GitHub owner/repo of a remote URL (https, ssh or scp form), or null.
 export const githubRepo = (url) => /^(?:https:\/\/|ssh:\/\/git@|git@)github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(String(url).trim())?.[1] ?? null;
@@ -62,8 +108,9 @@ export const adoptedFresh = (name) => `${name} is an adopted session, which --fr
 // One watcher: `inboxLines()` returns the pairs now. `claude` is the found claude (or null), `run` stopAndWake's runner
 // (argv, timeout, cwd). `pr` is cached per worker and head, so gh runs once per commit, not once a pass; a "no PR"
 // only for 10 minutes, so a PR opened later on the same head is still seen, and a failed read not at all.
-export function inboxWatch({ D, claude, run, graceMs = 90_000, now = Date.now, gh = (repo, branch) => openPr(run, D, repo, branch) }) {
+export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000, now = Date.now, gh = (repo, branch) => openPr(run, D, repo, branch) }) {
   const prs = new Map();
+  const streaks = failStreaks(join(D, 'inbox-watch-reads.json'), everyMs); // #1122: the listing's failures
   return async function inboxLines() {
     const t = now();
     const old = (m) => t - Date.parse(m.at) >= graceMs;
@@ -101,10 +148,9 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, now = Date.now, g
     }
     if (!cands.length) return out;
     const list = claude ? await listAgents(run, claude) : undefined;
-    if (!list) {
-      out.push(['inbox-list-failed', `claude agents --json ${claude ? 'failed' : 'was not found'}, so the watch cannot tell which workers' sessions ended with an unread inbox or an unreported PR; it reads again each pass and says nothing more until it can`]);
-      return out;
-    }
+    streaks.step('list', list ? undefined : ['inbox-list-failed', `claude agents --json ${claude ? 'failed' : 'was not found'}, so the watch cannot tell which workers' sessions ended with an unread inbox or an unreported PR`], t, FAIL_WAKE_MS);
+    streaks.save((id) => id === 'list');
+    if (!list) return [...out, ...streaks.line('list')];
     const found = liveAgents(workers, list);
     for (const { w, mine, p } of cands) {
       const a = found.get(w.name);

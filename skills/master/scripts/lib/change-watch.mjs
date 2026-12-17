@@ -21,12 +21,12 @@ import { unread } from '../../../../scripts/lib/inbox.mjs';
 import { quote } from '../../../../scripts/lib/quote.mjs';
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
 import { listAgents, MASTER_VAR, STALL_SETTLE_MS, stalled } from '../../../../scripts/lib/wake.mjs';
-import { githubRepo } from './inbox-watch.mjs';
+import { FAIL_WAKE_MS, failStreaks, githubRepo, RETRY_MS } from './inbox-watch.mjs';
 
+export { FAIL_WAKE_MS, RETRY_MS };
 export const CHANGE_POLL_MS = 300_000;
 export const BEAT_DAY_MS = 86_400_000;
-export const RETRY_MS = 30_000; // a failed CI or remote read is read again after 30 s, doubling up to everyMs
-export const FAIL_WAKE_MS = 900_000; // a read that keeps failing this long is said, once
+const DEAD_LIST = ' dead-list'; // the session listing's streak id: no clone path starts with a space
 const first = (s) => String(s ?? '').trim().split('\n')[0].slice(0, 160);
 
 // The GitHub repo and default branch of a local clone, from git alone (no network), through the watch's async runner
@@ -66,41 +66,29 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
   let gone = [];
   let goneAt = -Infinity;
   const dead = new Map(); // worker -> first time read stalled, so a session starting (no pid for ~2 s) is not dead
-  const ran = new Map(); // repo:run id -> the last verdict of a job read that worked (neverRan)
-  const redOf = new Map(); // dir -> the red lines of its last read that worked, kept open through a failed read
-  const nextAt = new Map(); // dir -> when its CI is read again
-  // #1080: a transient GitHub 5xx is no wake. A clone's failing streak ({ last, failed, key, msg }) is saved in D, since
-  // every --once is a new process; its line shows only once its reads have failed for FAIL_WAKE_MS, under the streak's
-  // first key, so the broker's seen ids keep it to one wake until a read works and ends the streak. `failed` counts only
-  // time a watch saw failing: a gap of more than two polls with no read (no watch ran, the master in a long turn) adds
-  // nothing, so an old saved streak never wakes on one 503, and ends nothing, so a failure that never ends is still
-  // said. A failed read is read again after `failed` (RETRY_MS at least, everyMs at most): the wait about doubles.
-  const streakFile = join(D, 'change-watch-reads.json');
-  const streaks = {};
+  // repo:run id -> the last verdict of a job read that worked (neverRan), saved in D since every --once is a new process
+  // (#1122), and kept only for runs still red, so it does not grow.
+  const ranFile = join(D, 'change-watch-runs.json');
+  const ran = new Map();
   try {
-    for (const [d, s] of Object.entries(readJson(streakFile) ?? {})) if (Number.isFinite(s?.last) && Number.isFinite(s.failed) && typeof s.key === 'string' && typeof s.msg === 'string') streaks[d] = s;
-  } catch {} // missing or damaged: no streak yet
-  let dirty = false;
+    for (const [k, v] of Object.entries(readJson(ranFile) ?? {})) if (typeof v === 'boolean') ran.set(k, v);
+  } catch {} // missing or damaged: no verdict yet
+  let ranSaved = JSON.stringify(Object.fromEntries(ran));
+  const redOf = new Map(); // dir -> the red lines of its last read that worked, kept open through a failed read
+  const listed = new Set(); // repos whose run list a read in this process got: only their verdicts are pruned
+  const nextAt = new Map(); // dir -> when its CI is read again
+  // #1080: a transient GitHub 5xx is no wake: a clone's failing CI or remote read (and the session listing, under
+  // DEAD_LIST) is said only once it has failed for FAIL_WAKE_MS (failStreaks), and is read again after its failing
+  // time (RETRY_MS at least, everyMs at most): the wait about doubles.
+  const streaks = failStreaks(join(D, 'change-watch-reads.json'), everyMs);
   const readRepo = async (dir, t) => {
     const l = await readRed(dir);
     const fail = l.find(([k]) => k.startsWith('main-read-failed:'));
-    dirty ||= Boolean(fail || streaks[dir]);
-    if (!fail) {
-      redOf.set(dir, l);
-      delete streaks[dir];
-      return;
-    }
-    let s = streaks[dir];
-    if (!s || s.last > t) s = streaks[dir] = { last: t, failed: 0, key: fail[0] };
-    const gap = t - s.last;
-    if (gap <= 2 * everyMs) s.failed += gap;
-    Object.assign(s, { last: t, msg: fail[1] });
-    nextAt.set(dir, t + Math.min(everyMs, Math.max(RETRY_MS, s.failed)));
+    const wait = streaks.step(dir, fail, t);
+    if (!fail) redOf.set(dir, l);
+    else nextAt.set(dir, t + wait);
   };
-  const failLine = (dir) => {
-    const s = streaks[dir];
-    return s && s.failed >= FAIL_WAKE_MS ? [[s.key, `${s.msg} (every read failed for ${Math.round(s.failed / 60_000)} min, still retried)`]] : [];
-  };
+  const failLine = (dir) => streaks.line(dir);
   const readRed = async (dir) => {
     const w = await at(dir);
     if (!w) return [];
@@ -112,6 +100,7 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
       runs = r?.exitCode === 0 ? JSON.parse(r.stdout) : undefined;
     } catch {} // not JSON: a failed read below
     if (!Array.isArray(runs)) return [[`main-read-failed:${repo}`, `the change watch could not read ${repo}'s ${branch} CI (${r ? first(r.stderr) || `gh exited ${r.exitCode}` : 'gh did not run or ran past 30 s'}): a red ${branch} there goes unseen until it can`]];
+    listed.add(repo);
     // The newest finished run of each workflow (gh lists newest first); red when it failed.
     const last = new Map();
     // A cancelled or skipped run says nothing about the branch (a newer push cancels one), so it never hides a red one.
@@ -147,8 +136,12 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
     } catch {} // a registry being rewritten: the next read
     if (!workers.length) return [];
     const list = claude ? await listAgents(run, claude) : undefined;
+    const wait = streaks.step(DEAD_LIST, list ? undefined : ['dead-list-failed', `claude agents --json ${claude ? 'failed' : 'was not found'}, so the change watch cannot tell which workers died mid-turn`], t, FAIL_WAKE_MS);
     // A failed read keeps the dead: keys already open, so the same worker is not announced again after it (#1001).
-    if (!list) return [['dead-list-failed', `claude agents --json ${claude ? 'failed' : 'was not found'}, so the change watch cannot tell which workers died mid-turn; it reads again in ${Math.round(everyMs / 60_000)} min`], ...gone.filter(([k]) => workers.some((w) => k.startsWith(`dead:${w.name}:`)))];
+    if (!list) {
+      goneAt = t + wait;
+      return [...streaks.line(DEAD_LIST), ...gone.filter(([k]) => workers.some((w) => k.startsWith(`dead:${w.name}:`)))];
+    }
     const found = liveAgents(workers, list);
     const lines = [];
     for (const w of workers) {
@@ -183,11 +176,17 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
       );
     }
     await Promise.all(reads);
-    if (dirty) {
-      dirty = false;
+    streaks.save((d) => d === DEAD_LIST || dirs.includes(d));
+    // Verdicts of runs no read still shows red are dropped (a key's tail after its prefix is the memo's repo:run id).
+    const red = new Set([...redOf.values()].flat().map(([k]) => k.slice(k.indexOf(':') + 1)));
+    // Only repos whose run list was read in this process: a new watcher's first failed read knows no red run yet.
+    for (const k of ran.keys()) if (listed.has(k.slice(0, k.lastIndexOf(':'))) && !red.has(k)) ran.delete(k);
+    const kept = JSON.stringify(Object.fromEntries(ran));
+    if (kept !== ranSaved) {
       try {
-        writeJsonAtomic(streakFile, Object.fromEntries(dirs.filter((d) => streaks[d]).map((d) => [d, streaks[d]])));
-      } catch {} // an unwritable data folder: the streak lives in this process only
+        writeJsonAtomic(ranFile, Object.fromEntries(ran));
+        ranSaved = kept;
+      } catch {} // an unwritable data folder: the verdicts live in this process only
     }
     return [...dirs.flatMap((d) => [...failLine(d), ...(redOf.get(d) ?? [])]), ...gone];
   };

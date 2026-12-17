@@ -57,7 +57,11 @@ export function deniedOnTimeout(D, since) {
     if (err.code === 'ENOENT') return { rows: [] };
     return { fail: `${MISSED_FILE}: ${first(err)}` };
   }
-  return { rows: linesOf(text).filter((r) => after(r.at, since)).map((r) => `${r.worker}: ${String(r.what ?? '').slice(0, 120)} (${r.why ?? 'denied'})`) };
+  const { torn } = jsonl(text); // #1122: counted as pane-events.jsonl's are; linesOf skips them without a word
+  return {
+    rows: linesOf(text).filter((r) => after(r.at, since)).map((r) => `${r.worker}: ${String(r.what ?? '').slice(0, 120)} (${r.why ?? 'denied'})`),
+    ...(torn && { notes: [`${MISSED_FILE}: ${torn} line${torn === 1 ? '' : 's'} could not be read and ${torn === 1 ? 'was' : 'were'} skipped`] }),
+  };
 }
 
 // Requests the broker answered at once inside quiet hours (quiet-queued.jsonl, scripts/lib/quiet-hours.mjs), for the
@@ -292,7 +296,7 @@ export function learnCount(file, since) {
 // settle throws or still leaves a run older than 24 h without a signal.
 export function settledRows(now, { settle = settleIfDue, pending = pendingRuns } = {}) {
   try {
-    settle({ now: new Date(now) });
+    settle({ now: new Date(now), force: true }); // #1122: a settle stamp under 20 h old must not leave a run past 24 h
   } catch (err) {
     return { rows: [], fail: `skill-usage settle ไม่สำเร็จ: ${first(err)}` };
   }
@@ -368,33 +372,37 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   if (!repoFail && !repos.length) repoFail = 'ไม่มี repo ที่ลงทะเบียนไว้ (broker.json repos ว่างหรือไม่มีไฟล์)';
   gitTimeout(deps.gitTimeout ?? GIT_MS);
   gitDeadline(Date.now() + (deps.totalMs ?? TOTAL_MS)); // the real clock: deps.now is a test's stand-in for the report's time
-  const { ok, unread } = readable(repos);
-  repos = ok;
-  let workers;
-  let regFail = '';
+  let s;
   try {
-    workers = readJson(join(D, 'workers.json'))?.workers ?? [];
-  } catch (err) {
-    regFail = `workers.json: ${first(err)}`;
+    const { ok, unread } = readable(repos);
+    repos = ok;
+    let workers;
+    let regFail = '';
+    try {
+      workers = readJson(join(D, 'workers.json'))?.workers ?? [];
+    } catch (err) {
+      regFail = `workers.json: ${first(err)}`;
+    }
+    const live = deps.live ?? readLive(); // its claude agents rows also judge idle and blocked
+    const pick = (k) => (deps[k] ? { [k]: deps[k] } : {});
+    const noRepos = { fail: repoFail };
+    s = {
+      ...(repoFail ? { merged: noRepos, open: noRepos, red: noRepos } : github(repos, since, { ...pick('gh'), ...pick('slug') })),
+      // Without the registry a registered worktree would read as left behind, and could be offered for the sweep.
+      workers: regFail ? { fail: regFail } : workerRows(D, { reg: workers, agents: live, now }),
+      denied: deniedOnTimeout(D, since),
+      quiet: queuedQuiet(D, since),
+      worktrees: regFail || repoFail ? { fail: regFail || repoFail } : leftBehind({ repos, live, workers }),
+      learn: learnCount(join(configDir(), 'skills', 'onscope-audit', 'runs', 'learn.md'), since),
+      settled: settledRows(now, deps.settled),
+      markFail,
+      unread,
+    };
+    // A section that left a repo out says so, never "none"; its merged PRs unread also keep the mark.
+    if (unread.length) for (const k of ['merged', 'open', 'red', 'worktrees']) s[k] = { ...s[k], fail: [s[k].fail, `${unread.length} repo อ่านไม่ได้ (บรรทัด FAIL ด้านบน)`].filter(Boolean).join('; ') };
+  } finally {
+    gitDeadline(undefined); // #1122: a throw never leaves the deadline set for an in-process caller
   }
-  const live = deps.live ?? readLive(); // its claude agents rows also judge idle and blocked
-  const pick = (k) => (deps[k] ? { [k]: deps[k] } : {});
-  const noRepos = { fail: repoFail };
-  const s = {
-    ...(repoFail ? { merged: noRepos, open: noRepos, red: noRepos } : github(repos, since, { ...pick('gh'), ...pick('slug') })),
-    // Without the registry a registered worktree would read as left behind, and could be offered for the sweep.
-    workers: regFail ? { fail: regFail } : workerRows(D, { reg: workers, agents: live, now }),
-    denied: deniedOnTimeout(D, since),
-    quiet: queuedQuiet(D, since),
-    worktrees: regFail || repoFail ? { fail: regFail || repoFail } : leftBehind({ repos, live, workers }),
-    learn: learnCount(join(configDir(), 'skills', 'onscope-audit', 'runs', 'learn.md'), since),
-    settled: settledRows(now, deps.settled),
-    markFail,
-    unread,
-  };
-  // A section that left a repo out says so, never "none"; its merged PRs unread also keep the mark.
-  if (unread.length) for (const k of ['merged', 'open', 'red', 'worktrees']) s[k] = { ...s[k], fail: [s[k].fail, `${unread.length} repo อ่านไม่ได้ (บรรทัด FAIL ด้านบน)`].filter(Boolean).join('; ') };
-  gitDeadline(undefined);
   const scheduled = o.since === undefined && o.out === undefined;
   const keep = !!markFail || WINDOWED.some((k) => s[k].fail);
   let text = render(s, { since, now });

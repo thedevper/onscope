@@ -26,7 +26,23 @@ test('contextWatch: a worker past the limit is a line keyed by its session; one 
 test('contextWatch: contextLimitTokens sets the threshold; a value that is not a positive number gives 150000', () => {
   const D = data([bg('alpha', S1)]);
   assert.match(contextWatch({ D, limit: 100_000, read: () => 120_000 })[0][1], /^alpha context 120k past 100k: /);
-  for (const limit of [undefined, 'x', -5, 0]) assert.deepEqual(contextWatch({ D, limit, read: () => 120_000 }), [], String(limit));
+  // #1122: only a positive number counts; true read as Number(true), 1 token, and named every worker.
+  for (const limit of [undefined, 'x', -5, 0, true, '100000', [100_000], NaN, Infinity]) assert.deepEqual(contextWatch({ D, limit, read: () => 120_000 }), [], String(limit));
+});
+
+test('#1122: a failed read keeps the lines the last read named, so a worker named once is not named again after it', () => {
+  const D = data([bg('alpha', S1), bg('beta', S2)]);
+  const prev = contextWatch({ D, read: () => 200_000 });
+  assert.deepEqual(prev.map(([k]) => k), [`context:alpha:${S1}`, `context:beta:${S2}`]);
+  // One worker's read fails: its line stays beside the failure, the other is read again.
+  const one = contextWatch({ D, prev, read: (id) => { if (id === S1) throw new Error('busy'); return 200_000; } });
+  assert.deepEqual(one.map(([k]) => k), [`context-read-failed:alpha:${S1}`, `context:alpha:${S1}`, `context:beta:${S2}`]);
+  // The registry fails: every line stays.
+  const bad = tempDir();
+  writeFileSync(join(bad, 'workers.json'), '{');
+  assert.deepEqual(contextWatch({ D: bad, prev, read: () => 0 }).map(([k]) => k), ['context-read-failed', `context:alpha:${S1}`, `context:beta:${S2}`]);
+  // A read that works says only what it reads now: a line it no longer names goes.
+  assert.deepEqual(contextWatch({ D, prev, read: () => 1 }), []);
 });
 
 test('contextWatch: a read that fails is its own line, never silence, and the other workers are still read', () => {

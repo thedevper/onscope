@@ -129,16 +129,18 @@ export const contextLine = (n) => (n === null ? 'context unknown: no usage line 
 // seen keys name it once; under the limit the key drops, and a later crossing names it again. A read that throws is its
 // own line, never silence; null (no usage line yet, or a compaction just ran) is under the limit, and so is a worker
 // just started: no session in its entry yet (worker.mjs writes session: null) or no transcript of it yet.
+// #1122: `prev` is the last read's pairs: a failed read keeps the context lines it named (all of them when workers.json
+// fails, that worker's when its own read fails), so a worker named once is not named again after the failure.
 export const CONTEXT_LIMIT = 150_000;
-export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id) }) {
-  const n = Number(limit);
-  const max = Number.isFinite(n) && n > 0 ? n : CONTEXT_LIMIT;
+export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id), prev = [] }) {
+  const max = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : CONTEXT_LIMIT; // #1122: true is no 1
   const k = `${Math.round(max / 1000)}k`;
+  const kept = (name = '') => (Array.isArray(prev) ? prev : []).filter((p) => String(p?.[0]).startsWith(name ? `context:${name}:` : 'context:'));
   let workers;
   try {
     workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string');
   } catch (err) {
-    return [['context-read-failed', `the watch could not read workers.json (${String(err.message).split('\n')[0].slice(0, 160)}): no worker's context is checked against ${k} until it reads`]];
+    return [['context-read-failed', `the watch could not read workers.json (${String(err.message).split('\n')[0].slice(0, 160)}): no worker's context is checked against ${k} until it reads`], ...kept()];
   }
   const lines = [];
   for (const w of workers) {
@@ -148,7 +150,7 @@ export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextO
       c = read(w.session);
     } catch (err) {
       if (err?.code === 'NO_TRANSCRIPT') continue;
-      lines.push([`context-read-failed:${w.name}:${w.session}`, `${w.name}'s context could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): it is not checked against ${k}; read it with worker.mjs --context ${w.session}`]);
+      lines.push([`context-read-failed:${w.name}:${w.session}`, `${w.name}'s context could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): it is not checked against ${k}; read it with worker.mjs --context ${w.session}`], ...kept(w.name));
       continue;
     }
     if (c !== null && c > max) lines.push([`context:${w.name}:${w.session}`, `${w.name} context ${Math.round(c / 1000)}k past ${k}: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${w.name}`]);
