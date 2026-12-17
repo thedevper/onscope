@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { deniedOnTimeout, github, learnCount, leftBehind, main, prState, queuedQuiet, redRuns, render, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
+import { deniedOnTimeout, github, learnCount, leftBehind, main, prState, queuedQuiet, redRuns, render, settledRows, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
 import { git, gitDeadline, judge, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -393,4 +393,27 @@ test('a spent time budget starts no git call; main reads each repo as unreadable
   main(['--out', join(config, 'r.md')], { now: NOW, repos: [repo], live: [], gh: () => [], slug: () => 'o/app', totalMs: -1 });
   assert.match(readFileSync(join(config, 'r.md'), 'utf8'), /- FAIL: .*: could not read \(the report's time budget was spent before this read\)/);
   assert.match(git(['--version']), /^git version/, 'main leaves no deadline behind');
+});
+
+test('workers (#1167): idle over 24 h and a PR merged or closed after 3 days name the step to take', () => {
+  const D = data({ threads: { slow: { status: 'in-progress', updated: '2026-12-04T00:00' }, old: { status: 'waiting', updated: '2026-12-06T00:00' }, gone: { status: 'waiting', updated: '2026-12-06T00:00' }, fresh: { status: 'waiting', updated: '2026-12-06T00:00' }, bad: { status: 'waiting', updated: '2026-12-06T00:00' } } });
+  const reg = [{ name: 'slow', session: 's1' }, { name: 'old', session: 's2', started: '2026-12-01T00:00:00Z' }, { name: 'gone', session: 's3', started: '2026-12-01T00:00:00Z' }, { name: 'fresh', session: 's4', started: '2026-12-05T00:00:00Z' }, { name: 'bad', session: 's5', started: '2026-12-01T00:00:00Z' }];
+  const prOf = (w) => { if (w.name === 'bad') throw new Error('gh: not signed in'); return { old: 'merged', gone: 'closed' }[w.name] ?? ''; };
+  const r = workerRows(D, { reg, agents: [], now: NOW, prOf });
+  assert.match(r.rows[0], /^slow: ว่าง \(thread ไม่ขยับ \d+ ชม\., ไม่มี session\) ค้างเกิน 24 ชม\.: ปิดด้วย worker\.mjs --end slow \(หรือ --sweep\)$/);
+  assert.deepEqual(r.rows.slice(1), ['old: ลงทะเบียนเกิน 3 วัน PR merged แล้ว: ปิดด้วย worker.mjs --end old (หรือ --sweep)', 'gone: ลงทะเบียนเกิน 3 วัน PR closed แล้ว: ปิดด้วย worker.mjs --end gone (หรือ --sweep)']);
+  assert.deepEqual(r.notes, ['bad: PR อ่านไม่ได้ (gh: not signed in)']);
+});
+
+test('skill-usage settle (#1167): the report settles first; FAIL only when that throws or leaves an overdue run', () => {
+  const none = () => ({ runs: 0, overdue: 0 });
+  let settled = 0;
+  // A quiet day: the settle runs, finds nothing overdue afterwards, no FAIL.
+  assert.deepEqual(settledRows(NOW, { settle: () => { settled++; }, pending: none }), { rows: [] });
+  assert.equal(settled, 1);
+  assert.match(settledRows(NOW, { settle: () => { throw new Error('EACCES: log'); }, pending: none }).fail, /^skill-usage settle ไม่สำเร็จ: EACCES: log$/);
+  const left = settledRows(NOW, { settle: () => {}, pending: () => ({ runs: 3, overdue: 2 }) });
+  assert.match(left.fail, /มี 2 run เก่าเกิน 24 ชม\./);
+  assert.match(render({ ...empty(), settled: left }, { since: SINCE, now: NOW }), /## skill-usage settle\n- FAIL: skill-usage มี 2 run/);
+  assert.doesNotMatch(render({ ...empty(), settled: settledRows(NOW, { settle: () => {}, pending: none }) }, { since: SINCE, now: NOW }), /skill-usage settle/);
 });

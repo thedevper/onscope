@@ -4,10 +4,40 @@
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { atOrAboveHome, configDir, dataDir, real } from './paths.mjs';
-import { readJson } from './io.mjs';
+import { readJson, writeJsonAtomic } from './io.mjs';
 import { quiet } from './sessions.mjs';
 
 export const logPath = () => join(dataDir(), 'skill-usage.jsonl');
+
+// The last time signals were settled (#1167): `settle` writes it, SessionStart runs `settle` when it is older than
+// SETTLE_EVERY_MS, and the morning report says FAIL once it is older than SETTLE_FAIL_MS or missing.
+export const settledPath = () => join(dataDir(), 'skill-usage-settled.json');
+export const SETTLE_EVERY_MS = 20 * 3600e3;
+export const SETTLE_FAIL_MS = 24 * 3600e3;
+export function lastSettled() {
+  try {
+    const at = Date.parse(readJson(settledPath())?.lastAt);
+    return Number.isFinite(at) ? at : null;
+  } catch {
+    return null;
+  }
+}
+// The runs in the log (`runs`) and those older than SETTLE_FAIL_MS with no signal line yet (`overdue`): the ones a
+// settle that did not happen leaves behind. A log that cannot be read counts as no runs.
+export function pendingRuns(now = new Date()) {
+  const rows = readLines(logPath()) ?? [];
+  const done = new Set(rows.filter((r) => typeof r?.signal === 'string').map((r) => r.signal));
+  const runs = rows.filter((r) => typeof r?.skill === 'string' && typeof r.at === 'string');
+  return { runs: runs.length, overdue: runs.filter((r) => r.id && !done.has(r.id) && now - Date.parse(r.at) > SETTLE_FAIL_MS).length };
+}
+// Settles every pending run unless the last settle is newer than `every`; returns whether it ran. No model call.
+export function settleIfDue({ now = new Date(), every = SETTLE_EVERY_MS, force = false } = {}) {
+  const last = lastSettled();
+  if (!force && last !== null && now - last < every) return false;
+  summary({ now, settle: true });
+  writeJsonAtomic(settledPath(), { lastAt: now.toISOString() });
+  return true;
+}
 
 // A run is settled once two typed prompts followed it, or a day passed (the session moved on).
 const SETTLE_MS = 24 * 3600e3;

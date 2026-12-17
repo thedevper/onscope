@@ -22,12 +22,15 @@ import { liveAgents } from '../../../scripts/lib/live.mjs';
 import { linesOf, MISSED_FILE } from '../../../scripts/lib/missed-rows.mjs';
 import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
 import { QUIET_FILE, quietSince } from '../../../scripts/lib/quiet-hours.mjs';
+import { pendingRuns, settleIfDue } from '../../../scripts/lib/skill-usage.mjs';
 import { githubRepo } from './lib/inbox-watch.mjs';
 import { git, gitDeadline, gitTimeout, liveIn, readLive, registeredRepos, sweep } from './lib/worktrees.mjs';
 import { frontmatter } from '../../map/scripts/store.mjs';
 
 const DAY = 24 * 3600_000;
 const IDLE_MS = 2 * 3600_000; // an in-progress thread untouched this long, its session not busy, is idle
+const STALE_MS = DAY; // an idle worker this long is a leftover (#1167)
+const OLD_PR_MS = 3 * DAY; // a worker registered this long whose PR is merged or closed is a leftover
 const MARK = 'morning-report.json';
 const GIT_MS = 20_000; // each git call's limit (#1013); a fetch keeps its own 60 s
 const TOTAL_MS = 300_000; // every git call together (#1014): after it no git call starts, and each read says so
@@ -107,7 +110,15 @@ export function stalls(events, reports) {
 
 // Each registered worker (`reg`, workers.json's list) that is stuck: an approval or question open, a permission prompt
 // waiting, stalled, idle, or done but not ended. `agents`: the live sessions (readLive), or { error }.
-export function workerRows(D, { reg, agents, now }) {
+// A branch's PR state ('merged', 'closed') by gh read, or '' when it has none open or none at all; throws on a failed read.
+const branchPr = (w) => {
+  const slug = slugOf(w.repoPath);
+  if (!slug || !w.branch) return '';
+  const l = ghCall(['pr', 'list', '-R', slug, '--head', w.branch, '--state', 'all', '--limit', '5', '--json', 'state']);
+  return l.some((p) => p.state === 'OPEN') ? '' : l.some((p) => p.state === 'MERGED') ? 'merged' : l.length ? 'closed' : '';
+};
+
+export function workerRows(D, { reg, agents, now, prOf = branchPr }) {
   let st = new Map();
   let stallFail = '';
   let torn = 0;
@@ -123,6 +134,7 @@ export function workerRows(D, { reg, agents, now }) {
   // (kind bg, no state) first, then claude agents' row (kind background, with state): only the latter tells blocked.
   const sessions = listed ? liveAgents(reg, agents.filter((a) => a.kind !== 'bg')) : new Map();
   const rows = [];
+  const prFail = [];
   for (const w of reg) {
     const text = threadText(D, w.thread ?? `thread:${w.name}`);
     const fm = frontmatter(text);
@@ -141,12 +153,21 @@ export function workerRows(D, { reg, agents, now }) {
     else if (!says.length && fm.status === 'in-progress' && listed) {
       const quiet = now - Date.parse(fm.updated);
       const busy = s && (s.status === 'busy' || s.state === 'working');
-      if (!busy && quiet >= IDLE_MS) says.push(`ว่าง (thread ไม่ขยับ ${ago(quiet)}${s ? '' : ', ไม่มี session'})`);
+      if (!busy && quiet >= IDLE_MS) says.push(`ว่าง (thread ไม่ขยับ ${ago(quiet)}${s ? '' : ', ไม่มี session'})${quiet >= STALE_MS ? ` ค้างเกิน 24 ชม.: ปิดด้วย worker.mjs --end ${w.name} (หรือ --sweep)` : ''}`);
+    }
+    // Registered more than 3 days with a merged or closed PR: its work is over, so the step is --end (#1167).
+    if (now - Date.parse(w.started) >= OLD_PR_MS && fm.status !== 'done') {
+      try {
+        const pr = prOf(w);
+        if (pr) says.push(`ลงทะเบียนเกิน 3 วัน PR ${pr} แล้ว: ปิดด้วย worker.mjs --end ${w.name} (หรือ --sweep)`);
+      } catch (err) {
+        prFail.push(`${w.name}: PR อ่านไม่ได้ (${first(err)})`);
+      }
     }
     if (!fm.status) says.push('FAIL: อ่าน thread ไม่ได้');
     if (says.length) rows.push(`${w.name}: ${says.join(', ')}`);
   }
-  const notes = [stallFail, torn ? `pane-events.jsonl: ${torn} line${torn === 1 ? '' : 's'} could not be read and ${torn === 1 ? 'was' : 'were'} skipped, so a stall may be missing` : '', listed ? '' : `idle not judged (${agents?.error ?? 'live sessions not read'})`].filter(Boolean);
+  const notes = [stallFail, ...prFail, torn ? `pane-events.jsonl: ${torn} line${torn === 1 ? '' : 's'} could not be read and ${torn === 1 ? 'was' : 'were'} skipped, so a stall may be missing` : '', listed ? '' : `idle not judged (${agents?.error ?? 'live sessions not read'})`].filter(Boolean);
   return { rows, notes };
 }
 
@@ -266,6 +287,19 @@ export function learnCount(file, since) {
   return { rows: [`${n} ข้อเสนอใหม่ (บอก master ว่า "yes L-…" ต่อข้อ)`] };
 }
 
+// Skill-usage signals (#1167): the report settles them itself first (settleIfDue, no model call: the Skill hook runs
+// right after a run is logged, so the last run before a quiet day is only settled by a later start). FAIL only when that
+// settle throws or still leaves a run older than 24 h without a signal.
+export function settledRows(now, { settle = settleIfDue, pending = pendingRuns } = {}) {
+  try {
+    settle({ now: new Date(now) });
+  } catch (err) {
+    return { rows: [], fail: `skill-usage settle ไม่สำเร็จ: ${first(err)}` };
+  }
+  const { overdue } = pending(new Date(now));
+  return overdue ? { rows: [], fail: `skill-usage มี ${overdue} run เก่าเกิน 24 ชม. ที่ยังไม่ settle หลังรัน settle แล้ว: ดู node scripts/skill-usage.mjs settle --force` } : { rows: [] };
+}
+
 // ---- the file ----
 function section(title, r, empty = 'ไม่มี', count = true) {
   const lines = [`## ${title}${count && r.rows?.length ? ` (${r.rows.length})` : ''}`];
@@ -293,6 +327,7 @@ export function render(s, { since, now }) {
     section('คำขอที่รอช่วงเวลาเงียบ (master ถามเจ้าของรวมกันทีเดียว worker ขอใหม่หลังเวลาเงียบ)', s.quiet),
     section('worktree ที่ค้างไว้', s.worktrees),
     section('learn', s.learn, 'ไม่มี learn.md บนเครื่องนี้', false),
+    ...(s.settled?.fail ? [section('skill-usage settle', s.settled, 'ok', false)] : []),
     '',
   ].join('\n');
 }
@@ -353,6 +388,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     quiet: queuedQuiet(D, since),
     worktrees: regFail || repoFail ? { fail: regFail || repoFail } : leftBehind({ repos, live, workers }),
     learn: learnCount(join(configDir(), 'skills', 'onscope-audit', 'runs', 'learn.md'), since),
+    settled: settledRows(now, deps.settled),
     markFail,
     unread,
   };

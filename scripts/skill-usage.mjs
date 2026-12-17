@@ -1,9 +1,10 @@
 // Skill usage log (#516). See docs/formats.md "Skill usage log".
 //   hook                                   async PostToolUse hook on the Skill tool: appends one run; never prints, never fails
+//   settle [--force]                       settles pending runs unless the last settle is under 20 h old (run by the async Skill PostToolUse hook, #1167)
 //   summary [--since <date>] [--until <date>]   per-skill runs, unmeasured runs and status, correction rate and error rate, as JSON
 import { parseArgs } from 'node:util';
 import { failUncaught, readStdin } from './lib/io.mjs';
-import { append, parseDate, runFromHook, summary } from './lib/skill-usage.mjs';
+import { append, parseDate, runFromHook, settleIfDue, summary } from './lib/skill-usage.mjs';
 
 const [cmd] = process.argv.slice(2);
 if (cmd === 'hook') {
@@ -11,6 +12,18 @@ if (cmd === 'hook') {
     const row = runFromHook(await readStdin());
     if (row) append(row);
   } catch {}
+  // Settling rides on this hook (B4 allows no new hook entry): every skill run checks the stamp, and settles when it is over 20 h old.
+  try {
+    settleIfDue();
+  } catch {}
+} else if (cmd === 'settle') {
+  // By hand or the report's fix: settles pending runs when the last settle is over 20 h old (--force: now). Never prints.
+  try {
+    settleIfDue({ force: process.argv.includes('--force') });
+  } catch (e) {
+    console.error(`skill usage: settle failed: ${e.message}`);
+    process.exit(1);
+  }
 } else if (cmd === 'summary') {
   failUncaught((msg) => {
     console.error(`skill usage: ${msg}`);

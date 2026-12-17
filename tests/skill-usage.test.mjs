@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { run, tempDir } from './helpers.mjs';
+import { ROOT, run, tempDir } from './helpers.mjs';
 import { isCorrection, signalsFrom } from '../scripts/lib/skill-usage.mjs';
 
 const SCRIPT = 'scripts/skill-usage.mjs';
@@ -337,4 +337,74 @@ test('summary counts a run whose only failures were plain exits in exits, not in
   writeFileSync(file, readFileSync(file, 'utf8') + JSON.stringify({ at: '2026-01-01T00:00:00.000Z', session: 's0', skill: 'onscope:review', version: '9.9.9', repo: 'r', id: 'p1', transcript: null }) + '\n' + JSON.stringify({ signal: 'p1', at: '2026-01-02T00:00:00.000Z', correction: false, error: true }) + '\n');
   const before = summarize(env).skills['onscope:review'];
   assert.deepEqual([before.known, before.errors, before.exits, before.mixed], [3, 2, 1, 1]);
+});
+
+test('settle (#1167): runs when never settled or over 20 h old, writes its stamp, and does nothing while fresh', () => {
+  const { env, wt, file } = setup();
+  const stamp = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'skill-usage-settled.json');
+  hook(env, skillCall('onscope:review', 't1', { cwd: wt, transcript_path: join(wt, 'gone.jsonl') }));
+  // Backdate the run so it settles as unknown (transcript gone, older than a day).
+  const old = rows(file).map((r) => ({ ...r, at: '2020-01-01T00:00:00.000Z' }));
+  writeFileSync(file, old.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  rmSync(stamp, { force: true }); // the hook already stamped once: start from never settled
+  const r1 = run(SCRIPT, { args: ['settle'], env });
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.equal(r1.stdout, '');
+  assert.ok(rows(file).some((r) => r.signal === 't1'), 'the pending run is settled');
+  const first = JSON.parse(readFileSync(stamp, 'utf8')).lastAt;
+  assert.ok(Date.now() - Date.parse(first) < 60_000);
+  // Fresh: a second call touches nothing.
+  const before = readFileSync(file, 'utf8');
+  run(SCRIPT, { args: ['settle'], env });
+  assert.equal(JSON.parse(readFileSync(stamp, 'utf8')).lastAt, first);
+  assert.equal(readFileSync(file, 'utf8'), before);
+  // Older than 20 h: runs again.
+  writeFileSync(stamp, JSON.stringify({ lastAt: new Date(Date.now() - 21 * 3600e3).toISOString() }));
+  run(SCRIPT, { args: ['settle'], env });
+  assert.ok(Date.now() - Date.parse(JSON.parse(readFileSync(stamp, 'utf8')).lastAt) < 60_000);
+});
+
+test('the Skill hook settles old runs by itself when the last settle is over 20 h old (#1167)', () => {
+  const { env, wt, file } = setup();
+  const stamp = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'skill-usage-settled.json');
+  hook(env, skillCall('onscope:review', 't1', { cwd: wt, transcript_path: join(wt, 'gone.jsonl') }));
+  writeFileSync(file, rows(file).map((r) => JSON.stringify({ ...r, at: '2020-01-01T00:00:00.000Z' })).join('\n') + '\n');
+  writeFileSync(stamp, JSON.stringify({ lastAt: new Date(Date.now() - 21 * 3600e3).toISOString() }));
+  hook(env, skillCall('onscope:review', 't2', { cwd: wt, transcript_path: join(wt, 'gone.jsonl') }));
+  assert.ok(rows(file).some((r) => r.signal === 't1'), 'the old run is settled by the hook');
+  assert.ok(Date.now() - Date.parse(JSON.parse(readFileSync(stamp, 'utf8')).lastAt) < 60_000);
+});
+
+test('pendingRuns counts runs and those over 24 h old with no signal (#1167)', async () => {
+  const { env, wt, file } = setup();
+  hook(env, skillCall('onscope:review', 't1', { cwd: wt }));
+  hook(env, skillCall('onscope:review', 't2', { cwd: wt }));
+  const [a, b] = rows(file);
+  writeFileSync(file, [{ ...a, at: '2020-01-01T00:00:00.000Z' }, b, { signal: 'x' }].map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const was = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = env.CLAUDE_CONFIG_DIR;
+  try {
+    const { pendingRuns } = await import('../scripts/lib/skill-usage.mjs');
+    assert.deepEqual(pendingRuns(new Date()), { runs: 2, overdue: 1 });
+    writeFileSync(file, JSON.stringify({ signal: a.id }) + '\n' + JSON.stringify({ ...a, at: '2020-01-01T00:00:00.000Z' }) + '\n');
+    assert.deepEqual(pendingRuns(new Date()), { runs: 1, overdue: 0 });
+  } finally {
+    if (was === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = was;
+  }
+});
+
+test('settle prints its error and exits 1 when it cannot run; the hook stays silent (#1167)', () => {
+  const { env, wt } = setup();
+  hook(env, skillCall('onscope:review', 't1', { cwd: wt }));
+  // The stamp's path is a folder, so the write of the stamp fails.
+  const stamp = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'skill-usage-settled.json');
+  rmSync(stamp, { force: true });
+  mkdirSync(stamp);
+  const r = run(SCRIPT, { args: ['settle', '--force'], env });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /^skill usage: settle failed: /);
+  const h = hook(env, skillCall('onscope:review', 't2', { cwd: wt }));
+  assert.equal(h.code, 0);
+  assert.equal(h.stderr, '');
 });
