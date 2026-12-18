@@ -813,6 +813,68 @@ async function reasked(input, worker, D) {
   }
 }
 
+// #1181: the call's whole key (missed.mjs callKey: tool, folder and every input field) and its short ref for the
+// question (quiet-hours.mjs callRef), or undefined when they cannot be made: the call is then held without one, as before.
+async function heldRef(input) {
+  try {
+    const { callKey } = await import('./missed.mjs');
+    const { callRef } = await import('./lib/quiet-hours.mjs');
+    const key = callKey(input.tool_name, input.tool_input, input.cwd);
+    return { key, ref: callRef(key) };
+  } catch (err) {
+    process.stderr.write(`onscope broker: the call's ref was not made (${String(err?.message ?? err).split('\n')[0]})\n`);
+    return undefined;
+  }
+}
+
+// #1181: true when the owner's yes lets this held call through once: approvals.jsonl holds an allow by the owner (a pane
+// press read with --approved, or the master's --approve on the owner's words) on a question of this worker's whose text
+// names `(call <ref>)` with its first choice; it is the last decision on that question, made after this worker's quiet-hours row with the same
+// ref and within the hour, and not used yet. Its use is recorded under the approvals lock (by owner, proof quiet-yes),
+// so a second run needs a new yes. Any failure reads as false: the call is held as before.
+// The hold is matched on the whole key, never the ref alone: a worker could grind a second call whose 48-bit ref
+// collides with an approved one's (security review of PR #1188); it never has a held row with that call's key.
+async function quietYes(input, worker, D, { key, ref }) {
+  try {
+    const lib = await import('../skills/master/scripts/lib/approve.mjs');
+    const { QUIET_FILE, appendLine } = await import('./lib/quiet-hours.mjs');
+    const file = join(D, lib.APPROVALS_FILE);
+    if (!existsSync(file)) return false;
+    const since = startedMs(worker); // a name is used again after --end; a missing start allows none, as reoffered
+    if (!Number.isFinite(since)) return false;
+    const rows = lib.entries(join(D, QUIET_FILE)).filter((r) => r?.worker === worker.name && r.ref === ref && Number.isFinite(Date.parse(r.at)) && Date.parse(r.at) >= since);
+    // Two held calls under one ref (a collision, or a ground one): the question cannot say which, so neither runs.
+    if (new Set(rows.map((r) => r.key)).size !== 1) return false;
+    const holds = rows.filter((r) => r.key === key).map((r) => Date.parse(r.at));
+    if (!holds.length) return false;
+    const heldAt = Math.min(...holds);
+    const tag = `(call ${ref})`;
+    const { withLock } = await import('./lib/lock.mjs');
+    return withLock(file, () => {
+      const all = lib.entries(file);
+      const now = Date.now();
+      const mine = all.filter((r) => r?.worker === worker.name);
+      const used = new Set(mine.filter((r) => r.proof === 'quiet-yes').map((r) => `${r.carried}@${r.carriedAt}`));
+      const last = (id) => mine.filter((r) => r.id === id && r.kind !== lib.WAKE_FAILED && r.kind !== lib.GO && r.by !== 'switch' && r.via !== 'broker').at(-1);
+      const yes = mine.findLast((r) => {
+        if (!(r.kind === 'question' && r.by === 'owner' && (r.via === 'pane' || r.via === 'master') && r.decision === 'allow' && typeof r.what === 'string' && (r.choice === undefined || lib.choiceLabel(r.choice) === lib.choicesOf(r.what)[0]) && r.what.includes(tag) && r.what.split('(call q-').length === 2)) return false; // one ref: one yes, one call
+        const t = Date.parse(r.via === 'pane' && r.promptAt ? r.promptAt : r.at);
+        return t > heldAt && now - t < lib.RELAY_MS && t <= now + 5000 && last(r.id) === r && !used.has(`${r.id}@${r.at}`);
+      });
+      if (!yes) return false;
+      // The master asked the question again after this yes: the yes answered the earlier ask, so the new one waits
+      // for its own answer (as worker.mjs --approved says NOT APPROVED). asks.jsonl is worker.mjs ASKS_FILE.
+      const yesAt = Date.parse(yes.via === 'pane' && yes.promptAt ? yes.promptAt : yes.at);
+      if (lib.entries(join(D, 'asks.jsonl')).some((r) => r?.worker === worker.name && r.id === yes.id && Date.parse(r.at) > yesAt)) return false;
+      appendLine(file, allowLine(lib, input, worker, { by: 'owner', proof: 'quiet-yes', carried: yes.id, carriedAt: yes.at, ref }));
+      return true;
+    });
+  } catch (err) {
+    process.stderr.write(`onscope broker: the owner's yes for the held call was not read (${String(err?.message ?? err).split('\n')[0]})\n`);
+    return false;
+  }
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
   await reasked(input, worker, D);
@@ -849,6 +911,11 @@ async function serve(input, worker, D) {
   // never shown in the pane. A request that hits a gate (money, a permanent delete, production, sending to other
   // people), or may, still waits; so does any request whose allow cannot be recorded.
   if (await approvalsAuto(input, worker, D)) answer('allow');
+  // #1181: the owner's recorded yes on a question naming this held call's ref; a push the switch asks about and a merge
+  // keep their own paths (a grant, the go).
+  const call1181 = !why.text && !held ? await heldRef(input) : undefined;
+  const ref = call1181?.ref;
+  if (call1181 && (await quietYes(input, worker, D, call1181))) answer('allow');
   const queue = join(D, 'queue');
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);
@@ -866,7 +933,7 @@ async function serve(input, worker, D) {
     const call = { tool: input.tool_name, input: input.tool_input, cwd: input.cwd };
     let kept = true;
     try {
-      recordQuiet(D, { at: at.toISOString(), worker: worker.name, id: `${at.getTime()}-${process.pid}`, what: requestLine(call), until: isoLocal(quietEnd(quiet, at).getTime()), tool: call.tool, cwd: call.cwd, ...(why.text && { pushAsks: why.text }), ...(why.text && why.by && { asksBy: why.by }) });
+      recordQuiet(D, { at: at.toISOString(), worker: worker.name, id: `${at.getTime()}-${process.pid}`, what: requestLine(call), until: isoLocal(quietEnd(quiet, at).getTime()), tool: call.tool, cwd: call.cwd, ...(call1181 && call1181), ...(why.text && { pushAsks: why.text }), ...(why.text && why.by && { asksBy: why.by }) });
     } catch (err) {
       // Unrecorded, the morning report would not list it: it waits as outside quiet hours, so a miss is still recorded.
       kept = false;
@@ -877,7 +944,7 @@ async function serve(input, worker, D) {
       // As a timeout's answer (unansweredBy): a go or grant reason leads with its own words and is the master's to settle.
       const lead = why.text ? `${asksLead(why.by)}: ${why.text}. ` : '';
       const rerun = why.text && why.by ? ' Once the master has done what the reason asks, run the same call again.' : '';
-      answer('deny', `${lead}${quietAnswer(quiet)}${split ? ` ${SPLIT}` : ''}${rerun}`);
+      answer('deny', `${lead}${quietAnswer(quiet, ref)}${split ? ` ${SPLIT}` : ''}${rerun}`);
     }
   }
 

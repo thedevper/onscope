@@ -41,11 +41,16 @@ export function quietEnd(win, date) {
 }
 
 const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
-export const quietAnswer = (win) => `The owner is away until ${hhmm(win.end)} (quiet hours ${win.text}), so this call did not run and was not shown to the owner; it is no timeout and no deny by the owner. Put it in your thread's waiting_on_owner, naming the call, carry on with other work that does not need it, and ask again after ${hhmm(win.end)}. The master asks the queued calls together when the owner is back. If the owner types a yes in your own session, it does not let this call through: the broker cannot tell the owner's words from any other text in a worker session. Tell the master in one line, naming the call; the master records the owner's yes (a push: a push grant, push-grant.mjs --grant, then run it as git push origin HEAD:<branch>; any other call: the master's --ask and the owner's answer), and then run the same call again.`;
+// #1181: the held call's ref, from its exact-call key (missed.mjs callKey: tool, folder and input), so an owner's yes on
+// a question naming it lets that call through and no other (broker.mjs quietYes).
+export const callRef = (key) => `q-${String(key).slice(0, 12)}`;
+export const quietAnswer = (win, ref) => `The owner is away until ${hhmm(win.end)} (quiet hours ${win.text}), so this call did not run and was not shown to the owner; it is no timeout and no deny by the owner. Put it in your thread's waiting_on_owner, naming the call, carry on with other work that does not need it, and ask again after ${hhmm(win.end)}. The master asks the queued calls together when the owner is back. ${ref ? 'A yes the owner types in your own session lets this call through only once worker.mjs --approved records it on an [อนุมัติ] question naming its ref (below)' : 'If the owner types a yes in your own session, it does not let this call through'}: the broker cannot tell the owner's words from any other text in a worker session. Tell the master in one line, naming the call; the master records the owner's yes (a push: a push grant, push-grant.mjs --grant, then run it as git push origin HEAD:<branch>; any other call: the master's --ask and the owner's answer), and then run the same call again.${ref ? ` The owner's yes on an [อนุมัติ] question lets this call through only when the question names its ref, (call ${ref}), such as "[อนุมัติ] <what the call does> (call ${ref}) [yes | not yet]" in your waiting_on_owner (the pane shows it; the owner may be awake) or in the master's --ask: once that yes is recorded (a pane press read with --approved, or the master's --approve), run the same call again, unchanged, within the hour; it runs once.` : ''}`;
 
 // One line; a last line torn by a crash is ended first, so it never glues onto this record.
-export function recordQuiet(D, rec) {
-  const file = join(D, QUIET_FILE);
+export const recordQuiet = (D, rec) => appendLine(join(D, QUIET_FILE), { ...rec, kind: KIND });
+// #1181: approvals.jsonl's quiet-yes use goes through it too: glued onto a torn line it would not parse, and the yes
+// would read as unused.
+export function appendLine(file, rec) {
   let last;
   let fd;
   try {
@@ -61,7 +66,7 @@ export function recordQuiet(D, rec) {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-  appendFileSync(file, `${last !== undefined && last !== 10 ? '\n' : ''}${JSON.stringify({ ...rec, kind: KIND })}\n`, { mode: 0o600 });
+  appendFileSync(file, `${last !== undefined && last !== 10 ? '\n' : ''}${JSON.stringify(rec)}\n`, { mode: 0o600 });
 }
 
 // The ledger's rows of kind queued-quiet since `since` (ms), and how many lines did not parse; a missing file is none,

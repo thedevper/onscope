@@ -6,7 +6,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { inQuiet, QUIET_FILE, quietAnswer, quietEnd, quietSince, quietWindow, recordQuiet } from '../scripts/lib/quiet-hours.mjs';
+import { callKey } from '../scripts/missed.mjs';
+import { callRef, inQuiet, QUIET_FILE, quietAnswer, quietEnd, quietSince, quietWindow, recordQuiet } from '../scripts/lib/quiet-hours.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const BROKER = join(ROOT, 'scripts', 'broker.mjs');
@@ -76,8 +77,8 @@ function setup(quietHours, grants = []) {
   writeFileSync(join(D, 'push-grants.jsonl'), grants.map((r) => `${JSON.stringify(r)}\n`).join(''));
   return { D, env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg } };
 }
-function broker(s, command, cwd = WT) {
-  const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'session-worker-1', cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+function broker(s, command, cwd = WT, session = 'session-worker-1') {
+  const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: session, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
   const t0 = Date.now();
   const r = spawnSync(process.execPath, [BROKER], { env: s.env, input, encoding: 'utf8', timeout: 20_000 });
   return { decision: JSON.parse(r.stdout).hookSpecificOutput.decision, ms: Date.now() - t0, stderr: r.stderr };
@@ -121,20 +122,182 @@ test('inside quiet hours the answer keeps the push switch\'s reason and the spli
 
 // #1161: a worker read the owner's "push it", typed in its own session, as the yes and ran the push again; the broker
 // cannot tell the owner's words from any other text there, so the answer says the yes goes through the master.
-test('inside quiet hours the answer says an owner\'s yes typed in the worker\'s session passes nothing: the master records it, then the same call runs again', () => {
+// #1181: a held call with a ref takes a typed yes once --approved records it on a question naming the ref.
+test('inside quiet hours the answer says an owner\'s yes typed in the worker\'s session passes nothing by itself: the master or --approved records it, then the same call runs again', () => {
   const grant = { at: new Date().toISOString(), kind: 'grant', id: 'a-0000beef', worker: 'worker-1', started: STARTED, branches: ['feat/a'], by: 'owner', via: 'master' };
   const s = setup(`${hm(-60)}-${hm(60)}`);
-  const yes = /If the owner types a yes in your own session, it does not let this call through: .*Tell the master in one line, naming the call; the master records the owner's yes \(a push: a push grant, push-grant\.mjs --grant, then run it as git push origin HEAD:<branch>; any other call: the master's --ask and the owner's answer\), and then run the same call again\./;
+  const rest = /: the broker cannot tell the owner's words from any other text in a worker session\. Tell the master in one line, naming the call; the master records the owner's yes \(a push: a push grant, push-grant\.mjs --grant, then run it as git push origin HEAD:<branch>; any other call: the master's --ask and the owner's answer\), and then run the same call again\./;
   const push = broker(s, 'git push origin HEAD:feat/a');
   const other = broker(s, 'npm publish --dry-run');
   for (const r of [push, other]) {
     assert.equal(r.decision.behavior, 'deny');
-    assert.match(r.decision.message, yes);
+    assert.match(r.decision.message, rest);
   }
+  assert.match(push.decision.message, /If the owner types a yes in your own session, it does not let this call through: /);
+  assert.doesNotMatch(push.decision.message, /\(call q-/, 'a push the switch asks about has no ref');
+  assert.match(other.decision.message, /A yes the owner types in your own session lets this call through only once worker\.mjs --approved records it on an \[อนุมัติ\] question naming its ref \(below\): /);
   // The master's grant is what lets the re-run through in quiet hours, unchanged; nothing else does.
   writeFileSync(join(s.D, 'push-grants.jsonl'), `${JSON.stringify(grant)}\n`);
   assert.equal(broker(s, 'git push origin HEAD:feat/a').decision.behavior, 'allow');
   assert.equal(broker(s, 'npm publish --dry-run').decision.behavior, 'deny');
+});
+
+// #1181: the owner pressed yes in the pane on the worker's [อนุมัติ] question for a held call (--approved printed
+// APPROVED), and the same call was held again. The answer names the call's ref; an owner yes recorded on a question that
+// names it lets that exact call through once, inside quiet hours too; no yes, another call or a second run stays held.
+test('#1181: an owner yes recorded on a question naming the held call\'s ref runs that call once, and no other', () => {
+  const s = setup(`${hm(-60)}-${hm(60)}`);
+  const first = broker(s, 'curl -s https://qa.example.com');
+  assert.equal(first.decision.behavior, 'deny');
+  const ref = /\(call (q-[0-9a-f]{12})\)/.exec(first.decision.message)?.[1];
+  assert.ok(ref, first.decision.message);
+  assert.equal(rows(join(s.D, QUIET_FILE)).at(-1).ref, ref);
+  // Another call has its own ref; the same call from another folder too.
+  const other = /\(call (q-[0-9a-f]{12})\)/.exec(broker(s, 'curl -s https://other.example.com').decision.message)[1];
+  assert.notEqual(other, ref);
+  const q = `[อนุมัติ] run the read-only check (call ${ref}) [yes | not yet]`;
+  const yes = (fields) => writeFileSync(join(s.D, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'worker-1', id: 'a-0000cafe', kind: 'question', what: q, decision: 'allow', choice: 'yes', by: 'owner', via: 'pane', promptAt: new Date().toISOString(), ...fields })}\n`);
+  // Not the owner's, a no, or another worker's: still held.
+  for (const f of [{ by: 'master' }, { decision: 'deny', choice: 'not yet' }, { worker: 'worker-2' }, { promptAt: new Date(Date.now() - 2 * 3600_000).toISOString() }]) {
+    yes(f);
+    assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'deny', JSON.stringify(f));
+  }
+  // A question naming two refs is no yes for either: one yes lets one call through.
+  yes({ what: `[อนุมัติ] run both checks (call ${ref}) (call ${other}) [yes | not yet]` });
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'deny', 'two refs');
+  // A yes the owner took back (a later no on the same question) is no yes.
+  yes({});
+  writeFileSync(join(s.D, 'approvals.jsonl'), `${readFileSync(join(s.D, 'approvals.jsonl'), 'utf8')}${JSON.stringify({ at: new Date().toISOString(), worker: 'worker-1', id: 'a-0000cafe', kind: 'question', what: q, decision: 'deny', by: 'owner', via: 'pane', promptAt: new Date().toISOString() })}\n`);
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'deny', 'taken back');
+  yes({});
+  assert.equal(broker(s, 'curl -s https://other.example.com').decision.behavior, 'deny', 'a yes for one call lets no other through');
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'allow', 'the owner\'s yes runs the call');
+  assert.equal(rows(join(s.D, 'approvals.jsonl')).at(-1).proof, 'quiet-yes', 'its use is recorded');
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'deny', 'once only');
+  // The master's --approve on the owner's yes in the master chat counts the same way.
+  writeFileSync(join(s.D, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'worker-1', id: 'a-0000feed', kind: 'question', what: q, decision: 'allow', by: 'owner', via: 'master', promptAt: new Date().toISOString() })}\n`);
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'allow');
+});
+
+test('#1181: a yes pressed before the call was held, or for a ref this worker was never given, lets nothing through', () => {
+  const s = setup(`${hm(-60)}-${hm(60)}`);
+  const ref = /\(call (q-[0-9a-f]{12})\)/.exec(broker(s, 'curl -s https://qa.example.com').decision.message)[1];
+  const press = (at, worker = 'worker-1') => writeFileSync(join(s.D, 'approvals.jsonl'), `${JSON.stringify({ at, worker, id: 'a-0000cafe', kind: 'question', what: `[อนุมัติ] run it (call ${ref}) [yes | no]`, decision: 'allow', by: 'owner', via: 'pane', promptAt: at })}\n`);
+  press(new Date(Date.now() - 60_000).toISOString());
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'deny', 'pressed before the hold');
+  // Another worker running the same call, with the same ref, on worker-1's yes or on its own yes before its own hold.
+  const reg = JSON.parse(readFileSync(join(s.D, 'workers.json'), 'utf8'));
+  reg.workers.push({ name: 'worker-2', session: 'session-worker-2', worktree: WT, started: STARTED });
+  writeFileSync(join(s.D, 'workers.json'), JSON.stringify(reg));
+  const before = new Date().toISOString();
+  press(before);
+  assert.equal(broker(s, 'curl -s https://qa.example.com', WT, 'session-worker-2').decision.behavior, 'deny', 'worker-1\'s yes');
+  press(before, 'worker-2');
+  assert.equal(broker(s, 'curl -s https://qa.example.com', WT, 'session-worker-2').decision.behavior, 'deny', 'worker-2 was never held before the yes');
+  // A changed command is another call, so worker-1's yes does not pass it either.
+  press(new Date().toISOString());
+  assert.equal(broker(s, 'curl -s https://qa.example.com/x').decision.behavior, 'deny');
+});
+
+// PR #1188 security review: the ref is 48 bits, so a worker could grind a second call whose ref collides with an
+// approved one's. The hold is matched on the call's whole key: a held row with the same ref but another call's key (as a
+// collision leaves it) lets nothing through.
+test('#1181: a held row with the ref but another call\'s key, as a ref collision leaves it, lets nothing through', () => {
+  const s = setup(`${hm(-60)}-${hm(60)}`);
+  const first = broker(s, 'curl -s https://qa.example.com');
+  const ref = /\(call (q-[0-9a-f]{12})\)/.exec(first.decision.message)[1];
+  const held = rows(join(s.D, QUIET_FILE)).at(-1);
+  assert.match(held.key, /^[0-9a-f]{64}$/, 'the row keeps the whole key');
+  writeFileSync(join(s.D, QUIET_FILE), `${JSON.stringify({ ...held, key: '0'.repeat(64) })}\n`);
+  const at = new Date().toISOString();
+  writeFileSync(join(s.D, 'approvals.jsonl'), `${JSON.stringify({ at, worker: 'worker-1', id: 'a-0000cafe', kind: 'question', what: `[อนุมัติ] run it (call ${ref}) [yes | no]`, decision: 'allow', by: 'owner', via: 'pane', promptAt: at })}\n`);
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'deny');
+});
+
+// PR #1188 master review: each way a yes must not pass, one case each; held rows written directly where the broker's
+// own answer cannot make them (a push the switch asks about, an older hold, two keys under one ref).
+test('#1181: a no choice, a request record, a push the switch asks about, a stale or early press, a later start, a re-ask or two held keys let nothing through', () => {
+  const CMD = 'curl -s https://qa.example.com';
+  const iso = (ms) => new Date(ms).toISOString();
+  const key = callKey('Bash', { command: CMD }, WT);
+  const ref = callRef(key);
+  const q = `[อนุมัติ] run the read-only check (call ${ref}) [yes | not yet]`;
+  const fresh = () => {
+    const s = setup(`${hm(-60)}-${hm(60)}`);
+    const held = (at, k = key, r = ref, more = {}) => writeFileSync(join(s.D, QUIET_FILE), `${existsSync(join(s.D, QUIET_FILE)) ? readFileSync(join(s.D, QUIET_FILE), 'utf8') : ''}${JSON.stringify({ at: iso(at), kind: 'queued-quiet', worker: 'worker-1', id: `${at}-1`, what: `Bash: ${CMD}`, tool: 'Bash', cwd: WT, key: k, ref: r, ...more })}\n`);
+    const yes = (at, fields = {}) => writeFileSync(join(s.D, 'approvals.jsonl'), `${JSON.stringify({ at: iso(at), worker: 'worker-1', id: 'a-0000cafe', kind: 'question', what: q, decision: 'allow', choice: 'yes', by: 'owner', via: 'pane', promptAt: iso(at), ...fields })}\n`);
+    return { s, held, yes, run: (cmd = CMD) => broker(s, cmd).decision.behavior };
+  };
+  const now = Date.now();
+  // The control: a hold and a later yes run the call.
+  let c = fresh();
+  c.held(now - 60_000);
+  c.yes(now - 30_000);
+  assert.equal(c.run(), 'allow', 'control');
+  // The master's --approve recorded with the second choice is no yes, whatever its decision field says.
+  c = fresh();
+  c.held(now - 60_000);
+  c.yes(now - 30_000, { via: 'master', choice: 'not yet', promptAt: undefined });
+  assert.equal(c.run(), 'deny', 'choice not yet');
+  // An owner allow of kind request holding the tag is no answer to a question.
+  c = fresh();
+  c.held(now - 60_000);
+  c.yes(now - 30_000, { kind: 'request' });
+  assert.equal(c.run(), 'deny', 'kind request');
+  // A push the switch asks about keeps its own path, even with a held row and a yes naming its computed ref.
+  c = fresh();
+  const PUSH = 'git push origin HEAD:feat/a';
+  const pkey = callKey('Bash', { command: PUSH }, WT);
+  c.held(now - 60_000, pkey, callRef(pkey), { pushAsks: 'push auto asks' });
+  c.yes(now - 30_000, { what: `[อนุมัติ] push it (call ${callRef(pkey)}) [yes | not yet]` });
+  assert.equal(c.run(PUSH), 'deny', 'push with a switch reason');
+  // A press 61 minutes old, after an older hold: past the hour.
+  c = fresh();
+  c.held(now - 2 * 3600_000);
+  c.yes(now - 61 * 60_000);
+  assert.equal(c.run(), 'deny', '61 minutes old');
+  // A press at exactly the hold's time is not after it.
+  c = fresh();
+  const t = now - 60_000;
+  c.held(t);
+  c.yes(t);
+  assert.equal(c.run(), 'deny', 'press at the hold');
+  // The worker started after the hold (a name used again after --end): the old hold is not this worker's.
+  c = fresh();
+  c.held(now - 120_000);
+  c.yes(now - 30_000);
+  const reg = JSON.parse(readFileSync(join(c.s.D, 'workers.json'), 'utf8'));
+  reg.workers[0].started = iso(now - 90_000);
+  writeFileSync(join(c.s.D, 'workers.json'), JSON.stringify(reg));
+  assert.equal(c.run(), 'deny', 'started after the hold');
+  // The master asked the question again after the yes: the yes answered the earlier ask. An ask before it is answered.
+  c = fresh();
+  c.held(now - 60_000);
+  c.yes(now - 30_000);
+  writeFileSync(join(c.s.D, 'asks.jsonl'), `${JSON.stringify({ at: iso(now - 40_000), worker: 'worker-1', id: 'a-0000cafe', what: q })}\n`);
+  assert.equal(c.run(), 'allow', 'asked before the yes');
+  c = fresh();
+  c.held(now - 60_000);
+  c.yes(now - 30_000);
+  writeFileSync(join(c.s.D, 'asks.jsonl'), `${JSON.stringify({ at: iso(now - 10_000), worker: 'worker-1', id: 'a-0000cafe', what: q })}\n`);
+  assert.equal(c.run(), 'deny', 'asked again after the yes');
+  // Two held calls under one ref (forced here): the question cannot say which, so neither runs.
+  c = fresh();
+  c.held(now - 60_000);
+  c.held(now - 50_000, '0'.repeat(64));
+  c.yes(now - 30_000);
+  assert.equal(c.run(), 'deny', 'two keys under one ref');
+});
+
+// PR #1188 master review: a torn last line in approvals.jsonl must not swallow the yes's use record, or the yes would
+// read as unused and run the call again.
+test('#1181: a yes followed by a torn line runs the call once only', () => {
+  const s = setup(`${hm(-60)}-${hm(60)}`);
+  const ref = /\(call (q-[0-9a-f]{12})\)/.exec(broker(s, 'curl -s https://qa.example.com').decision.message)[1];
+  const at = new Date().toISOString();
+  writeFileSync(join(s.D, 'approvals.jsonl'), `${JSON.stringify({ at, worker: 'worker-1', id: 'a-0000cafe', kind: 'question', what: `[อนุมัติ] run it (call ${ref}) [yes | no]`, decision: 'allow', by: 'owner', via: 'pane', promptAt: at })}\n{"at":"${at}","worker":"wor`);
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'allow');
+  assert.equal(broker(s, 'curl -s https://qa.example.com').decision.behavior, 'deny', 'once only');
 });
 
 test('inside quiet hours a ledger that cannot be written leaves the request waiting as usual, so it is never lost unseen', () => {
