@@ -25,7 +25,10 @@ const TYPED = new RegExp(
     '|(?:พิมพ์|กรอก)|(?:ใส่|ระบุ).*(?:เอง|ที่นี่|ในแชท))',
   'i',
 );
+// `paste the logs into the PR` names where a worker puts something, so it is no typed text; a label that names the
+// chat, the pane or a thing the owner would type (token, email, list...) stays refused (#1122).
+const WORKER_ACTION = /^\s*(?:enter|paste)\b(?!.*\b(?:chat|pane|here|below|message|reply|token|key|password|email|address|name|list|text|value|url)\b).*\b(?:into|onto)\b/i;
 export const typedChoice = (question) => {
   const m = /\[([^\]]*)\]\s*$/.exec(question);
-  return m ? m[1].split('|').map((c) => c.trim()).find((c) => TYPED.test(c)) : undefined;
+  return m ? m[1].split('|').map((c) => c.trim()).find((c) => TYPED.test(c) && !WORKER_ACTION.test(c)) : undefined;
 };

@@ -117,7 +117,7 @@ test('AC3.9 bot install --dry-run prints the exact orca automations create call 
   assert.deepEqual(s.calls(), []);
 });
 
-test('AC3.9 bot install creates the automation once, and leaves one of the same name as it is', () => {
+test('AC3.9b bot install creates the automation once, and leaves one of the same name as it is', () => {
   const s = setup({ 'automations list': { automations: [] }, 'automations create': { automation: { id: 'a1' } } });
   const r = s.install();
   assert.equal(r.code, 0, r.stderr);

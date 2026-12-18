@@ -457,3 +457,56 @@ test('#657 slice 3: write refuses instruction-shaped lines aimed at the reader',
   const r = write(ok, didnt(ok, 'Running the suite near midnight without a frozen clock failed.\n'));
   assert.equal(r.code, 0, r.stderr);
 });
+
+// #1122: a Thai cue word is a cue only as a phrase: ใช้ and สำหรับ alone ("a helper for tests") are no cue.
+test('#1122: Thai ใช้ and สำหรับ alone are no cue; as a phrase they are', () => {
+  const s = setup();
+  const w = (name, d) => run(SCRIPT, { env: s.env, args: ['write', '--name', name, '--description', d, '--pr', PR, '--checks', 'c', '--steps', s.steps] });
+  for (const d of ['ตัวช่วยสำหรับเทสต์นาฬิกา', 'เครื่องมือที่ใช้กับนาฬิกา']) assert.equal(w('look-alike', d).code, 1, d);
+  for (const [i, d] of ['ใช้ตอนเทสต์พัง', 'ใช้เมื่อเทสต์พัง', 'สำหรับเมื่อเทสต์พัง'].entries()) assert.equal(w(`cue-${i}`, d).code, 0, d);
+});
+
+// #1122: a `## ` line inside a fenced block of the Steps is code, not the next section.
+test('#1122: a fenced "## " line in Steps does not end the section', () => {
+  const s = setup();
+  const repo = join(s.home, 'work', 'example-app');
+  const into = join(repo, '.claude', 'skills');
+  const target = join(into, 'freeze-clock');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, 'SKILL.md'), `---\nname: freeze-clock\ndescription: "when a test fails near midnight"\nsource-pr: ${PR}\nsource-version: 2\nadopted: 2026-11-01\n---\n\n# freeze-clock\n\n## Steps\n1. Old step.\n\`\`\`md\n## Old fenced\n\`\`\`\n\n## Notes\nKeep me.\n\n## Source\n- Version: 2\n`);
+  writeFileSync(s.steps, '1. Write the heading:\n```md\n## Fenced heading\nbody line\n```\n2. Done.\n');
+  const w = run(SCRIPT, { env: s.env, args: ['write', '--patch', 'freeze-clock', '--pr', PR, '--checks', 'c', '--steps', s.steps, '--repo', repo] });
+  assert.equal(w.code, 0, w.stderr);
+  const a = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', into] });
+  assert.equal(a.code, 0, a.stderr);
+  const now = readFileSync(join(target, 'SKILL.md'), 'utf8');
+  assert.match(now, /## Steps\n1\. Write the heading:\n```md\n## Fenced heading\nbody line\n```\n2\. Done\.\n\n## Notes\nKeep me\./);
+  assert.doesNotMatch(now, /Old fenced|Old step/);
+});
+
+// #1122: CommonMark fences: an inline ```span``` opens none, a closing fence is as long as its opening, and a fenced
+// `## Steps` in an earlier section is not the Steps section.
+test('#1122: fence reading follows CommonMark (inline span, longer opening fence, fenced target heading)', () => {
+  const cases = [
+    ['inline span', '1. Use ```x``` here.\n2. Done.\n', '## Steps\n1. Old.\n'],
+    ['four-backtick block', '1. Show:\n````md\n```\n## Inside\n````\n2. Done.\n', '## Steps\n1. Old.\n'],
+    ['fenced target heading', '1. New.\n', '## Intro\n```md\n## Steps\n1. Fake.\n```\n\n## Steps\n1. Old.\n'],
+  ];
+  for (const [label, steps, head] of cases) {
+    const s = setup();
+    const repo = join(s.home, 'work', 'example-app');
+    const into = join(repo, '.claude', 'skills');
+    const target = join(into, 'freeze-clock');
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, 'SKILL.md'), `---\nname: freeze-clock\ndescription: "when a test fails near midnight"\nsource-pr: ${PR}\nsource-version: 2\nadopted: 2026-11-01\n---\n\n# freeze-clock\n\n${head}\n## Notes\nKeep me.\n\n## Source\n- Version: 2\n`);
+    writeFileSync(s.steps, steps);
+    const w = run(SCRIPT, { env: s.env, args: ['write', '--patch', 'freeze-clock', '--pr', PR, '--checks', 'c', '--steps', s.steps, '--repo', repo] });
+    assert.equal(w.code, 0, `${label}: ${w.stderr}`);
+    const a = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', into] });
+    assert.equal(a.code, 0, `${label}: ${a.stderr}`);
+    const now = readFileSync(join(target, 'SKILL.md'), 'utf8');
+    assert.ok(now.includes(`## Steps\n${steps}\n## Notes\nKeep me.`), `${label}:\n${now}`);
+    assert.doesNotMatch(now, /Old\./, label);
+    if (label === 'fenced target heading') assert.match(now, /## Intro\n```md\n## Steps\n1\. Fake\.\n```/, 'the fenced text stays in Intro');
+  }
+});

@@ -15,7 +15,8 @@ export function pickBase(root, explicit, minutes = 10) {
   const cur = git('symbolic-ref', '--quiet', '--short', 'HEAD');
   const current = cur.status === 0 ? cur.stdout.trim() : null;
   // A detached HEAD has no current branch, so a local branch (not origin/...) that sits at HEAD counts as the checked-out one.
-  const head = current === null ? git('rev-parse', 'HEAD').stdout.trim() : null;
+  const headRead = current === null ? git('rev-parse', 'HEAD') : null;
+  const head = headRead?.status === 0 ? headRead.stdout.trim() : null;
   let best = null;
   let self = null;
   for (const ref of explicit ? [explicit] : BASE_CANDIDATES) {

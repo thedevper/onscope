@@ -70,8 +70,9 @@ function mergedPr(url) {
 const MAX_LINES = 200;
 const MAX_OPEN = 20;
 // A description is a cue: it says when to use the skill, so it holds one of these words.
-// Thai has no word breaks, so its cue words match as plain substrings (a heuristic: หลังคา also passes).
-const CUE = /\b(when|whenever|before|after|if|while)\b|เมื่อ|ก่อน|หลัง|ถ้า|ใช้|สำหรับ|ตอนที่/i;
+// Thai has no word breaks, so its cue words match as plain substrings (a heuristic: หลังคา also passes). ใช้ and
+// สำหรับ alone are too common ("ตัวช่วยสำหรับเทสต์"), so they count only as a phrase (ใช้เมื่อ, ใช้ตอน, สำหรับเมื่อ).
+const CUE = /\b(when|whenever|before|after|if|while)\b|เมื่อ|ก่อน|หลัง|ถ้า|ตอนที่|ใช้ตอน/i;
 // Similarity to an existing skill: plain word overlap (Jaccard) of the lower-case words of at least 3 letters.
 const NAME_NEAR = 0.6;
 const DESC_NEAR = 0.3;
@@ -150,11 +151,38 @@ function aimedLine(text, didnt) {
 
 // Replace a `## <heading>` section's body (up to the next `## ` heading), or add the section before `## Source`, else
 // at the end.
+// CommonMark fences: which lines are a fence line or inside one. An opening fence is 3+ backticks or tildes (a backtick
+// fence has no backtick later on its line, so ```x``` is an inline span); a closing fence is the same character, at
+// least as long, with only spaces after it. A heading on a masked line is code, never a heading.
+function fenceMask(lines) {
+  let open = null;
+  return lines.map((line) => {
+    if (open) {
+      const c = /^ {0,3}(`{3,}|~{3,}) *$/.exec(line);
+      if (c && c[1][0] === open[0] && c[1].length >= open.length) open = null;
+      return true;
+    }
+    const o = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!o || (o[1][0] === '`' && o[2].includes('`'))) return false;
+    open = o[1];
+    return true;
+  });
+}
+// Index of the line `## <heading>` (or, with no heading, the first `## ` line) after `from`, outside every fence.
+function findHeading(lines, from, heading) {
+  const mask = fenceMask(lines);
+  for (let i = from + 1; i < lines.length; i++) {
+    if (mask[i]) continue;
+    if (heading === undefined ? /^## /.test(lines[i]) : lines[i].trim() === `## ${heading}`) return i;
+  }
+  return -1;
+}
+const nextHeading = (lines, from) => findHeading(lines, from);
 function setSection(text, heading, body) {
   const lines = text.replace(/\s+$/, '').split('\n');
-  const at = lines.findIndex((l) => l.trim() === `## ${heading}`);
+  const at = findHeading(lines, -1, heading);
   if (at >= 0) {
-    let end = lines.findIndex((l, i) => i > at && /^## /.test(l));
+    let end = nextHeading(lines, at);
     if (end < 0) end = lines.length;
     lines.splice(at, end - at, `## ${heading}`, body, ...(end < lines.length ? [''] : []));
   } else {
@@ -165,9 +193,9 @@ function setSection(text, heading, body) {
 }
 const section = (text, heading) => {
   const lines = text.split('\n');
-  const at = lines.findIndex((l) => l.trim() === `## ${heading}`);
+  const at = findHeading(lines, -1, heading);
   if (at < 0) return null;
-  let end = lines.findIndex((l, i) => i > at && /^## /.test(l));
+  let end = nextHeading(lines, at);
   if (end < 0) end = lines.length;
   return lines.slice(at + 1, end).join('\n').trim();
 };
