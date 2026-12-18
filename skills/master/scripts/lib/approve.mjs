@@ -335,9 +335,11 @@ export function pressedProof(all, id, name, now = Date.now(), { choice, plain, o
 // by a number on the list the master's reply showed, or "all" of a list that shows it; a bare "merge" only when that
 // reply showed it alone.
 const MERGE = /\bmerge\b|\bsquash\b|เมิร์จ|เมิร์ส/i;
+const WAIT = String.raw`รอ(?!บ(?:นี้|แรก|เดียว|(?:ที่)?\s*\d|\s*$))`;
 // An exception ("merge all except refund") reads as a stop too: the order names the worker only to leave it out; so do
 // a condition, a deferral, a question and a conflict: none is an order to merge now.
-const STOP = /\b(?:stop|cancel|hold|wait|no|not|never|don'?t|can'?t|cannot|except|but|without|skip|later|after|until|unless|when|if|conflicts?)\b|\?|หยุด|ยกเลิก|อย่า(?!ง)|ห้าม|รอ|ถ้า|หลัง|ไม่|ยกเว้น|เว้น/i;
+// #1122: รอ waits, but not inside รอบ when the round is this one or a numbered one (WAIT, the one token mergeYes reads too).
+const STOP = new RegExp(String.raw`\b(?:stop|cancel|hold|wait|no|not|never|don'?t|can'?t|cannot|except|but|without|skip|later|next|after|until|unless|when|if|conflicts?)\b|\?|หยุด|ยกเลิก|อย่า(?!ง)|ห้าม|${WAIT}|ถ้า|หลัง|ไม่|ยกเว้น|เว้น`, 'i');
 const ALL = /\ball\b|ทั้งหมด|ทุกตัว|ทุกอัน/i;
 // A numbered line of the master's reply ("1. refund PR #3"): the list an order's numbers pick from.
 const LIST = /^\s*(?:[-*]\s*)?(\d{1,3})[.)]\s+(.*)$/m;
@@ -353,8 +355,8 @@ const MERGE_FIRST = /^(?:merge|squash|เมิร์จ|เมิร์ส)(?![
 // outside order ("after #11", "หลัง #11") or a window ("in window", "until 12:00") is.
 // #1122: รอ is not read inside รอบ when the round is this one or a numbered one ("merge รอบนี้", "รอบ 2", "รอบที่ 2",
 // "รอบแรก", "รอบเดียว", "อีกรอบ"), and only there: รอบอส, รอยืนยัน and รอดู wait, and a later round defers ("รอบหน้า",
-// "รอบถัดไป", "รอบที่ผมสั่ง"), so it is no yes.
-const NO_IN_CHOICE = /\b(?:no|not|never|don'?t|can'?t|cannot|cancel|stop|skip|wait|hold|later|when|if|unless|without|except|but|once)\b|\?|ไม่|อย่า(?!ง)|ห้าม|ยกเลิก|หยุด|รอ(?!บ(?:นี้|แรก|เดียว|(?:ที่)?\s*\d|\s*$))|ถ้า|ยกเว้น|เว้น|เมื่อ|ทีหลัง|ไว้ก่อน/i;
+// "รอบถัดไป", "รอบที่ผมสั่ง"), so it is no yes; nor is a next round or time in English ("merge next round").
+const NO_IN_CHOICE = new RegExp(String.raw`\b(?:no|not|never|don'?t|can'?t|cannot|cancel|stop|skip|wait|hold|later|next|when|if|unless|without|except|but|once)\b|\?|ไม่|อย่า(?!ง)|ห้าม|ยกเลิก|หยุด|${WAIT}|ถ้า|ยกเว้น|เว้น|เมื่อ|ทีหลัง|ไว้ก่อน`, 'i');
 // The question's own words, without its tag and its trailing [a | b] choices: what it asks, not what it offers.
 const askedWords = (question) => unTagged(String(question ?? '')).replace(/\[[^\]]*\|[^\]]*\][^[]*$/, '');
 export const mergeYes = (question, choice) => isMerge(askedWords(question))

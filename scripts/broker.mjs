@@ -865,7 +865,11 @@ async function quietYes(input, worker, D, { key, ref }) {
       // The master asked the question again after this yes: the yes answered the earlier ask, so the new one waits
       // for its own answer (as worker.mjs --approved says NOT APPROVED). asks.jsonl is worker.mjs ASKS_FILE.
       const yesAt = Date.parse(yes.via === 'pane' && yes.promptAt ? yes.promptAt : yes.at);
-      if (lib.entries(join(D, 'asks.jsonl')).some((r) => r?.worker === worker.name && r.id === yes.id && Date.parse(r.at) > yesAt)) return false;
+      // #1122: an asks.jsonl that exists but cannot be read may hold that re-ask, so the read throws (the catch below
+      // holds the call) rather than reading as no ask, as lib.entries would.
+      const asks = join(D, 'asks.jsonl');
+      const asked = existsSync(asks) ? readFileSync(asks, 'utf8').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }) : [];
+      if (asked.some((r) => r?.worker === worker.name && r.id === yes.id && Date.parse(r.at) > yesAt)) return false;
       appendLine(file, allowLine(lib, input, worker, { by: 'owner', proof: 'quiet-yes', carried: yes.id, carriedAt: yes.at, ref }));
       return true;
     });

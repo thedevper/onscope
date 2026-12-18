@@ -3,7 +3,7 @@
 // both read. #1135: a merge yes for a later window stays good until that window's stated end (mergeUntil), at most 24 h.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mergeYes, mergeUntil } from '../skills/master/scripts/lib/approve.mjs';
+import { isStop, mergeYes, mergeUntil } from '../skills/master/scripts/lib/approve.mjs';
 
 test('#1138 AC8.10: a merge question in any language with a yes choice that starts with merge is a merge yes', () => {
   const yes = [
@@ -95,4 +95,19 @@ test('#1122: a yes after midnight inside a weekday-named overnight window ends a
   // A window with its own date next Tuesday is not tonight's, though the weekday named was yesterday's: the cap.
   const dated = '[อนุมัติ] merge PR #1 into main in window Tue 2026-12-22 23:00-02:00 [merge | not yet]';
   assert.equal(mergeUntil(dated, at(2026, 12, 16, 0, 30)), at(2026, 12, 16, 0, 30) + 24 * HOUR);
+});
+
+// #1122 follow-up: an English deferral to a next round or time is no yes, as รอบหน้า is not ("merge later" already was).
+test('#1122: a merge choice that puts the merge off to a next round or time is no merge yes', () => {
+  const merge = '[อนุมัติ] merge PR #12 into main [merge | not yet]';
+  for (const c of ['merge next round', 'Merge next time', 'merge in the next round', 'merge next week', 'merge later']) assert.equal(mergeYes(merge, c), false, c);
+  for (const c of ['merge now', 'merge this round', 'merge after #11']) assert.equal(mergeYes(merge, c), true, c);
+});
+
+// #1122 follow-up: a typed merge order naming this round or a numbered one is no stop (as mergeYes reads รอบ); a wait
+// written with รอ and a later round still stop; a deferral to a next round or time stops in English too.
+test('#1122: isStop reads รอบนี้ and a numbered round as no stop, and รอ, รอก่อน, รอบหน้า and next round as a stop', () => {
+  for (const t of ['merge รอบนี้', 'merge refund รอบนี้เลย', 'merge รอบ 2', 'merge รอบที่ 2', 'merge รอบแรก', 'merge อีกรอบ']) assert.equal(isStop(t), false, t);
+  for (const t of ['merge รอ', 'merge รอก่อน', 'merge รอผมสั่ง', 'merge รอบหน้า', 'merge รอบถัดไป', 'merge รอบอสสั่ง', 'merge next round', 'merge next time', 'merge later'])
+    assert.equal(isStop(t), true, t);
 });

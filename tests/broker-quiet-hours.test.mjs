@@ -86,10 +86,12 @@ function broker(s, command, cwd = WT, session = 'session-worker-1') {
 const rows = (f) => (existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
 test('inside quiet hours a request is answered at once with the owner\'s return, queued for the morning, no timeout', () => {
-  const s = setup(`${hm(-60)}-${hm(60)}`);
+  // The window's end is read once: a minute that turns between the setup and the assert must not change it.
+  const end = hm(60);
+  const s = setup(`${hm(-60)}-${end}`);
   const r = broker(s, 'npm publish --dry-run');
   assert.equal(r.decision.behavior, 'deny');
-  assert.match(r.decision.message, new RegExp(`^The owner is away until ${hm(60)} \\(quiet hours .*waiting_on_owner.*ask again after ${hm(60)}\\.`));
+  assert.match(r.decision.message, new RegExp(`^The owner is away until ${end} \\(quiet hours .*waiting_on_owner.*ask again after ${end}\\.`));
   assert.doesNotMatch(r.decision.message, /No answer from the owner/);
   assert.equal(rows(join(s.D, 'missed.jsonl')).length, 0, 'not a timeout');
   const [q, ...more] = rows(join(s.D, QUIET_FILE));
@@ -281,6 +283,20 @@ test('#1181: a no choice, a request record, a push the switch asks about, a stal
   c.yes(now - 30_000);
   writeFileSync(join(c.s.D, 'asks.jsonl'), `${JSON.stringify({ at: iso(now - 10_000), worker: 'worker-1', id: 'a-0000cafe', what: q })}\n`);
   assert.equal(c.run(), 'deny', 'asked again after the yes');
+  // #1122: a later ask of another worker, or of another id, is no re-ask of this yes.
+  for (const [label, row] of [['another worker', { worker: 'worker-2', id: 'a-0000cafe' }], ['another id', { worker: 'worker-1', id: 'a-0000beef' }]]) {
+    c = fresh();
+    c.held(now - 60_000);
+    c.yes(now - 30_000);
+    writeFileSync(join(c.s.D, 'asks.jsonl'), `${JSON.stringify({ at: iso(now - 10_000), what: q, ...row })}\n`);
+    assert.equal(c.run(), 'allow', label);
+  }
+  // #1122: an asks.jsonl that exists but cannot be read may hold a re-ask, so the call stays held (fail closed).
+  c = fresh();
+  c.held(now - 60_000);
+  c.yes(now - 30_000);
+  mkdirSync(join(c.s.D, 'asks.jsonl'));
+  assert.equal(c.run(), 'deny', 'asks.jsonl unreadable');
   // Two held calls under one ref (forced here): the question cannot say which, so neither runs.
   c = fresh();
   c.held(now - 60_000);
