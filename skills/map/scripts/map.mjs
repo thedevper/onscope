@@ -7,7 +7,7 @@ import { readJson, readStdinText } from '../../../scripts/lib/io.mjs';
 import { liveSessions, quiet, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { dataDir, home, real, under } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
-import { isGate, isReview, MARKS, oneMark } from '../../../mods/lib/marks.mjs';
+import { isGate, isReview, MARKS, oneMark, typedChoice } from '../../../mods/lib/marks.mjs';
 
 // Marks (mods/lib/marks.mjs, brief.md): [อนุมัติ] a gate; [รีวิว] a review item the worker already acted on (its
 // ตัดสินเอง recorded), which waits for no answer and never keeps a thread from done (owner 2026-11-16).
@@ -271,6 +271,9 @@ const cmds = {
       const qs = (o.waiting ?? []).map((q) => oneMark(S.oneLine(q, 1200).replaceAll(';;', ';'))).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(MARKS, '').trim());
       const bare = qs.find((q) => !/\[[^\]]*\]\s*$/.test(q));
       if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with its choices in brackets, [choice 1 | choice 2]; a question is at most 200 characters and each choice at most 60 (or [] for an open question with none). Nothing was written.`);
+      // #1177: a press sends only the label, so a choice that tells the owner to type text never gets its text.
+      const typed = qs.map(typedChoice).find(Boolean);
+      if (typed) fail(`--waiting choice "${typed.slice(0, 60)}" asks the owner to type text: a press sends only the label, so make each choice a complete answer, or ask the master to collect the text in chat. Nothing was written.`);
       // One question set at a time (owner 2026-11-05): the pane sends a set's answers together, once every
       // question of it is answered. A write keeps the open set's id while it still holds one of its questions
       // (one added, one reworded while another stays, the answered ones taken out after a partial send); a new set starts when

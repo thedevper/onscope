@@ -252,3 +252,8 @@ test('the brief template stays under its size ceiling and keeps the context rule
   assert.ok(Buffer.byteLength(brief) <= 12288, `brief.md is ${Buffer.byteLength(brief)} bytes, over 12288: cut a line before adding one`);
   assert.match(brief, /\*\*Context is your budget \(#1147\):\*\* read docs, ledgers and logs by `grep -n` or a line range, never a whole long file/);
 });
+
+// #1177: a press sends only the choice label, so a choice that asks for typed text never gets it.
+test('the brief says a choice is a complete answer, never an instruction to type (#1177)', () => {
+  assert.match(readBrief(), /Choices are whole answers, never "type …"/);
+});

@@ -1245,3 +1245,18 @@ test('a one-line field other than the note keeps its 500 cap, and a cut warns wi
   assert.match(readFileSync(dom('threads', 'cut.md'), 'utf8'), new RegExp(`^- ${'n'.repeat(500)}$`, 'm'));
   assert.doesNotMatch(map(['thread', 'shop-demo', 'cut', '--session', 's1', '--next', 'short']).stderr, /over its/);
 });
+
+test('thread --waiting refuses a choice that asks the owner to type text (#1177); look-alikes pass', () => {
+  const { map, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', 'merge PR #1? [merge | wait]', '--session', 'sess-t']);
+  for (const bad of ['which addresses? [type the addresses (แนะนำ) | only a@example.com]', '[อนุมัติ] send? [Enter the list | no]', 'who? [a | paste your token here]', 'ที่อยู่? [พิมพ์ที่อยู่ | ไม่ส่ง]', 'ที่อยู่? [กรอกอีเมล | ไม่ส่ง]', 'x? [write the list here | no]', 'x? [list them below | no]', 'x? [ใส่ที่อยู่เอง | no]']) {
+    const res = map(['thread', 'shop-demo', 'bots', '--waiting', bad, '--session', 'sess-t']);
+    assert.notEqual(res.code, 0, bad);
+    assert.match(res.stderr, /asks the owner to type text: a press sends only the label/, bad);
+    assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: merge PR #1\? \[merge \| wait\]$/m, `${bad}: nothing written`);
+  }
+  for (const good of ['which language? [TypeScript (แนะนำ) | Python]', 'commit kind? [type: fix | type: feat]', 'access? [write access only | read only]', 'which list? [list view | grid]', 'ส่งไหม? [ส่งเลย | ไม่ส่ง]', 'Add coverage? [write a test (แนะนำ) | skip]', 'x? [list all items | only the first]', 'x? [write the docs | not now]', 'x? [ใส่ test | ไม่ใส่]', 'x? [ใส่ cache | ข้าม]', 'x? [ระบุใน README | ข้าม]']) {
+    ok(['thread', 'shop-demo', 'bots', '--waiting', good, '--session', 'sess-t']);
+  }
+});
