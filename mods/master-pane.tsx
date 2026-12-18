@@ -37,7 +37,7 @@ import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import { scopeGlobs } from '../skills/master/scripts/lib/globs.mjs'
 import { APPROVALS_FILE, LATE_MARGIN_MS, RELAY_MS, WAKE_FAILED } from '../skills/master/scripts/lib/approvals.mjs'
-import { answersById, ANSWERS_FILE, linesOf, MISSED_FILE, openMissed, REOFFER_MS, TAIL, wholeCall } from '../scripts/lib/missed-rows.mjs'
+import { answersById, ANSWERS_FILE, linesOf, MISSED_FILE, openMissed, QUIET_FILE, REOFFER_MS, TAIL, wholeCall } from '../scripts/lib/missed-rows.mjs'
 import type { AnswerLine, MissedLine, OpenMissed } from '../scripts/lib/missed-rows.mjs'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
@@ -121,7 +121,9 @@ let askedColumns: number | undefined // the dock width last asked for
 let lastDecidedAt = -Infinity // a keyed อนุมัติ pressed this soon (CONFIRM_MS) after a decision is ignored
 let theme: Theme | undefined // read from $.store on first draw
 const armed = new Map<string, number>() // `${stem} ${nonce}` of destructive requests pressed once -> when
-const inFlight = new Map<string, number>() // stems whose press is still being handled -> when it began (#1139: a drop says how long)
+const inFlight = new Map<string, { since?: number }>() // stems whose press is still being handled -> when it began, once the clock answered (#1139: a drop says how long)
+const QUEUED_DENY_MS = 15_000 // #1122: a Deny kept behind a press that has not settled this long is tried anyway
+const denyBound = new WeakSet<{ since?: number }>() // presses in flight whose queued-Deny bound is armed (one each)
 const queued = new Map<string, () => Promise<unknown>>() // a Deny pressed while its card's press was in flight
 const deciding = new Set<string>() // stems decide() is writing, marked before its first await
 // `${worker}\n${question}` -> the choice sent to that worker, until its question changes. An answered question
@@ -790,15 +792,15 @@ async function readMissed($: EngineInterface, D: string, list: Worker[], threads
     keepParsed(path, e, lines)
     return lines
   }
-  const [missed, answered] = await Promise.all([read<MissedLine>(MISSED_FILE), read<AnswerLine>(ANSWERS_FILE)])
+  const [missed, answered, quiet] = await Promise.all([read<MissedLine>(MISSED_FILE), read<AnswerLine>(ANSWERS_FILE), read<MissedLine>(QUIET_FILE)])
   // Name -> start: a name reused after --end never gets the earlier worker's misses (a missing start offers none).
   const startOf = (w: Worker) => (/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(w.started ?? '') ? Date.parse(w.started!) : NaN)
   const wanting = new Map(list.filter(w => WORKER_NAME.test(w.name) && !['done', 'parked'].includes(threads.find(t => w.thread && t.id === w.thread)?.status ?? '')).map(w => [w.name, startOf(w)]))
   for (const id of [...missedPressed]) if (answered.some(a => a.id === id)) missedPressed.delete(id)
-  const open = openMissed(missed, answered, wanting, await $.clock.now())
+  const open = openMissed(missed, answered, wanting, await $.clock.now(), quiet) // #1122: calls held for quiet hours too
   for (const id of [...armedMissed.keys()]) if (!open.some(m => m.id === id)) armedMissed.delete(id)
   return open.map(m => {
-    if (!wholeCall(m)) return { ...m, askOnly: true }
+    if (m.quiet || !wholeCall(m)) return { ...m, askOnly: true } // #1122: a quiet row is never allowed here (allowFor reads missed.jsonl only)
     const req: Request = { stem: m.id, id: m.id, nonce: '', tool: m.tool, input: m.input, cwd: String(m.cwd ?? ''), session: String(m.session ?? ''), worker: m.worker, createdMs: Date.parse(m.at), expiresMs: 0 }
     const clone = list.find(w => w.name === m.worker)?.worktree
     return { ...m, req, danger: destructive(req, clone, jobTmp(configDir(D), req.session)) }
@@ -1105,11 +1107,12 @@ async function answerMissed($: EngineInterface, m: Missed, allow: boolean, drawn
   await note($, 'missed.answered', { id: m.id, worker: m.worker, decision, what: m.what ?? null })
   $.ui.invalidate('ui.render')
   const call = `${m.id} (${m.what ?? m.tool ?? 'call'})`
+  const why = m.quiet ? 'which was held for quiet hours' : 'which timed out while the owner was away'
   const said = !allow
-    ? `The owner denied your call ${call}, which timed out while the owner was away. Do not run it; record it in your thread and carry on.`
+    ? `The owner denied your call ${call}, ${why}. Do not run it; record it in your thread and carry on.`
     : !m.askOnly
-      ? `The owner allowed your call ${call}, which timed out while the owner was away. Run exactly that call again now, unchanged, within ${REOFFER_MS / 60_000} minutes: it runs once without asking. If that work is already done another way, do not run it: run node ${D}/bin/worker.mjs --missed-done ${m.worker} ${m.id} instead. This allow is sent once.`
-      : `The owner wants your call ${call}, which timed out while the owner was away, asked again. Run that call again now if you still need it: it asks once more in the pane, with the whole call on its card, and the owner answers it.`
+      ? `The owner allowed your call ${call}, ${why}. Run exactly that call again now, unchanged, within ${REOFFER_MS / 60_000} minutes: it runs once without asking. If that work is already done another way, do not run it: run node ${D}/bin/worker.mjs --missed-done ${m.worker} ${m.id} instead. This allow is sent once.`
+      : `The owner wants your call ${call}, ${why}, asked again. Run that call again now if you still need it: it asks once more in the pane, with the whole call on its card, and the owner answers it.`
   const { where, agent, found, old, adopted } = await findWorker($, m.worker)
   // #1124: no item ever checks a missed answer's landing after, so its wake is sent only once the worker's transcript
   // shows it (MISSED_CONFIRM_MS, as worker.mjs --wake, #1115); Claude Code's "woke session" words alone were logged
@@ -2774,6 +2777,26 @@ async function redrawPane($: EngineInterface) {
   $.ui.invalidate('ui.render')
 }
 
+// #1122: the bound of a Deny queued behind a press in flight (`held`). The press settled meanwhile: its own end ran
+// the Deny. Else the Deny is tried now, and the toast and log say what it did: denied, decided first, or not yet
+// (the earlier press is still writing: the Deny is kept, so that press's end runs it or says it lost).
+async function tryQueuedDeny($: EngineInterface, stem: string, held: { since?: number }) {
+  const next = queued.get(stem)
+  if (!next || inFlight.get(stem) !== held) return
+  queued.delete(stem)
+  const ok = await next().catch(err => (toast($, `onscope: ทำไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`), false))
+  const done = decided.get(stem)
+  const outcome = ok === true ? 'denied' : done ? 'decided first' : 'still writing'
+  void note($, 'press.queued-ran', { stem, boundSecs: QUEUED_DENY_MS / 1000, outcome }).catch(() => undefined)
+  if (outcome === 'denied') toast($, `onscope: คำสั่งก่อนหน้าของคำขอนี้ค้างเกิน ${QUEUED_DENY_MS / 1000} วินาที จึงปฏิเสธเลย`)
+  else if (done) toast($, `onscope: คำขอนี้${done}ก่อน จึงไม่ได้ปฏิเสธ`)
+  else if (inFlight.get(stem) === held) {
+    if (!queued.has(stem)) queued.set(stem, next)
+    toast($, 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังเขียนอยู่ จึงยังปฏิเสธไม่ได้ จะปฏิเสธต่อทันทีที่เสร็จ')
+  } else onPress($, next, stem, true)() // the earlier press ended meanwhile without a decision: the Deny goes now
+  $.ui.invalidate('ui.render')
+}
+
 // One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight
 // (its own Button's work, nothing else); any other press meanwhile is refused with a toast.
 function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string, waits = false): () => void {
@@ -2782,21 +2805,31 @@ function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string
     // A press that reaches the plugin leaves a line, so a press that does nothing shows whether it arrived at all.
     void note($, 'press', { stem: stem ?? null }).catch(() => undefined)
     if (stem !== undefined) {
-      const since = inFlight.get(stem)
-      if (since !== undefined) {
+      const held = inFlight.get(stem)
+      if (held !== undefined) {
         // How long the earlier press has run, so a send that never settles shows in the log (and the toast says so).
         // The clock itself, not the poll's: the poll's stands still while polls stall (#1122, PR #1154), the time the log is read for.
+        // #1122: a press whose clock has not answered yet has no start: unknown, never the poll's time.
         if (waits) queued.set(stem, work)
-        void $.clock.now().catch(() => pollNow).then(n => {
-          const secs = Math.max(0, Math.round((n - since) / 1000))
+        // #1122: a Deny kept behind a press that never settles is tried once QUEUED_DENY_MS has passed, past that
+        // press's own timeouts (its link and rm, 5 s each). One timer per press in flight; it tries whichever Deny is
+        // queued then. A decision is first-wins (link refuses an existing target), so the try says what it did.
+        if (waits && !denyBound.has(held)) {
+          denyBound.add(held)
+          $.clock.after(QUEUED_DENY_MS, () => void tryQueuedDeny($, stem, held))
+        }
+        void $.clock.now().catch(() => NaN).then(n => {
+          const secs = held.since === undefined || !Number.isFinite(n) ? null : Math.max(0, Math.round((n - held.since) / 1000))
           void note($, 'press.dropped', { stem, why: waits ? 'lock held, kept to run after' : 'lock held', heldSecs: secs }).catch(() => undefined)
-          toast($, `${waits ? 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ' : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ'}${secs >= 60 ? ` (ค้างมา ${secs} วินาทีแล้ว ถ้ายังไม่เสร็จ บอก master)` : ''}`)
+          toast($, `${waits ? `onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ หรือภายใน ${QUEUED_DENY_MS / 1000} วินาที` : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ'}${secs !== null && secs >= 60 ? ` (ค้างมา ${secs} วินาทีแล้ว ถ้ายังไม่เสร็จ บอก master)` : ''}`)
         })
         return
       }
-      // Set at once (the lock cannot wait), then moved to the clock's own time as soon as it answers.
-      inFlight.set(stem, pollNow)
-      void $.clock.now().then(n => { if (inFlight.has(stem)) inFlight.set(stem, n) }).catch(() => undefined)
+      // Set at once (the lock cannot wait), its start from the clock as soon as it answers: this press's own holder,
+      // so a late answer of a press already finished never writes a newer press's start (#1122).
+      const mine: { since?: number } = {}
+      inFlight.set(stem, mine)
+      void $.clock.now().then(n => { mine.since = n }).catch(() => undefined)
     }
     void work()
       .catch(err => toast($, `onscope: ทำไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`))
@@ -3725,6 +3758,7 @@ export const register: Register = on => {
     preparedSig = ''
     preparedFresh = prepareAgain = preparing = false
     prepareGen++ // a read still running for the last session draws nothing
+    atOnceTold = undefined // #1122: a new session in the same loaded module is told of a bad broker.json again
     const started = await next(e)
     await $.command.register({ name: 'master-pane', description: 'เปิด onscope master pane: การอนุมัติ คำถาม workers โควตา (/master-pane theme amber|default)', argumentHint: '[theme amber|default]' })
     const D = await masterData($)
@@ -4274,11 +4308,11 @@ export const register: Register = on => {
         <Box key={`missed-${m.id}`} flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between" gap={1}>
             <Text bold wrap="wrap">{m.worker} <Text color={P.dim}>{m.req?.tool ?? ''}{m.req?.tool === 'Bash' ? ' $' : ''}</Text> {what}</Text>
-            <Text color={P.dim}>หมดเวลาไป {age(now - Date.parse(m.at))} ที่แล้ว</Text>
+            <Text color={P.dim}>{m.quiet ? 'พักไว้ช่วงเวลาเงียบ' : 'หมดเวลา'}ไป {age(now - Date.parse(m.at))} ที่แล้ว</Text>
           </Box>
           {m.req && typeof m.req.input.description === 'string' && <Text color={P.dim}>  เหตุผล: {cut(clean(m.req.input.description))}</Text>}
           {m.req && <Text color={P.dim} wrap="wrap">  cwd {clean(m.req.cwd)}</Text>}
-          <Text color={P.dim} wrap="wrap">  ไม่มีใครตอบตอนคุณไม่อยู่ จึงถูกปฏิเสธ{m.older.length ? ` (ขอซ้ำ ${m.older.length + 1} ครั้ง)` : ''} · {m.askOnly ? `บันทึกไม่มีคำขอเต็ม จึงอนุมัติจากที่นี่ไม่ได้: ให้ถามใหม่ แล้ว ${m.worker} จะขอใหม่พร้อมคำขอเต็ม` : `อนุมัติแล้ว ${m.worker} จะรันคำสั่งเดิมนี้อีกครั้งครั้งเดียว`}</Text>
+          <Text color={P.dim} wrap="wrap">  {m.quiet ? 'มาช่วงเวลาเงียบ จึงยังไม่ได้รันและไม่ได้ถามคุณ' : 'ไม่มีใครตอบตอนคุณไม่อยู่ จึงถูกปฏิเสธ'}{m.older.length ? ` (ขอซ้ำ ${m.older.length + 1} ครั้ง)` : ''} · {m.askOnly ? `บันทึกไม่มีคำขอเต็ม จึงอนุมัติจากที่นี่ไม่ได้: ให้ถามใหม่ แล้ว ${m.worker} จะขอใหม่พร้อมคำขอเต็ม` : `อนุมัติแล้ว ${m.worker} จะรันคำสั่งเดิมนี้อีกครั้งครั้งเดียว`}</Text>
           {m.danger && <Text color={P.bad}>  ⚠ อันตราย: {m.danger}</Text>}
           <Box flexDirection="row" gap={2} justifyContent="flex-end">
             {chip(`missed-allow-${m.id}`, m.askOnly ? 'ให้ถามใหม่' : !m.danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…', onPress($, () => answerMissed($, m, true, isArmed, Boolean(allowKey)), `missed ${m.id}`), m.danger ? 'normal' : 'primary', allowKey)}

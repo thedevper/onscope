@@ -12,6 +12,7 @@
 // work another way: the row leaves and no allow runs it.
 export const MISSED_FILE = 'missed.jsonl';
 export const ANSWERS_FILE = 'missed-answers.jsonl';
+export const QUIET_FILE = 'quiet-queued.jsonl'; // as scripts/lib/quiet-hours.mjs, which loads Node modules the pane cannot
 export const REOFFER_MS = 30 * 60_000; // an allow the worker does not use this soon lapses: its re-run asks again
 export const TAIL = 256 * 1024; // only a file's end is read (a line cut there does not parse): the readers run at every prompt, request and poll
 const ANSWERED = new Set(['allow', 'ask', 'deny', 'merged', 'reasked', 'done']);
@@ -51,10 +52,15 @@ const settled = (a) => a?.used === true || ANSWERED.has(a?.decision);
 // The rows the pane offers: the newest unsettled miss of each call (worker and key, else worker and its line) of a
 // worker in `live` (name -> its start, epoch ms) made since that worker started (a name reused after --end never gets
 // the old one's misses), oldest first, each with the older misses of the same call (`older`) that one press answers too.
-export function openMissed(missed, answers, live, now) {
+// #1122: `quiet`, the lines of quiet-queued.jsonl (scripts/lib/quiet-hours.mjs): a call the broker held for quiet hours is
+// a row too (`quiet: true`) once its window has ended (`until`), so the owner answers it in the pane when back. The
+// ledger keeps no input, so it is never wholeCall: its row asks the worker to ask again, or denies.
+export function openMissed(missed, answers, live, now, quiet = []) {
   const by = answersById(answers);
   const rows = new Map();
-  for (const r of missed) {
+  const held = quiet.filter((r) => r?.kind === 'queued-quiet' && Date.parse(r.until) <= now).map((r) => ({ ...r, quiet: true }));
+  // Merged in time order only when quiet rows are there: the ledger's own order (append order) is kept otherwise.
+  for (const r of held.length ? [...missed, ...held].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : missed) {
     if (!live.has(r.worker) || !(Date.parse(r.at) >= live.get(r.worker)) || settled(by.get(r.id))) continue;
     const call = `${r.worker}\n${typeof r.key === 'string' ? r.key : `line ${r.what}`}`;
     const was = rows.get(call);

@@ -125,7 +125,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat / onRead: run at each git call / each fs.stat / each fs.read (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, onRead: undefined as ((path: string) => void) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, checkIgnore: undefined as ((paths: string[]) => { exitCode: number; stdout: string; stderr: string }) | undefined, ignoreAsks: [] as string[][], procs: '', ptree: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], tree: '', outs: {} as Record<string, string>, lsofFails: false, kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 }, skew: 0, wakeHangs: false }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, onRead: undefined as ((path: string) => void | Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, checkIgnore: undefined as ((paths: string[]) => { exitCode: number; stdout: string; stderr: string }) | undefined, ignoreAsks: [] as string[][], procs: '', ptree: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], tree: '', outs: {} as Record<string, string>, lsofFails: false, kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 }, skew: 0, wakeHangs: false, onNow: undefined as (() => void | Promise<void>) | undefined }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -148,9 +148,10 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   const store = new Map<string, unknown>()
   // live.skew: ms the pane's clock reads behind the kit's (which never runs backwards): a test sets it to model a clock
   // set back, and waits go on by the kit's own time (#1027).
+  // live.onNow: runs at each clock read after its time is taken; a promise holds that answer back (a late answer, #1122).
   const skewed = ((ev: string, ...a: unknown[]) => {
     const hook = a.at(-1) as (...x: unknown[]) => Promise<{ value: number }> | { value: number }
-    return ev === 'clock.now' ? (on as (...x: unknown[]) => unknown)(ev, ...a.slice(0, -1), async (...x: unknown[]) => ({ value: (await hook(...x)).value - live.skew })) : (on as (...x: unknown[]) => unknown)(ev, ...a)
+    return ev === 'clock.now' ? (on as (...x: unknown[]) => unknown)(ev, ...a.slice(0, -1), async (...x: unknown[]) => { const value = (await hook(...x)).value - live.skew; await live.onNow?.(); return { value } }) : (on as (...x: unknown[]) => unknown)(ev, ...a)
   }) as typeof on
   const kitClock = mock.clock(skewed, { now: NOW })
   const mine = running
@@ -238,9 +239,9 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     store.delete(e.key)
     return { value: undefined }
   })
-  on('fs.read', (_, e) => {
+  on('fs.read', async (_, e) => {
     reads.push(e.path)
-    live.onRead?.(e.path)
+    await live.onRead?.(e.path) // a promise that never settles: a read that hangs
     const f = files[e.path]
     if (!f || 'unreadable' in f) throw new Error(`EACCES ${e.path}`)
     return { value: f.text }
