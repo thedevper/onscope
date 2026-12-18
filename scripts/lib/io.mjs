@@ -1,5 +1,5 @@
 // Small I/O helpers: read hook stdin, read JSON, write JSON atomically.
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 // All of stdin as text ('' on a terminal). The chunks are joined before decoding, so a UTF-8
@@ -63,6 +63,27 @@ export function readJsonStrict(path) {
   } catch (err) {
     throw Object.assign(new Error(`${path} is not valid JSON: ${err.message}`), { code: 'EPARSE' });
   }
+}
+
+// Appends `text` as one line to an append-only log. A last line torn by a crash (no newline at its end) is ended first,
+// so the new line never glues onto it (#1122). Only a missing file reads as empty; any other read error throws.
+export function appendLine(path, text, { mode } = {}) {
+  let last;
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const size = fstatSync(fd).size;
+    if (size) {
+      const b = Buffer.alloc(1);
+      readSync(fd, b, 0, 1, size - 1);
+      last = b[0];
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  appendFileSync(path, `${last !== undefined && last !== 10 ? '\n' : ''}${text}\n`, mode === undefined ? undefined : { mode });
 }
 
 // true when path is a symlink whose target does not exist.

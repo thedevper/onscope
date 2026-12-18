@@ -4,9 +4,10 @@
 // request that would wait for the owner inside it is answered at once with the time the owner is back and appended to
 // D/quiet-queued.jsonl as kind "queued-quiet", never to missed.jsonl; the morning report lists them in one block. It
 // approves nothing: every allow path of the broker runs before it, as outside quiet hours.
-// Node built-ins and missed-rows.mjs (no imports) only: the broker loads this file.
-import { appendFileSync, closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+// Node built-ins, missed-rows.mjs and io.mjs (built-ins only, the broker's own import) only: the broker loads this file.
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { appendLine as appendText } from './io.mjs';
 import { linesOf } from './missed-rows.mjs';
 
 export const QUIET_FILE = 'quiet-queued.jsonl';
@@ -50,24 +51,7 @@ export const quietAnswer = (win, ref) => `The owner is away until ${hhmm(win.end
 export const recordQuiet = (D, rec) => appendLine(join(D, QUIET_FILE), { ...rec, kind: KIND });
 // #1181: approvals.jsonl's quiet-yes use goes through it too: glued onto a torn line it would not parse, and the yes
 // would read as unused.
-export function appendLine(file, rec) {
-  let last;
-  let fd;
-  try {
-    fd = openSync(file, 'r');
-    const size = fstatSync(fd).size;
-    if (size) {
-      const b = Buffer.alloc(1);
-      readSync(fd, b, 0, 1, size - 1);
-      last = b[0];
-    }
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-  appendFileSync(file, `${last !== undefined && last !== 10 ? '\n' : ''}${JSON.stringify(rec)}\n`, { mode: 0o600 });
-}
+export const appendLine = (file, rec) => appendText(file, JSON.stringify(rec), { mode: 0o600 });
 
 // The ledger's rows of kind queued-quiet since `since` (ms), and how many lines did not parse; a missing file is none,
 // any other read error throws (the morning report says FAIL, never "none").

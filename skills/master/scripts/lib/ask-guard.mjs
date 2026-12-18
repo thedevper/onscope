@@ -18,7 +18,8 @@ export const ASK_IN_PANE = 'onscope: your turn ends on a question for the owner,
 // "whether" (#1082). It still asks when it carries a polite particle (…ไหมครับ), asks leave (ได้ไหม, เลยไหม), names the
 // owner after the ว่า (ว่าคุณ…, อนุมัติ, ยืนยัน), or the reader is the one asked to judge (คุณคิดว่า…ไหม, ช่วยดูว่า…ไหม).
 // A clause of its own after the ว่า one asks too ("ผมคิดว่าพร้อมแล้ว จะ merge ไหม", #1122). Limit: an ask with no
-// question shape passes; a status note that names the owner after ว่า is sent back once (noise, never a hold).
+// question shape passes; a status note that names the owner after ว่า with no status lead (STATUS_LEAD) is sent back
+// once (noise, never a hold).
 const ASK = /\?|？/;
 const THAI_END = /^(.*)(?:ไหม|มั้ย|หรือไม่|หรือเปล่า)((?:ครับ|คะ|ค่ะ|นะ)*)\s*$/;
 // ว่า as "that/whether", not กว่า, หว่า, ผู้ว่า, ว่าง, ว่าย, ว่าว, ว่าแต่ or ว่าไง; คุณ the pronoun, not คุณภาพ or ขอบคุณ.
@@ -27,12 +28,19 @@ const YOU = '(?<!ขอบ)คุณ(?!ภาพ|สมบัติ|ค่า|�
 const OWNER = new RegExp(`${YOU}|อนุมัติ|ยืนยัน`);
 // The reader judges a ว่า clause (คุณคิดว่า, ช่วยดู diff นี้ว่า), not "you will know that" (คุณจะรู้ว่า).
 const READER_JUDGES = new RegExp(`(?:ช่วย|รบกวน|ขอ(?!ง|บ)|${YOU}(?!จะ))[^\\n]{0,30}$`);
+// #1122: a ว่า clause led by another party's pending step (รอ master ถาม…) or the worker's own coming check (ผมจะเช็ค…)
+// is a status note even when it names the owner; asking itself (ผมจะถาม…) or a relayed ask (master ฝากถาม…) is none.
+// The lead starts its sentence (the line's start or after `แล้ว `), never after ให้, ไม่, ควร or คุณ (PR #1191 review).
+const STATUS_LEAD = /(?:^|แล้ว\s+)(?:รอ\s*(?:master|worker|pane|ระบบ)\s*(?:ถาม|ตัดสิน|เช็ค|ตรวจ|ดู|ส่ง)|(?:ผม|เดี๋ยว|แล้ว)\s*จะ\s*(?:เช็ค|ตรวจ|ดู))\s*$/i;
+// A clause after the ว่า one that ends a question and goes on (…หรือไม่ หรือให้ผม merge เองดีไหม) asks on its own.
+const CLAUSE_ASKS = /(?:หรือไม่|หรือเปล่า|ไหม|มั้ย)\s+\S/;
 function thaiAsks(line) {
   const [, head, polite] = THAI_END.exec(line) ?? [];
   if (head === undefined) return false;
   const whether = [...head.matchAll(WHETHER)];
   const at = whether.at(-1);
-  if (!at || polite || /(?:ได้|เลย)\s*$/.test(head) || OWNER.test(head.slice(at.index))) return true;
+  if (!at || polite || /(?:ได้|เลย)\s*$/.test(head)) return true;
+  if (OWNER.test(head.slice(at.index)) && (!STATUS_LEAD.test(head.slice(0, at.index)) || CLAUSE_ASKS.test(head.slice(at.index)))) return true;
   // #1122: a clause of its own after the ว่า one, set off by a space between Thai words ("ผมคิดว่าพร้อมแล้ว จะ merge
   // ไหม"), is a direct ask; a space beside a Latin word, or a clause that goes on with หรือ or และ, is none.
   if (/[\u0E00-\u0E7F]\s+(?!หรือ|และ)[\u0E00-\u0E7F]/.test(head.slice(at.index))) return true;

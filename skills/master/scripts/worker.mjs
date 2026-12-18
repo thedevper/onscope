@@ -87,7 +87,7 @@ import { appendFileSync, closeSync, copyFileSync, existsSync, linkSync, lstatSyn
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
+import { appendLine, readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { checksBlock } from '../../../scripts/lib/tested-trees.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { isModel, MODEL_HINT } from '../../../scripts/lib/model.mjs';
@@ -1263,6 +1263,9 @@ function asksOf(w) {
   const mine = new Map(transcriptEntries(join(D, ASKS_FILE)).filter((r) => r?.worker === w.name && typeof r.what === 'string' && r.id === questionId(r.what)).map((r) => [r.id, r]));
   return [...mine.values()].filter((r) => now - Date.parse(r.at) < RELAY_MS && !(Date.parse(lastDecision(D, w.name, r.id)?.at) >= Date.parse(r.at)));
 }
+// #1122: when question `id` was last asked: its thread stamp `stamp`, or the master's open --ask of it when that is
+// newer, so a decision (a pane press) from before the master's re-ask is no answer to it. Undefined when neither is known.
+const newestAsk = (w, id, stamp) => [stamp, ...(w ? asksOf(w) : []).filter((r) => r.id === id).map((r) => r.at)].filter((x) => Number.isFinite(Date.parse(x))).reduce((x, y) => (x === undefined || Date.parse(y) > Date.parse(x) ? y : x), undefined);
 // A worker's open questions and when each was asked: its thread's, stamped there, then the master's asks the thread
 // does not hold (the same text is one question, one id).
 // #820 item 8: every thread the pane shows the worker's questions from (heldTexts), not only its registered one, so
@@ -1276,7 +1279,14 @@ function openQuestions(w) {
   // A drop log that cannot be read leaves that last ask unknown: it is taken as asked now, so no earlier yes answers it.
   const { rows: dropped, unread } = asks.length ? droppedOf(w, mine) : { rows: [] };
   const lastAsk = (r) => (unread ? new Date().toISOString() : [r.at, ...dropped.filter((d) => d.id === r.id).map((d) => d.asked)].reduce((x, y) => (Date.parse(y) > Date.parse(x) ? y : x)));
-  return [...held, ...asks.map((r) => ({ ...r, at: lastAsk(r), stamp: lastAsk(r) }))];
+  // #1122: an ask the thread held and took out after it, in a write that put a newer question in (the worker reworded
+  // it: a new id), is that newer question now; kept open, it stood beside the new id and a plain yes named two items.
+  // That write is the drop row's own thread holding a question whose own stamp is the row's `at` (map.mjs gives both
+  // one `at`); never waiting_at. One the thread let go with no newer question stays open its hour (#1031).
+  const own = dropped.length ? quiet(() => threadText(w.thread), '') : '';
+  const writes = new Set(approvalsOf(rawLine(own, 'waiting_on_owner')).map((q) => stampOf(own, q)).filter(Boolean));
+  const replaced = (r) => dropped.some((d) => d.id === r.id && Date.parse(d.at) >= Date.parse(r.at) && writes.has(d.at));
+  return [...held, ...asks.filter((r) => !replaced(r)).map((r) => ({ ...r, at: lastAsk(r), stamp: lastAsk(r) }))];
 }
 // The master's own --ask question the worker's thread does not hold, so the pane does not show it (#1031: an ask of a
 // held question is recorded too).
@@ -1316,7 +1326,7 @@ function missedDone(name, rest) {
     const text = quiet(() => readFileSync(file, 'utf8'), '');
     const a = answersById(missedLines(text.slice(-MISSED_TAIL))).get(id);
     if (a?.used || a?.decision === 'done') return false;
-    appendFileSync(file, `${text && !text.endsWith('\n') ? '\n' : ''}${JSON.stringify({ at: new Date().toISOString(), id, worker: name, decision: 'done', by: 'worker' })}\n`, { mode: 0o600 });
+    appendLine(file, JSON.stringify({ at: new Date().toISOString(), id, worker: name, decision: 'done', by: 'worker' }), { mode: 0o600 });
     return true;
   });
   process.stdout.write(done ? `${name}'s missed call ${id} is recorded done another way: the master pane drops its row\n` : `${name}'s missed call ${id} was already done or run: nothing more recorded\n`);
@@ -1378,10 +1388,10 @@ function eachLine(file, fn) {
 // #1098: an open question the owner already pressed in the pane, which the worker never read with --approved (its
 // session ended first). The pane draws it with no choices (a kept answer) or not at all (a woken answer), so it is no
 // "question" waiting in the pane. Within the hour the press still approves once recorded (the master's --approved
-// records it); past it, --approved no longer takes it, so the owner is asked in chat. Only a thread's question (the
-// master's own --ask ones are never pressed in the pane); reads only: nothing is recorded here. Undefined: no press.
+// records it); past it, --approved no longer takes it, so the owner is asked in chat. Only a question a thread the pane
+// draws holds (pressOf finds none other, so the master's own --ask ones are never read as pressed), a threadless
+// worker's session's thread too (#1122); reads only: nothing is recorded here. Undefined: no press.
 function pressedLines(w, q, last) {
-  if (!w.thread || masterOnly(w, q)) return undefined;
   const id = questionId(q);
   const p = quiet(() => pressOf(w.name, id, last, { within: Infinity }), {});
   if (!p.decision) return undefined;
@@ -1804,7 +1814,8 @@ async function approve(name, [id, verdict, choice, ...more]) {
   // since.
   const asks = reg.flatMap((x) => [
     ...requestsOf(x, all).map((r) => ({ worker: x.name, id: r.id, at: Number(r.id.split('-')[0]) })),
-    ...openQuestions(x).map((y) => ({ worker: x.name, id: questionId(y.what), at: Date.parse(y.at) })),
+    // #1122: dated by its newest ask (the master's --ask of a held id included), so a yes from before a re-ask is old.
+    ...openQuestions(x).map((y) => ({ worker: x.name, id: questionId(y.what), at: Date.parse(newestAsk(x, questionId(y.what), y.at)) })),
   ]);
   // The --pending run it reads names this master's own worker command (PENDING_LINE), as given or with `~` for home.
   const worker = [WORKER_CMD, ...(WORKER_CMD.startsWith(`${home()}/`) ? [`~${WORKER_CMD.slice(home().length)}`] : [])];
@@ -1890,7 +1901,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
 // of an answer to it that has not reached the session yet.
 function paneDecided(w, id, q) {
   const last = lastDecision(D, w.name, id);
-  const since = Date.parse(openQuestions(w).find((x) => x.what === q)?.at);
+  const since = Date.parse(newestAsk(w, id, openQuestions(w).find((x) => x.what === q)?.at));
   // For this ask only: since its stamp, else (no stamp) within the hour, as the pane reads a record.
   const fresh = (iso) => (Number.isFinite(since) ? Date.parse(iso) >= since : Date.now() - Date.parse(iso) < RELAY_MS);
   const said = (r, how) => ({ decision: r.decision, choice: r.choice, said: `${r.decision}${r.choice ? ` "${r.choice}"` : ''} ${how}` });
@@ -2002,7 +2013,7 @@ function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   const open = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim()).filter(Boolean);
   const q = approvalsOf(rawLine(text, 'waiting_on_owner')).find((x) => questionId(x) === id);
   if (!q) return { why: `${id} is no open [อนุมัติ] question in ${name}'s thread (keep it there until --approved prints APPROVED or DENIED)` };
-  const asked = askedAt(text, q);
+  const asked = askedAt(text, q) && newestAsk(w, id, askedAt(text, q));
   if (!asked) return { why: `${name}'s thread does not say when ${id} was asked` };
   // A decision recorded since it was asked stands: only the question asked again (a newer stamp) is open to a press.
   // #1157: one past the hour no longer does (--approved refuses it: "ask again"), so a press after it answers this ask
@@ -3118,8 +3129,7 @@ function excludeWorktrees(repo) {
     const common = git(['-C', repo, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
     const file = join(common, 'info', 'exclude');
     mkdirSync(dirname(file), { recursive: true });
-    const had = existsSync(file) ? readFileSync(file, 'utf8') : '';
-    appendFileSync(file, `${had && !had.endsWith('\n') ? '\n' : ''}/.claude/worktrees/\n`);
+    appendLine(file, '/.claude/worktrees/');
   });
 }
 function treeCheck(w) {
