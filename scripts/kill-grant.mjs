@@ -52,6 +52,10 @@ const masterSid = () => {
   return sid;
 };
 // Only the master's own session asks or grants: a worker's or another session's kill-grant.mjs is refused.
+// Limit (#1122): a sub-agent of the master passes too. Its Bash gets the master's environment unchanged (the same
+// CLAUDE_CODE_SESSION_ID and CLAUDE_PID, no agent variable; measured on Claude Code 2.1.352), so this CLI cannot tell
+// it apart. It still needs the owner's typed yes naming the id for --grant, and the kill guard never lets a sub-agent
+// spend a grant (the hook's agent_id).
 const masterOnly = () => {
   const sid = masterSid();
   if (process.env.CLAUDE_CODE_SESSION_ID !== sid) fail('only the onscope master session asks for or records a kill grant; a worker asks the master in its thread. Nothing was asked');

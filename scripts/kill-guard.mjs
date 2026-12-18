@@ -603,9 +603,10 @@ export function killPids(line, depth = 0) {
   for (const c of shellWords(line)) {
     const r = skipWrapper(c.w, () => true);
     let w = r.uncertain ? undefined : r.w;
-    // coproc runs the command after it, or after a NAME its { … } or ( … ) follows (coproc X { kill 1; }).
-    if (w?.[0]?.t === 'coproc' && !w[0].dyn) {
-      const rest = w.slice(/^[A-Za-z_]\w*$/.test(w[1]?.t ?? '') && /^[({]/.test(w[2]?.t ?? '') ? 2 : 1);
+    // coproc runs the command after it, or after a NAME a compound command follows (coproc X { kill 1; }, coproc X if
+    // kill 1; …), and a coproc inside its { … } is read the same way (coproc { coproc kill 1; }, #1122).
+    while (w?.[0]?.t === 'coproc' && !w[0].dyn) {
+      const rest = w.slice(/^[A-Za-z_]\w*$/.test(w[1]?.t ?? '') && /^(\(|(\{|\[\[|if|while|until|for|case|select)$)/.test(w[2]?.t ?? '') ? 2 : 1);
       const r2 = skipWrapper(rest, () => true);
       w = r2.uncertain ? undefined : r2.w;
     }
@@ -671,7 +672,11 @@ export function killPid(command, { session, agent, D = dataDir(), uid = process.
   const m = GRANTED_FORM.exec(command);
   const g = m && live.find((x) => x.pid === Number(m[1]) && sameProcess(x, new Map(procs).get(x.pid)));
   if (!g || agent || !session || session !== readJson(join(D, 'master-session.json'))?.sessionId) return null;
-  // Used once: a second hook run for the same grant, or a kill racing it, finds it used.
+  // Used once: a second hook run for the same grant, or a kill racing it, finds it used. Spent here, at this hook's
+  // allow, even when another hook's deny or a permission deny rule then blocks the call (#1122): hooks run in parallel
+  // and a deny anywhere wins, so this hook cannot know it is the last allow, and spending later (PostToolUse) would
+  // let a signal that leaves the process alive (kill -STOP) through twice in between. A blocked kill costs the owner
+  // one more yes, never a second kill.
   const spent = withLock(join(D, GRANTS_FILE), () => {
     if (!liveGrants(grantsOf(D)).some((x) => x.id === g.id)) return false;
     record(D, { at: new Date().toISOString(), kind: 'used', id: g.id, pid: g.pid, session, command: command.trim().slice(0, 200) });

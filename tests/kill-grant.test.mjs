@@ -125,6 +125,18 @@ test('a plain kill is read in the words a program runs as a command; a reader\'s
     assert.ok(killPid(line, { session: MASTER, D: s.data, uid: UID })?.deny, line);
 });
 
+// #1122: coproc inside a coproc's { … }, and a coproc NAME before if, while, until (the kill in the condition).
+test('a plain kill after a nested coproc or after coproc NAME and a compound keyword is read', () => {
+  for (const line of ['coproc { coproc kill 690; }', 'coproc { coproc X { kill 690; }; }', 'coproc X if kill 690; then :; fi',
+    'coproc X while kill 690; do :; done', 'coproc X until kill 690; do :; done'])
+    assert.deepEqual(killPids(line), [690], line);
+  // A NAME before a plain command is that command's name (bash runs the program X).
+  assert.deepEqual(killPids('coproc X kill 690'), []);
+  const s = setup();
+  for (const line of ['coproc { coproc kill 1; }', 'coproc X if kill 1; then :; fi', 'coproc X while kill -9 1; do :; done'])
+    assert.ok(killPid(line, { session: MASTER, D: s.data, uid: UID })?.deny, line);
+});
+
 test('kill-grant.mjs --ask names the live process and prints an id; never for a process never killed', () => {
   const s = setup();
   const p = live(helper.pid);
