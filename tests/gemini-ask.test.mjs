@@ -276,6 +276,24 @@ test('AC14.3 an unknown option, a NUL byte, a bad --timeout or --model are refus
   }
 });
 
+test('AC14.3 a two-cell table row is read in linear time, and refuses what the old regex read as `k: v` (#1122)', () => {
+  const old = (l) => l.replace(/^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$/, '$1: $2');
+  const v = ['Qx7vR2m', 'K9pL'].join('');
+  // every shape of a row the old regex turned into `k: v` is still refused, with a look-alike that stays prose
+  for (const row of [`| password | ${v} |`, `|password|${v}|`, `  |  DB_PASSWORD  |  ${v}  |  `, `| api_token | ${v} |\t`, `\`| password | ${v} |\``]) {
+    assert.notEqual(old(row.replace(/`/g, '')), row.replace(/`/g, ''), row);
+    assert.ok(questionSecret(row, 'q.md'), row);
+  }
+  for (const row of [`| a | b | c |`, `| password | ${v}`, `|| password | ${v} |`, `| name | value |`]) assert.equal(questionSecret(row, 'q.md'), null, row);
+  for (const n of [20_000, 120_000]) {
+    for (const question of [`|a|${' '.repeat(n)}x`, `|${' '.repeat(n)}|a|`, `|a|b|${' '.repeat(n)}x`]) {
+      const t0 = Date.now();
+      questionSecret(question, 'q.md');
+      assert.ok(Date.now() - t0 < 2_000, `${Date.now() - t0} ms for ${question.slice(0, 8)} + ${n}`);
+    }
+  }
+});
+
 test('AC14.2 a .git that git refuses to read keeps ask off, though the global switch is on (#1122)', () => {
   const folder = mkdtempSync(join(root, 'badgit-'));
   writeFileSync(join(folder, '.git'), 'not a gitfile\n');

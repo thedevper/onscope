@@ -1049,9 +1049,19 @@ function appendAsk(entry, env = process.env) {
 // from leaving for Google, not text pasted into agy by hand.
 export function questionSecret(text, file) {
   const joined = text.replace(/\\\r?\n/g, '');
+  // a two-cell table row `| k | v |` as `k: v`, by splitting at the pipes: the regex of the same shape backtracked
+  // in cubic time on `|a|` and a long run of spaces (20000 did not finish in 60 s)
+  const cell = (c) => c.trim() || c.slice(-1);
+  const table = (l) => {
+    const a = l.indexOf('|');
+    const b = a < 0 ? -1 : l.indexOf('|', a + 1);
+    const c = b < 0 ? -1 : l.indexOf('|', b + 1);
+    if (c < 0 || l.slice(0, a).trim() || l.slice(c + 1).trim() || b === a + 1 || c === b + 1) return l;
+    return `${cell(l.slice(a + 1, b))}: ${cell(l.slice(b + 1, c))}`;
+  };
   const main = joined.split('\n')
-    .map((l) => l.replace(/`|\*\*/g, '').replace(/^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$/, '$1: $2').replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''));
-  const raw = joined.split('\n').map((l) => l.replace(/^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$/, '$1: $2'));
+    .map((l) => table(l.replace(/`|\*\*/g, '')).replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''));
+  const raw = joined.split('\n').map(table);
   const stripped = raw.map((l) => l.replace(/`|\*|<\/?[A-Za-z]+\d?(?:\s[^<>]*)?>/g, ''));
   const derived = (ls) => ls.flatMap((l, i) => {
     const out = [];
