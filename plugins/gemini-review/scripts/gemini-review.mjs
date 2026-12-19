@@ -1118,9 +1118,10 @@ async function ask(rest, cwd, say) {
   };
   // the log keeps no option text: an unknown option may be a path (#1122)
   if (bad) return end({ ok: false, why: `${bad}: ${ASK_USAGE}` }, 2, bad.startsWith('unknown option') ? 'unknown option' : bad);
-  if (!goodModel) return end({ ok: false, why: `bad --model: ${model}` }, 2);
+  // a fixed word is logged, never the option's text (#1122): shortWhy's cut at ': ' is not what keeps it out
+  if (!goodModel) return end({ ok: false, why: `bad --model: ${model}` }, 2, 'bad-model');
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) return end({ ok: false, why: '--timeout takes whole seconds, 1 to 3600' }, 2);
-  if (!KINDS.includes(kind)) return end({ ok: false, why: `bad --kind: ${String(kind).slice(0, 40)}: ${ASK_USAGE}` }, 2);
+  if (!KINDS.includes(kind)) return end({ ok: false, why: `bad --kind: ${String(kind).slice(0, 40)}: ${ASK_USAGE}` }, 2, 'bad-kind');
   if (pos.length !== 1) return end({ ok: false, why: ASK_USAGE }, 2);
   if (!askOn(cwd)) return end({ ok: false, why: 'gemini-review is off here (git config onscope.geminiReview); nothing was sent' }, 3);
   let question;
@@ -1146,7 +1147,7 @@ export function askSkipOf(why) {
   const w = String(why ?? '');
   if (/^the question is \d+ bytes|^the question holds a NUL/.test(w)) return 'size';
   if (/^the question holds what looks like/.test(w)) return 'secret';
-  if (/^the question file|^ask takes|^bad --kind|needs a value|^unknown option/.test(w)) return 'input';
+  if (/^the question file|^ask takes|^bad --kind|^bad-(?:kind|model)$|needs a value|^unknown option/.test(w)) return 'input';
   if (/^gemini-review is off here/.test(w)) return 'off';
   return skipOf(w);
 }

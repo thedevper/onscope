@@ -276,6 +276,18 @@ test('AC14.3 an unknown option, a NUL byte, a bad --timeout or --model are refus
   }
 });
 
+test('AC14.3 a bad --model or --kind logs a fixed word, never the option text (#1122)', () => {
+  const dir = repo();
+  const secret = ['sk', 'LIVE', '9f8e7d6c5b4a'].join('-'); // made up, joined at run time
+  for (const [args, word] of [[['--model', `bad model ${secret}`], 'bad-model'], [['--kind', secret], 'bad-kind'], [['--kind', `x: ${secret}`], 'bad-kind']]) {
+    const r = call(dir, 'answer', ['ask', 'q.md', ...args], {});
+    assert.equal(r.code, 2);
+    assert.equal(r.asks[0].why, word);
+    assert.equal(r.asks[0].skip, 'input');
+    assert.ok(!readFileSync(r.asksLog, 'utf8').includes(secret), `${args.join(' ')}: no option text in the log`);
+  }
+});
+
 test('AC14.3 a two-cell table row is read in linear time, and refuses what the old regex read as `k: v` (#1122)', () => {
   const old = (l) => l.replace(/^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$/, '$1: $2');
   const v = ['Qx7vR2m', 'K9pL'].join('');
