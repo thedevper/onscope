@@ -156,9 +156,10 @@ function aimedLine(text, didnt) {
 // least as long, with only spaces after it. A heading on a masked line is code, never a heading.
 function fenceMask(lines) {
   let open = null;
-  return lines.map((line) => {
+  return lines.map((raw) => {
+    const line = raw.replace(/\r$/, ''); // a CRLF line end is no part of the line
     if (open) {
-      const c = /^ {0,3}(`{3,}|~{3,}) *$/.exec(line);
+      const c = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
       if (c && c[1][0] === open[0] && c[1].length >= open.length) open = null;
       return true;
     }
@@ -186,7 +187,7 @@ function setSection(text, heading, body) {
     if (end < 0) end = lines.length;
     lines.splice(at, end - at, `## ${heading}`, body, ...(end < lines.length ? [''] : []));
   } else {
-    const src = heading === 'Source' ? -1 : lines.findIndex((l) => l.trim() === '## Source');
+    const src = heading === 'Source' ? -1 : findHeading(lines, -1, 'Source');
     lines.splice(src >= 0 ? src : lines.length, 0, ...(src >= 0 ? [`## ${heading}`, body, ''] : ['', `## ${heading}`, body]));
   }
   return `${lines.join('\n')}\n`;

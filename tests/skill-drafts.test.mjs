@@ -510,3 +510,44 @@ test('#1122: fence reading follows CommonMark (inline span, longer opening fence
     if (label === 'fenced target heading') assert.match(now, /## Intro\n```md\n## Steps\n1\. Fake\.\n```/, 'the fenced text stays in Intro');
   }
 });
+
+// Probe-backed (root-cause, 2026-12-19): a closing fence followed by a tab or a CRLF line end still closes the fence,
+// and the insert before `## Source` is fence-aware.
+test('#1122: a closing fence with a trailing tab or a CRLF line end still closes the fence', () => {
+  const cases = [
+    ['trailing tab', '## Steps\n1. Old.\n```md\ncode\n```\t\n\n## Notes\nKeep me.'],
+    ['CRLF line end', '## Steps\n1. Old.\n```md\ncode\n```\r\n\n## Notes\nKeep me.'],
+  ];
+  for (const [label, head] of cases) {
+    const s = setup();
+    const repo = join(s.home, 'work', 'example-app');
+    const into = join(repo, '.claude', 'skills');
+    const target = join(into, 'freeze-clock');
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, 'SKILL.md'), `---\nname: freeze-clock\ndescription: "when a test fails near midnight"\nsource-pr: ${PR}\nsource-version: 2\nadopted: 2026-11-01\n---\n\n# freeze-clock\n\n${head}\n\n## Source\n- Version: 2\n`);
+    writeFileSync(s.steps, '1. New.\n');
+    const w = run(SCRIPT, { env: s.env, args: ['write', '--patch', 'freeze-clock', '--pr', PR, '--checks', 'c', '--steps', s.steps, '--repo', repo] });
+    assert.equal(w.code, 0, `${label}: ${w.stderr}`);
+    const a = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', into] });
+    assert.equal(a.code, 0, `${label}: ${a.stderr}`);
+    const now = readFileSync(join(target, 'SKILL.md'), 'utf8');
+    assert.match(now, /## Steps\n1\. New\.\n\n## Notes\nKeep me\./, label);
+    assert.doesNotMatch(now, /Old\./, label);
+  }
+});
+
+test('#1122: with no Steps section, a fenced "## Source" does not take the inserted Steps', () => {
+  const s = setup();
+  const repo = join(s.home, 'work', 'example-app');
+  const into = join(repo, '.claude', 'skills');
+  const target = join(into, 'freeze-clock');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, 'SKILL.md'), `---\nname: freeze-clock\ndescription: "when a test fails near midnight"\nsource-pr: ${PR}\nsource-version: 2\nadopted: 2026-11-01\n---\n\n# freeze-clock\n\n## Intro\nText.\n\`\`\`md\n## Source\nfenced\n\`\`\`\n\n## Source\n- Version: 2\n`);
+  writeFileSync(s.steps, '1. New step.\n');
+  const w = run(SCRIPT, { env: s.env, args: ['write', '--patch', 'freeze-clock', '--pr', PR, '--checks', 'c', '--steps', s.steps, '--repo', repo] });
+  assert.equal(w.code, 0, w.stderr);
+  const a = run(SCRIPT, { env: s.env, args: ['adopt', 'freeze-clock', '--into', into] });
+  assert.equal(a.code, 0, a.stderr);
+  const now = readFileSync(join(target, 'SKILL.md'), 'utf8');
+  assert.match(now, /## Intro\nText\.\n```md\n## Source\nfenced\n```\n\n## Steps\n1\. New step\.\n\n## Source\n- Version: 3/);
+});
