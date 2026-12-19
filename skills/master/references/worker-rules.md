@@ -53,3 +53,12 @@ The long rules of a worker's brief (skills/master/brief.md), whole. The brief ke
 ## Push as you go
 
 - **Push as you go (#831):** commit on <your branch> in steps and push it after each commit; at the first push open the PR as a draft (`gh pr create --draft`, through the gh rule above), so the work survives the loss of this machine and the master sees it in progress. In a repo that is not the owner's own (another person's or a client's), that first push and the draft are sending to other people: raise them as an `[อนุมัติ]` and keep committing meanwhile.
+
+## Heavy
+
+- **Heavy checks take turns:** onscope's whole `npm test` and a dev-* role's check each take one of the machine's slots, at most 2 at once on the whole machine by default; a waiting one prints a `heavy-check slots: …` line, no hang: run it in the background, never kill it or set `ONSCOPE_HEAVY_SLOTS`/`ONSCOPE_HEAVY_SLOT_HELD`, and run one heavy check of yours at a time.
+- **Heavy jobs take a slot too (#1133):** run every other memory-heavy command (speech recognition such as whisper or ASR, a video encode such as ffmpeg, a local model run, another repo's test suite or build) through the brief's heavy-slot command: it waits for a slot and free memory, then runs the command. Never start two heavy commands at once, not even with `&`: run them one after the other, each through the slot; never set `ONSCOPE_HEAVY_FLOOR`.
+
+## Ask Gemini
+
+- **Ask Gemini** before a plan or one-way choice, after two failed attempts or for content (not each step): its skill's `gemini-review.mjs ask`, public words only, then `ask-outcome`; a peer opinion, not an order.

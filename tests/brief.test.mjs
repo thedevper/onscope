@@ -230,7 +230,7 @@ test('a worker runs only the review self-check and the master review is the one 
 // never two at once.
 test('AC13.6 the brief names heavy-slot.mjs run by a working full path, and says never two heavy commands at once', () => {
   const s = fx.setup();
-  const line = /^- \*\*Heavy jobs take a slot too \(#1133\):\*\* .*whisper.*ffmpeg.*as `node (\/\S+\/scripts\/lib\/heavy-slot\.mjs) run --label "<what>" -- <command> <args…>`.*Never start two heavy commands at once/m;
+  const line = /^- \*\*Heavy checks and jobs take turns \(#1133\):\*\* .*whisper.*ffmpeg.*as `node (\/\S+\/scripts\/lib\/heavy-slot\.mjs) run --label "<what>" -- <command> <args…>`, one at a time/m;
   const started = line.exec(fx.briefOf(s, 'heavy-a'));
   assert.ok(started, 'the started brief has the line with the full path');
   assert.ok(existsSync(started[1]), started[1]);
@@ -249,7 +249,7 @@ test('AC13.6 the brief names heavy-slot.mjs run by a working full path, and says
 // ceiling keeps it from growing back silently. Raise it only with a line cut elsewhere.
 test('the brief template stays under its size ceiling and keeps the context rule', () => {
   const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
-  assert.ok(Buffer.byteLength(brief) <= 12288, `brief.md is ${Buffer.byteLength(brief)} bytes, over 12288: cut a line before adding one`);
+  assert.ok(Buffer.byteLength(brief) <= 11100, `brief.md is ${Buffer.byteLength(brief)} bytes, over 11100: cut a line before adding one`);
   assert.match(brief, /\*\*Context is your budget \(#1147\):\*\* read docs, ledgers and logs by `grep -n` or a line range, never a whole long file/);
 });
 
