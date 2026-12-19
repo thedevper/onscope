@@ -124,6 +124,7 @@ const armed = new Map<string, number>() // `${stem} ${nonce}` of destructive req
 const inFlight = new Map<string, { since?: number }>() // stems whose press is still being handled -> when it began, once the clock answered (#1139: a drop says how long)
 const QUEUED_DENY_MS = 15_000 // #1122: a Deny kept behind a press that has not settled this long is tried anyway
 const denyBound = new WeakSet<{ since?: number }>() // presses in flight whose queued-Deny bound is armed (one each)
+const boundSpent = new WeakSet<{ since?: number }>() // of those, the ones whose bound has fired: no timer is armed any more
 const queued = new Map<string, () => Promise<unknown>>() // a Deny pressed while its card's press was in flight
 const deciding = new Set<string>() // stems decide() is writing, marked before its first await
 // `${worker}\n${question}` -> the choice sent to that worker, until its question changes. An answered question
@@ -2778,22 +2779,29 @@ async function redrawPane($: EngineInterface) {
 }
 
 // #1122: the bound of a Deny queued behind a press in flight (`held`). The press settled meanwhile: its own end ran
-// the Deny. Else the Deny is tried now, and the toast and log say what it did: denied, decided first, or not yet
-// (the earlier press is still writing: the Deny is kept, so that press's end runs it or says it lost).
+// the Deny. Else the Deny is tried now, and the toast and log say what it did: denied, decided first, gone (the
+// request left the queue or was decided elsewhere: nothing to deny), failed (the try threw), or still writing (the
+// earlier press holds decide). A failed or still-writing Deny is kept, so that press's end runs it or says it lost.
 async function tryQueuedDeny($: EngineInterface, stem: string, held: { since?: number }) {
   const next = queued.get(stem)
   if (!next || inFlight.get(stem) !== held) return
   queued.delete(stem)
-  const ok = await next().catch(err => (toast($, `onscope: ทำไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`), false))
+  const writing = deciding.has(stem) // decide() returns false at once while another press holds it
+  let error: string | undefined
+  const ok = await next().catch(err => ((error = err instanceof Error ? err.message : String(err)), false))
   const done = decided.get(stem)
-  const outcome = ok === true ? 'denied' : done ? 'decided first' : 'still writing'
-  void note($, 'press.queued-ran', { stem, boundSecs: QUEUED_DENY_MS / 1000, outcome }).catch(() => undefined)
+  const outcome = ok === true ? 'denied' : done ? 'decided first' : error !== undefined ? 'failed' : writing ? 'still writing' : 'gone'
+  void note($, 'press.queued-ran', { stem, boundSecs: QUEUED_DENY_MS / 1000, outcome, ...(error !== undefined ? { error: error.slice(0, 200) } : {}) }).catch(() => undefined)
   if (outcome === 'denied') toast($, `onscope: คำสั่งก่อนหน้าของคำขอนี้ค้างเกิน ${QUEUED_DENY_MS / 1000} วินาที จึงปฏิเสธเลย`)
   else if (done) toast($, `onscope: คำขอนี้${done}ก่อน จึงไม่ได้ปฏิเสธ`)
+  else if (outcome === 'gone') toast($, 'onscope: คำขอนี้ไม่อยู่ในคิวแล้ว (ตอบไปแล้วหรือหมดเวลา) จึงไม่ได้ปฏิเสธ')
   else if (inFlight.get(stem) === held) {
     if (!queued.has(stem)) queued.set(stem, next)
-    toast($, 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังเขียนอยู่ จึงยังปฏิเสธไม่ได้ จะปฏิเสธต่อทันทีที่เสร็จ')
-  } else onPress($, next, stem, true)() // the earlier press ended meanwhile without a decision: the Deny goes now
+    toast($, outcome === 'failed' ? `onscope: ปฏิเสธไม่สำเร็จ (${error}) จะลองอีกครั้งทันทีที่คำสั่งก่อนหน้าเสร็จ` : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังเขียนอยู่ จึงยังปฏิเสธไม่ได้ จะปฏิเสธต่อทันทีที่เสร็จ')
+  } else {
+    if (outcome === 'failed') toast($, `onscope: ปฏิเสธไม่สำเร็จ (${error}) คำสั่งก่อนหน้าเสร็จแล้ว จึงลองอีกครั้งเลย`)
+    onPress($, next, stem, true)() // the earlier press ended meanwhile without a decision: the Deny goes now
+  }
   $.ui.invalidate('ui.render')
 }
 
@@ -2816,12 +2824,14 @@ function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string
         // queued then. A decision is first-wins (link refuses an existing target), so the try says what it did.
         if (waits && !denyBound.has(held)) {
           denyBound.add(held)
-          $.clock.after(QUEUED_DENY_MS, () => void tryQueuedDeny($, stem, held))
+          $.clock.after(QUEUED_DENY_MS, () => (boundSpent.add(held), void tryQueuedDeny($, stem, held)))
         }
+        // A Deny pressed once that press's bound has fired has no timer left: its toast promises no time (#1122).
+        const within = waits && !boundSpent.has(held)
         void $.clock.now().catch(() => NaN).then(n => {
           const secs = held.since === undefined || !Number.isFinite(n) ? null : Math.max(0, Math.round((n - held.since) / 1000))
           void note($, 'press.dropped', { stem, why: waits ? 'lock held, kept to run after' : 'lock held', heldSecs: secs }).catch(() => undefined)
-          toast($, `${waits ? `onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ หรือภายใน ${QUEUED_DENY_MS / 1000} วินาที` : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ'}${secs !== null && secs >= 60 ? ` (ค้างมา ${secs} วินาทีแล้ว ถ้ายังไม่เสร็จ บอก master)` : ''}`)
+          toast($, `${waits ? `onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ${within ? ` หรือภายใน ${QUEUED_DENY_MS / 1000} วินาที` : ''}` :'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ'}${secs !== null && secs >= 60 ? ` (ค้างมา ${secs} วินาทีแล้ว ถ้ายังไม่เสร็จ บอก master)` : ''}`)
         })
         return
       }

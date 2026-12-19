@@ -44,3 +44,9 @@ test('with no quiet rows the ledger keeps its own order: the line appended last 
   const b = { ...a, at: '2026-12-17T11:00:00.000Z', id: 'm-2' }; // appended after m-1 with an earlier clock
   assert.deepEqual(openMissed([a, b], [], live, AFTER).map((r) => [r.id, r.older]), [['m-2', ['m-1']]]);
 });
+
+test('a quiet line with an unparseable at is dropped before the time sort, so the newest line of a call is still its row', () => {
+  const miss = { at: '2026-12-17T12:00:00.000Z', id: 'm-1', worker: 'worker-3', what: 'Bash: npm publish', tool: 'Bash' };
+  const rows = openMissed([miss], [], live, AFTER, [quiet({ at: 'not a time', id: 'q-bad' }), quiet({ at: '2026-12-17T10:30:00.000Z', id: 'q-1' })]);
+  assert.deepEqual(rows.map((r) => [r.id, r.older]), [['m-1', ['q-1']]]);
+});
