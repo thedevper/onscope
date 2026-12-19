@@ -107,7 +107,9 @@ test('the role lens counts a finished task that never loaded its required role s
 // skips code-review to the manual pass when the session's folder is not the target's repo: even given a PR URL, which
 // it reads with `gh pr diff` (release notes v2.1.329), code-review greps callers and reads CLAUDE.md in this folder (#524).
 test('the review skill names the PR repo, sends a PR as its URL and skips code-review when the folder is another repo', () => {
-  const text = read('skills/review/SKILL.md');
+  // 2026-12-20 (lens-trim): the text moved to a reference the skill points to, read only for such a target.
+  assert.match(read('skills/review/SKILL.md'), /references\/other-targets\.md/);
+  const text = read('skills/review/references/other-targets.md');
   assert.match(text, /`gh pr diff <n> -R <owner\/repo>`/);
   assert.match(text, /first run `gh repo view --json nameWithOwner -q \.nameWithOwner` in this session's folder/);
   assert.match(text, /`gh pr view <n> -R <owner\/repo>` for a PR\)/);
@@ -175,14 +177,13 @@ test('the lens never lets a shell parse a sample and runs probes inside the thro
   assert.ok(l, 'the lens has the samples-are-data paragraph');
   assert.match(l, /write a file only with `node -e` inside the throwaway copy \(a sample file from `JSON\.stringify` of data, a mutation as `readFileSync`, a replace and `writeFileSync` of the copy's source\), or not at all/);
   assert.match(l, /a raw `'` ends the shell quote/);
-  assert.match(l, /the guard's exported function, or spawn its hook from node as `hooks\/hooks\.json` lists it, any `sh -c` prefilter included, with the JSON on stdin/);
+  // 2026-12-20: guard inputs run through guard-probe.mjs (#1212), which spawns the hook with the sample on stdin, not by hand.
+  assert.match(l, /guard-probe\.mjs <guard script> \[--class <name>\]` on the `lens-copy\.mjs` copy and quote its `guards <class> …` lines in `Runs:`; a crashed run \(exit 2\) is `unchecked` with its reason/);
   assert.match(l, /no sample typed bare into a command line, only as a JS string inside a single-quoted `node -e` program/);
   assert.match(l, /start every later probe, mutation and test command with `cd <that path> &&`/);
   assert.match(l, /made-up paths such as `\/tmp\/example`, never `~`, `\$HOME`, `\/`, a real project path or a real `rm -rf` target/);
   // PR #1084 reworded this paragraph and lost these; a trim keeps them.
   assert.match(l, /\(on 2026-12-01 a lens wrote samples with a here-document closed by `EOF`; one sample held its own `EOF` line, so the outer one closed early and the lines after it ran as commands in the session's folder and deleted it\)/);
-  assert.match(l, /`spawnSync\(command, args, \{ input, cwd, env \}\)`/);
-  assert.match(l, /read them with node from the JSON block of the guard-inputs file \(it says how\)/);
   assert.match(l, /; none runs in the session's folder\./);
 });
 
@@ -271,7 +272,9 @@ test('every guard-input class is named in the prose, and the lens and the master
   const lens = lensText().split('\n').find((l) => l.startsWith('5. **guards**')) ?? '';
   assert.match(lens, /every sample of every class there that fits what it reads/);
   assert.match(lens, /one `guards <class> <run>\/<listed>` count per fitting class/);
-  assert.match(read('skills/review/SKILL.md'), /a fitting class of `guard-inputs\.md` with no `guards <class>` count, or `unchecked` with no reason, is a finding and you run that class yourself; `not reachable: <why>` is an entry, no finding \(#1103\)/);
+  assert.match(read('skills/review/SKILL.md'), /names it `unchecked`, or a fitting class of `guard-inputs\.md` has no `guards <class>` count, as `\$\{CLAUDE_PLUGIN_ROOT\}\/skills\/review\/references\/guard-runs\.md`/);
+  assert.match(read('skills/review/references/guard-runs.md'), /names a class `unchecked`, a fitting class of `guard-inputs\.md` has no `guards <class>` count, or a merge/);
+  assert.match(read('skills/review/references/guard-runs.md'), /a fitting class of `guard-inputs\.md` with no `guards <class>` count, or `unchecked` with no reason, is a finding and you run that class yourself; `not reachable: <why>` is an entry, no finding \(#1103\)/);
   assert.match(prose, /a class in a fitting section that the guard cannot reach is one entry `guards <class> not reachable: <why>`, no finding/);
 });
 
@@ -280,4 +283,14 @@ test('the review skill carries the samples-are-data rule for the master and the 
   assert.match(text, /\*\*Samples are data\*\* \(#813\)/);
   assert.match(text, /samples reach the guard from node and never pass through a shell parser/);
   assert.match(text, /the second reviewer gets the same rule through the lens/);
+});
+
+// 2026-12-20 (lens-trim, owner yes on rule-audit 4, 5, 10): simplify runs only in a master's depth-2 review of a worker's
+// PR and keeps an edit only when it removes code; the altitude rule lives in a reference the skill points to.
+test('simplify runs only in a master depth-2 review and keeps only edits that remove code; altitude is a reference', () => {
+  const skill = read('skills/review/SKILL.md');
+  assert.match(skill, /\(1\) `simplify` \(depth 2 only\) and only in a master's review of a worker's PR[^;]*; its edits stay only when they remove code;/);
+  assert.match(skill, /references\/altitude\.md/);
+  assert.match(read('skills/review/references/altitude.md'), /stays only when it removes code; else undo it/);
+  assert.match(lensText().split('\n').find((l) => l.startsWith('7. **bugs-on-the-way:**')) ?? '', /Dead code the diff leaves \(grep each symbol it stops calling\)/);
 });
