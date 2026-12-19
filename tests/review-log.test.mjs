@@ -122,8 +122,8 @@ test('summary counts reviews and outcomes per check, optionally since a date', (
   const s = JSON.parse(res.stdout);
   assert.equal(s.reviews, 2);
   const naming = { fixed: 0, reported: 0, carded: 0, dismissed: 2, missed: 0, real: 0 };
-  assert.deepEqual(s.checks.simplify, { ...naming, kinds: { naming } });
-  assert.deepEqual(s.checks['code-review'], { fixed: 1, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 1, kinds: {} });
+  assert.deepEqual(s.checks.simplify, { ...naming, dups: 0, unique_real: 0, kinds: { naming } });
+  assert.deepEqual(s.checks['code-review'], { fixed: 1, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 1, dups: 0, unique_real: 1, kinds: {} });
   const later = JSON.parse(run(LOG, { args: ['summary', '--since', '2999-01-01'], env }).stdout);
   assert.equal(later.reviews, 0);
 });
@@ -136,7 +136,41 @@ test('add accepts all five outcomes; summary counts each and real = fixed + repo
   assert.deepEqual(lines(file).map((r) => r.outcome), outcomes);
   add(env, ['--repo', 'r', '--depth', '2'], [{ check: 'guards', finding: 'again', outcome: 'reported' }]);
   const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
-  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 2, carded: 1, dismissed: 1, missed: 1, real: 4, kinds: {} });
+  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 2, carded: 1, dismissed: 1, missed: 1, real: 4, dups: 0, unique_real: 4, kinds: {} });
+});
+
+test('dup_of keeps the earlier finding\'s check on the row; summary counts dups and unique_real per check', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '2'], [
+    { check: 'destination', finding: 'a', outcome: 'fixed' },
+    { check: 'second-reviewer', finding: 'a again', outcome: 'fixed', dup_of: 1 },
+    { check: 'second-reviewer', finding: 'new', outcome: 'reported' },
+    { check: 'other', kind: 'gemini/x: y', finding: 'b', outcome: 'dismissed', dup_of: 2 },
+    { check: 'other', kind: 'gemini/x: y', finding: 'a thrice', outcome: 'carded', dup_of: null },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const rows = lines(file);
+  assert.deepEqual(rows.map((r) => r.dup_of), [undefined, 'destination', undefined, 'second-reviewer', undefined]);
+  const c = summarize(env).checks;
+  assert.deepEqual([c.destination.dups, c.destination.unique_real], [0, 1]);
+  assert.deepEqual([c['second-reviewer'].dups, c['second-reviewer'].unique_real, c['second-reviewer'].real], [1, 1, 2]);
+  assert.deepEqual([c.other.dups, c.other.unique_real], [1, 1], 'a dismissed dup is a dup, not a unique real');
+});
+
+test('dup_of pointing at itself, forward, out of range or not a whole number refuses the add and writes nothing', () => {
+  for (const dup_of of [2, 3, 99, 0, -1, 1.5, '1', true]) {
+    const { env, file } = setup();
+    const res = add(env, ['--repo', 'r', '--depth', '1'], [
+      { check: 'guards', finding: 'a', outcome: 'fixed' },
+      { check: 'guards', finding: 'b', outcome: 'fixed', dup_of },
+    ]);
+    assert.notEqual(res.code, 0, `dup_of ${JSON.stringify(dup_of)}`);
+    assert.match(res.stderr, /finding 2: dup_of/);
+    assert.equal(existsSync(file), false);
+  }
+  const { env } = setup();
+  const fwd = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: 'a', outcome: 'fixed', dup_of: 2 }, { check: 'guards', finding: 'b', outcome: 'fixed' }]);
+  assert.match(fwd.stderr, /finding 1: dup_of 2 must point at an earlier finding, not a later one/);
 });
 
 test('old log lines (fixed / dismissed / missed only) still read, new outcomes at zero', () => {
@@ -146,7 +180,7 @@ test('old log lines (fixed / dismissed / missed only) still read, new outcomes a
   writeFileSync(file, ['fixed', 'dismissed', 'missed', 'ignored'].map(row).join('\n') + '\n');
   const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
   assert.equal(s.reviews, 1);
-  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 0, carded: 0, dismissed: 1, missed: 1, real: 1, kinds: {} });
+  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 0, carded: 0, dismissed: 1, missed: 1, real: 1, dups: 0, unique_real: 1, kinds: {} });
 });
 
 test('a kind named like an Object member (constructor, __proto__) is still counted', () => {
@@ -384,14 +418,14 @@ test('summary --log counts several machines\' logs together, a line found in two
     assert.equal(res.code, 0, res.stderr);
     return JSON.parse(res.stdout);
   };
-  const zero = { fixed: 0, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 0, kinds: {} };
+  const zero = { fixed: 0, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 0, dups: 0, unique_real: 0, kinds: {} };
   const guardsEsc = { missed: 0, withCause: 0, real: 1, rate: 0 };
-  const both = { reviews: 2, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 }, 'code-review': { ...zero, missed: 1 } },
+  const both = { reviews: 2, checks: { guards: { ...zero, fixed: 1, real: 1, unique_real: 1, dismissed: 2 }, 'code-review': { ...zero, missed: 1 } },
     escapes: { missed: 1, withCause: 0, checks: { guards: guardsEsc, 'code-review': { missed: 1, withCause: 0, real: 0, rate: 1 } }, depths: { 1: { missed: 1, withCause: 0 } } } };
   assert.deepEqual(sum('--log', join(a, 'review-log.jsonl'), '--log', join(b, 'review-log.jsonl')), both);
   assert.deepEqual(sum('--log', dir), both, 'a folder reads its own review-log.jsonl and those up to two levels below (machines/<machine>/), nothing deeper');
   assert.deepEqual(sum('--log', dir, '--log', join(a, 'review-log.jsonl')), both, 'a file given twice counts once');
-  assert.deepEqual(sum('--log', dir, '--until', '2026-11-11'), { reviews: 1, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 } },
+  assert.deepEqual(sum('--log', dir, '--until', '2026-11-11'), { reviews: 1, checks: { guards: { ...zero, fixed: 1, real: 1, unique_real: 1, dismissed: 2 } },
     escapes: { missed: 0, withCause: 0, checks: { guards: guardsEsc }, depths: {} } }, '--until reads rows before that date only');
   assert.equal(sum('--log', join(b, 'review-log.jsonl')).checks.guards.dismissed, 1);
   const mine = sum();

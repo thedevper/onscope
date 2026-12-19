@@ -1,8 +1,10 @@
 // The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
-//   add --repo <name> --depth <0|1|2>   stdin: [{"check","kind"?,"finding","outcome","cause"?}, ...]
+//   add --repo <name> --depth <0|1|2>   stdin: [{"check","kind"?,"finding","outcome","cause"?,"dup_of"?}, ...]
+//                                       dup_of: the 1-based index, earlier in this array, of the finding this one repeats; the row keeps
+//                                       dup_of: <that finding's check>
 //                                       cause (outcome missed only): {repo?, pr?, sha?, depth?} of the change that brought the bug in
 //   summary [--since <date>] [--until <date>] [--log <file or folder>]...   (--until: before that date)
-//                                       prints {"reviews", "checks": {check: {<each outcome>, real, kinds}},
+//                                       prints {"reviews", "checks": {check: {<each outcome>, real, dups, unique_real, kinds}},
 //                                       "escapes": {missed, withCause, checks: {check: {missed, withCause, real, rate}}, depths: {depth: {missed, withCause}}}}
 //     --log, repeatable: read these logs instead of this machine's; a folder means its own
 //     review-log.jsonl and each one up to two levels below it (<data>/<machine>/ or
@@ -152,6 +154,7 @@ function add() {
   const rows = [];
   let dropped = 0;
   const unknown = new Set();
+  const checkOf = []; // each finding's named check, so a later dup_of can point at it
   for (const [i, f] of findings.entries()) {
     if (!f || typeof f.check !== 'string' || !f.check.trim()) fail(`finding ${i + 1}: check is missing`);
     if (f.kind != null && typeof f.kind !== 'string') fail(`finding ${i + 1}: kind must be a string`);
@@ -159,9 +162,12 @@ function add() {
     if (!OUTCOMES.includes(f.outcome)) fail(`finding ${i + 1}: outcome must be one of ${OUTCOMES.join(', ')}`);
     const cause = f.cause == null ? undefined : asCause(f.cause, f.outcome, i + 1);
     const named = asCheck(oneLine(f.check), oneLine(f.kind ?? ''));
+    checkOf[i] = named.check;
+    if (f.dup_of != null && (!Number.isSafeInteger(f.dup_of) || f.dup_of < 1)) fail(`finding ${i + 1}: dup_of must be a positive whole number (the 1-based index of an earlier finding)`);
+    if (f.dup_of != null && f.dup_of >= i + 1) fail(`finding ${i + 1}: dup_of ${f.dup_of} must point at an earlier finding, not ${f.dup_of === i + 1 ? 'itself' : f.dup_of > findings.length ? 'past the last' : 'a later one'}`);
     // Checked on the raw text (a cut could leave half a key) and on the final row (removing a
     // <private> span could join a key back together).
-    const row = { date, repo, depth, ...(model && { model }), check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome, ...(cause && { cause }) };
+    const row = { date, repo, depth, ...(model && { model }), check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome, ...(cause && { cause }), ...(f.dup_of != null && { dup_of: checkOf[f.dup_of - 1] }) };
     if ([repo, f.check, f.kind ?? '', f.finding, f.cause?.repo ?? '', JSON.stringify(row)].some(hasCredential)) dropped++;
     else {
       rows.push(row);
@@ -277,12 +283,15 @@ function summary() {
     if (r.cause == null) reviews.add(`${r.date}|${r.repo}`);
     const { check, kind: given } = asCheck(r.check, typeof r.kind === 'string' ? r.kind : '', CHECKS.includes(r.check) ? JOINED : CUT);
     const kind = kindKey(given); // the log keeps the text as given; the count folds case, separators and a plural s
-    checks[check] ??= { ...counts(), kinds: Object.create(null) };
+    checks[check] ??= { ...counts(), dups: 0, unique_real: 0, kinds: Object.create(null) };
     const bump = (c) => {
       c[r.outcome]++;
       if (REAL.includes(r.outcome)) c.real++;
     };
     bump(checks[check]);
+    // dup_of: a finding that repeats another reviewer's of the same review; a real one that did not is unique.
+    if (typeof r.dup_of === 'string' && r.dup_of) checks[check].dups++;
+    else if (REAL.includes(r.outcome)) checks[check].unique_real++;
     if (kind) bump((checks[check].kinds[kind] ??= counts()));
     if (r.outcome === 'missed') {
       // A cause object names the introducing PR's depth; a cause without one is 'unknown'; a line with no
