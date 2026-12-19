@@ -32,6 +32,7 @@ import { spawnSync } from 'node:child_process';
 import { readlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, isAbsolute, join } from 'node:path';
+import { guardLog } from './lib/guard-log.mjs';
 import { readJson, readStdin } from './lib/io.mjs';
 import { dataDir, home, pluginRoot, real, under } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
@@ -525,23 +526,28 @@ function targets(k) {
 const UNREAD = 'cannot tell which processes this reaches';
 
 export function check(command) {
-  if (!mentions(command)) return '';
+  return checkWhy(command).why;
+}
+
+// check's answer with the fixed id of the check that fired (rule), for the guard log: { why: '' } when none did.
+export function checkWhy(command) {
+  if (!mentions(command)) return { why: '' };
   const kills = killCommands(command);
   const unread = kills.find((k) => k.unreadable);
-  if (unread) return `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`;
-  if (!kills.length) return '';
+  if (unread) return { why: `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`, rule: 'unreadable' };
+  if (!kills.length) return { why: '' };
   const found = kills.map((k) => ({ k, pids: targets(k) }));
   const bad = found.find((f) => f.pids.error);
-  if (bad) return `${bad.k.prog} ${bad.k.args.join(' ')}: ${bad.pids.error}`;
+  if (bad) return { why: `${bad.k.prog} ${bad.k.args.join(' ')}: ${bad.pids.error}`, rule: 'target-unread' };
   // One table, read after every match, so a process started meanwhile is in it, not taken for gone.
   const t = processTable();
   const root = sessionRoot(t, process.pid);
   for (const { k, pids } of found) {
     // The claude processes first: they are what the guard is for.
     const why = pids.map((pid) => outside(t, pid, root)).filter(Boolean).sort((a, b) => /claude process/.test(b) - /claude process/.test(a));
-    if (why.length) return `${k.prog} ${k.args.join(' ')} would reach ${why.slice(0, 3).join('; ')}${why.length > 3 ? ` and ${why.length - 3} more` : ''}`;
+    if (why.length) return { why: `${k.prog} ${k.args.join(' ')} would reach ${why.slice(0, 3).join('; ')}${why.length > 3 ? ` and ${why.length - 3} more` : ''}`, rule: 'outside-session' };
   }
-  return '';
+  return { why: '' };
 }
 
 // The text a command runs as a command line of its own, read for a kill as the line is (#1033): a shell's -c text,
@@ -644,21 +650,21 @@ export function killPid(command, { session, agent, D = dataDir(), uid = process.
   if (!mayKill(command)) return null;
   const pids = [...new Set(killPids(command))];
   if (!pids.length) return null;
-  if (pids.includes(-1)) return { deny: 'kill -1 reaches every process of this user, the claude ones too' };
-  if (pids.includes(0)) return { deny: 'kill 0 reaches every process in the shell\'s process group, which may hold claude' };
+  if (pids.includes(-1)) return { deny: 'kill -1 reaches every process of this user, the claude ones too', rule: 'kill-all' };
+  if (pids.includes(0)) return { deny: 'kill 0 reaches every process in the shell\'s process group, which may hold claude', rule: 'kill-group' };
   // Before any read: a ps that reads pid 1 as gone must not let its kill through.
   const first = pids.map(pid1Why).find(Boolean);
-  if (first) return { deny: `kill would reach ${first}: never killed from a session, grant or not` };
+  if (first) return { deny: `kill would reach ${first}: never killed from a session, grant or not`, rule: 'never-kill' };
   // A process group (-<pgid>) is read by its leader, the process whose pid is the group's id.
   let procs;
   try {
     procs = pids.map((pid) => [pid, processOf(Math.abs(pid))]);
   } catch (err) {
-    return { deny: `the kill guard could not read the process (${err.message})` };
+    return { deny: `the kill guard could not read the process (${err.message})`, rule: 'process-unread' };
   }
   for (const [, p] of procs) {
     const why = p && neverWhy(p, uid);
-    if (why) return { deny: `kill would reach ${why}: never killed from a session, grant or not` };
+    if (why) return { deny: `kill would reach ${why}: never killed from a session, grant or not`, rule: 'never-kill' };
   }
   const live = liveGrants(grantsOf(D));
   // A pid with live grants none of which names its process now (an older grant of a process since ended may stand
@@ -667,7 +673,7 @@ export function killPid(command, { session, agent, D = dataDir(), uid = process.
     const gs = live.filter((x) => x.pid === Math.abs(pid)); // kill -- -<pid>: the group its leader leads
     const g = gs[0];
     // A new ask and the owner's yes for the process the pid holds now can lift this one.
-    if (g && !gs.some((x) => sameProcess(x, p))) return { deny: `pid ${pid} is no longer the process kill grant ${g.id} named (${p ? 'another start time or command: the pid was reused' : 'it has ended'})`, grantable: true };
+    if (g && !gs.some((x) => sameProcess(x, p))) return { deny: `pid ${pid} is no longer the process kill grant ${g.id} named (${p ? 'another start time or command: the pid was reused' : 'it has ended'})`, grantable: true, rule: 'grant-stale' };
   }
   const m = GRANTED_FORM.exec(command);
   const g = m && live.find((x) => x.pid === Number(m[1]) && sameProcess(x, new Map(procs).get(x.pid)));
@@ -682,15 +688,22 @@ export function killPid(command, { session, agent, D = dataDir(), uid = process.
     record(D, { at: new Date().toISOString(), kind: 'used', id: g.id, pid: g.pid, session, command: command.trim().slice(0, 200) });
     return true;
   });
-  return spent ? { allow: `onscope: kill grant ${g.id} (the owner's yes) lets this one kill of pid ${g.pid} (${g.command.slice(0, 120)}) through; the grant is now used`, grant: g.id } : null;
+  return spent ? { allow: `onscope: kill grant ${g.id} (the owner's yes) lets this one kill of pid ${g.pid} (${g.command.slice(0, 120)}) through; the grant is now used`, grant: g.id, rule: 'grant' } : null;
 }
 
 if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   const input = await readStdin({ strict: true }); // input it cannot read refuses (onFailure block)
   const command = input?.tool_input?.command;
   if (typeof command !== 'string') process.exit(0);
-  const why = check(command);
+  const { why, rule } = checkWhy(command);
   const k = why ? null : killPid(command, { session: input.session_id, agent: input.agent_id });
+  // Logged when the guard read something: a deny, a grant's allow, or a line naming pkill or killall (or a kill it read
+  // pids from) that it let through. A line with no kill in it was not checked, so it is not logged.
+  let read = !!(why || k) || mentions(command);
+  try {
+    read ||= mayKill(command) && killPids(command).length > 0;
+  } catch {}
+  if (read) guardLog('kill-guard', why || k?.deny ? 'deny' : 'allow', why ? rule : k?.rule ?? 'clean', input.session_id);
   if (k?.deny) {
     // Name the grant path only where a grant can lift the refusal.
     const reason = k.grantable

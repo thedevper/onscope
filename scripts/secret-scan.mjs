@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { guardLog } from './lib/guard-log.mjs';
 import { readJson, readStdinText } from './lib/io.mjs';
 import { dataDir, home, real, settingsPath } from './lib/paths.mjs';
 import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
@@ -1626,6 +1627,12 @@ function main(input) {
   const state = readSafety();
   const defs = defaults(settings); // once per run
   const asks = [];
+  const rules = []; // the fixed id of each ask's check, for the guard log (never its text)
+  const ask = (rule, text) => {
+    rules.push(rule);
+    asks.push(text);
+  };
+  const log = (decision, rule) => guardLog('secret-scan', decision, rule, input.session_id);
   const warnings = [];
   const valued = []; // one per credential finding: its value key and whether a push sends it (#426)
   const inLine = command.split('\n').flatMap((l) => (hit(l) ? ['the command itself'] : []));
@@ -1642,7 +1649,7 @@ function main(input) {
         const text = `${say(what, found)}${stale ? ' It read the staged version: a git add on the same line has not run yet when the scan reads, so if you changed the file, run the git add as its own command first.' : ''}`;
         if (sw.value === 'auto') warnings.push(text);
         else {
-          asks.push(text);
+          ask('credential', text);
           // Only a sure commit or push is denied in bypassPermissions: one read with certainty, or
           // literally git commit or git push whose arguments it cannot read (sure), on what it could
           // send (sent). A line that only mentions git (kind any) warns there, as before #223 (incident 2026-11-13).
@@ -1653,17 +1660,17 @@ function main(input) {
           }
         }
       }
-      if (unscannable.length) asks.push(`onscope secret scan: ${what} would include files it cannot scan: ${unscannable.slice(0, 10).join(', ')}${unscannable.length > 10 ? ` and ${unscannable.length - 10} more` : ''}. Approve only if you know they hold no credentials.`);
-      if (tooLarge) asks.push(`onscope secret scan: ${what} is too large to scan in full; approve only if you know it holds no credentials.`);
-      if (action.blind) asks.push(`onscope secret scan: ${action.blind}, so ${what} could not be scanned in full. Run it as its own command so it can be scanned.`);
+      if (unscannable.length) ask('unscannable', `onscope secret scan: ${what} would include files it cannot scan: ${unscannable.slice(0, 10).join(', ')}${unscannable.length > 10 ? ` and ${unscannable.length - 10} more` : ''}. Approve only if you know they hold no credentials.`);
+      if (tooLarge) ask('too-large', `onscope secret scan: ${what} is too large to scan in full; approve only if you know it holds no credentials.`);
+      if (action.blind) ask('blind', `onscope secret scan: ${action.blind}, so ${what} could not be scanned in full. Run it as its own command so it can be scanned.`);
     }
     if (action.kind === 'any') continue;
     const line = effective(state, action.kind, scopes, defs);
     const nativeAsk = action.kind === 'push' && /^git\s+push(\s|$)/.test(action.raw.replace(/^(\w+=\S*\s+)*/, '')) && (settings.permissions?.ask ?? []).includes('Bash(git push *)');
-    if (line.warning && !nativeAsk) asks.push(line.warning);
-    if (line.value === 'ask' && !nativeAsk) asks.push(`onscope: git ${action.kind} asks first (${action.kind} = ask ${where(line)}). The owner can say "don't ask about ${action.kind} in this repo" to switch it.`);
+    if (line.warning && !nativeAsk) ask('switch-warning', line.warning);
+    if (line.value === 'ask' && !nativeAsk) ask('switch-ask', `onscope: git ${action.kind} asks first (${action.kind} = ask ${where(line)}). The owner can say "don't ask about ${action.kind} in this repo" to switch it.`);
     // Rule 2: deleting a remote branch asks, whatever the push switch says (push auto covers a plain push only).
-    else if (action.kind === 'push' && !nativeAsk && deletesRemote(action.args)) asks.push(`onscope: this git push can delete a branch or tag on the remote, which always asks, also while push = ${line.value} ${where(line)}.`);
+    else if (action.kind === 'push' && !nativeAsk && deletesRemote(action.args)) ask('remote-delete', `onscope: this git push can delete a branch or tag on the remote, which always asks, also while push = ${line.value} ${where(line)}.`);
   }
   // Owner decision (2026-11-02): bypassPermissions means no prompt from onscope either. What would be
   // asked is shown as a warning instead; other modes ask as before. Except a credential hit, which
@@ -1680,18 +1687,27 @@ function main(input) {
       try {
         keepValues(name, input.session_id, approved, valued.flatMap((v) => v.keys));
       } catch {}
+      log('allow', 'approved-once');
       console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through once, approved by the owner in the master at ${approved.at}, id ${approved.id})` }));
-    } else if (before) console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through, the same lines were approved by the owner in the master at ${before.approvedAt}, id ${before.approval}, at commit)` }));
-    else denyCredentials(undefined, id, id && workerThread(input.session_id, name));
+    } else if (before) {
+      log('allow', 'approved-before');
+      console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through, the same lines were approved by the owner in the master at ${before.approvedAt}, id ${before.approval}, at commit)` }));
+    } else {
+      log('deny', 'credential');
+      denyCredentials(undefined, id, id && workerThread(input.session_id, name));
+    }
   } else if (asks.length && input.permission_mode === 'bypassPermissions') {
+    log('allow', 'bypass-not-asked');
     console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` }));
   } else if (asks.length) {
+    log('ask', rules[0]);
     const out = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: asks.join('\n') } };
     if (warnings.length) out.systemMessage = warnings.join('\n');
     console.log(JSON.stringify(out));
   } else if (warnings.length) {
+    log('allow', 'auto-warned');
     console.log(JSON.stringify({ systemMessage: `${warnings.join('\n')} (secret-scan = auto: not asked)` }));
-  }
+  } else log('allow', 'clean');
 }
 
 // The hook runs this file; a test imports gitActions and findInDiff without it reading stdin. Both
@@ -1700,6 +1716,8 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   inHook = true;
   deadline = Date.now() + BUDGET;
   let mode;
+  let session;
+  const log = (decision, rule) => guardLog('secret-scan', decision, rule, session);
   try {
     // Hook input that is not one whole JSON object (cut short, not JSON) cannot say what runs: it is not scanned, so it
     // is refused below like any scan that could not run, never passed. Its mode is read from the text when it has one.
@@ -1721,20 +1739,26 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
       note(input);
     } catch {}
     mode = input.permission_mode;
+    session = input.session_id;
     main(input);
   } catch (err) {
     if (err instanceof OutOfTime) {
       // Asks rather than blocks: a huge repo should not lock git, but nothing unscanned goes out silently.
       const reason = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
+      if (mode === 'bypassPermissions' && credentials.length) log('deny', 'timeout');
+      else log(mode === 'bypassPermissions' ? 'allow' : 'ask', 'timeout');
       if (mode === 'bypassPermissions' && credentials.length) denyCredentials(reason);
       else if (mode === 'bypassPermissions') console.log(JSON.stringify({ systemMessage: `${reason} (bypassPermissions: not asked)` }));
       else console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
     } else if (mode === 'bypassPermissions' && credentials.length) {
+      log('deny', 'error');
       denyCredentials(`onscope secret scan could not finish (${err.code ?? err.name}).`);
     } else if (mode === 'bypassPermissions') {
+      log('allow', 'error');
       console.log(JSON.stringify({ systemMessage: `onscope secret scan could not run (${err.code ?? err.name}); not blocked in bypassPermissions.` }));
     } else {
       // Exit 2 blocks a PreToolUse call on its own, so an unscanned commit or push never slips through.
+      log('deny', 'error');
       console.error(`onscope secret scan could not run (${err.code ?? err.name}: ${String(err.message).split('\n')[0]}), so this git command is blocked. The owner can say "turn the secret scan off in this repo" to bypass it.`);
       process.exit(2);
     }

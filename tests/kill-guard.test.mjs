@@ -28,6 +28,10 @@ const keep = "process.stdin.on('end', () => process.exit()).resume()";
 // node-MainThread; Claude Code's own claude keeps the name claude there (measured on ubuntu-latest). A fake process takes
 // back the name it stands for with process.title, which on Linux sets that name and replaces its command line. macOS
 // names a process by its executable, so it is left as it is there.
+// The hooks this file runs inherit its env and write the guard log (guard-events.jsonl) in their data folder: their own
+// temp HOME and config dir keep that out of the run's data folder.
+const own = tempDir();
+Object.assign(process.env, { HOME: own, CLAUDE_CONFIG_DIR: join(own, 'config') });
 const titled = (name) => (process.platform === 'linux' ? `process.title = ${JSON.stringify(name)}; ` : '');
 const link = (name) => {
   mkdirSync(join(dir, name), { recursive: true });

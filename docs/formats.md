@@ -33,6 +33,7 @@ D/
   asks.jsonl               the master's own [อนุมัติ] questions for a worker, or for itself under the name `master` (worker.mjs --ask); 0600
   push-grants.jsonl        the owner's push grants for a worker (scripts/push-grant.mjs; Push grants below); 0600
   kill-grants.jsonl        the owner's one-time grants for the master to kill one named process (scripts/kill-grant.mjs; Kill grants below); 0600
+  guard-events.jsonl       one line per decision of secret-scan, kill-guard, heredoc-guard and skill-shell-guard, never their input (Guard events below); 0600
   missed.jsonl             each worker request the broker denied unanswered (scripts/missed.mjs; Timeout below); 0600
   missed-seen.json         `{offset}`: how far the master's catch-up has shown missed.jsonl
   morning-report.md        the morning report (skills/master/scripts/morning-report.mjs): merged and open PRs, red CI on the default branch, stuck workers, requests denied on timeout, worktrees left behind, new learn proposals, since the last report; a failed read is a `FAIL:` row; 0600. Each registered repo is read with git first, and every git call has a 20 s limit (a fetch its own 60 s) and the worktree sizes (du) are not read (#1013: a repo on an external volume the launchd job has no privacy grant for blocks in open() with no error): a repo that fails or times out is one `FAIL: <repo>: could not read (<reason>)` line under the title, left out of the GitHub and worktree sections, which then say FAIL, not none
@@ -384,6 +385,15 @@ The pane is the one place to answer (#425, owner 2026-11-21): a worker's `[อ�
 - Limit (#1122): `--ask` and `--grant` from a sub-agent of the master pass the session check, since its Bash has the master's `CLAUDE_CODE_SESSION_ID` and no variable that names a sub-agent; `--grant` still needs the owner's typed yes, and the kill guard refuses a sub-agent's spend by the hook's `agent_id`.
 - A grant is live for 10 minutes from its `at` until a `used` line of its id. The kill guard then answers `permissionDecision: "allow"` to the master session's one Bash line `kill [-<signal>] <pid>` (that command alone) of the granted pid while the live process still has the grant's uid, start and command, and writes `used`. A granted pid held by another start or command is refused for every session (pid reuse); pkill, killall, another session's kill and any other line get nothing from a grant.
 - Not a boundary: any worker can append a line; a grant line the owner never typed needs a steered worker, and still lets only the master session's one kill through.
+
+## Guard events: guard-events.jsonl
+
+(`scripts/lib/guard-log.mjs` `guardLog`, appended by `scripts/secret-scan.mjs`, `scripts/kill-guard.mjs`, `scripts/heredoc-guard.mjs` and `scripts/skill-shell-guard.mjs`.) Evidence for rule 7: how often each guard denied, asked or let a checked command through, and which check fired. One JSON object a line, written under umask 077, file 0600:
+- `{"at":"<ISO>","guard":"kill-guard","decision":"deny","rule":"outside-session","session":"<session id>"}`.
+- `decision`: `allow` (the guard had something to read and let it through), `ask` or `deny`. A command the guard has nothing to read in is not logged: no git action (secret-scan), no `pkill`/`killall` and no kill whose pids it reads (kill-guard), no `<<` (heredoc-guard). skill-shell-guard logs every run.
+- `rule`, a fixed word per guard: secret-scan `clean`, `credential`, `unscannable`, `too-large`, `blind`, `switch-warning`, `switch-ask`, `remote-delete` (an ask names its first check), `bypass-not-asked`, `auto-warned`, `approved-once`, `approved-before`, `timeout`, `error`; kill-guard `clean`, `unreadable`, `target-unread`, `outside-session`, `kill-all`, `kill-group`, `never-kill`, `process-unread`, `grant-stale`, `grant`; heredoc-guard `clean`, `early-end`; skill-shell-guard `clean`, `git-injected`, `guard-refused`, `error`.
+- `session`: the hook input's `session_id` when it is plain (`[A-Za-z0-9_-]`, at most 128), else `null`. The guards skill-shell-guard runs get no session id, so their lines hold `null`.
+- Never the command text, a path or any other part of the input, so a secret in a command never lands here. A write that fails is dropped: a guard never fails, and never decides differently, because of its log. No rotation yet: a line is about 120 bytes.
 
 ## Inboxes: inbox/<worker>.jsonl and inbox/.master.jsonl
 Messages between the master and a worker (#572) wait in a file until a session reads them, so a session that dies loses none; a SendMessage is only the nudge to read (scripts/lib/inbox.mjs). Append-only JSON lines, each write under the file's lock, file 0600 (folder 0700); a write after a torn last line starts on a new line. Two kinds of line:

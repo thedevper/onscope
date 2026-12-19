@@ -20,6 +20,7 @@
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { guardLog } from './lib/guard-log.mjs';
 import { readStdinText } from './lib/io.mjs';
 import { gitActions } from './secret-scan.mjs';
 import { pluginRoot, real } from './lib/paths.mjs';
@@ -101,6 +102,8 @@ async function decide(text, root = pluginRoot()) {
   } catch {
     git = true; // a line the scan cannot read is refused like one it reads as a commit
   }
+  const log = (decision, rule) => guardLog('skill-shell-guard', decision, rule, input.session_id);
+  if (git) log('deny', 'git-injected');
   if (git) return deny(`onscope: a skill's injected git commit or push is not run, since the secret scan reads it before the skill's earlier commands (a git add) have run.\nonscope blocked this injected shell command${where}; Claude can run it as its own Bash call, where the usual checks apply.`);
   // As the shell joins words: a backslash-newline goes, quotes and backslashes go, and a line break stays a break (so a
   // kill on its own line after another command, echo a\nkill 1, is a word).
@@ -110,6 +113,7 @@ async function decide(text, root = pluginRoot()) {
   const forwarded = JSON.stringify({ ...input, session_id: undefined });
   const runs = await Promise.all(GUARDS.filter(([, gate]) => gate.test(bare)).map(([g]) => runGuard(g, forwarded, root).then((res) => readGuard(g, res))));
   const refuse = runs.map((r) => r.refuse).filter(Boolean);
+  log(refuse.length ? 'deny' : 'allow', refuse.length ? 'guard-refused' : 'clean');
   if (refuse.length) return deny(`${refuse.join('\n')}\nonscope blocked this injected shell command${where}; Claude can run it as its own Bash call, where the usual checks apply.`);
   const notes = runs.map((r) => r.note).filter(Boolean);
   return notes.length ? JSON.stringify({ systemMessage: notes.join('\n') }) : '';
@@ -120,6 +124,7 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
     const out = await decide(await readStdinText());
     if (out) console.log(out);
   } catch (err) {
+    guardLog('skill-shell-guard', 'deny', 'error'); // no session: input it could not read is not trusted for one
     // Exit 2 blocks the command on its own, so input it cannot read is never let through.
     console.error(`onscope skill-shell-guard could not run (${err.message}), so this injected command was blocked.`);
     process.exit(2);

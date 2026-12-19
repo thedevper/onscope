@@ -22,7 +22,8 @@ function load(command, { cwd = '/', env = {}, permission_mode = 'default', tool_
   assert.ok(entry, 'hooks.json has no PreSkillShellCommand entry for skill-shell-guard.mjs');
   const text = input ?? JSON.stringify({ session_id: 's1', cwd, permission_mode, hook_event_name: 'PreSkillShellCommand', tool_name, tool_input: { command }, tool_use_id: 'skill-1', command_name: 'cleanup', command_source: 'projectSettings', invoked_by: 'user' });
   const args = entry.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT));
-  const res = spawnSync(entry.command, args, { env: { PATH: process.env.PATH, ...env }, input: text, encoding: 'utf8', timeout: entry.timeout * 1000 });
+  // A temp HOME unless the test gives one: with none the guard log would land in the real home's data folder.
+  const res = spawnSync(entry.command, args, { env: { PATH: process.env.PATH, HOME: tempDir(), ...env }, input: text, encoding: 'utf8', timeout: entry.timeout * 1000 });
   const out = res.status === 0 && res.stdout.trim() ? JSON.parse(res.stdout) : {};
   return { ...res, out, decision: out.hookSpecificOutput?.permissionDecision, reason: out.hookSpecificOutput?.permissionDecisionReason ?? '' };
 }
@@ -129,7 +130,7 @@ test("a skill's safety.mjs preview is not recorded for the owner's confirm flow 
 
 test('a missing guard script refuses with a reason', () => {
   const args = entry.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', join(tempDir(), 'gone')));
-  const res = spawnSync(entry.command, args, { env: { PATH: process.env.PATH }, input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } }), encoding: 'utf8' });
+  const res = spawnSync(entry.command, args, { env: { PATH: process.env.PATH, HOME: tempDir() }, input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } }), encoding: 'utf8' });
   assert.equal(res.status, 2);
   assert.match(res.stderr, /is missing .*Reinstall the plugin/);
 });

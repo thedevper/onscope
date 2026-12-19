@@ -14,6 +14,7 @@
 // built at run time is not seen, and a <<WORD in a comment or quotes with an end line after it counts as a document (a
 // false refusal at worst).
 import { fileURLToPath } from 'node:url';
+import { guardLog } from './lib/guard-log.mjs';
 import { readStdin } from './lib/io.mjs';
 import { real } from './lib/paths.mjs';
 
@@ -154,8 +155,11 @@ export function reason(words) {
 }
 
 if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
-  const command = (await readStdin({ strict: true }))?.tool_input?.command; // input it cannot read refuses (onFailure block)
+  const input = await readStdin({ strict: true }); // input it cannot read refuses (onFailure block)
+  const command = input?.tool_input?.command;
   if (typeof command !== 'string') process.exit(0);
   const words = collisions(command);
   if (words.length) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason(words) } }));
+  // A line with no << has no here-document to read: nothing was checked, so nothing is logged.
+  if (words.length || command.includes('<<')) guardLog('heredoc-guard', words.length ? 'deny' : 'allow', words.length ? 'early-end' : 'clean', input.session_id);
 }
