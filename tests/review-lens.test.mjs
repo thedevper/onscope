@@ -137,13 +137,32 @@ test('the self-tune window starts at the commit that added the newest note', () 
 // with none, or one quoting an older end), so the gate takes the last line's first `--until` and its date.
 test('the self-tune gate reads the newest note from the last line, and its steps from self-tune.md', () => {
   const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
-  assert.match(step7, /tail -n 1 <tune-notes\.md> \| cut -c3-12; tail -n 1 <tune-notes\.md> \| grep -o -- '--until \[\^ \)`\]\*' \| head -n 1/);
+  assert.match(step7, /grep -v '\(owner change\)' <tune-notes\.md> \| tail -n 1 \| cut -c3-12; grep -v '\(owner change\)' <tune-notes\.md> \| tail -n 1 \| grep -o -- '--until \[\^ \)`\]\*' \| head -n 1/);
   assert.match(step7, /references\/self-tune\.md/);
   assert.match(read('skills/review/references/self-tune.md'), /^2\. Retire a check only when/m);
-  const last = read('skills/review/references/tune-notes.md').replace(/\n$/, '').split('\n').pop(); // what tail -n 1 prints
+  const last = read('skills/review/references/tune-notes.md').replace(/\n$/, '').split('\n').filter((l) => !l.includes('(owner change)')).pop(); // what the gate prints
   assert.match(last, /^- \d{4}-\d{2}-\d{2}[:,]/, 'the last line is a dated note');
   const until = /--until ([^ )`]*)/.exec(last)?.[1];
   assert.ok(until && !Number.isNaN(Date.parse(until)), `the newest note's first --until is a date: ${until}`);
+});
+
+// 2026-12-19: reviews report one finding per pattern with file:line evidence, nits capped at five and sent only to the
+// weekly follow-up issue; step 7 tunes daily on any missed, fixed or dismissed finding and self-tune.md keeps the old trigger.
+test('reviews group findings by pattern, need file:line, cap nits, and the self-tune gate is daily', () => {
+  const step4 = read('skills/review/SKILL.md').split('## 4. Fix or card')[1].split('## 5.')[0];
+  assert.match(step4, /one line listing every location \(`file:line`, comma-separated, cut at 10 with `and N more like it`\); the instances inside the destination are fixed and the rest of the same pattern is carded/);
+  assert.match(step4, /one without it is dropped, not logged/);
+  assert.match(step4, /At most five nits per review/);
+  assert.match(step4, /never sent back to the worker[^.]*weekly follow-up issue/);
+  const lens = read('agents/review-lens.md').split('## Report')[1];
+  assert.match(lens, /One line per pattern, never per instance[^\n]*every `<file>:<line>`[^\n]*`and N more like it`/);
+  assert.match(lens, /no finding \(the `\(nit\)` lines above are the one exception\)/);
+  assert.match(lens, /a finding you cannot place at one is dropped/);
+  assert.match(lens, /At most five nits/);
+  const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
+  assert.match(step7, /Tune once a day: when the summary's `checks` show any `missed`, `fixed` or `dismissed` finding/);
+  assert.doesNotMatch(step7, /30 or more/);
+  assert.match(read('skills/review/references/self-tune.md'), /Trigger text kept to restore[^\n]*`"reviews"` of 30 or more, or that note is more than 30 days old/);
 });
 
 // #813: a lens wrote guard samples with a shell here-document closed by EOF; one sample held its own EOF line, the

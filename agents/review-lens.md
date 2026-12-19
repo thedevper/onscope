@@ -54,4 +54,6 @@ Plain lines, most serious first, at most 10:
 
 `1. [<lens name>: <bug kind>] <file>:<line> - <what is wrong, in one sentence> - <inside destination: yes | no>[; outside the threat model: <reason>]`
 
-Then one line each: `Runs: <each guard input, mutation probe and claim-backing run with its result, or none>`, `Samples: <each real sample and domain file read, or none>`, and `Destination check: ✅` or `Destination check: ⚠️ <gap>`. If you find nothing, say `No findings` and still give those lines. Never pad: mark an unsure finding `(unsure)`. No concrete failing case, no finding. Number findings across all lenses.
+One line per pattern, never per instance: the same defect in several places is one line listing every `<file>:<line>` (comma-separated, cut at 10 with `and N more like it`). Every line carries a `<file>:<line>`; a finding you cannot place at one is dropped. At most five nits (taste, wording, naming with no wrong behaviour), marked `(nit)`, after the real findings; drop the rest.
+
+Then one line each: `Runs: <each guard input, mutation probe and claim-backing run with its result, or none>`, `Samples: <each real sample and domain file read, or none>`, and `Destination check: ✅` or `Destination check: ⚠️ <gap>`. If you find nothing, say `No findings` and still give those lines. Never pad: mark an unsure finding `(unsure)`. No concrete failing case, no finding (the `(nit)` lines above are the one exception). Number findings across all lenses.
