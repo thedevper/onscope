@@ -16,6 +16,8 @@ cd <copy> && node --input-type=module -e 'import { readFileSync } from "node:fs"
 - A regex: `new RegExp(<source>).test(i)` in the same loop.
 - Inputs of your own go in the same loop as JS strings, with made-up paths such as `/tmp/example`. The limit of the single-quoted program: it cannot hold a raw `'`, which would end the shell quote, so each `'` is written `\x27` (a JS escape the shell leaves alone); anything longer goes in a JSON file the program reads, written by node, never by a shell.
 
+- To run every sample below against a guard hook script in one go: `node skills/review/scripts/guard-probe.mjs <guard script> [--class <name>...] [--cwd <copy>]` (reads this file's JSON block, spawns the guard as a hook from node, no shell; one `guards <class> <run>/<listed>` line per class, exit 1 when a `refuse` sample is let through; `mask` samples and the classes with no sample are still yours to run).
+
 ## Every guard
 - The plain bad case, and the read-only look-alike that must pass.
 - Multi-line: its own line after another command, a backslash-continued line, an expression left open at the line end, a string joined to the next line.
