@@ -30,17 +30,56 @@ test('B3 is measured and leaves no fixture folder behind, not even one a late sc
 test('over-budget numbers warn and still exit 0', () => {
   const repo = tempDir();
   mkdirSync(join(repo, 'rules'));
-  writeFileSync(join(repo, 'rules', 'rules.md'), 'x'.repeat(6001));
+  writeFileSync(join(repo, 'rules', 'rules.md'), 'x'.repeat(5501));
   mkdirSync(join(repo, 'skills', 'long'), { recursive: true });
   writeFileSync(join(repo, 'skills', 'long', 'SKILL.md'), `---\nname: long\ndescription: >\n  ${'word '.repeat(70)}\n---\n# Long\n`);
   mkdirSync(join(repo, 'skills', 'short'), { recursive: true });
   writeFileSync(join(repo, 'skills', 'short', 'SKILL.md'), '---\nname: short\ndescription: "Use when testing."\n---\n');
   const res = run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } });
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^B2 .*6001 +⚠️/m);
+  assert.match(res.stdout, /^B2 .*5501 +⚠️/m);
   assert.match(res.stdout, /^B6 .*2 \/ 1 +⚠️/m);
   assert.match(res.stdout, /skills\/long\/SKILL\.md: description is 349 chars/);
-  assert.match(res.stdout, /2 budget\(s\) over: warn only/);
+  assert.match(res.stdout, /^B8 .*rules\/rules\.md 5501 +⚠️/m);
+  assert.match(res.stdout, /3 budget\(s\) over: warn only/);
+});
+
+// Rule audit 2026-12-19: each rules file opens with one "Every rule below: ... review YYYY-MM-DD" line that its rule lines
+// inherit; a line may name its own date. No date at all warns as missing, a past date as overdue.
+test('B9 reads the header date, a line own date, and warns on a missing or a past date', () => {
+  const repo = tempDir();
+  mkdirSync(join(repo, 'rules'));
+  const head = 'Every rule below: no incident on record, review 2999-01-01, unless a line names its own incident (#N) or review date.';
+  const b9 = () => run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } }).stdout;
+  writeFileSync(join(repo, 'rules', 'rules.md'), `# Rules\n\n${head}\n\n1. **One.** Text.\n2. **Header.**\n   - Bullet. (#12, review 2999-01-01)\n`);
+  assert.match(b9(), /^B9 .*0 \/ 0 +✅/m);
+  writeFileSync(join(repo, 'rules', 'rules.md'), `${head}\n1. **One.** Text.\n4. **Old.** Text. (#3, review 2020-01-01)\n`);
+  assert.match(b9(), /^B9 .*0 \/ 1 +⚠️/m);
+  writeFileSync(join(repo, 'rules', 'rules.md'), '1. **Undated.** Text.\n');
+  assert.match(b9(), /^B9 .*1 \/ 0 +⚠️/m);
+  writeFileSync(join(repo, 'rules', 'rules.md'), head.replace('2999-01-01', '2020-01-01') + '\n1. **One.** Text.\n');
+  assert.match(b9(), /^B9 .*0 \/ 1 +⚠️/m);
+  // an overdue file header date does not make a bullet-introducing header line overdue too
+  writeFileSync(join(repo, 'rules', 'rules.md'), head.replace('2999-01-01', '2020-01-01') + '\n2. **Header.**\n   - Bullet. (#12, review 2999-01-01)\n');
+  assert.match(b9(), /^B9 .*0 \/ 0 +✅/m);
+});
+
+// Review of PR #1204: a trim dropped the login, password and CAPTCHA line from rule 6b, a safety line every session needs.
+test('rules.md keeps the login, password and CAPTCHA line and 6a keeps its risky-lines-under-a-test sentence', () => {
+  const rules = readFileSync(join(ROOT, 'rules', 'rules.md'), 'utf8');
+  assert.match(rules, /^6b\. [^\n]*\n[^\n]*Claude in Chrome first[^\n]*never type a password or create an account[^\n]*never solve a CAPTCHA/m);
+  assert.match(rules, /^6a\. .*Risky changed lines .* run under at least one test; trivial changes need none\./m);
+});
+
+test('B8 warns on a file over its cap and stays quiet under it', () => {
+  const repo = tempDir();
+  mkdirSync(join(repo, 'rules'));
+  writeFileSync(join(repo, 'rules', 'master.md'), 'x'.repeat(6001));
+  let res = run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } });
+  assert.match(res.stdout, /^B8 .*rules\/master\.md 6001 +⚠️/m);
+  writeFileSync(join(repo, 'rules', 'master.md'), 'x'.repeat(6000));
+  res = run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } });
+  assert.match(res.stdout, /^B8 .*all within +✅/m);
 });
 
 // A fake claude for B1: logs each call (cwd, whether it was empty, args) and prints usage JSON that

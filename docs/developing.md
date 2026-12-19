@@ -1,0 +1,19 @@
+# Developing onscope
+
+Rules for whoever changes onscope itself. They are not loaded in a user's session (they moved out of `rules/rules.md`, which every session reads).
+
+## The rules
+
+7. **Every mechanism earns its keep.** Delete a check, hook, test or rule the log shows blocks wrongly more than it catches, or never catches; tune once first if there is a sign it could work. Measure with `/skill-doctor`, `claude plugin details` and `claude plugin eval` first; a tuned rule is judged on later cases, and the old text is kept to restore.
+8. **Native first.** Check what Claude Code already does before building.
+9. **Skill before code.** Code only for a hard safety line or a mechanical step.
+10. **New gates need a real incident.** Tests never pin other tests.
+12. **Release is light.** Tag and push; no audit ledgers.
+13. **Credit what we borrow.** Check the license, keep their LICENSE, record source, author and license in `CREDITS.md`, link adapted ideas. No license: ideas only, our own words, still credit.
+
+## Rule caps and review dates
+
+- `rules/rules.md` and `rules/master.md` each open with one line, `Every rule below: no incident on record, review YYYY-MM-DD, unless a line names its own incident (#N) or review date.` A rule that has an incident ends with `(#<issue>, review YYYY-MM-DD)`.
+- `scripts/budget-check.mjs` warns when a file is over its cap (`rules/rules.md` 5,500 chars, `rules/master.md` 6,000, `agents/review-lens.md` 15,000, `skills/review/SKILL.md` 12,000) and when a rule's review date has passed.
+- Over a cap, a new rule removes or shortens an older one in the same PR. Raising a cap needs the owner's yes and its own review date.
+- On a review date, a rule is kept (new date), tuned or deleted by rule 7. A rule about approvals, push, merge, deploy, delete or secrets is never removed by the sunset alone.

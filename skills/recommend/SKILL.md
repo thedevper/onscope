@@ -1,5 +1,6 @@
 ---
 name: recommend
+disable-model-invocation: true
 description: Suggest other authors' skills, plugins or MCPs for this project, installed only after a yes. Use when asked what to add, or at a natural break (never mid-task) in a project with a file the catalog knows (go.mod, Next.js deps, PRD.md, slides.md). แนะนำ skill, ปลั๊กอินที่ควรลง.
 ---
 

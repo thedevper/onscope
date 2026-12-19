@@ -222,7 +222,7 @@ test('a worker runs only the review self-check and the master review is the one 
   assert.match(review, /\*\*A worker's own review\*\* .*no lens, `simplify`, `code-review` or Gemini, .* A session with no master runs the rows in full\./);
   assert.match(review, /read its `Runs:` and `Samples:` lines instead of running them again\. Re-run one yourself only when a merge decision rests on it or the line is missing/);
   assert.match(review, /\(1\) `simplify` \(depth 2 only\)/);
-  assert.match(rules, /^11\. .*a worker runs only its self-check; the master's review of its PR is the full one\./m);
+  assert.match(rules, /^11\. .*The `review` skill picks the depth/m); // rule 11 is one line since 2026-12-19: the worker/master split lives in the review skill (asserted above)
 });
 
 // #1133: a worker ran two 6-7 GB speech-recognition jobs at once and froze the Mac. AC13.6: the brief, at a start and a

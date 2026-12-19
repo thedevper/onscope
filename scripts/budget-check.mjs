@@ -63,7 +63,36 @@ const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/
 // sh-gated so node starts only for a line holding <<, that refuses a here-document that ends early (a body line equals its delimiter).
 // B4 raised from 14 / 4 to 15 / 4: the master raised the cap for #772 (2026-12-02): a PreSkillShellCommand hook that runs the PreToolUse
 // Bash guards on a skill's injected shell commands. It runs only while a skill loads, not on a tool call, so blocking stays 4.
-row('B2', 'rules page', '≤ 6,000 chars', String(rulesChars), rulesChars <= 6000);
+// B2 lowered from 6,000 to 5,500 (rule audit, 2026-12-19): an over-cap file removes or shortens an older rule in the same PR.
+row('B2', 'rules page', '≤ 5,500 chars', String(rulesChars), rulesChars <= 5500);
+
+// B8: per-file caps of the text every session or review reads (docs/developing.md, Rule caps and review dates).
+const FILE_CAPS = { 'rules/rules.md': 5500, 'rules/master.md': 6000, 'agents/review-lens.md': 15000, 'skills/review/SKILL.md': 12000 }; // the brief template's cap lives in tests/brief.test.mjs
+const overCap = Object.entries(FILE_CAPS).filter(([f, cap]) => existsSync(join(root, f)) && chars(read(f)) > cap).map(([f]) => `${f} ${chars(read(f))}`);
+row('B8', 'file caps (rules, master, lens, review)', '5.5k / 6k / 15k / 12k', overCap.length ? overCap.join(', ') : 'all within', overCap.length === 0);
+
+// B9: each of the two rules files carries one header line "Every rule below: no incident on record, review YYYY-MM-DD, unless a line
+// names its own incident (#N) or review date." A rule line inherits the header's date; one with its own `review YYYY-MM-DD` uses that.
+// No header date and no own date counts as missing; a date before today counts as overdue.
+const today = new Date().toISOString().slice(0, 10);
+const ruleLine = /^\s*(\d+[a-z]?\.|-) /;
+const reviewDate = /review (\d{4}-\d{2}-\d{2})/;
+let missing = 0;
+let overdue = 0;
+for (const f of ['rules/rules.md', 'rules/master.md']) {
+  if (!existsSync(join(root, f))) continue;
+  const ls = read(f).split('\n');
+  const header = ls.map((l) => (/^Every rule below:/.test(l) ? reviewDate.exec(l)?.[1] : undefined)).find(Boolean);
+  ls.forEach((l, i) => {
+    if (!ruleLine.test(l)) return;
+    // a rule line that only introduces indented bullets (a header line) needs no date of its own
+    if (/^\s*\d/.test(l) && /^\s+- /.test(ls[i + 1] ?? '') && !reviewDate.test(l)) return;
+    const own = reviewDate.exec(l)?.[1] ?? header;
+    if (!own) missing++;
+    else if (own < today) overdue++;
+  });
+}
+row('B9', 'rule lines without a review date / past it', '0 / 0', `${missing} / ${overdue}`, missing === 0 && overdue === 0);
 
 // B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
 // items) and return the memory part it injects after the rules.

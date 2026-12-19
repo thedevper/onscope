@@ -449,8 +449,8 @@ test('AC14.6 ask-outcome records kept or dismissed for an answered ask, and runs
   assert.equal(askSkipOf('agy timed out'), 'timeout');
 });
 
-test('AC14.7 the worker rules and the master rules say when to ask Gemini, with public words, as a peer opinion', () => {
-  for (const f of ['skills/master/references/worker-rules.md', 'rules/master.md']) {
+test('AC14.7 the worker rules say when to ask Gemini, with public words, as a peer opinion', () => {
+  for (const f of ['skills/master/references/worker-rules.md']) { // the master rule was cut 2026-12-19: one ask ever
     const text = readFileSync(f, 'utf8');
     assert.match(text, /gemini-review\.mjs"? ask/, f);
     assert.match(text, /two failed attempts/, f);
