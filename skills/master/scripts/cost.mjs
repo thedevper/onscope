@@ -163,7 +163,8 @@ export const contextLine = (n) => (n === null ? 'context unknown: no usage line 
 // #1122: `prev` is the last read's pairs: a failed read keeps the context lines it named (all of them when workers.json
 // fails, that worker's when its own read fails), so a worker named once is not named again after the failure.
 export const CONTEXT_LIMIT = 150_000;
-export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id), images = (id) => imagesOf(id), prev = [] }) {
+export const YOUNG_MINUTES = 30;
+export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id), images = (id) => imagesOf(id), prev = [], now = Date.now() }) {
   const max = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : CONTEXT_LIMIT; // #1122: true is no 1
   const k = `${Math.round(max / 1000)}k`;
   const kept = (name = '') => (Array.isArray(prev) ? prev : []).filter((p) => String(p?.[0]).startsWith(name ? `context:${name}:` : 'context:'));
@@ -190,7 +191,13 @@ export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextO
         const n = images(w.session);
         if (n > 0) shots = ` (${n} screenshot${n === 1 ? '' : 's'})`; // #1217: a failed read never hides the context line
       } catch {}
-      lines.push([`context:${w.name}:${w.session}`, `${w.name} context ${Math.round(c / 1000)}k past ${k}${shots}: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${w.name}`]);
+      const head = `${w.name} context ${Math.round(c / 1000)}k past ${k}`;
+      // A worker that passes the limit soon after its start gains nothing from a fresh one (#1217: ten restarts, one step each).
+      const age = Date.parse(w.started);
+      const mins = Number.isFinite(age) ? Math.floor((now - age) / 60_000) : -1;
+      lines.push([`context:${w.name}:${w.session}`, mins >= 0 && mins < YOUNG_MINUTES
+        ? `${head} ${mins} min after its start${shots}: do not --fresh it again; tell it to carry on (Claude Code compacts its context itself) and cut what fills it`
+        : `${head}${shots}: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${w.name}`]);
     }
   }
   return lines;

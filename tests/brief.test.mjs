@@ -262,3 +262,8 @@ test('the brief says a choice is a complete answer, never an instruction to type
 test('the brief keeps gh run watch with --exit-status', () => {
   assert.match(readBrief(), /`gh run watch <run id> --exit-status`/);
 });
+
+// #1217: a worker that passes 150k soon after its start does not ask for another fresh restart.
+test('the brief tells a worker past 150k within 30 min of its start to carry on, not restart', () => {
+  assert.match(readBrief(), /Past it within 30 min of start: no restart, carry on, cut screenshots, big reads\./);
+});

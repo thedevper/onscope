@@ -127,3 +127,13 @@ test('contextWatch: the line adds the screenshot count when the session holds an
   assert.equal(failed.length, 2);
   assert.match(failed[0][1], /^alpha context 163k past 150k: ask it/);
 });
+
+// A worker past the limit soon after its start is not restarted fresh again (#1217: ten restarts, one step each).
+test('contextWatch: past the limit under 30 minutes after its start, the line says carry on; later, or with no usable started, it asks for a fresh restart', () => {
+  const now = Date.parse('2026-12-20T10:00:00Z');
+  const at = (min) => new Date(now - min * 60_000).toISOString();
+  const D = data([{ ...bg('alpha', S1), started: at(4) }, { ...bg('beta', S2), started: at(30) }, { ...bg('gamma', 'g-3'), started: 'soon' }, { ...bg('delta', 'd-4'), started: at(-5) }, bg('eps', 'e-5')]);
+  const lines = contextWatch({ D, now, read: () => 163_400, images: (id) => (id === S1 ? 12 : 0) });
+  assert.equal(lines[0][1], 'alpha context 163k past 150k 4 min after its start (12 screenshots): do not --fresh it again; tell it to carry on (Claude Code compacts its context itself) and cut what fills it');
+  for (const [i, n] of [[1, 'beta'], [2, 'gamma'], [3, 'delta'], [4, 'eps']]) assert.equal(lines[i][1], `${n} context 163k past 150k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${n}`, n);
+});
