@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { contextOf, contextWatch } from '../skills/master/scripts/cost.mjs';
+import { contextOf, contextWatch, imagesOf } from '../skills/master/scripts/cost.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 // #1167: 55-70% of worker reports were sent past 150k; the broker watch names a worker past the limit once.
@@ -94,4 +94,36 @@ test('broker --watch --once names a worker past the limit once per crossing', as
   assert.deepEqual(await watch(s.env, 2), []);
   s.set(155_000);
   assert.deepEqual(await watch(s.env, 10), ['alpha context 155k past 150k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha'], 'a new crossing is named again');
+});
+
+// #1217: a browser worker held 177 screenshots at 150k. The line names how many images the session holds, counted over the
+// whole transcript (a tail read misses old ones), after its last compaction; a failed image read never hides the line.
+const img = '{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","data":"AAAA"}}]}}';
+const IMG_MARK = '"type":"image"';
+function transcript(lines) {
+  const config = tempDir();
+  mkdirSync(join(config, 'projects', 'p'), { recursive: true });
+  writeFileSync(join(config, 'projects', 'p', `${S1}.jsonl`), lines.join('\n') + '\n');
+  return config;
+}
+
+test('imagesOf: counts image blocks over the whole file, resets at a compaction, ignores a quoted marker', () => {
+  const pad = JSON.stringify({ type: 'user', message: { content: 'x'.repeat(2_500_000) } }); // older than any tail, over two chunks
+  const quoted = JSON.stringify({ type: 'user', message: { content: 'text: {"type":"image"} and "compact_boundary"' } });
+  assert.equal(imagesOf(S1, { config: transcript([img, img, pad, quoted, img]) }), 3);
+  assert.equal(imagesOf(S1, { config: transcript([img, img, '{"type":"system","subtype":"compact_boundary"}', img]) }), 1);
+  assert.equal(imagesOf(S1, { config: transcript([pad]) }), 0);
+  // a marker split across the 1 MB chunk edge is counted once: the marker starts k bytes before the edge
+  const at = img.indexOf(IMG_MARK);
+  for (const k of [1, 2, 7, 13, 14]) assert.equal(imagesOf(S1, { config: transcript([' '.repeat(1_048_576 - k - at) + img]) }), 1, `split ${k} bytes before the edge`);
+});
+
+test('contextWatch: the line adds the screenshot count when the session holds any; a failed image read keeps the line', () => {
+  const D = data([bg('alpha', S1), bg('beta', S2)]);
+  const one = contextWatch({ D, read: () => 163_400, images: (id) => (id === S1 ? 172 : 0) });
+  assert.equal(one[0][1], 'alpha context 163k past 150k (172 screenshots): ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha');
+  assert.equal(one[1][1], 'beta context 163k past 150k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh beta');
+  const failed = contextWatch({ D, read: () => 163_400, images: () => { throw new Error('boom'); } });
+  assert.equal(failed.length, 2);
+  assert.match(failed[0][1], /^alpha context 163k past 150k: ask it/);
 });

@@ -257,3 +257,8 @@ test('the brief template stays under its size ceiling and keeps the context rule
 test('the brief says a choice is a complete answer, never an instruction to type (#1177)', () => {
   assert.match(readBrief(), /Choices are whole answers, never "type …"/);
 });
+
+// #1217: a trim of the brief dropped --exit-status, so a red CI run read as green.
+test('the brief keeps gh run watch with --exit-status', () => {
+  assert.match(readBrief(), /`gh run watch <run id> --exit-status`/);
+});

@@ -94,10 +94,41 @@ export const hitRate = (t) => (promptOf(t) ? t.cacheRead / promptOf(t) : 0);
 // The transcript is <config>/projects/<cwd slug>/<session>.jsonl (wake.mjs transcriptFile) when `cwd` is given, else
 // the newest file of that id in any project folder (a session's cwd may have moved since it started).
 const CONTEXT_TAIL = 400_000;
-export function contextOf(session, { cwd, config = configDir() } = {}) {
-  if (!ID.test(session ?? '')) throw new Error(`--context takes a session id, not ${JSON.stringify(String(session ?? '').slice(0, 60))}`);
+function transcriptOf(session, { cwd, config }) {
   const file = cwd ? transcriptFile(config, session, resolve(cwd)) : list(join(config, 'projects')).map((d) => join(config, 'projects', d, `${session}.jsonl`)).filter((f) => existsSync(f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
   if (!file || !existsSync(file)) throw Object.assign(new Error(`no transcript of session ${session} under ${join(config, 'projects')}${cwd ? ` for ${cwd}` : ''}`), { code: 'NO_TRANSCRIPT' });
+  return file;
+}
+// #1217: how many images (screenshots) the session holds since its last compaction. A tail read is not enough (images
+// sit anywhere in the file), so the whole file is read in 1 MB chunks, never loaded at once; a chunk edge cannot split
+// a marker because the last MARK-1 characters carry over. Inside the JSON a quoted marker is escaped, so only a real
+// image block or compact_boundary matches.
+const IMAGE_MARK = '"type":"image"';
+const COMPACT_MARK = '"compact_boundary"';
+export function imagesOf(session, { cwd, config = configDir() } = {}) {
+  if (!ID.test(session ?? '')) throw new Error(`--context takes a session id, not ${JSON.stringify(String(session ?? '').slice(0, 60))}`);
+  const fd = openSync(transcriptOf(session, { cwd, config }), 'r');
+  const keep = Math.max(IMAGE_MARK.length, COMPACT_MARK.length) - 1;
+  const buf = Buffer.alloc(1 << 20);
+  let n = 0;
+  let carry = '';
+  try {
+    for (let got; (got = readSync(fd, buf, 0, buf.length, null)) > 0; ) {
+      const text = carry + buf.latin1Slice(0, got);
+      for (const m of text.matchAll(/"type":"image"|"compact_boundary"/g)) {
+        if (m.index + m[0].length <= carry.length) continue; // already counted in the last chunk
+        n = m[0] === IMAGE_MARK ? n + 1 : 0;
+      }
+      carry = text.slice(-keep);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return n;
+}
+export function contextOf(session, { cwd, config = configDir() } = {}) {
+  if (!ID.test(session ?? '')) throw new Error(`--context takes a session id, not ${JSON.stringify(String(session ?? '').slice(0, 60))}`);
+  const file = transcriptOf(session, { cwd, config });
   const fd = openSync(file, 'r');
   let text;
   try {
@@ -132,7 +163,7 @@ export const contextLine = (n) => (n === null ? 'context unknown: no usage line 
 // #1122: `prev` is the last read's pairs: a failed read keeps the context lines it named (all of them when workers.json
 // fails, that worker's when its own read fails), so a worker named once is not named again after the failure.
 export const CONTEXT_LIMIT = 150_000;
-export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id), prev = [] }) {
+export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id), images = (id) => imagesOf(id), prev = [] }) {
   const max = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : CONTEXT_LIMIT; // #1122: true is no 1
   const k = `${Math.round(max / 1000)}k`;
   const kept = (name = '') => (Array.isArray(prev) ? prev : []).filter((p) => String(p?.[0]).startsWith(name ? `context:${name}:` : 'context:'));
@@ -153,7 +184,14 @@ export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextO
       lines.push([`context-read-failed:${w.name}:${w.session}`, `${w.name}'s context could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): it is not checked against ${k}; read it with worker.mjs --context ${w.session}`], ...kept(w.name));
       continue;
     }
-    if (c !== null && c > max) lines.push([`context:${w.name}:${w.session}`, `${w.name} context ${Math.round(c / 1000)}k past ${k}: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${w.name}`]);
+    if (c !== null && c > max) {
+      let shots = '';
+      try {
+        const n = images(w.session);
+        if (n > 0) shots = ` (${n} screenshot${n === 1 ? '' : 's'})`; // #1217: a failed read never hides the context line
+      } catch {}
+      lines.push([`context:${w.name}:${w.session}`, `${w.name} context ${Math.round(c / 1000)}k past ${k}${shots}: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${w.name}`]);
+    }
   }
   return lines;
 }
