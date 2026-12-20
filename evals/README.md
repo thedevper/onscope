@@ -38,4 +38,7 @@ claude plugin eval . --case '<case glob>' --runs 3 --ablation with-without -j 2 
   the brief, a skill or the model change. Its plan and run command are in `PLAN-golden.md`; its
   free checks are `tests/evals-golden.test.mjs`. Two runs are compared with
   `node scripts/golden-report.mjs <old.json> <new.json>` (paired difference, CI, MDE, verdict; tiers
-  in `TIERS-golden.json`), described in `PLAN-golden.md`.
+  in `TIERS-golden.json`), described in `PLAN-golden.md`. After each release golden run,
+  `node scripts/golden-cross-judge.mjs <release.json>` re-judges every llm grader result with Gemini
+  (through the gemini-review plugin) and reports its agreement with the Claude judge; read every
+  disagreement by hand before the release. Report only: it changes no score and blocks nothing.

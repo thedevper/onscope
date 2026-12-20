@@ -300,12 +300,37 @@ Optional, once and not on every re-run: the without arm (`--ablation with-withou
 which slips onscope prevents and which the model avoids alone; it doubles the cost (96 runs,
 about US$17–32).
 
+## A second judge from another vendor
+
+Every llm grader is judged by Claude, so a blind spot the judge shares with the model under test
+passes unseen. After each release golden run, before the release, run
+`node scripts/golden-cross-judge.mjs <release.json>` on the same `--json` file. It asks Gemini (the
+installed gemini-review plugin's `ask`, agy sandboxed with every tool denied, default model
+`gemini-helium-high`, `--model <id>` to change it) the same question again for every llm grader
+result: the grader's criteria and the evidence the Claude judge read, nothing else, so it needs no
+re-run and works on an archived result. One ask at a time, through the heavy-check slots
+(`heavy-slot.mjs run`); `--max <n>` caps the asks, `--json` prints machine output.
+
+It prints one line per grader run (case, grader, the Claude votes, Gemini's verdict, agree), then
+the agreement rate, Cohen's kappa (n/a when every verdict is one class, as when all pass: read the
+agreement) and every disagreement with Gemini's one-line reason. **Read each disagreement by hand
+before the release**: open the case's evidence and grader and decide which judge is right; a Claude
+judge that was wrong is a grader to sharpen (or a judge model to change), a Gemini one is noted in
+the RESULTS file. An answer whose first line is not a clear PASS or FAIL is `unclear`, never a pass;
+a failed ask (agy timed out, quota spent, gemini-review off for the repo) is counted apart, as is a
+run whose Claude judge call failed or that has no evidence: none of them counts as agree or
+disagree. It is report only: it changes no score, the golden verdict stays `golden-report.mjs`'s,
+and it blocks nothing. Write the agreement line and each disagreement's outcome into
+`RESULTS-golden-<version>.md`. First live check (0.4.34 release, 2 asks): 2/2 agree.
+
 ## Before the run
 
 - `npm test` green: it loads every grader file under the eval's schema and runs
   `tests/evals-golden.test.mjs`.
 - Write a release run's results to `RESULTS-golden-<version>.md` and a PR run's scores to its thread, each with its `--model` and `--judge-model` ids;
   remove the kept temp folders after.
+- After a release run, run `scripts/golden-cross-judge.mjs` on its `--json` file and read every
+  disagreement by hand before the release (A second judge from another vendor, above).
 
 ## Growing the suite
 
