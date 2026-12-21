@@ -766,6 +766,82 @@ test('bad options are refused before agy is called: a flag-like --model, --timeo
   }
 });
 
+// The file and kind of what secretIn found, without the line and key it names too.
+const found = (...a) => { const r = secretIn(...a); return r && { file: r.file, kind: r.kind }; };
+
+test('#1216: ordinary code passes the secret check; a refusal names the line and the key, never the value', () => {
+  const ts = (lines, file = 'src/app/x.ts') => secretIn(`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -10,2 +40,3 @@\n${lines.join('\n')}\n`);
+  const pw = 'pass' + 'word';
+  // the issue's made-up example, the fetch credentials option and member reads under a key that names a secret
+  for (const line of [
+    "+const whole = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0",
+    '+const planId = /^(Basic|Pro)-(3|6|12)$/',
+    '+export function readPlans(value: unknown) { const answer = value as { enabled?: unknown } | null; return answer }',
+    "+  await fetch('/api/items', { credentials: 'same-origin', headers: { Accept: 'application/json' } })",
+    '+  await fetch(u, { mode: "cors", credentials: "include" })', "+  const init = { credentials: 'omit' }", "+  credentials: 'same-origin',",
+    `+  if (!url.${pw}) return null`, `+  const auth = { ${pw}: url.${pw}!, user: url.username! }`, '+  const token = data?.token!;',
+    '+  token: res.data[0].token,', `+  ${pw}: user!.${pw},`, '+  apiToken: this.props.apiToken!',
+    '+  secret: cfg?.auth?.[0]?.value!', '+  token: process.env.API_TOKEN!',
+  ]) assert.equal(ts([line]), null, line);
+  // still refused in a code file (security-review on this PR): a member-chain shape inside a string, after a comment
+  // mark or in a URL query; a provider's prefix; a value with no .name step (a bare word with ! or an index)
+  const win = 'Wint3r' + '2025!';
+  const dotted = 'My.Pa' + 'ss2025';
+  const sg = 'SG.' + 'Ab3dEfGh1jKlMn0pQrStUv' + '.' + 'Wx9zAb3dEfGh1jKlMn0pQrStUvWx9zAb3dEfGh1jK';
+  for (const [file, line] of [
+    ['app/db.py', `conn = psycopg2.connect("host=db user=app ${pw}=${win} dbname=x")`],
+    ['app/db.py', `DSN = "postgres host=db ${pw}=${dotted} sslmode=require"`],
+    ['app/Db.java', `String u = "jdbc:mysql://db/app?user=app&${pw}=${win}";`],
+    ['app/db.py', `url = "https://api.example.com/v3/send?api_key=${sg}"`],
+    ['app/db.py', `# SENDGRID_API_KEY=${sg}`], ['app/db.js', `// ${pw}: ${dotted}`], ['app/db.js', `/* ${pw}: ${dotted} */`],
+    ['app/db.js', `const s = "\\" ${pw}: ${dotted} x"`], ['app/db.js', `${pw}: ${win}`], ['app/db.js', 'token = tokens[1]'],
+    // the master's review: a name with a digit counts, so a dotted secret inside a string the quote count cannot see does
+    ['app/db.js', 'password = Abc.d3fX9kQ2zz'], ['app/db.js', 'password = Zq8vK2mX.Lp9wR4tY // c'],
+    ['app/db.js', "x = 'a'; password = Abc.d3fX9kQ2zz"], ['app/db.js', 'password = Summer2025!.x'],
+    ['app/db.js', `const q = '"'; const s = "${pw}=${dotted} x"`], ['app/db.js', `${pw}: form.${pw}1`], ['app/db.js', 'apiToken: this.props.apiToken2'],
+    // a comment mark after the pair, a key that is no credentials, a value no fetch takes, a provider's prefix
+    ['app/db.js', 'conn("host=db password=abc.defg! x")'], ['app/db.js', 'password = url.secret! // was it'], ['app/db.js', 'password = url.secret! # was it'],
+    ['app/db.js', "token: 'same-origin'"], ['app/db.js', "credentials: 'abcdefghij12'"],
+    ['app/db.js', `api_key = ${'SG'}.abcdefgh.ijklmnop!`],
+    // a URL query pair in code is read on its own and never as a member read
+    ['app/db.js', 'go(https://h.example.com/x?token=abcd.efgh!)'],
+  ]) assert.deepEqual(found(`+++ b/${file}\n+${line}\n`), { file, kind: 'a password or token value' }, line);
+  // a dotted secret on a line inside a multi-line string or heredoc (the quote opens on an earlier line)
+  for (const [file, open, close] of [['a.js', 'x = `', '`'], ['a.py', 'x = """', '"""'], ['a.rb', 'x = <<~EOS', 'EOS'],
+    ['a.php', 'x = <<<EOS', 'EOS;'], ['a.go', 'x := `a\\', '`']]) {
+    const body = `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1,3 @@\n+${open}\n+password = Abc.d3fX9kQ2zz\n+${close}\n`;
+    assert.deepEqual(found(body), { file, kind: 'a password or token value' }, file);
+  }
+  // a file renamed from .env into code brings its .env lines: a member-read shape there still counts
+  assert.deepEqual(found('diff --git a/x.env b/src/x.js\nrename from x.env\nrename to src/x.js\n--- a/x.env\n+++ b/src/x.js\n@@ -1,2 +1,2 @@\n DB_PASSWORD=conf.value!\n-a\n+b\n'),
+    { file: 'src/x.js', kind: 'a password or token value' });
+  // still refused: a quoted value under credentials that no fetch takes, and a member chain's look-alike outside code
+  const v = `${'s3'}cr3t-v4lue`;
+  for (const line of [`+  credentials: '${v}'`, `+  credentials: 'same-origin-${v}'`, `+  ${pw}: "${v}"`, `+  token: '${v}'`]) {
+    assert.deepEqual(found(`+++ b/src/app/x.ts\n${line}\n`), { file: 'src/app/x.ts', kind: 'a password or token value' }, line);
+  }
+  for (const [file, line] of [['c.env', 'API_TOKEN=ab12.cd34ef'], ['c.yml', `db_${pw}: a1b2.c3d4e5`], ['c.yml', 'token: x9.y8!z7w6']]) {
+    assert.deepEqual(found(`+++ b/${file}\n+${line}\n`), { file, kind: 'a password or token value' }, line);
+  }
+  // a code file still refuses an unquoted value that is no member chain
+  assert.deepEqual(found(`+++ b/src/a.js\n+  ${pw}: hunter2xyz\n`), { file: 'src/a.js', kind: 'a password or token value' });
+  // the line is the file's own (from the @@ header: + and context lines on the new side, - lines on the old side)
+  assert.deepEqual(ts(['+a', `+  token: '${v}'`]), { file: 'src/app/x.ts', kind: 'a password or token value', line: 41, key: 'token' });
+  assert.deepEqual(ts([' a', '-b', `-  "${pw}": "${v}"`]), { file: 'src/app/x.ts', kind: 'a password or token value', line: 12, key: pw });
+  assert.deepEqual(ts(['+a', ' b', `+const k = '${'gh'}p_${'A1'.repeat(18)}';`]), { file: 'src/app/x.ts', kind: 'a GitHub token', line: 42 });
+  // a hunk with no @@ line names no line
+  assert.deepEqual(secretIn(`+++ b/a.js\n+token = '${v}'\n`), { file: 'a.js', kind: 'a password or token value', key: 'token' });
+  // the refusal prints the file, the line and the key, never the value
+  const dir = repo();
+  on(dir);
+  writeFileSync(join(dir, 'conf.js'), `const a = 1;\nconst cfg = { apiToken: '${v}' };\n`);
+  const r = run(dir, 'success', ['run', 'HEAD']);
+  assert.equal(r.code, 2);
+  assert.match(r.out.why, /a password or token value in conf\.js:2 \(key apiToken\); nothing was sent/);
+  assert.ok(!r.out.why.includes(v));
+  assert.equal(r.called, null);
+});
+
 test('a diff with what looks like a secret is refused, on any line, naming the file and the kind, never the value', () => {
   // Each value is built from parts, so this file holds none of them. [kind, caught, near miss]
   const kinds = [
@@ -792,7 +868,7 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   ];
   for (const [kind, value, miss] of kinds) {
     for (const mark of ['+', '-', ' ']) { // added, removed and context lines are all sent
-      assert.deepEqual(secretIn(`--- a/conf.js\n+++ b/conf.js\n${mark}const k = ${value};\n`), { file: 'conf.js', kind }, `${kind} ${JSON.stringify(mark)}`);
+      assert.deepEqual(found(`--- a/conf.js\n+++ b/conf.js\n${mark}const k = ${value};\n`), { file: 'conf.js', kind }, `${kind} ${JSON.stringify(mark)}`);
     }
     assert.equal(secretIn(`+++ b/conf.js\n+const k = ${miss};\n`), null, `${kind} near miss ${miss}`);
   }
@@ -805,10 +881,10 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   // a real user:pass@ is still caught, a password holding a literal # or ? too
   // a port skip is for a host before the colon (localhost, an IP, a dotted name), never a user: admin:1234#abc@ counts
   for (const pass of ['p4ss@h.corp.lan/?q=1#f', 'pa#ss9@db.corp.lan/app', 'pa?ss9@db.corp.lan/app', '12ab#x@db.corp.lan']) {
-    assert.deepEqual(secretIn(`+++ b/t.js\n+fetch('${['https://user', pass].join(':')}')\n`), { file: 't.js', kind: 'a password in a URL' }, pass);
+    assert.deepEqual(found(`+++ b/t.js\n+fetch('${['https://user', pass].join(':')}')\n`), { file: 't.js', kind: 'a password in a URL' }, pass);
   }
   for (const pass of ['1234#abc@db.corp.lan/x', '123?x@db.corp.lan/x']) {
-    assert.deepEqual(secretIn(`+++ b/t.js\n+const u = '${['postgres://admin', pass].join(':')}';\n`), { file: 't.js', kind: 'a password in a URL' }, pass);
+    assert.deepEqual(found(`+++ b/t.js\n+const u = '${['postgres://admin', pass].join(':')}';\n`), { file: 't.js', kind: 'a password in a URL' }, pass);
   }
   for (const url of [['http://corp.lan', '3000?u=a@b'], ['http://10.0.0.1', '80#@x.corp.lan'], ['http://LOCALHOST', '1#@evil.corp.lan/']].map((p) => p.join(':'))) {
     assert.equal(secretIn(`+++ b/t.js\n+fetch('${url}')\n`), null, url);
@@ -818,7 +894,7 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   for (const line of [`db_password: ${v}`, `export API_TOKEN=${v}`, `DB_PASSWORD=${v}`, `"githubToken": "${v}"`, `SECRET_KEY = '${v}'`,
     `client_secret: "${v}"`, `spring.datasource.password=${v}`, `apiKey: '${v}'`, `mytoken = "${v}"`, `this.authToken = "${v}";`,
     `refresh_tokens: ${v}`, `PASSWD=${v}`, `secretKey: '${v}'`, `deploy --api-token=${v}`, `password: 'password123'`, `{ "password": "${v}" }`]) {
-    for (const mark of ['+', '-', ' ']) assert.deepEqual(secretIn(`+++ b/c.yml\n${mark}${line}\n`), { file: 'c.yml', kind: 'a password or token value' }, `${mark}${line}`);
+    for (const mark of ['+', '-', ' ']) assert.deepEqual(found(`+++ b/c.yml\n${mark}${line}\n`), { file: 'c.yml', kind: 'a password or token value' }, `${mark}${line}`);
   }
   for (const line of ['tokenizer = "whitespace"', 'secretary = "janedoesmith"', 'token_url: https://example.com/oauth/token2', 'password_min_length: 12345678',
     'max_tokens: 100000000', 'token = process.env.TOKEN', 'password: userInputValue', 'token: ${{ secrets.TOKEN }}', 'password = "${DB_PASSWORD}"',
@@ -831,7 +907,7 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   for (const line of [`password_value = "${v}"`, `passwordValue: '${v}'`, `password1 = "${v}"`, `secret_value: "${v}"`, `token_str = '${v}'`,
     `tokenString: "${v}"`, `SECRET_KEY_BASE = "${v}"`, `db_pwd: "${v}"`, `aws_credentials = "${v}"`, `private_key_id: "${v}"`, `my_api_key_v2 = "${v}"`,
     `password = "${'$'}ecretP4ss!9"`, `password_hash: "${'$'}2b${'$'}10${'$'}${'N9'.repeat(11)}"`]) {
-    assert.deepEqual(secretIn(`+++ b/c.yml\n+${line}\n`), { file: 'c.yml', kind: 'a password or token value' }, line);
+    assert.deepEqual(found(`+++ b/c.yml\n+${line}\n`), { file: 'c.yml', kind: 'a password or token value' }, line);
   }
   // still passing: unquoted code names, wholly-reference values, keys with no secret part
   for (const line of ['password_value: userInput2', 'tokenString = makeToken2()', 'password = "${DB_PASSWORD}"', 'password: "$DB_PASSWORD"',
@@ -846,7 +922,7 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   // round 6: an unquoted value under a key ending in pass, pwd or credential counts as its quoted form does, and the
   // (?:_key)? tail catches an unquoted SECRET_KEY
   for (const line of [`DB_PASS=${v}`, `smtp_pass: ${v}`, `MYSQL_PWD=${v}`, `AWS_CREDENTIAL=${v}`, `SECRET_KEY=${'abc123'}def4567890`]) {
-    assert.deepEqual(secretIn(`+++ b/c.env\n+${line}\n`), { file: 'c.env', kind: 'a password or token value' }, line);
+    assert.deepEqual(found(`+++ b/c.env\n+${line}\n`), { file: 'c.env', kind: 'a password or token value' }, line);
   }
   // #758: an unquoted plain number (decimal, signed, exponent) is never a secret, like an all-digit one; a value that
   // only looks numeric (a version, hex, digits then letters) still counts under a key ending in pass
@@ -856,7 +932,7 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
     assert.equal(secretIn(`+++ b/c.env\n+${line}\n`), null, line);
   }
   for (const line of ['DB_PASS: 1.2.3.4.5', 'DB_PASS: 0x1234abcd', 'DB_PASS: 1e-3xyz12', 'DB_PASS: 12345678e', 'DB_PASS: 1234-5678', 'DB_PASS: 12345e67890', `DB_PASS: "${'0.38'}011474"`]) { // quoted, so a string; built at run time so this file's own diff passes the check
-    assert.deepEqual(secretIn(`+++ b/c.env\n+${line}\n`), { file: 'c.env', kind: 'a password or token value' }, line);
+    assert.deepEqual(found(`+++ b/c.env\n+${line}\n`), { file: 'c.env', kind: 'a password or token value' }, line);
   }
   // one long line is scanned in linear time: 200 KB of shapes that would backtrack. #941: each shape is timed at 50 KB and
   // at 200 KB, in this process's CPU time (#879, #894: a busy machine does not stretch it as it does wall time), both
@@ -905,7 +981,7 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
     'home/.docker/config.json': 'a credentials file', 'id_rsa_work': 'an SSH private key', '.ssh/id_ed25519_github': 'an SSH private key',
     'kubeconfig.prod': 'a credentials file', 'web/app.env.local': 'a .env file',
   };
-  for (const [f, kind] of Object.entries(named)) assert.deepEqual(secretIn('+x\n', [f]), { file: f, kind }, f);
+  for (const [f, kind] of Object.entries(named)) assert.deepEqual(found('+x\n', [f]), { file: f, kind }, f);
   for (const f of ['.env.example', '.env.sample', 'app/.env.template', 'env.js', '.environment', 'id_rsa.pub', 'keys.js', 'secrets.json', 'server.pem.md',
     'id_rsa.pub.bak', 'credentials.js', 'service-account.md', 'main.tf', 'prod.tfvars.example', '.aws/config', 'kube/config', 'config', 'netrc.md', 'backup.old',
     'id_rsa_work.pub', 'id_ed25519_github.pub', 'docker/config.json', 'tfstate.md', 'npmrc.md', 'keystore.js', 'kubeconfig-notes.md']) {
@@ -913,13 +989,13 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   }
   assert.equal(secretIn('+++ b/a.js\n+const x = 1;\n'), null);
   // a deleted file is named by its --- a/ header
-  assert.deepEqual(secretIn(`--- a/old.js\n+++ /dev/null\n-const k = '${kinds[2][1]}';\n`), { file: 'old.js', kind: 'a GitHub token' });
+  assert.deepEqual(found(`--- a/old.js\n+++ /dev/null\n-const k = '${kinds[2][1]}';\n`), { file: 'old.js', kind: 'a GitHub token' });
   const dir = repo();
   on(dir);
   writeFileSync(join(dir, 'conf.js'), `const k = '${kinds[2][1]}';\n`);
   const r = run(dir, 'success', ['run', 'HEAD']);
   assert.equal(r.code, 2);
-  assert.match(r.out.why, /a GitHub token in conf\.js; nothing was sent/);
+  assert.match(r.out.why, /a GitHub token in conf\.js:1; nothing was sent/);
   assert.ok(!r.out.why.includes(kinds[2][1]));
   assert.equal(r.called, null);
   // names come from git: an untracked .env, a deleted one and one in a committed range are each refused
@@ -1511,12 +1587,12 @@ test('#897, #860, #884: placeholder hosts, test files, regex sources and npm tok
   // the file a line is in comes from its header only (Gemini on this PR): a body line shaped like a header naming a
   // test file, or a C-quoted header after a test file, does not make the next lines a test file's
   const pw = generic[0];
-  const two = (bodyOrHeader) => secretIn(`diff --git a/tests/a.test.js b/tests/a.test.js\n--- a/tests/a.test.js\n+++ b/tests/a.test.js\n@@ -1 +1 @@\n+x\n${bodyOrHeader}`);
+  const two = (bodyOrHeader) => found(`diff --git a/tests/a.test.js b/tests/a.test.js\n--- a/tests/a.test.js\n+++ b/tests/a.test.js\n@@ -1 +1 @@\n+x\n${bodyOrHeader}`);
   assert.deepEqual(two(`diff --git "a/src/t\\tdb.js" "b/src/t\\tdb.js"\n--- "a/src/t\\tdb.js"\n+++ "b/src/t\\tdb.js"\n@@ -1 +1 @@\n+${pw}\n`), { file: 'src/t\\tdb.js', kind: 'a password or token value' });
-  assert.deepEqual(secretIn(`diff --git a/src/db.js b/src/db.js\n--- a/src/db.js\n+++ b/src/db.js\n@@ -1,2 +1,2 @@\n--- a/tests/x.test.js\n+${pw}\n`), { file: 'src/db.js', kind: 'a password or token value' });
+  assert.deepEqual(found(`diff --git a/src/db.js b/src/db.js\n--- a/src/db.js\n+++ b/src/db.js\n@@ -1,2 +1,2 @@\n--- a/tests/x.test.js\n+${pw}\n`), { file: 'src/db.js', kind: 'a password or token value' });
   // a file renamed into a test folder is no test file for the lines it brings (code-review on this PR)
   const realPw = `DB_PASSWORD="${'r3al-Pa55'}word"`;
-  const moved = (from, to) => secretIn(`diff --git a/${from} b/${to}\nsimilarity index 90%\nrename from ${from}\nrename to ${to}\n--- a/${from}\n+++ b/${to}\n@@ -1,2 +1,2 @@\n ${realPw}\n-a\n+b\n`);
+  const moved = (from, to) => found(`diff --git a/${from} b/${to}\nsimilarity index 90%\nrename from ${from}\nrename to ${to}\n--- a/${from}\n+++ b/${to}\n@@ -1,2 +1,2 @@\n ${realPw}\n-a\n+b\n`);
   assert.deepEqual(moved('src/config.js', 'tests/config.js'), { file: 'tests/config.js', kind: 'a password or token value' });
   assert.equal(moved('tests/old.test.js', 'tests/config.js'), null);
   // the master's review of #918: a secret main refuses that this head sent
@@ -1606,7 +1682,7 @@ test('npm token: every value after the key is refused but the safe forms, howeve
   const k = '_auth' + 'Token';
   const uuid = ['00000000', '1111', '2222', '3333', '444444444444'].join('-');
   const npm = 'npm_' + 'e5'.repeat(18);
-  const at = (line) => secretIn(`+++ b/ci.sh\n+${line}\n`);
+  const at = (line) => found(`+++ b/ci.sh\n+${line}\n`);
   const caught = [
     `//registry.npmjs.org/:${k}=${npm}`, `//r/:${k} = "${npm}"`, `"${k}=${uuid}"`,
     `"echo \\"//r/:${k}=\\\\\\"${uuid}\\\\\\"\\" > .npmrc"`, // a doubly escaped quote (the master's repro)

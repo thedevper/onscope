@@ -51,7 +51,8 @@ In a repo where it is on, each review sends:
 - whatever agy itself sends with a request (your account, the model and its own metadata).
 
 Before anything is sent, every line of the diff is scanned for what looks like a secret, and the run is refused (exit
-2, naming the file and the kind, never the value) on a hit:
+2, naming the file, the kind, the file's line from the hunk header and, for a key set to a value, the key, never the
+value: `a password or token value in src/app.ts:42 (key apiToken)`) on a hit:
 
 - by file name, as git lists the diff's files (a renamed file's old name too), in any case (`.ENV`, `key.PEM`) and
   with a backup suffix taken off first (`.bak`, `.backup`, `.old`, `.orig`, `.save`, `.swp`, `~`), whatever the
@@ -121,7 +122,11 @@ Google; nothing stops one with no known shape, so what goes out is still the use
 review of such a diff is sent: a password in a URL for a placeholder host (`localhost`, `example.com`); any value of a
 generic shape with no provider prefix in a test file of source code; a secret made only of the placeholder words
 (`MyTestPass1`, `api-test-key`: a value of vocabulary words passes by design); a quoted value that reads as a regex source;
-an all-letter unquoted value (`DB_PASSWORD=changemeplease`); an unquoted value holding `#`, `(` or another stop
+an all-letter unquoted value (`DB_PASSWORD=changemeplease`); in a source code file, an unquoted value that reads a
+member through a `.name` step, every name made of letters, `_` and `$` alone (`url.password!`, `data?.token`,
+`res.data[0].token`: an expression, not a literal; a name with a digit still counts), outside a string and with no
+comment mark before or after it on its line, and with no provider prefix; a fetch
+`credentials` option set to `omit`, `same-origin` or `include` (#1216); an unquoted value holding `#`, `(` or another stop
 character; a quoted value with a space, holding the other quote, in backticks or shorter than 8 characters; Go's `:=`,
 Ruby's `=>` and a typed TypeScript field (`apiKey: string = "…"`); a fallback literal after `||`, `or` or a getenv
 default; an XML element such as `<password>…</password>`; a command-line flag with a space before its value

@@ -418,6 +418,22 @@ const PROVIDER = /^(?:glpat-|gldt-|glrt-|GOCSPX-|xapp-|xox[a-z]-|[sr]k_(?:test|l
 const reference = (v) => /^(?:\$\{[^}]*\}|\$[A-Za-z_]\w*|<[^<>]*>|\{\{.*\}\}|%[^%]+%)$/.test(v);
 // #897: a regex source set to a key (scripts that look for tokens hold them), not a secret: a backslash escape, a
 // bracketed class, and no run of 20 letters and digits, which a random token has.
+// #1216: what a fetch call's credentials option takes (omit, same-origin, include), never a secret.
+const fetchCredentials = (k, v) => /(?:^|_)credentials$/.test(parts(k)) && /^(?:omit|same-origin|include)$/.test(v);
+// #1216: in a code file an unquoted value that reads a member (url.password!, data?.token, res.data[0].token) is an
+// expression, not a literal; a secret written in code is quoted. It needs a .name or ?.name step, and every name is
+// letters, _ and $ alone, at most 40 (a digit only in a [0] index), so a dotted password with a digit (one still inside
+// a multi-line string, a heredoc or a raw string that the quote count below cannot see) and a bare Summer2025! or
+// tokens[1] still count. Only in code itself: a pair inside a string or with a comment mark before or after it on the
+// line, a URL query pair and a provider's prefix still count (security-review and the master's review on this PR).
+// A .env or YAML file has no such reads.
+const NAME = '[A-Za-z_$]{1,40}';
+const MEMBER = new RegExp(`^${NAME}!?(?:\\??\\.${NAME}!?|\\??\\.?\\[(?:\\d{1,10}|${NAME})\\]!?)*$`);
+const memberRead = (v) => MEMBER.test(v) && /\??\.[A-Za-z_$]/.test(v);
+const inCode = (before) => {
+  const b = before.replace(/\\./g, '');
+  return !/#|\/\/|\/\*/.test(b) && ['"', "'", '`'].every((q) => b.split(q).length % 2 === 1);
+};
 const regexLike = (v) => /\\[$()[\]{}.^*+?|/dDwWsSb]/.test(v) && /\[[^\]]{1,100}\]/.test(v) && !/[A-Za-z0-9]{20}/.test(v);
 // #980: an obvious made-up value set to a key, on any path, by an allowlist: one character repeated (xxxxxxxx, ********),
 // or ASCII letters, - and _ alone, then at most a number of 4 digits, read as words at - _ and a case change
@@ -473,21 +489,35 @@ export function secretIn(diff, files = []) {
   const whole = /^diff --git /m.test(diff);
   let inHeader = false;
   let cont = ''; // a line ending in a backslash, its diff marker taken off: the next line goes on from it
+  // #1216: the file's own line number, from the last @@ header: a - line on the old side, a + or context line on the new
+  let oldN = null;
+  let newN = null;
   for (const raw of diff.split('\n')) {
     const line = cont && /^[ +-]/.test(raw) ? `${raw[0]}${cont}${raw.slice(1)}` : raw;
     cont = /^[ +-]/.test(raw) && raw.endsWith('\\') && !raw.startsWith('+++') && !raw.startsWith('---') ? line.slice(1, -1).slice(-2000) : ''; // capped: a long chain stays linear
-    if (line.startsWith('diff --git ')) { file = 'the diff'; old = null; inHeader = true; } else if (line.startsWith('@@ ')) inHeader = false;
+    if (line.startsWith('diff --git ')) { file = 'the diff'; old = null; inHeader = true; oldN = newN = null; } else if (line.startsWith('@@ ')) inHeader = false;
     const header = (inHeader || !whole) && headerFile(line);
     if (header) { file = header; if (line[0] === '-') old = header; }
+    const hunk = /^@@ -(\d{1,10})(?:,\d{1,10})? \+(\d{1,10})(?:,\d{1,10})? @@/.exec(line);
+    let at;
+    if (hunk) { oldN = +hunk[1]; newN = +hunk[2]; } else if (!header && newN !== null && /^[ +-]/.test(raw)) {
+      if (raw[0] === '-') at = oldN++; else { at = newN++; if (raw[0] === ' ') oldN++; }
+    }
+    const where = (found) => ({ file, ...found, ...(at !== undefined ? { line: at } : {}) });
     const test = testPath(file) && (old === null || testPath(old));
-    for (const [kind, re, generic] of SECRETS) if (!(generic && test) && re.test(line)) return { file, kind };
-    if (urlPassword(line)) return { file, kind: 'a password in a URL' };
+    const code = CODE.test(file) && (old === null || CODE.test(old));
+    for (const [kind, re, generic] of SECRETS) if (!(generic && test) && re.test(line)) return where({ kind });
+    if (urlPassword(line)) return where({ kind: 'a password in a URL' });
     // A URL's query pairs are read on their own too: in `https://h/x?token=v` the scheme reads as a key whose value
     // swallows the URL, so token= would never be checked (#1150 review).
     const pairs = [...line.matchAll(/[?&]([A-Za-z_][\w.-]{0,80}=[^&#\s"'`)]{1,500})/g)].map((q) => q[1]).join(' ');
-    for (const m of [...line.matchAll(ASSIGN), ...pairs.matchAll(ASSIGN)]) {
+    const own = [...line.matchAll(ASSIGN)];
+    for (const [i, m] of [...own, ...pairs.matchAll(ASSIGN)].entries()) {
       const value = m[3] ?? m[4];
-      if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return { file, kind: 'a password or token value' };
+      const read = m[4] && code && i < own.length && !PROVIDER.test(value) && memberRead(value) && inCode(line.slice(1, m.index))
+        && !/#|\/\//.test(line.slice(m.index + m[0].length));
+      if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && !fetchCredentials(m[1], value)
+        && !read && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return where({ kind: 'a password or token value', key: m[1] });
     }
   }
   return null;
@@ -1006,7 +1036,7 @@ async function run(rest, cwd, say) {
   const unfit = unsendable(d.text);
   if (unfit) return end({ ok: false, why: unfit, ...notes }, 2);
   const secret = secretIn(d.text, d.names);
-  if (secret) return end({ ok: false, why: `the diff holds what looks like ${secret.kind} in ${secret.file}; nothing was sent`, ...notes }, 2, `the diff holds what looks like ${secret.kind}; nothing was sent`);
+  if (secret) return end({ ok: false, why: `the diff holds what looks like ${secret.kind} in ${secret.file}${secret.line ? `:${secret.line}` : ''}${secret.key ? ` (key ${secret.key})` : ''}; nothing was sent`, ...notes }, 2, `the diff holds what looks like ${secret.kind}; nothing was sent`);
   const spent = quotaSpent();
   if (spent) return end({ ok: false, why: spent }, 1); // no notes: the reply is exactly the skip
   let r;
