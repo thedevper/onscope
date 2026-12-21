@@ -18,12 +18,12 @@ const bg = (name, session) => ({ name, kind: 'bg', session, worktree: `/tmp/exam
 
 test('contextWatch: a worker past the limit is a line keyed by its session; one under it, or with no usage read yet, is not', () => {
   const D = data([bg('alpha', S1), bg('beta', S2), bg('gamma', 'g-3')]);
-  const ctx = { [S1]: 163_400, [S2]: 149_999, 'g-3': null };
+  const ctx = { [S1]: 213_400, [S2]: 199_999, 'g-3': null };
   const lines = contextWatch({ D, read: (id) => ctx[id] });
-  assert.deepEqual(lines, [[`context:alpha:${S1}`, 'alpha context 163k past 150k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha']]);
+  assert.deepEqual(lines, [[`context:alpha:${S1}`, 'alpha context 213k past 200k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha']]);
 });
 
-test('contextWatch: contextLimitTokens sets the threshold; a value that is not a positive number gives 150000', () => {
+test('contextWatch: contextLimitTokens sets the threshold; a value that is not a positive number gives 200000', () => {
   const D = data([bg('alpha', S1)]);
   assert.match(contextWatch({ D, limit: 100_000, read: () => 120_000 })[0][1], /^alpha context 120k past 100k: /);
   // #1122: only a positive number counts; true read as Number(true), 1 token, and named every worker.
@@ -32,10 +32,10 @@ test('contextWatch: contextLimitTokens sets the threshold; a value that is not a
 
 test('#1122: a failed read keeps the lines the last read named, so a worker named once is not named again after it', () => {
   const D = data([bg('alpha', S1), bg('beta', S2)]);
-  const prev = contextWatch({ D, read: () => 200_000 });
+  const prev = contextWatch({ D, read: () => 250_000 });
   assert.deepEqual(prev.map(([k]) => k), [`context:alpha:${S1}`, `context:beta:${S2}`]);
   // One worker's read fails: its line stays beside the failure, the other is read again.
-  const one = contextWatch({ D, prev, read: (id) => { if (id === S1) throw new Error('busy'); return 200_000; } });
+  const one = contextWatch({ D, prev, read: (id) => { if (id === S1) throw new Error('busy'); return 250_000; } });
   assert.deepEqual(one.map(([k]) => k), [`context-read-failed:alpha:${S1}`, `context:alpha:${S1}`, `context:beta:${S2}`]);
   // The registry fails: every line stays.
   const bad = tempDir();
@@ -47,9 +47,9 @@ test('#1122: a failed read keeps the lines the last read named, so a worker name
 
 test('contextWatch: a read that fails is its own line, never silence, and the other workers are still read', () => {
   const D = data([bg('alpha', S1), bg('beta', S2)]);
-  const lines = contextWatch({ D, read: (id) => { if (id === S1) throw new Error(`no transcript of session ${id}`); return 200_000; } });
+  const lines = contextWatch({ D, read: (id) => { if (id === S1) throw new Error(`no transcript of session ${id}`); return 250_000; } });
   assert.deepEqual(lines.map(([k]) => k), [`context-read-failed:alpha:${S1}`, `context:beta:${S2}`]);
-  assert.match(lines[0][1], /^alpha's context could not be read \(no transcript of session .+\): it is not checked against 150k/);
+  assert.match(lines[0][1], /^alpha's context could not be read \(no transcript of session .+\): it is not checked against 200k/);
   // A damaged registry is a failed read too.
   const bad = tempDir();
   writeFileSync(join(bad, 'workers.json'), '{');
@@ -87,13 +87,13 @@ const watch = (env, secs) =>
   });
 
 test('broker --watch --once names a worker past the limit once per crossing', async () => {
-  const s = setup(180_000);
-  assert.deepEqual(await watch(s.env, 10), ['alpha context 180k past 150k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha']);
+  const s = setup(230_000);
+  assert.deepEqual(await watch(s.env, 10), ['alpha context 230k past 200k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha']);
   assert.deepEqual(await watch(s.env, 2), [], 'a re-armed watch does not name it again');
   s.set(90_000); // under the limit (a compaction, or the handoff read fresh): the key drops
   assert.deepEqual(await watch(s.env, 2), []);
-  s.set(155_000);
-  assert.deepEqual(await watch(s.env, 10), ['alpha context 155k past 150k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha'], 'a new crossing is named again');
+  s.set(205_000);
+  assert.deepEqual(await watch(s.env, 10), ['alpha context 205k past 200k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha'], 'a new crossing is named again');
 });
 
 // #1217: a browser worker held 177 screenshots at 150k. The line names how many images the session holds, counted over the
@@ -120,12 +120,12 @@ test('imagesOf: counts image blocks over the whole file, resets at a compaction,
 
 test('contextWatch: the line adds the screenshot count when the session holds any; a failed image read keeps the line', () => {
   const D = data([bg('alpha', S1), bg('beta', S2)]);
-  const one = contextWatch({ D, read: () => 163_400, images: (id) => (id === S1 ? 172 : 0) });
-  assert.equal(one[0][1], 'alpha context 163k past 150k (172 screenshots): ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha');
-  assert.equal(one[1][1], 'beta context 163k past 150k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh beta');
-  const failed = contextWatch({ D, read: () => 163_400, images: () => { throw new Error('boom'); } });
+  const one = contextWatch({ D, read: () => 213_400, images: (id) => (id === S1 ? 172 : 0) });
+  assert.equal(one[0][1], 'alpha context 213k past 200k (172 screenshots): ask it to write its handoff and report restart me fresh, then worker.mjs --fresh alpha');
+  assert.equal(one[1][1], 'beta context 213k past 200k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh beta');
+  const failed = contextWatch({ D, read: () => 213_400, images: () => { throw new Error('boom'); } });
   assert.equal(failed.length, 2);
-  assert.match(failed[0][1], /^alpha context 163k past 150k: ask it/);
+  assert.match(failed[0][1], /^alpha context 213k past 200k: ask it/);
 });
 
 // A worker past the limit soon after its start is not restarted fresh again (#1217: ten restarts, one step each).
@@ -133,7 +133,86 @@ test('contextWatch: past the limit under 30 minutes after its start, the line sa
   const now = Date.parse('2026-12-20T10:00:00Z');
   const at = (min) => new Date(now - min * 60_000).toISOString();
   const D = data([{ ...bg('alpha', S1), started: at(4) }, { ...bg('beta', S2), started: at(30) }, { ...bg('gamma', 'g-3'), started: 'soon' }, { ...bg('delta', 'd-4'), started: at(-5) }, bg('eps', 'e-5')]);
-  const lines = contextWatch({ D, now, read: () => 163_400, images: (id) => (id === S1 ? 12 : 0) });
-  assert.equal(lines[0][1], 'alpha context 163k past 150k 4 min after its start (12 screenshots): do not --fresh it again; tell it to carry on (Claude Code compacts its context itself) and cut what fills it');
-  for (const [i, n] of [[1, 'beta'], [2, 'gamma'], [3, 'delta'], [4, 'eps']]) assert.equal(lines[i][1], `${n} context 163k past 150k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${n}`, n);
+  const lines = contextWatch({ D, now, read: () => 213_400, images: (id) => (id === S1 ? 12 : 0) });
+  assert.equal(lines[0][1], 'alpha context 213k past 200k 4 min after its start (12 screenshots): do not --fresh it again; tell it to carry on (Claude Code compacts its context itself) and cut what fills it');
+  for (const [i, n] of [[1, 'beta'], [2, 'gamma'], [3, 'delta'], [4, 'eps']]) assert.equal(lines[i][1], `${n} context 213k past 200k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${n}`, n);
+});
+
+// #1214: a fresh worker reads its thread first. The file grows with every note (the largest measured was 78.5 KB, about
+// 20k tokens), so worker.mjs --handoff prints the head, each section cut to its newest lines, the latest handoff note
+// and the notes after it, under 16 KB whatever the file holds.
+test('#1214: worker.mjs --handoff prints a thread cut to size, with the latest handoff and what followed it', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdirSync, mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { dirname, join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const worker = join(dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'master', 'scripts', 'worker.mjs');
+  const config = mkdtempSync(join(tmpdir(), 'onscope-handoff-'));
+  const dir = join(config, 'onscope', 'domains', 'shop', 'threads');
+  mkdirSync(dir, { recursive: true });
+  const note = (i, text) => `- 2026-12-0${1 + (i % 9)} 10:${String(i % 60).padStart(2, '0')} s${i}: ${text}`;
+  const notes = [...Array(40).keys()].map((i) => note(i, `Understanding ${i}: ${'x'.repeat(3900)}`));
+  notes[30] = note(30, 'handoff: OLD-HANDOFF');
+  notes[36] = note(36, `handoff (context ~160k): NEW-HANDOFF ${'y'.repeat(3900)}`);
+  notes[39] = note(39, 'LAST-NOTE');
+  const decisions = [...Array(60).keys()].map((i) => `- decision ${i} ${'d'.repeat(100)}`);
+  const thread = (body) => `---\nid: thread:big\ndomain: shop\nstatus: in-progress\n---\n# big\n\n**Destination:** DESTINATION\n\n## Next\nNEXT-STEP\n\n## Decisions\n${decisions.join('\n')}\n\n## Blockers\n- none\n\n## Notes\n${body}\n`;
+  const view = (body) => {
+    writeFileSync(join(dir, 'big.md'), thread(body));
+    const res = spawnSync(process.execPath, [worker, '--handoff', 'thread:big'], { env: { ...process.env, CLAUDE_CONFIG_DIR: config }, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout;
+  };
+  const out = view(notes.join('\n'));
+  assert.ok(thread(notes.join('\n')).length > 150 * 1024, 'the fixture is a large thread');
+  assert.ok(Buffer.byteLength(out) < 16 * 1024, `${Buffer.byteLength(out)} bytes`);
+  for (const kept of ['DESTINATION', 'NEXT-STEP', 'decision 59 ', '- none', 'NEW-HANDOFF', 'LAST-NOTE', 'Understanding 38:', '37 other notes left out: grep ', 'earlier lines left out: grep ']) assert.ok(out.includes(kept), kept);
+  for (const gone of ['OLD-HANDOFF', 'Understanding 35:', 'Understanding 37:', 'decision 0 ']) assert.ok(!out.includes(gone), gone);
+  // No handoff note yet (a first start): the newest notes, and a short thread whole.
+  const first = view(notes.slice(0, 30).join('\n'));
+  for (const kept of ['Understanding 27:', 'Understanding 29:', '27 other notes left out']) assert.ok(first.includes(kept), kept);
+  assert.ok(Buffer.byteLength(first) < 16 * 1024);
+  assert.match(view(note(1, 'only note')), /## Notes\n- 2026-12-02 10:01 s1: only note\n$/);
+  const none = spawnSync(process.execPath, [worker, '--handoff', 'thread:nope'], { env: { ...process.env, CLAUDE_CONFIG_DIR: config }, encoding: 'utf8' });
+  assert.notEqual(none.status, 0);
+  assert.match(none.stderr, /no thread thread:nope/);
+});
+
+// #1214 (owner, 2026-12-21): finishing the work matters more than the tokens a restart saves, so a worker's restart
+// line is 200k; the master's own stays at about 150k.
+test('#1214: a worker is named past 200k, not at 180k, and the texts say 200k for a worker and 150k for the master', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { CONTEXT_LIMIT } = await import('../skills/master/scripts/cost.mjs');
+  assert.equal(CONTEXT_LIMIT, 200_000);
+  const text = (f) => readFileSync(new URL(`../skills/master/${f}`, import.meta.url), 'utf8');
+  assert.match(text('brief.md'), /Once it passes about 200k, /);
+  assert.match(text('references/open-and-restart.md'), /its context passed about 200k; the brief/);
+  assert.match(text('references/open-and-restart.md'), /by yourself once your context passes about 150k tokens/);
+  assert.match(text('SKILL.md'), /by yourself once your context passes about 150k tokens/);
+  for (const f of ['brief.md', 'references/worker-rules.md']) assert.doesNotMatch(text(f), /about 150k/, f);
+});
+
+// #1214, the master's review: a section over the ceiling whose newest line alone is longer than the ceiling (a Next or
+// a Decisions line often is) printed only "(N earlier lines left out)", so a fresh worker lost its Next.
+test('#1214: --handoff keeps the newest line of a long section, cut with the marker, when no whole line fits', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdirSync, mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const config = mkdtempSync(join(tmpdir(), 'onscope-handoff-long-'));
+  const dir = join(config, 'onscope', 'domains', 'shop', 'threads');
+  mkdirSync(dir, { recursive: true });
+  const view = (next) => {
+    writeFileSync(join(dir, 'long.md'), `---\nid: thread:long\ndomain: shop\n---\n# long\n\n## Next\n${next}\n\n## Decisions\n- one\n\n## Notes\n- 2026-12-01 10:00 s1: note\n`);
+    const res = spawnSync(process.execPath, [fileURLToPath(new URL('../skills/master/scripts/worker.mjs', import.meta.url)), '--handoff', 'thread:long'], { env: { ...process.env, CLAUDE_CONFIG_DIR: config }, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout;
+  };
+  const one = view(`NEXT-START ${'n'.repeat(2000)} NEXT-END`);
+  assert.match(one, /## Next\nNEXT-START n{1489}… \(cut: 520 more characters in .*long\.md\)\n\n## Decisions\n- one\n/);
+  const two = view(`OLDER-LINE\n\nNEWEST-START ${'n'.repeat(2000)}`);
+  assert.match(two, /## Next\n\(2 earlier lines left out: grep .*long\.md\)\nNEWEST-START n{1487}… \(cut: 513 more characters in /);
+  assert.ok(!two.includes('OLDER-LINE'));
 });

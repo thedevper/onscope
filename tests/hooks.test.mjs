@@ -31,7 +31,7 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 15 planned entries', () => {
+test('hooks.json holds the 16 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
@@ -40,6 +40,7 @@ test('hooks.json holds the 15 planned entries', () => {
       'PostToolUse:scripts/skill-usage.mjs',
       'PreCompact:scripts/journal.mjs',
       'PreSkillShellCommand:scripts/skill-shell-guard.mjs',
+      'PreToolUse:hooks/read-size.mjs',
       'PreToolUse:scripts/heredoc-guard.mjs',
       'PreToolUse:scripts/kill-guard.mjs',
       'PreToolUse:scripts/secret-scan.mjs',
@@ -131,7 +132,9 @@ test('the dormant stubs read stdin and exit 0 with no output', () => {
 // Code Mode; only "onFailure": "block" makes the error refuse (hooks docs: "block" does what exit 2 does).
 // The guards that refuse a tool call: every sync PreToolUse hook is one, so a new one without block fails here.
 const REFUSING = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs'];
-const refusing = (h) => h.event === 'PreToolUse' && !h.async;
+// The read size hint (#1214) saves context and guards nothing, so it is no refusing guard: when it errors the Read goes on.
+const READ_SIZE = 'hooks/read-size.mjs';
+const refusing = (h) => h.event === 'PreToolUse' && !h.async && script(h) !== READ_SIZE;
 // A skill's injected command has its own guard event (#772); it refuses on failure too (tests/skill-shell-guard.test.mjs).
 const skillGuard = (h) => h.event === 'PreSkillShellCommand';
 
@@ -303,4 +306,55 @@ test('a refusing guard whose script is missing refuses with a reason, but lets k
     for (const c of STOP) assert.equal(missingScriptRuns(only, c).status, 0, `${file}: ${c}`);
     for (const c of NOT_STOP) assert.equal(missingScriptRuns(only, c).status, 2, `${file}: ${JSON.stringify(c)}`);
   }
+});
+
+// #1214: one Read with no range of a 185 KB Markdown file gave a worker a page of about 42,000 tokens (measured), so a
+// fresh worker in a repo with two such docs passed 100k before any code. In a worker session that Read is refused with
+// the size and the way to read a part; a Read that names a range, a small file, a picture and every other session pass.
+test('a worker session is refused a whole Read of a text file over 50 KB, and nothing else (#1214)', async () => {
+  const { wholeRead, WHOLE_READ_BYTES } = await import(join(ROOT, READ_SIZE));
+  assert.equal(WHOLE_READ_BYTES, 50 * 1024);
+  const dir = tempDir('onscope-read-size-');
+  const big = join(dir, 'HANDBOOK.md');
+  writeFileSync(big, 'x'.repeat(180 * 1024));
+  writeFileSync(join(dir, 'small.md'), 'x'.repeat(WHOLE_READ_BYTES));
+  writeFileSync(join(dir, 'shot.PNG'), 'x'.repeat(180 * 1024));
+  const yes = () => true;
+  const input = (tool_input, tool_name = 'Read') => ({ session_id: 's1', cwd: dir, tool_name, tool_input });
+  const why = wholeRead(input({ file_path: big }), yes);
+  assert.match(why, /HANDBOOK\.md is 180 KB, about 46k tokens/);
+  assert.match(why, /grep -n.*offset and limit.*allow_large: true/);
+  assert.ok(why.length < 400, 'the refusal itself stays small');
+  assert.match(wholeRead(input({ file_path: 'HANDBOOK.md' }), yes), /180 KB/, 'a relative path is read from the cwd');
+  assert.match(wholeRead(input({ file_path: big, offset: null, allow_large: false }), yes), /180 KB/, 'an empty range is no range');
+  for (const range of [{ offset: 1 }, { offset: 0, limit: 200 }, { limit: 2000 }, { pages: '1-5' }, { allow_large: true }]) assert.equal(wholeRead(input({ file_path: big, ...range }), yes), '', JSON.stringify(range));
+  assert.equal(wholeRead(input({ file_path: join(dir, 'small.md') }), yes), '', 'at the line, not over it');
+  assert.equal(wholeRead(input({ file_path: join(dir, 'shot.PNG') }), yes), '', 'a picture');
+  assert.equal(wholeRead(input({ file_path: join(dir, 'gone.md') }), yes), '', 'a missing file is the Read tool\'s to report');
+  assert.equal(wholeRead(input({ file_path: dir }), yes), '', 'a folder');
+  assert.equal(wholeRead(input({ file_path: big }, 'Edit'), yes), '', 'another tool');
+  assert.equal(wholeRead(input({ file_path: big }), () => false), '', 'not a worker session');
+  assert.equal(wholeRead({}, yes), '');
+});
+
+test('the read size hook denies as a hook: a worker by its session marker is refused, any other session and a broken input pass (#1214)', () => {
+  const h = handlers.find((x) => script(x) === READ_SIZE);
+  assert.equal(h.event, 'PreToolUse');
+  assert.equal(h.matcher, 'Read');
+  assert.equal(h.onFailure, undefined, 'a hint that errors must not block a Read');
+  const config = tempDir('onscope-read-size-config-');
+  mkdirSync(join(config, 'onscope', 'sessions'), { recursive: true });
+  writeFileSync(join(config, 'onscope', 'sessions', 'worker-1'), '');
+  const big = join(config, 'ARCHITECTURE.md');
+  writeFileSync(big, 'x'.repeat(180 * 1024));
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: config, ONSCOPE_CLAIM: '' };
+  const call = (input) => spawnSync(h.command, argv(h), { env, input, encoding: 'utf8' });
+  const ask = (session_id) => call(JSON.stringify({ session_id, cwd: config, tool_name: 'Read', tool_input: { file_path: big } }));
+  const refused = ask('worker-1');
+  assert.equal(refused.status, 0, refused.stderr);
+  const out = JSON.parse(refused.stdout).hookSpecificOutput;
+  assert.equal(out.hookEventName, 'PreToolUse');
+  assert.equal(out.permissionDecision, 'deny');
+  assert.match(out.permissionDecisionReason, /ARCHITECTURE\.md is 180 KB/);
+  for (const res of [ask('owner-1'), call('not json'), call('')]) assert.deepEqual([res.status, res.stdout, res.stderr], [0, '', '']);
 });

@@ -162,7 +162,9 @@ export const contextLine = (n) => (n === null ? 'context unknown: no usage line 
 // just started: no session in its entry yet (worker.mjs writes session: null) or no transcript of it yet.
 // #1122: `prev` is the last read's pairs: a failed read keeps the context lines it named (all of them when workers.json
 // fails, that worker's when its own read fails), so a worker named once is not named again after the failure.
-export const CONTEXT_LIMIT = 150_000;
+// #1214 (owner, 2026-12-21): 200k for a worker, up from 150k: a worker that finishes its PR in one session matters more
+// than the tokens a restart saves. The master's own line stays at about 150k (SKILL.md).
+export const CONTEXT_LIMIT = 200_000;
 export const YOUNG_MINUTES = 30;
 export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id), images = (id) => imagesOf(id), prev = [], now = Date.now() }) {
   const max = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : CONTEXT_LIMIT; // #1122: true is no 1

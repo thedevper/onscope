@@ -21,6 +21,7 @@
 //                                       kept) when it is clean and its work is in the default branch; else it is named
 //   node worker.mjs --end <name> --remove-worktree   the same, but a worktree that must stay ends nothing
 //   node worker.mjs --end <name> --keep-worktree     leave its worktree as it is
+//   node worker.mjs --handoff <thread>  a worker's first read of its thread (thread:<name>), cut to size (#1214)
 //   node worker.mjs --fresh <name>      a background worker that reported `restart me fresh`: once it is not mid-command,
 //                                       --pending lists nothing of it, its inbox is read and its thread holds a handoff
 //                                       note from its session, --end (worktree kept) and start it again with its entry's
@@ -435,7 +436,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'context', 'fresh', 'missed-done'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'context', 'handoff', 'fresh', 'missed-done'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -464,6 +465,40 @@ if (o.checks) {
   } catch (err) {
     fail(`--checks reads the git worktree it runs in: ${String(err.stderr || err.message).trim().split('\n')[0]}`);
   }
+  process.exit(0);
+}
+// #1214: --handoff <thread> prints what a worker needs of its thread at a start and no more: the head (front matter,
+// destination) and each section before Notes, a long one cut to its newest lines, then the latest handoff note and the
+// notes after it (with no handoff note, the newest notes). A thread file grows with every note (the largest measured:
+// 78.5 KB, about 20k tokens); each part of this view has a ceiling, so a thread's usual four sections and any number of notes come to about 19,000
+// characters at most (tests/cost-context-watch.test.mjs pins a 150 KB thread under 16 KB).
+const HANDOFF_SECTION = 1500;
+const HANDOFF_NOTES = 3;
+const HANDOFF_NOTE = 3000;
+function handoffView(text, file = 'the thread file') {
+  const cut = (s, max) => (s.length > max ? `${s.slice(0, max)}… (cut: ${s.length - max} more characters in ${file})` : s);
+  const [head, rest = ''] = text.replace(/\r\n?/g, '\n').split(/^## Notes$/m);
+  const parts = head.split(/^(?=## )/m).map((p, i) => {
+    if (i === 0) return `${cut(p.trimEnd(), HANDOFF_NOTE)}\n\n`;
+    if (p.length <= HANDOFF_SECTION) return p;
+    const lines = p.trimEnd().split('\n');
+    const kept = [];
+    for (let n = 0; lines.length > 1 && n + lines.at(-1).length < HANDOFF_SECTION; n += kept[0].length) kept.unshift(lines.pop());
+    // No whole line fits (a Next or Decisions line longer than the ceiling): the newest line, cut, never nothing.
+    if (!kept.length && lines.length > 1) kept.push(cut(lines.pop(), HANDOFF_SECTION));
+    return `${lines[0]}\n${lines.length > 1 ? `(${lines.length - 1} earlier lines left out: grep ${file})\n` : ''}${kept.join('\n')}\n\n`;
+  });
+  const notes = rest.split(/^## /m)[0].split(/\n(?=- )/).map((n) => n.trim()).filter(Boolean);
+  const last = notes.findLastIndex((n) => /^- \S+ \S+ [^\s:]+: handoff[: ]/.test(n));
+  const keep = last < 0 ? notes.slice(-HANDOFF_NOTES) : [notes[last], ...notes.slice(last + 1).slice(1 - HANDOFF_NOTES)];
+  const left = notes.length - keep.length;
+  return `${parts.join('')}## Notes\n${left ? `(${left} other notes left out: grep ${file})\n` : ''}${keep.map((n) => cut(n, HANDOFF_NOTE)).join('\n')}\n`;
+}
+if (o.handoff !== undefined) {
+  alone('handoff', '--handoff takes only the thread (thread:<name>)');
+  const file = threadFileOf(o.handoff.trim());
+  if (!file) fail(`no thread ${o.handoff.trim().slice(0, 80)} in a domain here: give it as thread:<name>`);
+  process.stdout.write(handoffView(readText(file), file));
   process.exit(0);
 }
 // #964: --context <session> prints the session's context now (cost.mjs contextOf), for the brief's "Keep your context
@@ -1449,7 +1484,7 @@ function pendingOf(w, all = queued(D)) {
     ...droppedLines(w),
   ];
 }
-// A worker whose context passed about 150k reports `restart me fresh` once its handoff is in its thread (brief.md): the
+// A worker whose context passed about 200k (#1214) reports `restart me fresh` once its handoff is in its thread (brief.md): the
 // master starts it again under its name on that handoff (SKILL.md), a new session whose context is empty, its worktree
 // and branch reopened. Refused, with the reason and nothing changed, while it is mid-command, an approval of it is still
 // listed (--pending), its inbox holds unread messages, or its thread has no handoff note from its own session (an
@@ -2535,7 +2570,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_CMD} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -3065,7 +3100,7 @@ function rebriefHow(w, file) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_CMD} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
