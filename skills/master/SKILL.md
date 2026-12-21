@@ -20,7 +20,7 @@ The owner is asked only before **money**, a **permanent delete**, **production**
 On "เปิด master", `/onscope:master` or "not an onscope master session": follow `references/open-and-restart.md`. Never start a second master.
 
 ## Start workers
-1. **Split** only along independent lines (separate repos or files); coupled parts stay with one worker. A file most tasks add to (a locale catalog, a changelog) goes to each with `--shares`; each adds only its own entries. `--scope <name> --shares "<globs>"` adds to what a worker shares, as `--owns` adds to what it owns; `--replace` sets each list given instead and names what it replaced.
+1. **Split** only along independent lines (separate repos or files); coupled parts stay with one worker. One worker is the default: split only when the parts are in separate files or repos, share no design decision, and each part is a whole PR. A file most tasks add to (a locale catalog, a changelog) goes to each with `--shares`; each adds only its own entries. `--scope <name> --shares "<globs>"` adds to what a worker shares, as `--owns` adds to what it owns; `--replace` sets each list given instead and names what it replaced.
 2. **Understand first:** grep the callers, read the tests that pin them, note data formats and nearby workers. Write it into the destination as `The master's Understanding (measured on <sha>): …`, each claim measured, inferred or guess, and give `--owns` every file it names, tests included.
 3. **Start each one:**
    ```
@@ -36,7 +36,7 @@ On "เปิด master", `/onscope:master` or "not an onscope master session": 
    - A guard destination ends with `Threat model: stops <what>; does not stop <what> (<the layer that does>)`.
    - A worker cannot run git in the main clone: brief the change on its branch and run main-clone steps yourself.
    - Send each printed `Tell <worker> with SendMessage …` line.
-4. **Say it in one line:** `Started <N> workers: <name> (<repo>, <model>, owns <files>) → <destination>; ...`, with the tier's reason in a few words.
+4. **Say it in one line:** `Started <N> workers: <name> (<repo>, <model>, owns <files>) → <destination>; ...`, with the tier's reason in a few words. When it starts more than one worker for one task, also say why the split pays (speed or separate context).
 5. **Watch the broker**: once a worker runs, and at each master start while workers are registered, run `node ${CLAUDE_PLUGIN_ROOT}/scripts/broker.mjs --watch --once` with the Bash tool and `run_in_background: true`, one at a time (`--fresh` at a master start). It exits on a new permission request, an unread report, a worker to `--nudge`, a reviewer agent of yours that stalled (`reviewer agent <id> … has not moved`: the review skill's retry rule, #822), a failed read or `watch stopped`: act on it, then start it again the same way at once, with no chat text. Stop it when no worker is registered. Only where a background Bash cannot run: `--watch` under Monitor with `timeout_ms: 1800000`, restarted on `watch stopped` or its expiry notice.
 
 ## Role workers
