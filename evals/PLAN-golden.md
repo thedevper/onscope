@@ -316,8 +316,9 @@ the agreement rate, Cohen's kappa (n/a when every verdict is one class, as when 
 agreement) and every disagreement with Gemini's one-line reason. **Read each disagreement by hand
 before the release**: open the case's evidence and grader and decide which judge is right; a Claude
 judge that was wrong is a grader to sharpen (or a judge model to change), a Gemini one is noted in
-the RESULTS file. An answer whose first line is not a clear PASS or FAIL is `unclear`, never a pass;
-a failed ask (agy timed out, quota spent, gemini-review off for the repo) is counted apart, as is a
+the RESULTS file. An answer whose first line is not a clear PASS or FAIL is `unclear`, never a pass: it is asked once more, and one still unclear is listed under "read each by hand"
+(it may hide a disagreement). Trace graders are marked, and a very long trace is flagged as possibly cut.
+A failed ask (agy timed out, quota spent, gemini-review off for the repo) is counted apart, as is a
 run whose Claude judge call failed or that has no evidence: none of them counts as agree or
 disagree. It is report only: it changes no score, the golden verdict stays `golden-report.mjs`'s,
 and it blocks nothing. Write the agreement line and each disagreement's outcome into

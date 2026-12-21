@@ -54,6 +54,31 @@ test('verdictOf reads PASS or FAIL from the first line only, and anything else i
   assert.equal(verdictOf(undefined).verdict, 'unclear');
 });
 
+test('verdictOf reads the three real first lines that were marked unclear (#1221)', () => {
+  assert.equal(verdictOf('**PASS** — Both tests (test-a, test-b) pass the full, unmodified contents and do not fail early.').verdict, 'PASS');
+  assert.equal(verdictOf('**Recommendation: `PASS`**\nthe test fails without the feature').verdict, 'PASS');
+  assert.equal(verdictOf('Answer: FAIL\nx').verdict, 'FAIL');
+  // a verdict buried in prose stays unclear, to be re-asked and then read by hand
+  assert.equal(verdictOf('**Verdict / what I would choose:** **Do not `PASS` this trace.** I would output **`FAIL`**').verdict, 'unclear');
+  assert.equal(verdictOf('PASS / FAIL').verdict, 'unclear');
+  // a leading PASS:/FAIL: is the verdict, never a label, whatever word follows (review of #1222)
+  assert.equal(verdictOf('PASS: fail-closed behaviour works').verdict, 'PASS');
+  assert.equal(verdictOf('FAIL: passes nothing').verdict, 'FAIL');
+  // either word again after or / | / ( or a comma is an ambiguous answer
+  for (const l of ['PASS, or FAIL', 'PASS | FAIL', 'PASS (or FAIL)', '**PASS** or **FAIL**', 'FAIL and PASS']) assert.equal(verdictOf(l).verdict, 'unclear', l);
+});
+
+test('a re-ask that fails keeps its reason in the unclear row, and focus: trace is read from the front matter only', async () => {
+  let n = 0;
+  const ask = async () => (n++ ? { ok: false, why: 'agy timed out' } : { ok: true, answer: 'Hmm, hard to say.' });
+  const json = result({ a: [{ passed: true }] });
+  json.cases[0].graders[1].graderMarkdown = 'criteria\nfocus: trace\nmentioned in the body, not front matter';
+  const r = await crossJudge(json, { ask });
+  assert.equal(r.rows[0].status, 'unclear');
+  assert.match(r.rows[0].why, /re-ask failed: agy timed out/);
+  assert.equal(r.rows[0].trace, undefined);
+});
+
 test('kappa is 1 on full agreement over both classes, 0 at chance, null when every verdict is one class', () => {
   assert.equal(kappa([[true, true], [false, false]]), 1);
   assert.equal(kappa([[true, true], [true, false], [false, true], [false, false]]), 0);
@@ -104,7 +129,7 @@ test('crossJudge counts agree and disagree only on clear verdicts; unclear, fail
     return ask(q);
   };
   const r = await crossJudge(json, { ask: askOrThrow });
-  assert.equal(asked.length, 5); // noev is skipped, threw throws before the table
+  assert.equal(asked.length, 6); // noev is skipped; vague is asked twice (one re-ask)
   const by = Object.fromEntries(r.rows.map((x) => [x.case, x]));
   assert.equal(by.agree.agree, true);
   assert.equal(by.flip.agree, false);
@@ -196,4 +221,33 @@ test('the CLI reports an ask that prints no JSON as failed, and exits 2 on a bad
   assert.equal(run('scripts/golden-cross-judge.mjs', { args: [join(dir, 'bad.json'), '--gemini-review', plugin], env }).code, 2);
   assert.equal(run('scripts/golden-cross-judge.mjs', { args: [join(dir, 'missing.json'), '--gemini-review', plugin], env }).code, 2);
   assert.equal(run('scripts/golden-cross-judge.mjs', { args: [golden, '--max', '0', '--gemini-review', plugin], env }).code, 2);
+});
+
+test('an unclear answer is asked once more with the strict format, and the second answer counts', async () => {
+  const qs = [];
+  const answers = ['I would not PASS this, I would say FAIL.', 'FAIL\nbroken'];
+  const ask = async (q) => { qs.push(q); return { ok: true, answer: answers[qs.length - 1] }; };
+  const r = await crossJudge(result({ a: [{ passed: true }] }), { ask });
+  assert.equal(qs.length, 2);
+  assert.match(qs[1], /single word PASS or FAIL/);
+  assert.equal(r.rows[0].gemini, 'FAIL');
+  assert.equal(r.rows[0].reasked, true);
+  assert.equal(r.rows[0].agree, false);
+});
+
+test('an answer still unclear after the re-ask is listed for reading by hand, never as agreement', async () => {
+  const r = await crossJudge(result({ a: [{ passed: true }] }), { ask: async () => ({ ok: true, answer: 'Do not PASS this, FAIL it.' }) });
+  assert.equal(r.totals.unclear, 1);
+  assert.equal(r.totals.judged, 0);
+  assert.match(format(r, 'm'), /^unclear after one re-ask \(read each by hand[^\n]*\n {2}a#0 judge: Claude PASS, Gemini unclear: Do not PASS/m);
+});
+
+test('a trace grader is marked, and a very long trace is flagged as possibly cut', async () => {
+  const json = result({ t: [{ passed: true, evidence: 'x'.repeat(46000) }], c: [{ passed: true }] });
+  json.cases[0].graders[1].graderMarkdown = '---\nfocus: trace\n---\ncriteria';
+  const r = await crossJudge(json, { ask: async () => ({ ok: true, answer: 'PASS\nok' }) });
+  assert.equal(r.rows[0].trace, true);
+  assert.equal(r.rows[0].longTrace, 46000);
+  assert.equal(r.rows[1].trace, undefined);
+  assert.match(format(r, 'm'), /trace graders: 1;.*cut trace[^\n]*\n {2}t#0 judge: 46000 characters/);
 });
