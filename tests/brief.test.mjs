@@ -267,3 +267,11 @@ test('the brief keeps gh run watch with --exit-status', () => {
 test('the brief tells a worker past 150k within 30 min of its start to carry on, not restart', () => {
   assert.match(readBrief(), /Past it within 30 min of start: no restart, carry on, cut screenshots, big reads\./);
 });
+
+// #1211: a worker waited on its own check with a `pgrep -f <name>` loop. The rule sits in the Checks section of
+// worker-rules.md, read at the done-check step; the brief is at its size ceiling, so it gets no line of its own.
+test('the worker rules say to wait on a worker\'s own check by task notice or pid, never a pgrep -f loop (#1211)', () => {
+  const rules = readFileSync(join(ROOT, 'skills', 'master', 'references', 'worker-rules.md'), 'utf8');
+  assert.match(rules, /run it with `run_in_background` and wait for its task notice, or wait by pid \(`wait <pid>`, or `while kill -0 <pid>`\)\. Never a `pgrep -f <name>` loop/);
+  assert.doesNotMatch(readBrief(), /while pgrep -f/);
+});

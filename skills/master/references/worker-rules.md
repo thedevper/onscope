@@ -5,6 +5,7 @@ The long rules of a worker's brief (skills/master/brief.md), whole. The brief ke
 ## Checks
 
 - **Tested-trees ledger (#641):** in the onscope repo, run the done-check as `node scripts/done-check.mjs -- <check>` (default `npm test`) on a committed, clean worktree: it records the tree's result for the master and skips a tree that already passed. A dirty worktree runs it unrecorded. A mutant you probe is run as `node scripts/done-check.mjs --mutant "<what it changes>" -- <test command>` after that same test command passed through the done-check on the clean head, with the mutant as the only uncommitted change and no untracked file, then reverted. Before you open the PR and after every push, paste the block `worker.mjs --checks` prints in the PR body's Checks section, as printed, and give its head in your report; type no test or mutant count by hand anywhere else.
+- **Waiting on your own check (#1211):** run it with `run_in_background` and wait for its task notice, or wait by pid (`wait <pid>`, or `while kill -0 <pid>`). Never a `pgrep -f <name>` loop: it matches any process with that name, so a wait on a name can run on while a match is alive, and it never ends.
 
 ## Questions
 
