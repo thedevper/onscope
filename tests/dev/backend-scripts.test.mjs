@@ -312,6 +312,11 @@ test('migrations: a reverse script in the repo\'s own rollback folder counts; th
   const mono = { 'svc1/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'svc2/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'svc2/docs/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' };
   assert.deepEqual(backend(repo(mono), ['migrations', '--all']).json.problems.map((p) => p.file), ['svc1/migrations/0001_a.up.sql']);
   assert.equal(backend(repo({ ...mono, 'svc1/rollback/0002.sql': 'DROP TABLE b;\n', 'svc2/rollback/0001_a.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).json.problems.length, 1, 'svc1 has its own folder: svc2\'s does not count for it');
+  // A rollback folder nested under docs/ serves what holds that docs folder: the root, or the service (#1210).
+  const nested = { 'migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'docs/team/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' };
+  assert.equal(backend(repo(nested), ['migrations', '--all']).code, 0, 'docs/team/rollback serves the root');
+  assert.equal(backend(repo({ ...mono, 'svc2/docs/team/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).json.problems.map((p) => p.file).join(), 'svc1/migrations/0001_a.up.sql', 'svc2/docs/team/rollback serves svc2 only');
+  assert.equal(backend(repo({ 'svc1/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'svc2/docs/team/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).code, 1, 'another service\'s nested folder never counts');
   // --rollback names a folder inside the root: the root itself or a folder outside it is refused, not ignored.
   for (const dir of ['.', '..', '../elsewhere']) {
     const r = backend(other, ['migrations', '--all', '--rollback', dir]);

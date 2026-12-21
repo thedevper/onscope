@@ -321,12 +321,14 @@ const isRollback = (f, dir) => /\.sql$/i.test(f) && (dirname(f) === dir || (ROLL
 const segments = (d) => (d === '.' ? [] : d.split('/'));
 // The names of the reverse scripts that serve a migration: all of the --rollback folder's, and those of the named
 // folders around it. A named folder serves the parent of the folder holding it (svc2/ for svc2/docs/rollback/, the root
-// for docs/rollback/), so another service's never counts; of those, only the nearest (svc1/db/rollback/ over a
+// for docs/rollback/ and docs/team/rollback/: what is under a docs folder is cut off), so another service's never counts; of those, only the nearest (svc1/db/rollback/ over a
 // top-level docs/rollback/).
 function reverseNames(rollbacks, migration, dir) {
   const own = segments(dirname(migration));
   const near = (f) => {
-    const holding = segments(dirname(dirname(f)));
+    let holding = segments(dirname(dirname(f)));
+    const docs = holding.findIndex((d) => /^docs?$/i.test(d)); // docs/team/rollback serves what holds docs/ (#1210)
+    if (docs >= 0) holding = holding.slice(0, docs + 1);
     if (!holding.slice(0, -1).every((d, i) => own[i] === d)) return -1;
     let n = 0;
     while (n < holding.length && holding[n] === own[n]) n++;
