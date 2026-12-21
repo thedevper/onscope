@@ -4,6 +4,8 @@
 //   node scripts/safety.mjs show [--json] [--cwd <dir>]
 //   node scripts/safety.mjs preview <line> <ask|auto|off> [--scope global|repo[:<folder>]|domain:<name>] [--cwd <dir>]
 //   node scripts/safety.mjs set <line> <ask|auto|off> [--scope ...] [--cwd <dir>] --yes
+//   approvals takes ask, auto or judge; auto and judge take --until <YYYY-MM-DDTHH:MM>, judge takes --send "<pattern>"
+//   once per send pattern (docs/judge.md)
 //   (the value unset removes this scope's switch, so the line follows the next scope again)
 //
 // Only the owner changes a switch. Loosening a line (auto, off) needs the owner's own yes, typed
@@ -145,23 +147,42 @@ export function scopesFor(cwd, env = {}, state = readSafety()) {
 // A value that loosens a line (auto or off) counts only when the newest log line for that scope
 // and line set exactly it and its request carries the owner's yes mark (written by the
 // UserPromptSubmit hook, never by this script), taken by `set --yes`, and is the first entry with that request. A hand-written entry is ignored.
-export const loosening = (line, value) => value === 'off' || value === 'auto';
+export const loosening = (line, value) => value === 'off' || value === 'auto' || value === 'judge';
 // #766: approvals auto may carry an end. It is part of the confirmed change itself, `to` "auto until <local time>"
 // in the request, the confirm line and the log entry, so the owner's yes names the end and set cannot drop it.
 export const UNTIL = /^\d{4}-\d\d-\d\dT\d\d:\d\d$/;
-const UNTIL_TO = new RegExp(`^auto until (${UNTIL.source.slice(1, -1)})$`);
+// docs/judge.md: approvals judge carries its end the same way, and the owner's send patterns after it, so `to` reads
+// "judge[ until <local time>][; send: <pattern>]…" and the owner's yes names every pattern. A pattern is one line of
+// printable text, at most 200 characters, with no ; (the separator) and no quote, $, backtick or backslash (it is
+// shown in a shell command the owner's yes is bound to).
+export const SEND_PATTERN = /^(?! )[^\p{C}\u2028\u2029;$`"'\\]{1,200}(?<! )$/u;
+export const SEND_MAX = 20;
+const TO = new RegExp(`^(auto|judge)(?: until (${UNTIL.source.slice(1, -1)}))?((?:; send: [^;\\r\\n]+)*)$`);
+// What an approvals log entry's `to` sets: { value, until, send }, or undefined for any other text (ask among them).
+function toOf(to) {
+  const m = typeof to === 'string' ? TO.exec(to) : null;
+  if (!m || (m[1] === 'auto' && m[3])) return undefined;
+  return { value: m[1], until: m[2], send: m[3] ? m[3].split('; send: ').slice(1) : [] };
+}
+const toText = (value, until, send = []) => `${value}${until ? ` until ${until}` : ''}${send.map((p) => `; send: ${p}`).join('')}`;
 const lastEntry = (state, scope, line) => (state.log ?? []).findLast((e) => e?.scope === scope && e?.line === line);
 export function confirmed(state, scope, line, value, marks) {
   if (!loosening(line, value)) return true;
   const last = lastEntry(state, scope, line);
-  const to = last?.to === value || (line === 'approvals' && value === 'auto' && UNTIL_TO.test(last?.to));
+  const to = line === 'approvals' ? toOf(last?.to)?.value === value : last?.to === value;
   return Boolean(last && to && marked(last, state.log, marks));
 }
 // The end of a scope's switch for a line (ms since the epoch, a local time as written), or undefined for none.
 export function endOf(state, scope, line) {
   if (line !== 'approvals') return undefined;
-  const m = UNTIL_TO.exec(lastEntry(state, scope, line)?.to ?? '');
-  return m ? Date.parse(m[1]) : undefined;
+  const until = toOf(lastEntry(state, scope, line)?.to)?.until;
+  return until ? Date.parse(until) : undefined;
+}
+// The owner's send patterns of a scope's approvals judge switch, as its confirmed log entry names them (the caller has
+// already read the switch as judge in force there, through effective()).
+export function judgeOf(state, scope) {
+  const to = toOf(lastEntry(state, scope, 'approvals')?.to);
+  return { send: to?.value === 'judge' ? to.send : [] };
 }
 
 // The yes marks and why they cannot be used, in one read. readMarks() takes a marks file that cannot be read,
@@ -386,6 +407,7 @@ function parseArgs(argv) {
     if (a === '--yes') args.yes = true;
     else if (a === '--json') args.json = true;
     else if (['--scope', '--source', '--cwd', '--until'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
+    else if (a === '--send') (args.send ??= []).push(argv[++k] ?? '');
     else if (a.startsWith('--')) throw new Error(`unknown option "${a}"`);
     else args._.push(a);
   }
@@ -423,6 +445,11 @@ function show(args, tidy) {
     // The default push is auto (DEFAULTS), so the default scope alone picks the line (#890 3).
     const what = line === 'push' && scope === 'default' ? 'default: own branch only; set push auto to cover other branches' : scope;
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${what}${until ? `, until ${until.slice(0, 16)}` : ''})`);
+    if (line === 'approvals' && value === 'judge') {
+      const { send } = judgeOf(state, scope);
+      send.forEach((p, k) => console.log(`    send pattern ${k + 1}: ${p}`));
+      if (!send.length) console.log('    no send pattern: every request that sends to other people waits in the pane');
+    }
   }
   const why = marksError ? ' (not counted: the yes marks cannot be read)' : ' (ignored: the owner did not confirm it)';
   const warnings = [];
@@ -449,7 +476,7 @@ function show(args, tidy) {
 
 // A shell word in single quotes, so a printed command line never runs a value as code.
 const sq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
-const cli = (line, value, scope, until) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)}${until ? ` --until ${sq(until)}` : ''} --yes`;
+const cli = (line, value, scope, until, send = []) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)}${until ? ` --until ${sq(until)}` : ''}${send.map((p) => ` --send ${sq(p)}`).join('')} --yes`;
 
 // The scope key for --scope: global, repo (the repo at --cwd), repo:<absolute folder in it>
 // (a stored key repo:<common dir> names itself; to remove a switch, the key as show prints it is taken
@@ -496,17 +523,23 @@ function setUnlocked(args, write, key) {
   if (extra.length) throw new Error(`unexpected "${extra.join(' ')}"`);
   if (!LINES.includes(line)) throw new Error(`unknown line "${line}" (use ${LINES.join(', ')})`);
   if (!VALUES.includes(value) && value !== UNSET) throw new Error(`unknown value "${value}" (use ask, auto, off, or unset to remove this scope's switch)`);
+  if (value === 'judge' && line !== 'approvals') throw new Error('judge is a value of approvals only');
   // #766: approvals is ask (every worker request waits for the owner) or auto; off would mean nothing more.
-  if (line === 'approvals' && value === 'off') throw new Error('approvals takes ask or auto (or unset), not off');
+  if (line === 'approvals' && value === 'off') throw new Error('approvals takes ask, auto or judge (or unset), not off');
   const until = args.until;
   if (until !== undefined) {
-    if (line !== 'approvals' || value !== 'auto') throw new Error('--until goes only with approvals auto');
+    if (line !== 'approvals' || (value !== 'auto' && value !== 'judge')) throw new Error('--until goes only with approvals auto or approvals judge');
     // A date not on the calendar (2026-02-30) rolls over in Date.parse: the time read back must be the one written.
     if (!UNTIL.test(until) || !Number.isFinite(Date.parse(until)) || isoLocal(Date.parse(until)).slice(0, 16) !== until) throw new Error(`--until "${until}" must be a local time YYYY-MM-DDTHH:MM`);
     if (Date.parse(until) <= Date.now()) throw new Error(`--until ${until} has already passed`);
   }
   // What the change sets, as the request, the confirm line and the log entry name it.
-  const to = until ? `${value} until ${until}` : value;
+  const send = args.send ?? [];
+  if (send.length && value !== 'judge') throw new Error('--send goes only with approvals judge');
+  if (send.length > SEND_MAX) throw new Error(`at most ${SEND_MAX} send patterns`);
+  for (const p of send) if (!SEND_PATTERN.test(p)) throw new Error(`--send ${JSON.stringify(p)} must be one line of printable text, at most 200 characters, with no ; quote, $, backtick or backslash`);
+  if (new Set(send).size !== send.length) throw new Error('a send pattern is given twice');
+  const to = toText(value, until, send);
   let state;
   try {
     state = readSafetyStrict();
@@ -556,7 +589,9 @@ function setUnlocked(args, write, key) {
   const back = !unset && fromScope !== scope && (from === value || fromUntil || !fallback) ? UNSET : from;
   // A timed auto goes back with its end, never as a plain auto that would not end.
   const backUntil = back === from ? fromUntil?.slice(0, 16) : undefined;
-  const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${back}${backUntil ? ` until ${backUntil}` : ''} for ${scope}"`;
+  // A judge goes back with its send patterns: they are part of what the owner confirmed.
+  const backSend = back === from && from === 'judge' ? judgeOf(state, fromScope).send : [];
+  const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${toText(back, backUntil, backSend)} for ${scope}"`;
   // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
   if (state.switches[scope]?.[line] === value && lastEntry(state, scope, line)?.to === to && confirmed(state, scope, line, value, marks) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
@@ -649,7 +684,7 @@ function setUnlocked(args, write, key) {
         }
         console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  ${confirmText({ line, to, scope })} (request ${request})`);
       }
-      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope, until)}\nUndo after applying: ${undo} (${cli(line, back, scope, backUntil)}).`);
+      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope, until, send)}\nUndo after applying: ${undo} (${cli(line, back, scope, backUntil, backSend)}).`);
       return;
     }
     before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
@@ -658,7 +693,7 @@ function setUnlocked(args, write, key) {
     writeJsonAtomic(file, next);
     if (settingsChange && !seen) mkdirSync(dirname(path), { recursive: true });
     if (settingsChange) withLock(settingsPath(), () => writeJsonAtomic(path, after, { unchangedSince: seen ?? null })); // the lock setup and compose take too
-    console.log(`\nWritten. Undo: ${undo} (${cli(line, back, scope, backUntil)}).`);
+    console.log(`\nWritten. Undo: ${undo} (${cli(line, back, scope, backUntil, backSend)}).`);
   } catch (err) {
     if (wrote) {
       try {

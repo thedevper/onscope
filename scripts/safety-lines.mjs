@@ -2,7 +2,9 @@
 // the mod environment loads this file as it is. The rm-trash line went with its mod (#702): an rm-trash value an older
 // safety.json still holds is read by nothing.
 export const LINES = ['commit', 'push', 'production', 'secret-scan', 'approvals'];
-export const VALUES = ['ask', 'auto', 'off'];
+// judge (docs/judge.md) is a value of the approvals line only: on any other line it reads as ask, with the warning below.
+// A reader from before it reads "judge" as ask too (not one of its values), so an older broker allows nothing by it.
+export const VALUES = ['ask', 'auto', 'off', 'judge'];
 // The options every git call of the safety checks starts with (the mod, the secret scan and the
 // scopes of scripts/safety.mjs): no fsmonitor program, no hooks, no index lock taken.
 export const GIT_SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--no-optional-locks'];
@@ -18,6 +20,6 @@ export function storedSwitch(switches, scope, line) {
   }
   if (!Object.hasOwn(entry, line)) return undefined;
   const value = entry[line];
-  if (VALUES.includes(value)) return { value };
+  if (VALUES.includes(value) && (value !== 'judge' || line === 'approvals')) return { value };
   return { value: 'ask', warning: `onscope: the ${line} switch for ${scope} in safety.json holds ${JSON.stringify(value)}, not ask, auto or off, so it reads as ask until it is fixed.` };
 }

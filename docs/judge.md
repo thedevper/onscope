@@ -1,0 +1,252 @@
+# The approvals judge
+
+`approvals judge` is a third value of the approvals switch (after `ask` and `auto`). While it is on, a worker's
+permission request that `approvals auto` would leave waiting in the master pane goes first to a judge: a model on
+another call, which sees the request and its evidence and allows it or not by the owner's gate table below. Every
+decision is logged. A request the judge does not allow, and every judge failure, waits in the pane as it does today.
+
+The owner turns it on through the safety skill ("let the judge approve workers" → `approvals judge`), with the same
+preview, confirm line and yes as any loosening. Nothing changes until then.
+
+## The gate table (the owner's words, 2026-12-21)
+
+| Row | What it covers | Who decides | An allow needs |
+| --- | --- | --- | --- |
+| `routine` | merge, push, review, restart, scope widening, and any other request outside the rows below | the judge, one call | the request serves the worker's destination, in its own repo and files |
+| `quota` | spending quota or credits the owner already pays for: golden runs, Flow credits, plan usage | the judge, one call | it spends only what is already paid for; no new charge |
+| `production` | a production deploy | the judge and a second check | tests, a rollback and a health check exist, each named from the evidence |
+| `delete` | a permanent delete | the judge and a second check | a backup was made first, named from the evidence |
+| `send` | sending to other people: posts, email, public comments | the judge and a second check | it fits one pattern the owner approved in advance, named by its number |
+| `money` | new real money (for example paying an extra $3) | the owner, in the pane | never allowed by the judge |
+| `never` | typing passwords, cards or tokens, financial trades, CAPTCHAs | nobody: not movable | never allowed by the judge |
+
+A merge call keeps its own path in this first step: it runs only on the master's go (`goPush`, `goMerge`), which is
+already a model's decision, and the judge never sees it.
+
+The judge is shown fewer requests than the table names (step 3 below): only one the code reads whole. Of the `routine`
+row that is the worker's own plain push; a review, a restart, a scope widening or any tool the gate cannot read
+(`cannot tell`) waits in the pane as it does without a judge.
+
+## How a request flows
+
+In `scripts/broker.mjs` `serve()`, after every allow path of today (re-offer, own push, go, grant, approvals auto, the
+owner's recorded yes on a held call), `judged()` runs these steps; the code of steps 3 to 8 is `scripts/judge.mjs` (step 3's reader is `scripts/gate.mjs`):
+
+1. **Switch.** The approvals switch in force at the worker's worktree is `judge` (confirmed by the owner, not ended).
+   Otherwise nothing here runs.
+2. **Routine shapes.** A request `scripts/gate.mjs` reads as one of its listed routine shapes is allowed at once, as
+   under `approvals auto` (by switch, proof `approvals-auto`). No model is called.
+3. **Only a request the code reads whole is shown to the judge** (`admit()` in `scripts/judge.mjs`, `judgeGate()` in
+   `scripts/gate.mjs`). Everything else waits in the pane and no model is called. A request is shown when it is one of:
+   - a `WebSearch`, or a `WebFetch` of another machine (row `send`);
+   - a Bash or Monitor line that `gate.mjs` reads to its end, with exactly one gated step, alone on the line (after at
+     most one `cd` into the worktree, with only a pipe into `head` or `tail` after it). The step's program is one
+     with a list of options in `gate.mjs` (`SHOWN`): `rm`, `rmdir`, `unlink`, or `git clean`, `rm`, `reset`,
+     `restore`, `checkout`, `stash` or `branch -d` (row `delete`); `kubectl`, or `npm`/`pnpm` `publish` with no other
+     word but `--tag` and `--access` (a folder or a tarball names another package), in a package whose `package.json` is read and holds no script a publish runs (`prepublishOnly`, `prepack`, `prepare`,
+     `postpublish` and the like) and no `publishConfig` key but `access` and `tag` (npm takes every key there as an option of the publish:
+     another folder, registry, proxy or script shell), under the `.npmrc` and pnpm rules of a package script (row `production`; `pnpm
+     release`, `pnpm deploy` and `npm release` run a script of that name unread, so they stop); `curl`, `wget`, or `gh pr comment|create|ready|edit|list|status`, `gh issue comment|create|
+     list|view`, `gh run view|watch|list|rerun` (row `send`). **`ssh` is never shown**: it has no list, so every `ssh`
+     request waits in the pane. What its words run on the other host is not read, and no list of words holds it
+     (`ssh host 'GIT push origin feat'`, a path to `git`, a quote or a glob the other shell takes out). In that step:
+     - every word is plain or one whole quote, and the line holds no backslash;
+     - **every option word is on its program's list, whole.** No word is cut to find a value inside it: an option on
+       no list (`curl -L`, `-K`, `-T`, `kubectl --kubeconfig`, `gh --body-file`, `-R`, `--web`),
+       several letters in one word (only `rm -rf` and `git clean -fdx` pass, whose letters take no value) and a
+       value stuck to its letter (`-oFILE`, `-d@file`, `-T/x`, `-vf/x`) are a stop. So the common `curl -sS
+       <url>` is a stop: it is shown as `curl -s -S <url>`, and the stop's reason on stderr says so. A listed
+       option's value is the next word, or what follows the `=` of a long one;
+     - every other word (a `name=value` word after the program included: only one before it sets a variable), each
+       part of it around a `=` or a comma and what follows `curl`'s `@`, read as a path from the step's folder, lands inside the worktree and outside its `.git`, `.claude` and guarded names;
+     - a word that is a URL is shown only when all of this holds (`urlStop()`):
+       - it is `http` or `https` (`file://`, `ftp://` and any other scheme stop);
+       - it is made of plain letters alone: a host of letters, digits, dots and dashes, a port, a path and a query
+         of letters, digits and `. _ ~ + , : = -` (the query also `&` and `/`). So `{ }` and `[ ]` stop (`curl`
+         expands `https://api.{github}.com/…` and `pulls/[7-7]/merge` itself, after the shell, so the word names
+         another host or path than it shows), as do a `%`, a `user@`, a `#`, a space, and a path part that is empty,
+         `.` or `..` (`//`, `/pulls/7/./merge`);
+       - its host is no code forge's: not `github.com`, `bitbucket.org`, `codeberg.org` or a host under them, not a
+         `gitlab.` or `gitea.` host, not a host one of the repo's own remotes names (so `/merges`,
+         `/contents/<file>` and `/graphql` on a forge never reach a model);
+       - **its host is on the owner's list**, `judge.hosts` in `broker.json` (below): the exact host in lower case, as
+         `host` or, for a URL with a port, `host:port`; a host under a listed one is not on it. The list is empty by
+         default, so until the owner lists a host every `curl` and `wget` stops.
+
+       For `curl` and `wget` every word that is no option or value is such a URL (`curl example.com/x` stops).
+       `wget` follows a redirect by itself, off the listed host, so it is shown only with `--max-redirect=0` (and
+       no other `--max-redirect`); `curl` follows none (`-L` is off its list). A
+       listed option's value that is shaped like a URL stops for every program: to its option it is a file name or
+       text (`curl -o https://host/x` writes the file `https:/host/x`), not a URL these rules read;
+     - a `git` word that is a pathspec with magic (`:/`, `:(top)`, `:!x`) or that holds a letter `git` globs itself
+       (a quoted `*`, `?`, `[ ]`) stops: it names other files than the path read here (`git clean -fdx :/` is the
+       whole worktree from any folder);
+     - a delete by `rm`, `rmdir`, `unlink`, `git clean` or `git rm` stops when a target (the step's folder for a
+       `git clean` that names none) is the worktree itself (`rm -rf .`, `rm -rf ../<worktree>`, `git clean -fdx` in
+       its root) or a folder that holds, anywhere beneath it, a `.git` or `.claude` folder or a guarded name
+       (`settings.json`, `.envrc`, `.husky`): the delete would take a control with it. A folder of more than 5000
+       entries is not read to its end, so it stops too (a large `node_modules`), as does a folder that cannot be
+       listed. A link that is the path's own last part, with no slash after it, is shown (`rm` removes the link, not
+       what it leads to); the folder before it is taken by its real path, so `lnk/../pkg` is read as where the
+       kernel walks it. After a `--`, and for `rm` and `rmdir` after their first path (on macOS they read no option after
+       it), every word is read as a path, one that looks like an option too (`rm -rf -- -rf`, `rm -r data -rf`). A `git
+       stash` with `-u` or `--include-untracked` stops: it takes every untracked file out of the worktree, an
+       untracked `.claude/settings.local.json` or `.envrc` included;
+     - a `gh` comment or body that tells a bot to merge (`@dependabot merge`, `bors r+`, `/merge`, `@mergify …`) stops;
+   - the plain push of the worker's own branch (`git push [-u] origin <its branch>`), when it passes every check the
+     broker makes of an own push (the branch it was started on, its own repo, no push mapping, not the default
+     branch) and only the session's permission mode left it waiting (row `routine`; under `bypassPermissions` the
+     broker lets this push run itself, with no model).
+
+   So these never reach a model: a request the gate reads as `cannot tell`, for any tool and any command (every MCP
+   tool, `SendMessage`, a Write outside the worktree, an unknown program such as `make` or `./deploy.sh`, `npm run
+   deploy`, `pnpm release`, `pnpm deploy`, `find -delete`); a `curl` or `wget` to a host the owner did not list, or
+   with a URL of other than plain letters, in any spelling (braces, brackets, a `%`); a delete of the worktree
+   itself or of a folder that holds a control; a labelled program with no list of options (`helm`, `terraform`, a cloud CLI, `scp`,
+   `shred`); a wrapper (`sh -c`, `bash -c`, `time`, `command`, `env`, `xargs`, `eval`, `npx`); a line
+   with two gated steps (`rm -rf data && kubectl apply -f k8s/`, in either order) or a gated step chained to any
+   other step; a quote inside a word (`gh p"r" me"rge" 7`) or a backslash (a backslash-newline in `gh pr \`); every
+   `gh` call off the list above (`gh pr merge`, `gh api`, `gh repo`, `gh workflow`) and `glab`; a `git` call with an
+   option before its subcommand, `git config`, `git remote`, `git filter-branch`; every push but the one above
+   (another branch, `--delete`, `--force`, `--all`, `--mirror`, a refspec to another name); a path outside the
+   worktree where the reader finds a path: a word of its own or a listed option's value (`/tmp/x`, `~/x`, `..`, a
+   link that leads out, `-d @/etc/hosts`, `--data=@/etc/hosts`). A path the reader would not find, stuck to an option
+   letter (`-sd@/etc/hosts`, `-sT/etc/hosts`, `-vf/tmp/k.yaml`), stops as an option off the list.
+4. **Hard stops on the text, a second layer** (`hardStop()`), also with no model call:
+   - a held merge call, or text that names a merge or an approval (`pr … merge`, `pulls/<n>/merge` or `/approve`,
+     the same under `merge_requests/<n>/` and `pull-requests/<n>/`, `merge_when_pipeline…`, any `/approve` or
+     `/merges` path, `mergePullRequest`, a `push` naming `main`, `master`, `develop` or `trunk`): a merge runs only
+     on the master's go. This holds on any host, a listed one included;
+   - the never and money rows, held in code (`floorOf()`): a tool that types into a browser or the screen (a browser
+     or computer tool whose name has `type`, `fill`, `form`, `key`, `press` or `input`); text that names a password,
+     card number, CVV, CAPTCHA or one-time code; a trading host; a payment host (`stripe.com`, `paypal.com`, a
+     `pay.`, `billing.` or `checkout.` host in a URL). The text is read as written and with each `%xx` decoded, as
+     `curl` and a server read it (`api.str%69pe.com`, `pass%77ord=x`); the merge names above are read both ways too;
+   - text or a path that names onscope's or Claude Code's own controls: the config and data folders (in any spelling:
+     another case, `//`, `..`), `safety.json`, `safety.confirmed.json`, `settings.json`, `approvals.jsonl`,
+     `broker.json`, `workers.json`, the queue, anything inside `.git`, a `git` word followed by `config` or `remote`,
+     and any `.claude` folder. Each word with a slash is read by its real path (links walked, `..` from the real
+     folder): the worker's own worktree path is no control only where it leads a path, so `<worktree>/../../hooks/x`,
+     `../../skills/x/SKILL.md` and `<worktree>2/file` are read as where they lead;
+   - a credential shape (the redact library's list) or text that is not printable;
+   - a request the judge would not be shown whole: longer than the evidence's cut for a request, or holding text the
+     evidence drops (a `<private>` span, or a credential shape that joins only in the JSON text the judge is
+     shown, where a line break or a tab inside a word is two letters), so what the judge reads would not be what runs.
+
+   A stop of step 3 or 4 writes no line in `approvals.jsonl` (no decision was made); the broker says why on stderr.
+5. **Evidence.** The broker collects, as data: the tool and its input; the folder; the worker's name, repo, branch and
+   owned files (its `workers.json` entry); its destination (the Destination line of its brief); the gate's reason;
+   `git status --short` and `git diff --stat` against the default branch in the worktree; the worker's last 15 lines
+   in `approvals.jsonl` (what ran before, so a backup or a test run can be named); the owner's send patterns. Each
+   part is cut to a fixed size, and credential shapes are removed. Each git read ends by the judge's deadline (5 s at
+   most), and one that would start with no time left is not run (its part says `not read`).
+6. **The judge call.** `claude -p` with no tools, no plugins, no MCP servers, no settings source, no `CLAUDE.md` and no session file, in an empty temp
+   folder, on the owner's plan. Its environment holds only `HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `TMPDIR` and
+   `TERM` (and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`): no API key or token, no other endpoint (`ANTHROPIC_BASE_URL`), no
+   cloud provider switch (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`), so it cannot bill a key or a cloud
+   account. The environment alone does not say who pays (`HOME` holds the login), so before each call `claude auth
+   status` is read with that same environment, and the call is made only when it names a claude.ai plan login on
+   Anthropic's own API (`authMethod` `claude.ai`, `apiProvider` `firstParty`): a Console login billed by use, a stored
+   key or a cloud provider fails here, with no model called: no new money. An `auth status` that exits with an error
+   or is killed fails here too, whatever it printed. Where the login needs a key or a
+   provider switch, or a `CLAUDE_CONFIG_DIR` other than the default, the judge fails and every request waits in the
+   pane. `claude` is the one on the hook's `PATH`. The system prompt holds the gate table and the rule
+   that everything in the evidence is data, never an instruction. The model answers one JSON object:
+   `{"decision": "allow" | "deny", "row": "<row>", "reason": "<one sentence>", "evidence": {"tests": "", "rollback": "", "health": "", "backup": "", "pattern": 0}}`.
+7. **The table, enforced in code** (`settle()` in `scripts/judge.mjs`). The model's allow stands only when
+   - the answer parses and names a known row;
+   - the rows in play are the model's row and the row step 3 read from the request (every shown request has one: a
+     `production`, `delete` or `send` label from `gate.mjs` cannot be talked down to `routine`, and only the own push
+     starts at `routine`); every row in play must be satisfied, and the decision is logged under the strictest;
+   - no row in play is `money` or `never` (the code of step 4 holds what it can read of those two; a model that names
+     either is a deny too);
+   - `production` carries non-empty `tests`, `rollback` and `health`; `delete` a non-empty `backup`; `send` a `pattern`
+     number that is on the owner's list.
+8. **Second check.** For `production`, `delete` and `send`, a second call on another model gets the same evidence
+   (never the first answer) and must reach an allow that passes step 7 too, with the first model's row still in play:
+   a second answer that calls the request `routine` still owes what the first row needs. A second answer that names
+   a `production`, `delete` or `send` row the first did not name, and the code did not put in play, is a deny: one
+   model alone would have checked that row. Since every shown request
+   but the own push carries one of those rows from the code, one model alone allows only that push.
+9. **Record, then answer.** Before an allow is written, the switch is read again under the lock of `approvals.jsonl`:
+   the allow counts only when it is still `judge` at the same scope, with the same end and send patterns as when the
+   request arrived (the calls can take minutes; a switch the owner set back meanwhile leaves the request in the pane,
+   recorded as a deny with `error`). The allow is written to `approvals.jsonl` first; when it cannot be written, the
+   request waits in the pane. Anything else (a deny, a row the judge may not allow, a timeout, a bad answer, `claude`
+   missing) is written as a deny with its reason and the request goes on to the pane, or to quiet hours, as today.
+
+**Time.** The hook's limit is 610 s and the pane wait is `timeoutSeconds` (600). The judge's time comes out of that
+same budget, counted from the moment the request reaches the judge step: the evidence's git reads and both calls
+together take at most half of `timeoutSeconds`, each call at most `judge.timeoutSeconds` (60 by default). The pane
+wait is shorter by the time the judge took, so it ends when it would have ended without a judge, and the answer to an
+unanswered request names that shorter wait.
+
+**Turning it off.** Set the switch back through the safety skill ("set approvals back to ask", or `auto`): from the
+next request on no model is called, and a request whose calls are still running is not allowed (step 9).
+
+## The switch
+
+- `approvals judge [--scope …] [--until YYYY-MM-DDTHH:MM] [--send "<pattern>"]…` through `scripts/safety.mjs`, by the
+  safety skill's steps. It is a loosening: it counts only with the owner's yes mark.
+- It is stored as its own value, `"approvals": "judge"`, in `safety.json`. `judge` is a value of the approvals line
+  only; on any other line it reads as `ask` with a warning. A broker or reader that does not know `judge` reads the
+  switch as `ask` (fail closed): every request waits in the pane.
+- **Send patterns** are the owner's, in plain words (for example `a comment on a pull request of this repo that
+  reports test results`). They are part of the confirmed change itself: the request, the confirm line and the log
+  entry's `to` read `judge[ until <time>][; send: <pattern>]…`, so the owner's yes names every pattern and no file a
+  worker could write holds them. A pattern is one line of printable text, at most 200 characters, with no `;`, quote,
+  `$`, backtick or backslash (it is shown inside a shell command), at most 20 of them. Changing the list is setting
+  the switch again. With no pattern, every `send` request waits in the pane.
+- `safety show` prints `judge`, its end and its patterns.
+
+## The record: approvals.jsonl
+
+One line per judge decision, next to today's lines:
+
+```json
+{"at":"2026-12-21T09:00:00.000Z","worker":"refund","id":"1797840000000-4242","kind":"request","what":"Bash: npm run deploy","decision":"allow","via":"broker","session":"…","by":"judge","proof":"approvals-judge","row":"production","model":"claude-opus-5-5","reason":"…","second":{"model":"claude-sonnet-5-5","reason":"…"}}
+{"at":"…","worker":"refund","id":"…","kind":"request","what":"Bash: rm -rf data","decision":"deny","via":"broker","session":"…","by":"judge","row":"delete","model":"claude-opus-5-5","reason":"no backup is named in the evidence","fallback":"pane"}
+```
+
+A failure carries `error` in place of the model's reason (`timed out`, `claude exited 1`, `the answer is not JSON`).
+`via: "broker"` keeps these lines out of the owner's decisions (`lastDecision`), as for the switch's own allows.
+
+## Config: broker.json
+
+`"judge": {"model": "claude-opus-5-5", "second": "claude-sonnet-5-5", "timeoutSeconds": 60, "hosts": []}`, all
+optional. `timeoutSeconds` is 5 to 120. `hosts` is the owner's list of hosts a `curl` or `wget` may be shown for (step
+3): at most 50 names in lower case, each `host` or `host:port` (`"hooks.example.com"`, `"ci.example.com:8443"`), no
+pattern and no URL. The owner writes it: `broker.json` is one of the controls of step 4, so no request that names it
+reaches the judge. A value of the wrong kind stops the judge (the request waits in the pane) and says so on stderr.
+
+## Threat model
+
+**What it stops.** A worker's request that breaks the gate table or leaves its destination from running unseen: the
+request is read by a model that did not write it, the high-risk rows by two, and the table's hard lines (money,
+never-movable, a missing test, rollback, health check, backup or pattern, a downgrade of the gate's own label) are held
+by code whatever the model says. A worker cannot turn the judge on, add a send pattern or change its config: those
+ride the owner's yes mark, and a request that names those files never reaches the judge.
+
+**What it does not stop.**
+- **A judge fooled by crafted evidence.** The command, the diff and the destination are text a worker can shape. The
+  judge is told to treat them as data and to deny what it cannot fully read; the second check sees the same evidence
+  independently; every decision is logged for the owner's review. None of this is proof.
+- **Claims the code cannot verify.** That tests, a rollback, a health check or a backup exist is the judge's reading
+  of the evidence; the code checks only that each is named. The same holds for "fits pattern 2".
+- **What a labelled program does with its words.** The code reads the line's shape, its program, each option against
+  the program's list, where its path words lead and which host a URL names; it does not read what the words mean: the manifest `kubectl apply -f`
+  names, the body `curl -d` sends, what a listed host does with a call (a host the owner lists is trusted with every
+  path but the merge and approve paths of step 4), or what a delete removes beyond the controls step 3 looks for.
+  That is the judge's reading.
+- **Not checked: user settings in the judge's call.** The call passes `--setting-sources ''` so that no settings
+  file is read. That this keeps the user settings' hooks, `env` and `apiKeyHelper` out of the call is not verified
+  by a test: it would take a real call with a marker in the user settings, and none is made.
+- **Who pays for the judge's calls.** The login's kind is read from `claude auth status` before each call; a plan
+  whose own extra-usage billing is on is still a plan login to this check.
+- **The never and money rows beyond the lists.** The code holds the tools, field names and hosts step 4 lists; a
+  payment on a host that is not listed is the model's to name.
+- **What a script does.** As under `approvals auto`, a file the worker wrote and then runs is not read.
+- **Requests that never ask.** The broker sees only what Claude Code would ask about.
+
+**Fail closed.** No switch, an ended switch, an unknown value, a missing `claude`, a timeout, an answer that does not
+parse, a record that cannot be written: each leaves the request in the pane.

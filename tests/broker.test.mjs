@@ -324,10 +324,11 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
   // #572: --watch reads the inboxes through the master's inbox-watch.mjs, imported inside the watch only.
   // --watch reads workers' PRs through pr-watch.mjs, inside the watch only.
   // #766: approvals auto reads the gates through gate.mjs, inside a try that queues the request.
+  // docs/judge.md: approvals judge asks the judge through judge.mjs, inside a try that queues the request.
   // #823: a request denied unanswered is written to the missed ledger through missed.mjs, inside serve's try.
   // Change watch: --watch reads default-branch CI and dead workers through change-watch.mjs, inside the watch only.
   // #1167: --watch reads workers' context through the master's cost.mjs contextWatch, inside the watch only.
-  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|gate|missed)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch)\.mjs)$/, s);
+  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|gate|judge|missed)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch)\.mjs)$/, s);
   for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
     const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');

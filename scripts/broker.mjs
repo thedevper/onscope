@@ -759,21 +759,89 @@ const allowLine = (lib, input, worker, fields) => ({
 
 // #766: true when the approvals switch is auto (confirmed by the owner, not ended) at the worker's folder, the request
 // hits no gate, and its allow was recorded. Any failure reads as false: the request waits for the owner.
+// docs/judge.md: approvals judge allows the same routine shapes the same way; what it adds is judged() below.
 async function approvalsAuto(input, worker, D) {
   try {
-    const { defaults, effective, readSafety, scopesFor } = await import('./safety.mjs');
-    const state = readSafety();
-    // No approvals switch anywhere (the default ask): no git reads for the scopes.
-    if (!Object.values(state.switches ?? {}).some((v) => v?.approvals === 'auto')) return false;
-    // The worktree is what the gate reads as inside; without one there is nothing to read the request against.
-    if (typeof worker.worktree !== 'string' || !worker.worktree) return false;
-    const { gateOf } = await import('./gate.mjs');
-    if (gateOf({ ...input, root: worker.worktree })) return false;
-    if (effective(state, 'approvals', scopesFor(worker.worktree, {}, state), defaults()).value !== 'auto') return false;
+    const a = await approvalsHere(input, worker);
+    if (!a || a.gate || (a.value !== 'auto' && a.value !== 'judge')) return false;
     await recordAllow(input, worker, D, { by: 'switch', proof: 'approvals-auto' });
     return true;
   } catch (err) {
     process.stderr.write(`onscope broker: approvals auto did not apply (${String(err?.message ?? err).split('\n')[0]})\n`);
+    return false;
+  }
+}
+// The approvals switch in force at the worker's worktree and the gate the request hits there, or undefined when no
+// scope holds an auto or judge switch or the worker has no worktree.
+async function approvalsHere(input, worker) {
+  const { defaults, effective, readSafety, scopesFor } = await import('./safety.mjs');
+  const state = readSafety();
+  // No approvals switch anywhere (the default ask): no git reads for the scopes.
+  if (!Object.values(state.switches ?? {}).some((v) => v?.approvals === 'auto' || v?.approvals === 'judge')) return undefined;
+  // The worktree is what the gate reads as inside; without one there is nothing to read the request against.
+  if (typeof worker.worktree !== 'string' || !worker.worktree) return undefined;
+  const { gateOf } = await import('./gate.mjs');
+  const gate = gateOf({ ...input, root: worker.worktree });
+  const { value, scope } = effective(state, 'approvals', scopesFor(worker.worktree, {}, state), defaults());
+  return { state, gate, value, scope };
+}
+
+// docs/judge.md: true when the approvals switch is judge at the worker's folder and the judge (a model on another call,
+// and a second one for production, a permanent delete and sending) allowed this request by the owner's gate table,
+// its allow recorded first (by judge, proof approvals-judge). A deny and every failure are recorded as a deny (by
+// judge, fallback pane) and read as false: the request waits in the pane, or for the morning, as it does today.
+// `asks`: why the push checks left a push line to the owner. `deadline`: epoch ms the evidence's reads and both calls
+// must end by (counted from the request's arrival, so the git reads of the evidence come out of the same time).
+async function judged(input, worker, D, cfg, { held, asks, deadline }) {
+  try {
+    if (held) return false; // a merge call runs only on the master's go: the judge never sees it
+    const a = await approvalsHere(input, worker);
+    if (!a || a.value !== 'judge' || !a.gate) return false;
+    const lib = await import('./judge.mjs');
+    // The one push the judge is shown, as a routine request: the plain push of the worker's own branch that passes
+    // every check ownPush makes of one (ownLease), in a session whose permission mode left it waiting. Any other push
+    // (another branch, a delete, a force, a refused config) is a stop.
+    const ownPush = () => Boolean(ownLease({ ...input, permission_mode: 'bypassPermissions' }, worker, PUSH));
+    const config = lib.configOf(cfg);
+    const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts });
+    if (seen.stop) {
+      process.stderr.write(`onscope broker: the judge was not asked (${seen.stop})\n`);
+      return false;
+    }
+    const approve = await import('../skills/master/scripts/lib/approve.mjs');
+    const { withLock } = await import('./lib/lock.mjs');
+    const { defaults, effective, judgeOf, readSafety, scopesFor } = await import('./safety.mjs');
+    const { send } = judgeOf(a.state, a.scope);
+    // The switch as the owner confirmed it: its value, scope, end and send patterns.
+    const switchOf = (state) => {
+      const e = effective(state, 'approvals', scopesFor(worker.worktree, {}, state), defaults());
+      return JSON.stringify([e.value, e.scope, e.until ?? null, judgeOf(state, e.scope).send]);
+    };
+    const before = switchOf(a.state);
+    const file = join(D, approve.APPROVALS_FILE);
+    const ev = lib.evidence({ input, worker, gate: a.gate, asks, send, history: lib.historyOf(file, worker.name), deadline });
+    const { decision, ...said } = lib.judge({ ev, rows: seen.rows, send, config, deadline });
+    const line = (fields) => approve.record(D, allowLine(approve, input, worker, { by: 'judge', ...fields }));
+    const write = (fields) => withLock(file, () => line(fields));
+    if (decision === 'allow') {
+      // The calls took time (up to half the pane's wait): the allow counts only when the switch read again now, under
+      // the approvals lock, is still the judge switch the request arrived under (same scope, end and send patterns).
+      // A throw here leaves the request waiting.
+      const still = withLock(file, () => {
+        const same = switchOf(readSafety()) === before;
+        line(same ? { proof: 'approvals-judge', ...said } : { decision: 'deny', row: said.row, model: said.model, error: 'the approvals switch changed while the judge was asked', fallback: 'pane' });
+        return same;
+      });
+      return still;
+    }
+    try {
+      write({ decision: 'deny', ...said, fallback: 'pane' });
+    } catch (err) {
+      process.stderr.write(`onscope broker: the judge's deny was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
+    }
+    return false;
+  } catch (err) {
+    process.stderr.write(`onscope broker: the approvals judge did not apply (${String(err?.message ?? err).split('\n')[0]})\n`);
     return false;
   }
 }
@@ -926,6 +994,14 @@ async function serve(input, worker, D) {
   const pollMs = Number(cfg.pollMs ?? 200);
   if (!(timeoutSeconds > 0 && timeoutSeconds <= 600)) throw new Error('broker.json timeoutSeconds must be above 0 and at most 600');
   if (!(pollMs >= 10 && pollMs <= 5000)) throw new Error('broker.json pollMs must be 10 to 5000');
+  // docs/judge.md: the owner's approvals judge switch. After every allow path above, before quiet hours and the pane.
+  // Its calls take at most half of the pane's wait, and that time comes out of the wait below: the hook's own limit
+  // (610 s) starts when the request arrives, so the pane's wait ends when it would have ended with no judge.
+  const judgeFrom = Date.now();
+  if (await judged(input, worker, D, cfg, { held, asks: why.text, deadline: judgeFrom + (timeoutSeconds * 1000) / 2 })) answer('allow');
+  const judgeMs = Date.now() - judgeFrom;
+  // The pane's wait that is left, as the answers and the missed-call record say it.
+  const waitSeconds = Math.max(0, timeoutSeconds - Math.floor(judgeMs / 1000));
   // Owner 2026-12-11: inside quiet hours a request that would wait for the owner is answered at once and queued for the
   // morning, never a timeout. After every allow path above (re-offer, own push, go, grant, approvals auto), so those
   // behave as today; it allows nothing.
@@ -971,7 +1047,7 @@ async function serve(input, worker, D) {
   // Killed by the hook timeout or a session end: remove the request and print nothing.
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => (cleanup(), process.exit(1)));
 
-  const expires = now + timeoutSeconds * 1000;
+  const expires = now + timeoutSeconds * 1000 - judgeMs;
   const request = {
     id, nonce, tool: input.tool_name, input: input.tool_input, cwd: input.cwd, session: input.session_id,
     worker: worker.name, created: isoLocal(now), expires: isoLocal(expires), ...(why.text && { pushAsks: why.text }), ...(why.text && why.by && { asksBy: why.by }),
@@ -995,11 +1071,11 @@ async function serve(input, worker, D) {
     if (Date.now() >= expires) {
       // #823: the owner sees it on the next prompt in the master chat; a write that fails never holds up the deny.
       try {
-        recordMissed(D, { at: new Date().toISOString(), worker: worker.name, id, what: requestLine(request), why: `no answer within ${timeoutSeconds} s`, ...missedCall(request) });
+        recordMissed(D, { at: new Date().toISOString(), worker: worker.name, id, what: requestLine(request), why: `no answer within ${waitSeconds} s`, ...missedCall(request) });
       } catch (err) {
         process.stderr.write(`onscope broker: the missed call was not recorded (${err.message})\n`);
       }
-      answer('deny', split ? unansweredSplit(timeoutSeconds, split) : unansweredBy(timeoutSeconds, why.text, why.by, asksLead));
+      answer('deny', split ? unansweredSplit(waitSeconds, split) : unansweredBy(waitSeconds, why.text, why.by, asksLead));
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }

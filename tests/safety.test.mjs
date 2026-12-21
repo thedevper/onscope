@@ -1985,10 +1985,84 @@ test('#766: approvals auto with --until is confirmed with its end, counts until 
   assert.match(arm(env, ['approvals', 'auto', '--scope', 'global'], 'test-session-766b').stdout, /confirm approvals auto global \(request/);
 });
 
+// docs/judge.md: approvals judge is a loosening the owner's yes confirms with its end and every send pattern.
+test('judge: approvals judge is confirmed with its end and send patterns, shown, and undone with them', () => {
+  const { repo, env, safetyFile, safetyCli, owner } = sandbox();
+  const pad = (n) => String(n).padStart(2, '0');
+  const local = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const until = local(new Date(Date.now() + 3 * 3600_000));
+  const [p1, p2] = ['a comment on a pull request of this repo that reports test results', 'รายงานผลเทสต์ในช่องของทีม'];
+  const args = ['approvals', 'judge', '--scope', 'global', '--until', until, '--send', p1, '--send', p2];
+  const to = `judge until ${until}; send: ${p1}; send: ${p2}`;
+  const pre = arm(env, args, 'test-session-judge-a');
+  assert.equal(pre.code, 0, pre.stderr);
+  assert.ok(pre.stdout.includes(`global: approvals ask → ${to}`), pre.stdout);
+  assert.ok(pre.stdout.includes(`confirm approvals ${to} global (request`), 'the confirm line names the end and every pattern');
+  assert.ok(pre.stdout.includes(`set 'approvals' 'judge' --scope 'global' --until '${until}' --send '${p1}' --send '${p2}' --yes`), 'the printed command carries them');
+  // Without the owner's yes nothing is written.
+  const blind = safetyCli('set', ...args, '--yes');
+  assert.equal(blind.code, 2, blind.stdout);
+  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask');
+  const res = owner(...args);
+  assert.equal(res.code, 0, res.stderr);
+  const state = load(safetyFile);
+  assert.equal(state.switches.global.approvals, 'judge');
+  assert.equal(state.log.at(-1).to, to);
+  const shown = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals;
+  assert.deepEqual([shown.value, shown.scope], ['judge', 'global']);
+  const text = safetyCli('show', '--cwd', repo).stdout;
+  assert.match(text, new RegExp(`approvals +judge \\(global, until ${until}\\)`));
+  assert.ok(text.includes(`    send pattern 1: ${p1}\n    send pattern 2: ${p2}\n`), text);
+  // A change away from it goes back to it whole.
+  const away = arm(env, ['approvals', 'ask', '--scope', 'global'], 'test-session-judge-b');
+  assert.ok(away.stdout.includes(`Undo after applying: say "set approvals back to ${to} for global"`), away.stdout);
+  assert.ok(away.stdout.includes(`--until '${until}' --send '${p1}' --send '${p2}' --yes`));
+  // Another list of patterns is a change of its own, with its own yes.
+  const fewer = arm(env, ['approvals', 'judge', '--scope', 'global', '--send', p1], 'test-session-judge-c');
+  assert.ok(fewer.stdout.includes(`global: approvals judge → judge; send: ${p1}`), fewer.stdout);
+  assert.doesNotMatch(fewer.stdout, /already judge/);
+  // A stored judge whose log entry the owner did not confirm as judge counts as nothing: the line reads ask.
+  for (const forged of ['auto', `judge until ${until}; send: ${p1}; send: one more`, `judge; send:${p1}`]) {
+    const s = load(safetyFile);
+    s.log.at(-1).to = forged;
+    writeFileSync(safetyFile, JSON.stringify(s));
+    assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask', forged);
+  }
+  // An ended judge counts no more.
+  const s = load(safetyFile);
+  s.log.at(-1).to = 'judge until 2020-01-01T00:00';
+  writeFileSync(safetyFile, JSON.stringify(s));
+  const marks = load(join(safetyFile, '..', 'safety.confirmed.json'));
+  for (const m of marks.marks) if (m.line === 'approvals') m.to = 'judge until 2020-01-01T00:00';
+  writeFileSync(join(safetyFile, '..', 'safety.confirmed.json'), JSON.stringify(marks));
+  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask');
+});
+test('judge: the value goes only with approvals, --send only with judge, and a pattern is one plain line', () => {
+  const { safetyCli } = sandbox();
+  for (const [args, re] of [
+    [['push', 'judge'], /judge is a value of approvals only/],
+    [['production', 'judge'], /judge is a value of approvals only/],
+    [['approvals', 'auto', '--send', 'x'], /--send goes only with approvals judge/],
+    [['approvals', 'judge', '--send', 'a; send: b'], /must be one line of printable text/],
+    [['approvals', 'judge', '--send', 'a\nb'], /must be one line of printable text/],
+    [['approvals', 'judge', '--send', ''], /must be one line of printable text/],
+    [['approvals', 'judge', '--send', ' padded'], /must be one line of printable text/],
+    [['approvals', 'judge', '--send', 'run $(id)'], /must be one line of printable text/],
+    [['approvals', 'judge', '--send', "it's"], /must be one line of printable text/],
+    [['approvals', 'judge', '--send', 'x'.repeat(201)], /must be one line of printable text/],
+    [['approvals', 'judge', '--send', 'same', '--send', 'same'], /given twice/],
+    [['approvals', 'judge', ...Array.from({ length: 21 }, (_, k) => ['--send', `p${k}`]).flat()], /at most 20 send patterns/],
+    [['approvals', 'judge', '--until', '2020-01-01T00:00'], /has already passed/],
+  ]) {
+    const res = safetyCli('preview', ...args);
+    assert.equal(res.code, 1, args.join(' '));
+    assert.match(res.stderr, re);
+  }
+});
 test('#766: approvals refuses off, and --until goes only with approvals auto and a future local time', () => {
   const { env, safetyCli } = sandbox();
   const bad = [
-    [['approvals', 'off'], /approvals takes ask or auto/],
+    [['approvals', 'off'], /approvals takes ask, auto or judge/],
     [['push', 'auto', '--until', '2099-01-01T00:00'], /--until goes only with approvals auto/],
     [['approvals', 'ask', '--until', '2099-01-01T00:00'], /--until goes only with approvals auto/],
     [['approvals', 'auto', '--until', 'tomorrow'], /must be a local time YYYY-MM-DDTHH:MM/],
