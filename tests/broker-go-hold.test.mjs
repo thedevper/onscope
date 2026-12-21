@@ -18,6 +18,9 @@ const goRec = (o = {}) => ({ at: new Date().toISOString(), worker: 'worker-1', i
 // A worktree started on fix/demo (its branch, main and origin's refs made before the worker started), a branch
 // feat/old that was there before it started, and a data folder. `others`: more registered workers.
 function setup({ approvals = [], others = [], defaultBranch = 'main' } = {}) {
+  // #1205: the worker's start is stamped before the git calls below: stamped after them, a setup slower than 1 s under
+  // load dated the start after a go the caller made (goRec), and the broker rightly ignored that go.
+  const started = new Date(Date.now() - 1000).toISOString();
   const wt = tempDir();
   const old = { GIT_COMMITTER_DATE: OLD };
   git(wt, ['init', '-q', '-b', 'main'], old);
@@ -31,7 +34,7 @@ function setup({ approvals = [], others = [], defaultBranch = 'main' } = {}) {
   const cfg = join(tempDir(), 'cfg');
   const data = join(cfg, 'onscope');
   mkdirSync(data, { recursive: true });
-  const workers = [{ name: 'worker-1', session: SESSION, worktree: wt, thread: 'thread:demo', branch: 'fix/demo', started: new Date(Date.now() - 1000).toISOString() }, ...others];
+  const workers = [{ name: 'worker-1', session: SESSION, worktree: wt, thread: 'thread:demo', branch: 'fix/demo', started }, ...others];
   writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers }));
   writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50 }));
   writeFileSync(join(data, 'approvals.jsonl'), approvals.map((r) => `${JSON.stringify(r)}\n`).join(''));

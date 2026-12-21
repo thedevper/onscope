@@ -83,7 +83,11 @@ jobs:
       # would install outside the job-local prefix); and npm's cache in the runner's work folder,
       # kept between jobs. TMPDIR is this runner's own folder under /tmp,
       # emptied here first, so a cancelled or timed-out run's leftovers go at the next run.
+      # SLOT_CONFIG (#1208): the config folder whose onscope/heavy-slots.json the test step queues in. On the self-hosted
+      # runner it is the runner user's own (read here, before HOME moves), so a CI suite takes turns with the workers'
+      # local suites on the same Mac instead of running as a third; elsewhere a job-local one, where it never waits.
       - run: |
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then slots="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; else slots="$RUNNER_TEMP/slots"; fi
           mkdir -p "$RUNNER_TEMP/home/.claude"
           tmp="/tmp/onscope-ci-${RUNNER_NAME// /-}" # a hosted runner's name has spaces
           rm -rf "$tmp" && mkdir "$tmp"
@@ -93,6 +97,7 @@ jobs:
             echo "TMPDIR=$tmp"
             echo "DISABLE_AUTOUPDATER=1"
             echo "npm_config_cache=$RUNNER_WORKSPACE/.npm-cache"
+            echo "SLOT_CONFIG=$slots"
           } >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -155,7 +160,10 @@ jobs:
           FILES: ${{ inputs.files }}
         # FILES unquoted on purpose: split into words, which the shell also globs, and each reaches the runner as an
         # argument (a -word as a node --test option). Only someone who can write the repo can start a dispatch.
-        run: npm test -- $FILES
+        # #1208: the run waits for a heavy-check slot in SLOT_CONFIG's queue, as a local npm test does, named files too
+        # (a CI run is a whole job either way). Only heavy-slot.mjs reads SLOT_CONFIG: env puts the job's throwaway
+        # CLAUDE_CONFIG_DIR back for npm test (the shell expands "$CLAUDE_CONFIG_DIR" before the line's own assignment).
+        run: CLAUDE_CONFIG_DIR="$SLOT_CONFIG" node scripts/lib/heavy-slot.mjs run --label "CI npm test" -- env CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" npm test -- $FILES
       - name: validate
         if: steps.tested.outputs.hit != 'true'
         run: claude plugin validate . --strict
