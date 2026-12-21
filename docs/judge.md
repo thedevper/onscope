@@ -210,6 +210,8 @@ One line per judge decision, next to today's lines:
 
 A failure carries `error` in place of the model's reason (`timed out`, `claude exited 1`, `the answer is not JSON`).
 `via: "broker"` keeps these lines out of the owner's decisions (`lastDecision`), as for the switch's own allows.
+The master pane shows why a waiting request was denied under its card, from that line's `second.reason` or
+`second.error` when it has `second`, else from `reason` or `error`.
 
 ## Config: broker.json
 

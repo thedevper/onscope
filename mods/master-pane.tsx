@@ -29,6 +29,8 @@ import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
 import type { Report } from './lib/reports'
 import { addToFeed, feedItems, loadFeed, nameColor, seeFeed, seeWorker } from './lib/feed'
+import { judgeDenials, judgeReason } from './lib/judge-reason.mjs'
+import type { JudgeDenial } from './lib/judge-reason.mjs'
 import { clean, destructive, jobTmp, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
 import { movedIn, ringOf } from './lib/focus'
@@ -413,6 +415,20 @@ async function readChatDecided($: EngineInterface, D: string, listed?: Listed): 
   keepParsed(path, listed, map)
   return map
 }
+// The judge's deny lines in approvals.jsonl (docs/judge.md): shown under a waiting request as its reason. Display only.
+let judged: JudgeDenial[] = []
+async function readJudged($: EngineInterface, D: string, listed?: Listed) {
+  if (!listed) return judged
+  const path = `${D}/${APPROVALS_FILE}#judge`
+  const had = unchanged(path, listed)
+  if (had) return had.value as JudgeDenial[]
+  const text = await $.fs.read(`${D}/${APPROVALS_FILE}`).catch(() => undefined)
+  if (text === undefined) return judged // unreadable says nothing: keep what was read last
+  const out = judgeDenials(text)
+  keepParsed(path, listed, out)
+  return out
+}
+const judgeLine = (req: Request) => judgeReason(judged, { id: req.id, worker: req.worker, createdMs: req.createdMs, tool: req.tool, input: req.input })
 // A record counts for this ask only: written after a stamped question was asked, else within the hour (RELAY_MS, as
 // approve.mjs reads it: an id that is its text's hash needs it, the same words asked again later being a new ask).
 // One whose wake failed counts for the hour only: after that --approved refuses it, so the question is open again.
@@ -3443,6 +3459,9 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     const was = chatDecided
     chatDecided = await readChatDecided($, D, inD(APPROVALS_FILE))
     chatReadAt = now
+    const wasJudged = judged
+    judged = await readJudged($, D, inD(APPROVALS_FILE))
+    if (judged !== wasJudged) $.ui.invalidate('ui.render')
     if (chatDecided !== was) $.ui.invalidate('ui.render')
   }
   // A worker gone from workers.json loses its STATUS, so the same name registered again starts clean. The STATUS and
@@ -4087,6 +4106,7 @@ export const register: Register = on => {
       const full = clean(subject(req))
       const shown = full.length > MAX_SUBJECT ? `${full.slice(0, MAX_SUBJECT)} … (ตัดไป ${full.length - MAX_SUBJECT} ตัวอักษร)` : full
       const reason = typeof req.input.description === 'string' ? req.input.description : ''
+      const judgeWhy = done ? undefined : judgeLine(req)
       // #618 (owner 2026-12-05, phone: "ปุ่มเล็กไป ต้องเลื่อนจอเยอะ"): on the phone a plain request is the worker and
       // its command (up to three lines), how long it waits, why push asks (a warning is read before อนุมัติ, as at the
       // desk), then the two buttons, each half the row; the reason, the cwd, the whole command and เปิด session fold
@@ -4102,6 +4122,7 @@ export const register: Register = on => {
             <Text bold wrap="wrap">{req.worker} <Text color={P.dim}>{tool}</Text> {brief}</Text>
             <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
             {req.pushAsks && <Text color={P.warn} wrap="wrap">ทำไมถาม push: {clean(req.pushAsks)}</Text>}
+            {judgeWhy && <Text color={P.warn} wrap="wrap">เหตุผลที่ judge ไม่อนุมัติ: {clean(judgeWhy)}</Text>}
             {done ? (
               <Box flexDirection="row" gap={2}><Text color={P.dim}>{done} รอ worker</Text>{hide}</Box>
             ) : (
@@ -4132,6 +4153,7 @@ export const register: Register = on => {
             <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
           </Box>
           {reason && <Text color={P.dim}>  เหตุผล: {cut(clean(reason))}</Text>}
+          {judgeWhy && <Text color={P.warn} wrap="wrap">  เหตุผลที่ judge ไม่อนุมัติ: {clean(judgeWhy)}</Text>}
           {req.pushAsks && <Text color={P.warn} wrap="wrap">  ทำไมถาม push: {clean(req.pushAsks)}</Text>}
           <Text color={P.dim} wrap="wrap">  cwd {clean(req.cwd)}</Text>
           {c.danger && <Text color={P.bad}>  ⚠ อันตราย: {c.danger}</Text>}
