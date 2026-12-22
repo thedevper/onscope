@@ -75,7 +75,7 @@ const LABEL = {
 const labelOf = (prog) => (Object.hasOwn(LABEL, prog) ? LABEL[prog] : UNSURE);
 
 // A path as the kernel finds it: each part that exists through its symlinks, `..` from the real folder above.
-function realPath(p, depth = 0) {
+export function realPath(p, depth = 0) {
   // A loop of links: no path the kernel would reach, so nothing it could be inside.
   if (depth > 40) return '/dev/null/link-loop';
   let cur = '/';
@@ -168,7 +168,7 @@ function repoAt(dir, ctx) {
 }
 // The worktree's git folder and the main repo's (a worktree's .git is a file naming its folder, whose commondir is the
 // main repo's), or null when there is none or it cannot be read.
-function gitDirs(root) {
+export function gitDirs(root) {
   try {
     let git = join(root, '.git');
     let common = git;
@@ -649,7 +649,7 @@ export function controlAt(p, root) {
 // docs/judge.md: a request as the approvals judge may be shown it: only one this reader reads whole. { stop } with the
 // reason when any part is not read (the request waits in the pane and no model is asked); else { rows }, the gate
 // table's rows the request falls under by this file's labels (none for a routine shape), and push: true when it is a
-// git push (the broker alone can clear a push).
+// git push (the broker alone can clear a push); for a delete by a Bash line, `del`, what it deletes.
 // A Bash or Monitor line is read whole when bashGate reads every step of it and exactly one step carries a label,
 // alone on the line (after at most the one cd, with only a pipe into head or tail after it): a program on LABEL, a
 // git subcommand on GIT_JUDGED or a gh call on GH_JUDGED, never behind a wrapper (sh -c, time, command, env, xargs and
@@ -734,11 +734,16 @@ export function judgeGate(input) {
     const max = a.flatMap((t, i) => (t === '--max-redirect' ? [a[i + 1]] : t.startsWith('--max-redirect=') ? [t.slice(15)] : []));
     if (!max.length || max.some((v) => v !== '0')) return stop('wget without --max-redirect=0 (it follows a redirect off the listed host)');
   }
+  // A redirect empties its file too, which is no target of the delete.
+  if (why === DELETE && step.out.some((o) => o.t !== '/dev/null')) return stop('a delete with a redirect to a file');
   if (why === DELETE && (prog !== 'git' || /^(clean|rm)$/.test(a[0]))) {
     const targets = prog === 'git' ? read.slice(1) : read;
     if (!targets.length && a[0] === 'clean') targets.push('.');
     if (targets.some((t) => holdsControl(pathOf({ t }, cwd), root))) return stop('a delete of the worktree itself, or of a folder that holds one of its controls');
   }
+  // `del`: a delete as judge-backup.mjs backs it up: the paths of rm, rmdir and unlink, or git's words after its
+  // subcommand (values too).
+  if (why === DELETE) return { rows: ['delete'], del: { prog, args: a, words: prog === 'git' ? [...read.slice(1), ...values] : read, paths: prog === 'git' ? [] : read.map((t) => pathOf({ t }, cwd)), cwd } };
   return { rows: [ROW_OF[why]] };
 }
 

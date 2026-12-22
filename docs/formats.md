@@ -28,6 +28,7 @@ D/
   safety.confirmed.json    owner-yes marks (scripts/safety-confirm.mjs)
   queue/<id>.json          a worker's pending permission request (scripts/broker.mjs); folder 0700, file 0600
   queue/<id>.decision      the owner's decision for it (the master pane, or worker.mjs --approve)
+  backups/<ms>-<pid>-<worker>/  what a delete the approvals judge allowed could lose, copied by the broker just before (docs/judge.md, A permanent delete): `manifest.json`, `files/`, `staged/`, `commits.bundle`; folders 0700; to the Trash after 14 days
   approvals.jsonl          every approval decided from the master chat (worker.mjs --approve) and every allow the broker gives itself (by owner, master or switch, Broker below), who and when; 0600
   approvals-used.jsonl     `{"at","worker","id","of"}`: one line each time a worker's `--approved` reads an allow (`of` is that allow's `at`); `--pending` drops an answered row once it holds the line, and decides nothing else (#1004); any process can append one, as to approvals.jsonl; 0600
   asks.jsonl               the master's own [อนุมัติ] questions for a worker, or for itself under the name `master` (worker.mjs --ask); 0600

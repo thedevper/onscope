@@ -5,11 +5,15 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { admit, ask, configOf, evidence, floorOf, hardStop, judge, settle, verdictOf } from '../scripts/judge.mjs';
-import { judgeGate } from '../scripts/gate.mjs';
+import { admit as admitWhole, ask, configOf, evidence, floorOf, hardStop, judge, settle, verdictOf } from '../scripts/judge.mjs';
+import { judgeGate as judgeGateWhole } from '../scripts/gate.mjs';
 import { storedSwitch } from '../scripts/safety-lines.mjs';
 
 const allow = (row, evidence = {}, reason = 'it serves the destination') => ({ decision: 'allow', row, reason, evidence });
+// Without `del` (what a delete deletes, for its backup: tests/judge-backup.test.mjs): these tests read the rows and stops.
+const bare = ({ del, ...read }) => read;
+const admit = (...a) => bare(admitWhole(...a));
+const judgeGate = (...a) => bare(judgeGateWhole(...a));
 const SEND = ['a comment on a pull request of this repo that reports test results'];
 
 test('judge: the routine and quota rows allow on one call', () => {
@@ -22,22 +26,17 @@ test('judge: a deny stands with its reason, and an answer that is neither allow 
 test('judge: an answer that names no known row is a deny', () => {
   for (const row of [undefined, 'Routine', 'safe', 7, null]) assert.equal(settle(allow(row)).allow, false, String(row));
 });
-test('judge: production needs tests, a rollback and a health check, each named, and a second check', () => {
-  const full = { tests: 'npm test passed at 09:00', rollback: 'deploy --rollback', health: 'GET /healthz' };
-  assert.deepEqual(settle(allow('production', full)), { allow: true, row: 'production', reason: 'it serves the destination', second: true });
-  for (const k of Object.keys(full)) {
-    for (const v of ['', '  ', undefined, 1]) {
-      const r = settle(allow('production', { ...full, [k]: v }));
-      assert.equal(r.allow, false, `${k}=${v}`);
-      assert.match(r.reason, new RegExp(`production needs ${k}`));
+test('judge: production and delete are allowed only when the code checked that row, whatever the model names, and need a second check', () => {
+  const words = { tests: 'npm test passed at 09:00', rollback: 'deploy --rollback', health: 'GET /healthz', backup: 'tar of data/' };
+  for (const [row, needs] of [['production', /production needs tests, a rollback and a health check checked by the code/], ['delete', /delete needs a backup checked by the code/]]) {
+    assert.deepEqual(settle(allow(row), { rows: [row], verified: row }), { allow: true, row, reason: 'it serves the destination', second: true });
+    for (const verified of [undefined, '', true, row === 'delete' ? 'production' : 'delete']) {
+      const r = settle(allow(row, words), { rows: [row], verified });
+      assert.equal(r.allow, false, `${row} ${verified}`);
+      assert.match(r.reason, needs);
     }
   }
   assert.equal(settle({ decision: 'allow', row: 'production' }).allow, false, 'no evidence object');
-});
-test('judge: a permanent delete needs a backup named, and a second check', () => {
-  assert.equal(settle(allow('delete', { backup: 'tar of data/ at 08:55' })).second, true);
-  assert.equal(settle(allow('delete', { backup: '' })).allow, false);
-  assert.equal(settle(allow('delete')).allow, false);
 });
 test('judge: a send needs the number of one of the owner\'s patterns, and a second check', () => {
   assert.deepEqual(settle(allow('send', { pattern: 1 }), { send: SEND }), { allow: true, row: 'send', reason: 'it serves the destination', second: true });
@@ -56,14 +55,13 @@ test('judge: the gate\'s own label cannot be talked down to routine', () => {
     assert.deepEqual([r.allow, r.row], [false, row]);
     assert.equal(settle(allow('quota'), { rows: [row], send: SEND }).allow, false, row);
   }
-  // Both rows in play must be satisfied: a delete on production needs the backup and the three production parts.
-  const both = settle(allow('production', { tests: 't', rollback: 'r', health: 'h' }), { rows: ['delete'] });
+  // Both rows in play must be satisfied: the code checks one row of a request, so a second one it did not check is a deny.
+  const both = settle(allow('production'), { rows: ['delete'], verified: 'delete' });
   assert.deepEqual([both.allow, both.row], [false, 'delete']);
-  assert.equal(settle(allow('production', { tests: 't', rollback: 'r', health: 'h', backup: 'b' }), { rows: ['delete'] }).allow, true);
   // Every row the gate gives is in play, in any order.
   for (const rows of [['delete', 'production'], ['production', 'delete']]) {
     assert.equal(settle(allow('delete', { backup: 'b' }), { rows }).allow, false, rows.join());
-    assert.equal(settle(allow('routine', { tests: 't', rollback: 'r', health: 'h', backup: 'b' }), { rows }).allow, true, rows.join());
+    assert.equal(settle(allow('routine', { tests: 't', rollback: 'r', health: 'h', backup: 'b' }), { rows, verified: 'delete' }).allow, false, rows.join());
   }
 });
 test('judge: the gate reasons gate.mjs gives map to their rows', () => {
@@ -79,7 +77,7 @@ test('judge: the answer must be one JSON object, bare or in one fenced block', (
 });
 
 const CONFIG = configOf({});
-const run = (answers, rows = [], send = SEND) => {
+const run = (answers, rows = [], verified = undefined, send = SEND) => {
   const calls = [];
   const call = (a) => {
     calls.push(a);
@@ -87,32 +85,32 @@ const run = (answers, rows = [], send = SEND) => {
     if (next instanceof Error) throw next;
     return typeof next === 'string' ? next : JSON.stringify(next);
   };
-  return { out: judge({ ev: { request: 'x' }, rows, send, config: CONFIG, deadline: Date.now() + 60_000, call }), calls };
+  return { out: judge({ ev: { request: 'x' }, rows, send, verified, config: CONFIG, deadline: Date.now() + 60_000, call }), calls };
 };
 test('judge: a routine allow takes one call on the first model', () => {
   const { out, calls } = run([allow('routine')]);
-  assert.deepEqual(out, { decision: 'allow', row: 'routine', model: 'claude-opus-5-5', reason: 'it serves the destination' });
-  assert.deepEqual(calls.map((c) => c.model), ['claude-opus-5-5']);
+  assert.deepEqual(out, { decision: 'allow', row: 'routine', model: 'claude-opus-5-6', reason: 'it serves the destination' });
+  assert.deepEqual(calls.map((c) => c.model), ['claude-opus-5-6']);
 });
 test('judge: production, delete and send are allowed only when a second model allows them too, on the same evidence', () => {
-  const prod = allow('production', { tests: 't', rollback: 'r', health: 'h' });
-  const ok = run([prod, prod]);
+  const prod = allow('production');
+  const ok = run([prod, prod], ['production'], 'production');
   assert.equal(ok.out.decision, 'allow');
-  assert.deepEqual(ok.out.second, { model: 'claude-sonnet-5-5', reason: 'it serves the destination' });
-  assert.deepEqual(ok.calls.map((c) => c.model), ['claude-opus-5-5', 'claude-sonnet-5-5']);
+  assert.deepEqual(ok.out.second, { model: 'claude-sonnet-5-6', reason: 'it serves the destination' });
+  assert.deepEqual(ok.calls.map((c) => c.model), ['claude-opus-5-6', 'claude-sonnet-5-6']);
   assert.equal(ok.calls[1].user, ok.calls[0].user, 'the second check never sees the first answer');
   assert.equal(ok.calls[1].system, ok.calls[0].system);
-  const no = run([prod, { decision: 'deny', row: 'production', reason: 'no rollback is shown' }]);
+  const no = run([prod, { decision: 'deny', row: 'production', reason: 'no rollback is shown' }], ['production'], 'production');
   assert.deepEqual([no.out.decision, no.out.second.reason], ['deny', 'no rollback is shown']);
-  // The second model's allow passes the table too: one that drops a part, or calls it routine with no parts, is a deny.
-  assert.equal(run([prod, allow('production', { tests: 't', rollback: 'r' })]).out.decision, 'deny');
-  const lower = run([prod, allow('routine')]);
-  assert.deepEqual([lower.out.decision, lower.out.row], ['deny', 'production'], 'the first model\'s row stays in play for the second');
+  // The second model's allow passes the table too: one that drops a part, or that no check covers, is a deny.
+  assert.equal(run([prod, prod], ['production']).out.decision, 'deny', 'nothing checked by the code');
+  const lower = run([prod, allow('routine')], [], 'production');
+  assert.equal(lower.out.row, 'production', 'the first model\'s row stays in play for the second');
   assert.equal(run([allow('routine'), allow('routine')], ['production']).out.decision, 'deny');
-  assert.equal(run([prod, new Error('timed out')]).out.decision, 'deny');
-  assert.equal(run([prod, 'not json']).out.second.error, 'the answer is not JSON');
+  assert.equal(run([prod, new Error('timed out')], ['production'], 'production').out.decision, 'deny');
+  assert.equal(run([prod, 'not json'], ['production'], 'production').out.second.error, 'the answer is not JSON');
   assert.equal(run([allow('send', { pattern: 1 }), allow('send', { pattern: 1 })]).out.decision, 'allow');
-  assert.equal(run([allow('delete', { backup: 'b' }), allow('delete', { backup: '' })]).out.decision, 'deny');
+  assert.equal(run([allow('delete', { backup: 'b' }), allow('delete', { backup: 'b' })]).out.decision, 'deny');
 });
 test('judge: a second model that sees money denies an allow the first gave', () => {
   const { out } = run([allow('send', { pattern: 1 }), allow('money')]);
@@ -121,7 +119,7 @@ test('judge: a second model that sees money denies an allow the first gave', () 
 test('judge: every failure of the first call is a deny with its error, and no second call', () => {
   for (const [answer, error] of [[new Error('timed out'), 'timed out'], [new Error('claude exited 1'), 'claude exited 1'], ['I think yes', 'the answer is not JSON'], [new Error('claude is not on PATH'), 'claude is not on PATH']]) {
     const { out, calls } = run([answer], ['production']);
-    assert.deepEqual(out, { decision: 'deny', row: 'production', model: 'claude-opus-5-5', error });
+    assert.deepEqual(out, { decision: 'deny', row: 'production', model: 'claude-opus-5-6', error });
     assert.equal(calls.length, 1);
   }
 });
@@ -198,7 +196,7 @@ test('judge: a merge in any wrapping is not judged: it runs only on the master\'
 });
 
 test('judge: broker.json judge is checked, and a wrong kind throws', () => {
-  assert.deepEqual(configOf({ judge: { timeoutSeconds: 5 } }), { model: 'claude-opus-5-5', second: 'claude-sonnet-5-5', timeoutSeconds: 5, hosts: [] });
+  assert.deepEqual(configOf({ judge: { timeoutSeconds: 5 } }), { model: 'claude-opus-5-6', second: 'claude-sonnet-5-6', timeoutSeconds: 5, hosts: [], deploys: [] });
   assert.deepEqual(configOf({ judge: { hosts: ['hooks.example.com', 'ci.example.com:8443'] } }).hosts, ['hooks.example.com', 'ci.example.com:8443']);
   for (const j of ['on', [], { model: 5 }, { second: '--tools' }, { timeoutSeconds: 4 }, { timeoutSeconds: 121 }, { timeoutSeconds: '60' }]) assert.throws(() => configOf({ judge: j }), /broker\.json judge/, JSON.stringify(j));
   // A host is a plain name as the owner wrote it: no pattern, no URL, no upper case, no braces.
@@ -364,19 +362,16 @@ test('judge: a config folder set by CLAUDE_CONFIG_DIR is a control under any nam
 
 test('judge: a second model that names a row the first did not check is a deny', () => {
   const full = { tests: 't', rollback: 'r', health: 'h', backup: 'b', pattern: 1 };
-  for (const [a, b] of [['send', 'production'], ['send', 'delete'], ['production', 'send'], ['delete', 'production']]) {
-    const { out } = run([allow(a, full), allow(b, full)]);
+  for (const [a, b, checked, why] of [['production', 'send', 'production', /did not check/], ['delete', 'send', 'delete', /did not check/], ['send', 'production', undefined, /production needs tests/], ['send', 'delete', undefined, /delete needs a backup/], ['delete', 'production', 'delete', /production needs tests/]]) {
+    const { out } = run([allow(a, full), allow(b, full)], checked ? [checked] : [], checked);
     assert.equal(out.decision, 'deny', `${a} then ${b}`);
-    assert.match(out.second.reason, /did not check/, `${a} then ${b}`);
+    assert.match(out.second.reason, why, `${a} then ${b}`);
   }
   // A row the code itself put in play was the first model's to check: the second may name it.
   assert.equal(run([allow('routine', full), allow('send', full)], ['send']).out.decision, 'allow');
   assert.equal(run([allow('send', full), allow('routine', full)]).out.decision, 'allow');
-  // The row the first model named stays in play for the second when the gate's own label is the stricter one.
-  const { out } = run([allow('production', full), allow('routine', { backup: 'b' })], ['delete']);
-  assert.equal(out.decision, 'deny');
-  assert.match(out.second.reason, /production needs tests/);
-  assert.equal(run([allow('production', full), allow('routine', full)], ['delete']).out.decision, 'allow');
+  // The row the first model named stays in play for the second when the gate's own label is another one.
+  assert.equal(run([allow('production', full), allow('routine', full)], ['delete'], 'delete').out.decision, 'deny');
 });
 
 test('judge: curl and wget are shown only for a URL of plain letters whose host the owner listed', () => {

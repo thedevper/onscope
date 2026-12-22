@@ -31,6 +31,7 @@ const stdin = fs.readFileSync(0, 'utf8');
 fs.appendFileSync(path.join(__dirname, 'calls.jsonl'), JSON.stringify({ model, args, stdin, files: fs.readdirSync('.'), mds: process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, env: Object.keys(process.env) }) + '\\n');
 const a = JSON.parse(fs.readFileSync(path.join(__dirname, 'answers.json'), 'utf8'))[model];
 if (!a) process.exit(3);
+if (a.sh) require('child_process').execFileSync('/bin/sh', ['-c', a.sh]);
 if (a.sleep) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, a.sleep);
 if (a.exit) process.exit(a.exit);
 process.stdout.write(a.raw ?? JSON.stringify({ type: 'result', is_error: false, result: typeof a.result === 'string' ? a.result : JSON.stringify(a.result) }));
@@ -98,8 +99,8 @@ async function outcome(s, command, tool = { tool_name: 'Bash', tool_input: { com
 }
 
 const allow = (row, evidence = {}) => ({ result: { decision: 'allow', row, reason: `fine as ${row}`, evidence } });
-const OPUS = 'claude-opus-5-5';
-const SONNET = 'claude-sonnet-5-5';
+const OPUS = 'claude-opus-5-6';
+const SONNET = 'claude-sonnet-5-6';
 // The one request the judge is shown as routine: the plain push of the worker's own branch, from a session whose
 // permission mode left it waiting (under bypassPermissions the broker's ownPush lets it run with no model).
 const PUSH = ['git push origin fix/demo', { tool_name: 'Bash', tool_input: { command: 'git push origin fix/demo' }, permission_mode: 'default' }];
@@ -151,38 +152,111 @@ test('judge: money and never are never allowed, whatever the model says', async 
   }
 });
 
-test('judge: a permanent delete is allowed only with a backup named by two models', async () => {
+test('judge: a permanent delete is allowed only when two models allow it and the broker backed it up', async () => {
   const s = setup('judge');
-  // The gate's own label holds: a model that calls it routine cannot allow it.
-  s.answers({ [OPUS]: allow('routine') });
+  mkdirSync(join(s.wt, 'build'));
+  writeFileSync(join(s.wt, 'build', 'a.txt'), 'made by hand');
+  const backups = () => (existsSync(join(s.data, 'backups')) ? readdirSync(join(s.data, 'backups')) : []);
+  // Nothing to back up: no model is asked, whatever it would say.
+  s.answers({ [OPUS]: allow('delete', { backup: 'x' }), [SONNET]: allow('delete', { backup: 'x' }) });
+  assert.ok((await outcome(s, 'rm -rf gone')).queued);
+  assert.deepEqual([s.calls().length, s.records()[0].decision, s.records()[0].row], [0, 'deny', 'delete']);
+  assert.match(s.records()[0].reason, /needs a backup, and the check failed: gone is not there/);
+  // The first allows, the second does not: no backup is made.
+  s.answers({ [OPUS]: allow('delete'), [SONNET]: { result: { decision: 'deny', row: 'delete', reason: 'it leaves the destination' } } });
   assert.ok((await outcome(s, 'rm -rf build')).queued);
-  assert.deepEqual(s.records().map((r) => [r.decision, r.row, r.reason]), [['deny', 'delete', 'delete needs backup named from the evidence']]);
-  // The first allows with a backup, the second does not see one.
-  s.answers({ [OPUS]: allow('delete', { backup: 'build.tar made at 09:00' }), [SONNET]: { result: { decision: 'deny', row: 'delete', reason: 'no backup in the history' } } });
-  assert.ok((await outcome(s, 'rm -rf build')).queued);
-  assert.deepEqual([s.records()[1].decision, s.records()[1].second], ['deny', { model: SONNET, reason: 'no backup in the history' }]);
-  // Both name one.
-  s.answers({ [OPUS]: allow('delete', { backup: 'build.tar made at 09:00' }), [SONNET]: allow('delete', { backup: 'build.tar' }) });
+  assert.deepEqual([s.records()[1].decision, s.records()[1].second, backups()], ['deny', { model: SONNET, reason: 'it leaves the destination' }, []]);
+  // Both allow: the backup is there before the answer, and the record names it.
+  s.answers({ [OPUS]: allow('delete'), [SONNET]: allow('delete') });
   assert.equal(await outcome(s, 'rm -rf build'), 'allow');
   const rec = s.records()[2];
   assert.deepEqual([rec.decision, rec.proof, rec.row, rec.model, rec.second], ['allow', 'approvals-judge', 'delete', OPUS, { model: SONNET, reason: 'fine as delete' }]);
+  assert.equal(readFileSync(join(rec.backup, 'files', 'build', 'a.txt'), 'utf8'), 'made by hand');
+  assert.ok(s.calls().every((c) => !c.stdin.includes('made by hand')), 'no contents in the evidence');
   const calls = s.calls().slice(-2);
   assert.deepEqual(calls.map((c) => c.model), [OPUS, SONNET]);
   assert.equal(calls[0].stdin, calls[1].stdin, 'the second check reads the same evidence, never the first answer');
   assert.ok(calls[1].stdin.includes('deny by judge (delete): Bash: rm -rf build'), 'what ran before is in the evidence');
 });
 
-test('judge: production is allowed only with tests, a rollback and a health check named by two models', async () => {
+test('judge: a backup that cannot be made is a deny, and one whose allow is not recorded stays while the request waits', async () => {
   const s = setup('judge');
-  const parts = { tests: 'npm test passed', rollback: 'deploy.sh --rollback', health: 'curl /healthz' };
-  s.answers({ [OPUS]: allow('production', { ...parts, health: '' }) });
+  writeFileSync(join(s.wt, 'old.txt'), 'x');
+  s.answers({ [OPUS]: allow('delete'), [SONNET]: allow('delete') });
+  writeFileSync(join(s.data, 'backups'), 'a file where the folder goes');
+  assert.ok((await outcome(s, 'rm old.txt')).queued);
+  assert.deepEqual([s.records()[0].decision, s.records()[0].fallback], ['deny', 'pane']);
+  assert.match(s.records()[0].reason, /the backup could not be made or checked/);
+  rmSync(join(s.data, 'backups'));
+  rmSync(join(s.data, 'approvals.jsonl'));
+  mkdirSync(join(s.data, 'approvals.jsonl')); // the record cannot be written
+  assert.ok((await outcome(s, 'rm old.txt')).queued);
+  const [kept] = readdirSync(join(s.data, 'backups'));
+  assert.equal(readFileSync(join(s.data, 'backups', kept, 'files', 'old.txt'), 'utf8'), 'x');
+});
+
+test('judge: a deploy is allowed only when the owner declared it and its facts hold, twice', async () => {
+  const s = setup('judge');
+  s.answers({ [OPUS]: allow('production', { tests: 'x', rollback: 'x', health: 'x' }), [SONNET]: allow('production') });
+  // Undeclared: npm publish is a recorded deny with no call; npm run deploy waits as it did.
   assert.ok((await outcome(s, 'npm publish')).queued);
-  assert.match(s.records()[0].reason, /production needs health/);
-  s.answers({ [OPUS]: allow('production', parts), [SONNET]: allow('routine') });
-  assert.ok((await outcome(s, 'npm publish')).queued, 'the second model owes the same parts');
-  s.answers({ [OPUS]: allow('production', parts), [SONNET]: allow('production', parts) });
-  assert.equal(await outcome(s, 'npm publish'), 'allow');
-  assert.deepEqual(s.records().map((r) => [r.decision, r.row]), [['deny', 'production'], ['deny', 'production'], ['allow', 'production']]);
+  assert.match(s.records()[0].reason, /production needs tests, a rollback and a health check .*no deploy the owner declared/);
+  assert.ok((await outcome(s, 'npm run deploy')).queued);
+  assert.deepEqual([s.calls().length, s.records().length], [0, 1]);
+  // Declared, pinned, merged and tested.
+  const remote = tempDir();
+  git(remote, 'init', '-q', '--bare', '-b', 'main');
+  writeFileSync(join(s.wt, 'package.json'), JSON.stringify({ scripts: { test: 'true', deploy: 'echo deploy', rollback: 'echo back' } }));
+  git(s.wt, 'add', 'package.json');
+  git(s.wt, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'deploy');
+  git(s.wt, 'remote', 'add', 'origin', remote);
+  git(s.wt, 'push', '-q', 'origin', 'HEAD:main');
+  const pin = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/lib/judge-deploys.mjs', import.meta.url)), '--pin', JSON.stringify({ repo: s.wt, command: 'npm run deploy', rollback: 'npm run rollback', health: 'https://app.example.com/healthz' })], { encoding: 'utf8' });
+  assert.equal(pin.status, 0, pin.stderr);
+  const declare = (d) => writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge: { deploys: [d] } }));
+  declare(JSON.parse(pin.stdout));
+  assert.ok((await outcome(s, 'npm run deploy')).queued);
+  assert.match(s.records()[1].reason, /^production needs tests \(no run of "npm test"/);
+  const tree = spawnSync('git', ['-C', s.wt, 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(s.wt, '.git', 'onscope-tested-trees'), JSON.stringify({ command: 'npm test', exit: 0, tree, head: 'x', time: '2026-12-22T09:00:00.000Z' }) + '\n');
+  assert.equal(s.calls().length, 0);
+  assert.equal(await outcome(s, 'npm run deploy'), 'allow');
+  assert.deepEqual(s.calls().map((c) => c.model), [OPUS, SONNET]);
+  for (const c of s.calls()) assert.match(c.stdin, /<checked-[0-9a-f]+>\ntests: "npm test" passed[\s\S]*rollback, declared by the owner: npm run rollback\nhealth check, declared by the owner: https:/);
+  assert.ok((await outcome(s, 'npm run deploy -- --now')).queued, 'only the exact command');
+  assert.ok((await outcome(s, 'npm run rollback')).queued);
+  assert.equal(s.calls().length, 2);
+  // The facts are read again after the models allowed: whatever changed meanwhile is a deny.
+  const during = async (sh, why) => {
+    s.answers({ [OPUS]: allow('production'), [SONNET]: { ...allow('production'), sh } });
+    assert.ok((await outcome(s, 'npm run deploy')).queued, sh);
+    assert.deepEqual([s.records().at(-1).decision, s.records().at(-1).model], ['deny', OPUS]);
+    assert.match(s.records().at(-1).reason, why);
+  };
+  const ledger = join(s.wt, '.git', 'onscope-tested-trees');
+  await during(`sed 's/09:00:00/10:00:00/' '${ledger}' >> '${ledger}'`, /changed while the judge was asked/);
+  await during(`git -C '${s.wt}' -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m later`, /a merged commit/);
+  git(s.wt, 'reset', '-q', '--hard', 'HEAD~1');
+  await during(`echo '{"version":1,"timeoutSeconds":30,"pollMs":50}' > '${join(s.data, 'broker.json')}'`, /not one the judge is shown/);
+  const asked = s.calls().length;
+  // The switch back at ask: nothing of this runs.
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: {}, log: [] }));
+  const n = s.records().length;
+  assert.ok((await outcome(s, 'npm run deploy')).queued);
+  writeFileSync(join(s.wt, 'old.txt'), 'x');
+  assert.ok((await outcome(s, 'rm old.txt')).queued);
+  assert.deepEqual([s.calls().length, s.records().length, existsSync(join(s.data, 'backups'))], [asked, n, false]);
+});
+
+test('judge: a part of the time is kept for the backup after the calls', async () => {
+  const s = setup('judge', { config: { timeoutSeconds: 24 } }); // 12 s for the judge, 3 of them kept
+  writeFileSync(join(s.wt, 'old.txt'), 'x');
+  s.answers({ [OPUS]: { sleep: 60_000 } });
+  const from = Date.now();
+  assert.ok((await outcome(s, 'rm old.txt')).queued);
+  const [r] = s.records();
+  assert.equal(r.error, 'timed out');
+  assert.ok(Date.parse(r.at) - from < 11_500, `${Date.parse(r.at) - from} ms`);
 });
 
 test('judge: a send is allowed only when it fits one of the owner\'s patterns, by number, for two models', async () => {

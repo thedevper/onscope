@@ -803,7 +803,7 @@ async function judged(input, worker, D, cfg, { held, asks, deadline }) {
     // (another branch, a delete, a force, a refused config) is a stop.
     const ownPush = () => Boolean(ownLease({ ...input, permission_mode: 'bypassPermissions' }, worker, PUSH));
     const config = lib.configOf(cfg);
-    const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts });
+    const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: config.deploys });
     if (seen.stop) {
       process.stderr.write(`onscope broker: the judge was not asked (${seen.stop})\n`);
       return false;
@@ -819,27 +819,39 @@ async function judged(input, worker, D, cfg, { held, asks, deadline }) {
     };
     const before = switchOf(a.state);
     const file = join(D, approve.APPROVALS_FILE);
-    const ev = lib.evidence({ input, worker, gate: a.gate, asks, send, history: lib.historyOf(file, worker.name), deadline });
-    const { decision, ...said } = lib.judge({ ev, rows: seen.rows, send, config, deadline });
     const line = (fields) => approve.record(D, allowLine(approve, input, worker, { by: 'judge', ...fields }));
-    const write = (fields) => withLock(file, () => line(fields));
+    const denied = (fields) => {
+      try {
+        withLock(file, () => line({ decision: 'deny', ...fields, fallback: 'pane' }));
+      } catch (err) {
+        process.stderr.write(`onscope broker: the judge's deny was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
+      }
+      return false;
+    };
+    // What production and a delete need is checked by code: one missing is a deny that names it, and no model is asked.
+    const proof = lib.prove(seen, worker.worktree, deadline);
+    if (proof?.missing) return denied({ row: proof.row, reason: proof.missing });
+    const ev = lib.evidence({ input, worker, gate: a.gate, asks, send, history: lib.historyOf(file, worker.name), proof, deadline });
+    // With a proof, a part of the time is kept for secure() after the calls.
+    const left = deadline - Date.now();
+    const { decision, ...said } = lib.judge({ ev, rows: seen.rows, send, verified: proof?.row, config, deadline: proof ? deadline - Math.min(15_000, Math.ceil(left / 4)) : deadline });
     if (decision === 'allow') {
+      // The deploy's facts again, by broker.json as it is now, or the delete's backup.
+      const now = proof && lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: lib.configOf(readJson(join(D, 'broker.json'))).deploys });
+      const { missing, backup } = proof && now.stop ? { missing: now.stop } : lib.secure({ proof, now, worktree: worker.worktree, deadline, dir: join(D, 'backups'), worker: worker.name, command: input.tool_input?.command });
+      if (missing) return denied({ row: said.row, model: said.model, reason: missing });
       // The calls took time (up to half the pane's wait): the allow counts only when the switch read again now, under
       // the approvals lock, is still the judge switch the request arrived under (same scope, end and send patterns).
       // A throw here leaves the request waiting.
       const still = withLock(file, () => {
         const same = switchOf(readSafety()) === before;
-        line(same ? { proof: 'approvals-judge', ...said } : { decision: 'deny', row: said.row, model: said.model, error: 'the approvals switch changed while the judge was asked', fallback: 'pane' });
+        line(same ? { proof: 'approvals-judge', ...said, ...(backup && { backup }) } : { decision: 'deny', row: said.row, model: said.model, error: 'the approvals switch changed while the judge was asked', fallback: 'pane' });
         return same;
       });
+      if (backup) lib.tidyBackups(join(D, 'backups'), deadline); // a backup whose allow was not recorded stays, as any other
       return still;
     }
-    try {
-      write({ decision: 'deny', ...said, fallback: 'pane' });
-    } catch (err) {
-      process.stderr.write(`onscope broker: the judge's deny was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
-    }
-    return false;
+    return denied(said);
   } catch (err) {
     process.stderr.write(`onscope broker: the approvals judge did not apply (${String(err?.message ?? err).split('\n')[0]})\n`);
     return false;
@@ -998,7 +1010,7 @@ async function serve(input, worker, D) {
   // Its calls take at most half of the pane's wait, and that time comes out of the wait below: the hook's own limit
   // (610 s) starts when the request arrives, so the pane's wait ends when it would have ended with no judge.
   const judgeFrom = Date.now();
-  if (await judged(input, worker, D, cfg, { held, asks: why.text, deadline: judgeFrom + (timeoutSeconds * 1000) / 2 })) answer('allow');
+  if (await judged(input, worker, D, cfg, { held, asks: why.text, deadline: judgeFrom + Math.floor(timeoutSeconds * 500) })) answer('allow');
   const judgeMs = Date.now() - judgeFrom;
   // The pane's wait that is left, as the answers and the missed-call record say it.
   const waitSeconds = Math.max(0, timeoutSeconds - Math.floor(judgeMs / 1000));
