@@ -4,7 +4,9 @@
 //   node orca.mjs open --resume [<session id>] [--dry-run]   the same on an earlier master conversation (#1107): the id,
 //                                       else the one master-session.json recorded, else the newest titled onscope-master,
 //                                       with the permission mode it last ran with
-//   node orca.mjs restart [--dry-run]   run by the master itself: it comes back in a new tab there on the same conversation
+//   node orca.mjs restart [--dry-run] [--owner-asked]   run by the master itself: it comes back in a new tab there on the
+//                                       same conversation; never while its input box holds a draft (#1239), and with a box
+//                                       that cannot be read only with --owner-asked
 //   node orca.mjs bot install <template> [--bot <name>] [--dry-run]   a read-only bot template (bots/) as an Orca
 //                                       automation; --dry-run prints the orca call and runs nothing
 // Run open from a session that is not the master, after onscope's master is set up (`worker.mjs --master-settings` in the
@@ -18,7 +20,7 @@
 // beside onscope's broker (README, "Who decides a permission request"). So the master's tab drops what Orca adds to its
 // own login environment before claude starts, and keeps the rest: the owner's exports stay as in any terminal.
 import { spawnSync } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -262,6 +264,67 @@ export function keptFlags(command) {
   return keep;
 }
 
+// What Claude Code's input box holds on a screen read: 'draft', 'maybe', 'empty' or 'unread'. The same function as in onscope's
+// skills/master/scripts/lib/input-box.mjs, which says how the box is drawn (tests/orca-bridge/orca.test.mjs keeps the
+// two equal).
+export function boxState(lines, screen) {
+  // A row without its colours and, unless `all`, without its dim text (SGR 2, until 0 or 22). The 2 of a colour
+  // (38;5;2, 48;2;r;g;b, 58:2::r:g:b) is not dim.
+  const row = (line, all) => {
+    let dim = false;
+    return String(line).split(/(\x1b\[[0-9;:]*m)/).map((part) => {
+      const sgr = /^\x1b\[([0-9;:]*)m$/.exec(part);
+      if (!sgr) return dim && !all ? '' : part;
+      for (const code of sgr[1].replace(/\b[345]8(?::[\d:]*|;5;\d*|;2;;?\d*;\d*;\d*)/g, '38').split(';')) {
+        if (code === '2') dim = true;
+        else if (code === '22' || code === '' || code === '0') dim = false;
+      }
+      return '';
+    }).join('').trimEnd();
+  };
+  const raw = lines.map((l) => row(l, true));
+  const bottom = raw.findLastIndex((r) => /^─{10,}$/.test(r));
+  const rules = raw.flatMap((r, i) => (i < bottom && /^─{3,}.*─$/.test(r) ? [i] : []));
+  const top = rules.at(-1) ?? -1;
+  if (top < 0 || bottom - top < 2) return 'unread';
+  if (/↑ \d+ more/.test(raw[top])) return 'draft';
+  const prompt = (i) => /^[❯!]/.test(raw[i]);
+  if (!prompt(top + 1)) return 'unread';
+  if (rules.filter((i) => prompt(i + 1)).length > 1) return 'draft'; // two boxes: which one is live is not known
+  if (raw.slice(Math.max(0, top - 3), top).some((r) => /\bdraft stashed\b/.test(r))) return 'draft';
+  // Upwards from the box to the first row of the turn itself (a tool, its output, the spinner): a waiting message.
+  for (let i = top - 1; i >= 0 && !/^\s*[⏺●⎿·✢✳✶✻✽*]/.test(raw[i]) && !rules.includes(i); i--) if (/^[❯!] ?\S/.test(raw[i])) return 'draft';
+  const all = raw.slice(top + 1, bottom).filter((r) => r.trim());
+  if (all[0].startsWith('!') || /Press up to edit queued messages|\[(?:Pasted text|Image)\b/.test(all.join(' '))) return 'draft';
+  const typed = lines.slice(top + 1, bottom).map((l) => row(l, screen !== 'colours')).filter((r) => r.trim());
+  const text = typed.join('\n').slice(1).trim();
+  if (!text) return 'empty';
+  if (screen === 'colours' || typed.length > 1) return 'draft';
+  if (screen === 'cut') return 'empty';
+  return /^Try "[^"]*["…]$/.test(text) ? 'maybe' : 'draft';
+}
+
+// The input box of the master in `folder` (#1239), as boxState says it. Orca cuts what is typed there out of the screen
+// it gives and names it `draft` (Orca 1.4.316, 2026-12-22); a hint and a shell-mode draft stay in the screen. The master's
+// tab carries no ORCA_* name to find it by, so every tab of the folder that still runs a claude counts (Orca drops
+// agentIdentity once it ended): a draft in any is a draft, and it is empty only when each one's box is.
+function masterBox(folder) {
+  try {
+    const tabs = orca(['terminal', 'list']).terminals.filter((t) => t?.connected && t.agentIdentity === 'claude' && typeof t.worktreePath === 'string' && real(t.worktreePath) === real(folder));
+    const states = tabs.map(({ handle }) => {
+      try {
+        const s = orca(['terminal', 'read', '--terminal', handle, '--screen']).terminal;
+        return s?.draft ? 'draft' : s?.source === 'screen' && Array.isArray(s.tail) ? boxState(s.tail, 'cut') : 'unread';
+      } catch {
+        return 'unread'; // this tab only: a draft in another still counts
+      }
+    });
+    return states.includes('draft') ? 'draft' : states.length && states.every((s) => s === 'empty') ? 'empty' : 'unread';
+  } catch {
+    return 'unread'; // Orca did not answer
+  }
+}
+
 const psOf = (pid, field) => spawnSync('/bin/ps', ['-ww', '-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';
 
 // The master, run from inside itself (onscope #644): brings it back in a new Orca tab on the same conversation, as
@@ -269,7 +332,7 @@ const psOf = (pid, field) => spawnSync('/bin/ps', ['-ww', '-o', `${field}=`, '-p
 // ancestor with a running record: after a /clear the record follows the conversation, CLAUDE_CODE_SESSION_ID may not).
 // onscope's start line with this claude's permission and model flags and --resume <its session id>, Orca's variables
 // cleaned (cleanLine), after the tab has ended this master (waitOld). Returns what it did.
-export function restart({ dryRun = false } = {}) {
+export function restart({ dryRun = false, ownerAsked = false } = {}) {
   if (!process.env.ONSCOPE_MASTER) throw new Error('this is not the master; open the master in Orca with orca.mjs open');
   if (process.env.TERM_PROGRAM !== 'Orca') throw new Error("this master does not run in an Orca tab; restart it with onscope's restart.mjs --self (the restart skill)");
   const { D, folder, live, master } = masterSetup();
@@ -285,10 +348,27 @@ export function restart({ dryRun = false } = {}) {
   if (master && master !== sid && live.some((s) => s.sessionId === master)) throw new Error(`another master runs (session ${master}); this session is not the recorded master, so nothing was opened`);
   const start = typeof own.procStart === 'string' ? words(own.procStart) : psStart(own.pid);
   if (!/^[A-Za-z0-9: ]+$/.test(start)) throw new Error(`the start time of this master's process (pid ${own.pid}) could not be read, so it cannot be ended safely; nothing was opened`);
+  // Read before anything is written, and again just before the tab opens: onscope's start line takes a while.
+  const look = () => {
+    const box = dryRun ? 'empty' : masterBox(folder);
+    if (box === 'draft') throw new Error('the input box holds an unsent draft, text that looks like one, or a sent message still waiting its turn, and a restart would lose it; nothing was opened. Ask the owner to send, copy or clear it, then restart on their next message');
+    if (box === 'unread' && !ownerAsked) throw new Error('the input box could not be read, so an unsent draft there could be lost; nothing was opened. Tell the owner in one line, and once they answer with a yes run it again with --owner-asked');
+  };
+  look();
+  const settings = join(D, 'master-settings.json');
+  const before = readFileSync(settings, 'utf8');
   const begin = startLine(D, folder);
+  const wrote = readFileSync(settings, 'utf8');
   const resumed = resumeLine(begin, keptFlags(psOf(own.pid, 'command')), sid);
   const line = cleanLine(resumed, process.env.CLAUDE_CONFIG_DIR, waitOld(own.pid, start));
   if (dryRun) return `would restart the master in Orca, in ${folder}, on session ${sid}, with: ${line}`;
+  try {
+    look();
+  } catch (e) {
+    // The running master keeps the settings file it started with, unless someone else wrote it since.
+    if (wrote !== before && readFileSync(settings, 'utf8') === wrote) writeFileSync(settings, before);
+    throw e;
+  }
   return `restarting the master in Orca: ${openTab(folder, line)}. In about 2 s it ends this master (pid ${own.pid}) and starts it there again with --resume ${sid}; this turn ends here. The old tab stays at its shell: close it once the new one is up.`;
 }
 
@@ -325,10 +405,10 @@ export function installBot(id, { bot, dryRun = false } = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const usage = 'usage: node orca.mjs open [--resume [<session id>]] [--dry-run] | restart [--dry-run] | bot install <template> [--bot <name>] [--dry-run]\n';
+  const usage = 'usage: node orca.mjs open [--resume [<session id>]] [--dry-run] | restart [--dry-run] [--owner-asked] | bot install <template> [--bot <name>] [--dry-run]\n';
   let a;
   try {
-    a = parseArgs({ allowPositionals: true, options: { 'dry-run': { type: 'boolean' }, bot: { type: 'string' }, resume: { type: 'boolean' } } });
+    a = parseArgs({ allowPositionals: true, options: { 'dry-run': { type: 'boolean' }, 'owner-asked': { type: 'boolean' }, bot: { type: 'string' }, resume: { type: 'boolean' } } });
   } catch {}
   const [cmd, ...pos] = a?.positionals ?? [];
   const dryRun = !!a?.values['dry-run'];
@@ -336,12 +416,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const isBot = cmd === 'bot' && pos[0] === 'install' && pos.length === 2 && !resume;
   // open --resume takes one optional session id; nothing else takes a positional.
   const isOpen = cmd === 'open' && pos.length <= (resume ? 1 : 0);
-  if (!a || !(isBot || isOpen || (cmd === 'restart' && !pos.length && !resume)) || (!isBot && a.values.bot !== undefined)) {
+  if (!a || !(isBot || isOpen || (cmd === 'restart' && !pos.length && !resume)) || (!isBot && a.values.bot !== undefined) || (cmd !== 'restart' && a.values['owner-asked'])) {
     process.stderr.write(usage);
     process.exit(1);
   }
   try {
-    process.stdout.write(`${isBot ? installBot(pos[1], { bot: a.values.bot, dryRun }) : cmd === 'open' ? open({ dryRun, resume: resume ? (pos[0] ?? true) : undefined }) : restart({ dryRun })}\n`);
+    process.stdout.write(`${isBot ? installBot(pos[1], { bot: a.values.bot, dryRun }) : cmd === 'open' ? open({ dryRun, resume: resume ? (pos[0] ?? true) : undefined }) : restart({ dryRun, ownerAsked: !!a.values['owner-asked'] })}\n`);
   } catch (e) {
     process.stderr.write(`orca.mjs: ${e.message}\n`);
     process.exit(1);

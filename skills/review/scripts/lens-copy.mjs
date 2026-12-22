@@ -1,14 +1,21 @@
 // The review lens's throwaway copy of a checkout (#868): only what a review needs, under one prefix.
-//   node lens-copy.mjs [checkout]   prints the new folder's path; the caller moves it to the Trash when done.
+//   node lens-copy.mjs [checkout]   prints the new folder's path; the caller removes it with --remove when done.
+//   node lens-copy.mjs --remove <folder>   moves a folder made here or by repo-states.mjs to the Trash. Anything else is
+// refused with exit 2 and nothing touched: a cleanup once ran `trash` on a variable a failed copy had left empty, and it
+// resolved to the disk's root (2026-12-22). Exit 1 when trash fails: the folder left is named.
+// On stderr it names the command each test or probe in the copy runs through: one of the machine's heavy-check slots
+// (#1243, scripts/lib/heavy-slot.mjs), so a review never stacks on the workers' suites past the machine's memory.
 // The copy holds the tracked and the untracked-but-not-ignored files (git ls-files -co --exclude-standard), a
 // submodule's the same way, not .git or ignored build output. A tracked file the change deleted is skipped, and so is
 // an untracked nested repo or worktree (a main clone's .claude/worktrees/). Ignored dependency folders (node_modules,
 // .venv, venv, at any depth) are symlinks to the checkout's own. Files are cloned copy-on-write where the volume can.
 // The folder is <temp>/onscope-lens.XXXXXX, so a stale one can be found by name; a failed copy removes its own.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { quote } from '../../../scripts/lib/quote.mjs';
 import { cleanEnv } from '../../../scripts/lib/tested-trees.mjs';
 import { GIT_SAFE } from '../../../scripts/safety-lines.mjs';
 
@@ -63,6 +70,34 @@ function copyTree(src, dest) {
   }
 }
 
+// { at }, the real path of `p` when it is a folder mkdtemp made here or in repo-states.mjs, else { why }: a real folder, not a link, named
+// as they name it, directly under the temp folder by its real path. resolve() takes off a trailing slash, through which
+// lstat would follow a link.
+function ours(p) {
+  if (!p || !isAbsolute(p)) return { why: 'not an absolute path' };
+  const named = resolve(p);
+  try {
+    if (!lstatSync(named).isDirectory()) return { why: 'not a folder (a link or a file)' };
+    const at = realpathSync(named);
+    if (dirname(at) !== realpathSync(tmpdir())) return { why: 'not directly under the temp folder' };
+    return /^(?:onscope-lens\.|repo-states-)[A-Za-z0-9]{6}$/.test(basename(at)) ? { at } : { why: 'not a name lens-copy or repo-states gives' };
+  } catch (e) {
+    return { why: e.code ?? e.message };
+  }
+}
+
+if (process.argv[2] === '--remove') {
+  const [p, ...more] = process.argv.slice(3);
+  const { at, why } = more.length ? { why: 'give one folder' } : ours(p);
+  if (why) {
+    console.error(`lens-copy: not removed: ${JSON.stringify(p ?? '')}: ${why}; nothing was touched`);
+    process.exit(2);
+  }
+  const r = spawnSync('trash', [at], { encoding: 'utf8' });
+  if (r.status !== 0) console.error(`lens-copy: trash failed (${(r.stderr || r.error?.message || `exit ${r.status}`).trim()}); left: ${at}`);
+  process.exit(r.status === 0 ? 0 : 1);
+}
+
 try {
   const src = realpathSync(process.argv[2] ?? '.');
   const temp = realpathSync(tmpdir());
@@ -75,6 +110,7 @@ try {
     throw e;
   }
   console.log(dest);
+  console.error(`run each test or probe as: node ${quote(fileURLToPath(new URL('../../../scripts/lib/heavy-slot.mjs', import.meta.url)))} run --label 'review lens' -- <command>`);
 } catch (e) {
   console.error(`lens-copy: ${String(e.stderr || e.message).trim()}`);
   process.exit(1);

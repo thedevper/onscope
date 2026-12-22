@@ -5,6 +5,8 @@
 //   node restart.mjs --self --resume-same [--dry-run]     the old way: --resume <its id>, the whole context carried over
 // Fresh is the default (owner 2026-11-13): a master resumed all day carried about 268k tokens of context into every
 // request, where a fresh one starts near 40k; what it must know goes on in its thread's handoff, memory and the map.
+// Neither ends a master whose input box holds a draft (#1239, lib/input-box.mjs); one that cannot be read, or whose text
+// may be only a hint (cmux), stops it too, unless the owner asked for this restart in their last message: --owner-asked. A dry run does not look.
 // Any other session restarts itself too, for a plan with no /restart (Team, Enterprise: #511):
 //   node restart.mjs --session [--dry-run]   (inside tmux or cmux) the same pane or surface, folder and conversation
 //                                            (--resume <its id>), with its name, permission mode, model and --settings
@@ -26,6 +28,7 @@ import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths
 import { which } from '../../../scripts/lib/tools.mjs';
 import { checkName, domainDir, frontmatter, listDomains, sessionSlug } from '../../map/scripts/store.mjs';
 import { installedRoot, TARGETS } from './shim.mjs';
+import { boxState, draftRefusal } from './lib/input-box.mjs';
 import { inOrca, inOrcaSession } from './lib/orca.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -431,8 +434,8 @@ export function orcaScript(cfg) {
   return undefined;
 }
 
-// The first orca-bridge whose orca.mjs has `restart` (#669).
-export const ORCA_RESTART_SINCE = '0.2.2';
+// The first orca-bridge whose orca.mjs restart looks for an unsent draft and takes --owner-asked (#1239).
+export const ORCA_RESTART_SINCE = '0.2.8';
 // The version in the plugin.json of the orca-bridge copy that holds orca.mjs `script`; '' when it has none.
 export function orcaVersion(script) {
   try {
@@ -444,7 +447,7 @@ export function orcaVersion(script) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const { values: o } = parseArgs({ options: { 'dry-run': { type: 'boolean' }, self: { type: 'boolean' }, session: { type: 'boolean' }, 'into-master': { type: 'boolean' }, 'resume-same': { type: 'boolean' }, thread: { type: 'string' } }, allowPositionals: true }); // a session name (the form before 0.3.11) gets the line below
+  const { values: o } = parseArgs({ options: { 'dry-run': { type: 'boolean' }, self: { type: 'boolean' }, session: { type: 'boolean' }, 'into-master': { type: 'boolean' }, 'resume-same': { type: 'boolean' }, 'owner-asked': { type: 'boolean' }, thread: { type: 'string' } }, allowPositionals: true }); // a session name (the form before 0.3.11) gets the line below
   if (!o.self && !o.session && !o['into-master']) {
     process.stdout.write('restart.mjs restarts the master (--self) or this session (--session, inside tmux or cmux), or turns this session into the master in place (--into-master). A background worker loads new settings and plugins at its next answer.\n');
     process.exit(1);
@@ -585,12 +588,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     }
     const v = orcaVersion(script);
     if (v && v.localeCompare(ORCA_RESTART_SINCE, undefined, { numeric: true }) < 0) {
-      process.stdout.write(`${MASTER_NAME}: skipped: orca-bridge ${v} cannot restart the master; update it to ${ORCA_RESTART_SINCE} or later, then restart again\n`);
+      process.stdout.write(`${MASTER_NAME}: skipped: orca-bridge ${v} cannot restart the master without risking an unsent draft; update it to ${ORCA_RESTART_SINCE} or later, then restart again\n`);
       process.exit(1);
     }
     if (fresh) process.stdout.write(`${MASTER_NAME}: note: in Orca the master comes back on the same conversation (--resume), not as a fresh session\n`);
     // No timeout: a kill midway could leave a new tab that ends this master with nothing said here.
-    const t = spawnSync(process.execPath, [script, 'restart', ...(o['dry-run'] ? ['--dry-run'] : [])], { stdio: 'inherit' });
+    const t = spawnSync(process.execPath, [script, 'restart', ...(o['dry-run'] ? ['--dry-run'] : []), ...(o['owner-asked'] ? ['--owner-asked'] : [])], { stdio: 'inherit' });
     if (t.status === null) process.stdout.write(`${MASTER_NAME}: failed: orca.mjs restart did not finish (${t.error?.message || t.signal})\n`);
     process.exit(t.status ?? 1);
   }
@@ -608,6 +611,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       process.exit(1);
     }
   }
+  // Before anything is written or ended (#1239), and again after the settings are written, which may take seconds. A
+  // screen read that fails has no box in it: unread. `undo` puts back what was written.
+  const stopOnDraft = (undo = () => {}) => {
+    if (o['dry-run']) return;
+    const shot = r.cmux ? spawnSync(cmux, ['read-screen', '--workspace', r.cmux.workspace, '--surface', r.cmux.surface], { encoding: 'utf8', timeout: 10000 }) : tmux(['capture-pane', '-p', '-e', '-t', process.env.TMUX_PANE]);
+    const why = draftRefusal(boxState(shot.status === 0 ? shot.stdout.split('\n') : [], r.cmux ? 'plain' : 'colours'), o['owner-asked']);
+    if (!why) return;
+    undo();
+    process.stdout.write(`${MASTER_NAME}: skipped: ${why}\n`);
+    process.exit(1);
+  };
+  stopOnDraft();
   // Kept, so a respawn that fails leaves the running (old) master with the file its worker.mjs checks against.
   // Missing or not JSON: nothing to put back.
   const settings = join(process.env.ONSCOPE_MASTER, 'master-settings.json');
@@ -621,6 +636,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   try {
     if (!o['dry-run'] && !refreshed && before !== undefined) wrote = statSync(settings);
   } catch {}
+  const putBack = () => {
+    if (!wrote) return;
+    try {
+      writeJsonAtomic(settings, before, { unchangedSince: wrote });
+    } catch (err) {
+      process.stdout.write(`${MASTER_NAME}: note: the master settings were not put back (${err.message})\n`);
+    }
+  };
+  stopOnDraft(putBack);
   // Where the fresh master finds its handoff: master-start.mjs reads it once (docs/formats.md, master-handoff.json).
   const handoff = join(process.env.ONSCOPE_MASTER, 'master-handoff.json');
   if (fresh && !o['dry-run']) writeJsonAtomic(handoff, { from: r.sid, domain: h.domain, thread: h.thread, at: new Date().toISOString() });
@@ -642,13 +666,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   // tmux refused: this master runs on, so its next start is no fresh restart. After a respawn tmux carried out (this
   // process outlived the pane), the fresh master may not have read the record yet; it counts for 10 minutes only.
   if (fresh && t.status !== 0) rmSync(handoff, { force: true });
-  if (wrote) {
-    try {
-      writeJsonAtomic(settings, before, { unchangedSince: wrote });
-    } catch (err) {
-      process.stdout.write(`${MASTER_NAME}: note: the master settings were not put back (${err.message})\n`);
-    }
-  }
+  putBack();
   process.stdout.write(`${MASTER_NAME}: failed: tmux ${t.status === 0 ? 'did not end this session' : `refused: ${(t.stderr || t.error?.message || '').trim()}`}\n`);
   process.exit(1);
 }

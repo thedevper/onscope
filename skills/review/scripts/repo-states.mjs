@@ -4,9 +4,9 @@
 // Each work repo's origin is a bare repo next to it. Nothing outside the new folder is written;
 // git runs with no global or system config, so the owner's signing and hooks are not involved.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 // gc.auto=0 below: no commit or fetch here leaves a detached maintenance writing after the script ends.
 // The caller's GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or -c settings would point every command at its repo.
@@ -32,7 +32,9 @@ const commit = (dir, file, text, msg) => {
 
 const root = mkdtempSync(join(process.argv[2] ?? tmpdir(), 'repo-states-'));
 // First, so the caller has the folder to Trash even when a case below throws.
-console.log(`root\t${root}\tevery case below is inside; move it to the Trash after the review`);
+// lens-copy.mjs --remove takes only a folder directly under the temp folder.
+const inTemp = dirname(realpathSync(root)) === realpathSync(tmpdir());
+console.log(`root\t${root}\tevery case below is inside; after the review ${inTemp ? 'run lens-copy.mjs --remove on it' : 'move it to the Trash by this path, written out (it is outside the temp folder, so lens-copy.mjs --remove refuses it)'}`);
 // A bare origin with one commit on main, and a clone of it named for the case.
 function origin(name) {
   const bare = join(root, `${name}.git`);

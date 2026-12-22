@@ -77,6 +77,7 @@ test('in the master with no recent log line the hook adds the notice, naming the
   // #753: no command for the owner to type; the master starts a fresh session itself, never a resume.
   assert.match(NOTICE, /restart\.mjs" --self --thread <that thread>`, a new session with the mods, not a resume/);
   assert.doesNotMatch(NOTICE, /\/master-pane|(^|\s)\/restart\b|type /);
+  assert.match(NOTICE, /only on the owner's yes, write your handoff .*add `--owner-asked`/); // #1239
 });
 
 test('silent when the pane is alive, and in any session that is not the recorded master', () => {

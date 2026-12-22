@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { masterStartLine } from '../scripts/lib/master.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { carriedFlags, endOld, intoMasterFailure, masterProcess, orcaScript, paneHolds, selfRespawn, sessionRestart, surfaceHolds, surfaceOf, terminalArgs } from '../skills/master/scripts/restart.mjs';
+import { boxState } from '../skills/master/scripts/lib/input-box.mjs';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
@@ -29,6 +30,8 @@ function underClaude(args, env, { idle = false } = {}) {
   const r = spawnSync('/bin/bash', ['-c', `exec -a claude /bin/sh -c '${body}' sh "$@"`, 'bash', process.execPath, join(ROOT, 'skills/master/scripts/restart.mjs'), ...args], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 20000 });
   return { code: r.status, signal: r.signal, stdout: r.stdout, error: r.error };
 }
+// A fake tmux's or cmux's answer to a screen read (#1239): the file FAKE_SCREEN names, else an empty input box.
+const SCREEN = '[ "$1" = capture-pane ] && case " $* " in *" -e "*) ;; *) exit 3;; esac\n{ [ "$1" = capture-pane ] || [ "$1" = read-screen ]; } && { [ -n "$FAKE_SCREEN" ] && { cat "$FAKE_SCREEN"; exit $?; }; echo "────────────────────"; echo "❯ "; echo "────────────────────"; exit 0; }\n';
 function masterEnv(extra = {}) {
   const data = tempDir();
   writeFileSync(join(data, 'master-settings.json'), '{}');
@@ -128,7 +131,7 @@ test('restart.mjs --self ends the old master in the respawned pane even when it 
   // fix the old claude stayed up beside the new master (here: until the 20 s timeout); now the line ends it first.
   const dir = tempDir();
   const fake = join(dir, 'tmux');
-  writeFileSync(fake, `#!/bin/sh\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\nold=$(ps -o ppid= -p $PPID | tr -d ' ')\nkill -HUP $old\nkill $PPID\nexec /bin/sh -c "$7" >/dev/null 2>&1\n`);
+  writeFileSync(fake, `#!/bin/sh\n${SCREEN}[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\nold=$(ps -o ppid= -p $PPID | tr -d ' ')\nkill -HUP $old\nkill $PPID\nexec /bin/sh -c "$7" >/dev/null 2>&1\n`);
   chmodSync(fake, 0o755);
   const env = { ...masterEnv({ SHELL: '/bin/true' }), HOME: dir, ONSCOPE_TMUX: fake };
   const r = underClaude(['--self', '--resume-same'], env, { idle: true });
@@ -143,7 +146,7 @@ test('restart.mjs --self hands the respawn to tmux, and says when tmux refuses o
   // A fake tmux: show-environment lists cmux variables of another session; display-message names this run's node as the pane's process (FAKE_PANE_PID another one);
   // respawn-pane records its arguments, then ends its caller as respawn-pane -k ends the master; with
   // FAKE_REFUSE it refuses instead.
-  writeFileSync(fake, `#!/bin/sh\n[ "$1" = show-environment ] && { printf 'CMUX_PANEL_ID=wrong\\n-CMUX_TAB_ID\\nCMUX_SOCKET_PATH=/s\\n'; exit 0; }\n[ "$1" = display-message ] && { echo "\${FAKE_PANE_PID:-$PPID}"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\n[ -n "$FAKE_REFUSE" ] && { echo "can't find pane: %4" >&2; exit 1; }\nkill $PPID\n`);
+  writeFileSync(fake, `#!/bin/sh\n${SCREEN}[ "$1" = show-environment ] && { printf 'CMUX_PANEL_ID=wrong\\n-CMUX_TAB_ID\\nCMUX_SOCKET_PATH=/s\\n'; exit 0; }\n[ "$1" = display-message ] && { echo "\${FAKE_PANE_PID:-$PPID}"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\n[ -n "$FAKE_REFUSE" ] && { echo "can't find pane: %4" >&2; exit 1; }\nkill $PPID\n`);
   chmodSync(fake, 0o755);
   const env = { ...masterEnv(), HOME: dir, ONSCOPE_TMUX: fake };
   const same = ['--self', '--resume-same'];
@@ -174,6 +177,74 @@ test('restart.mjs --self hands the respawn to tmux, and says when tmux refuses o
   assert.ok(!existsSync(join(dir, 'args')), 'respawn-pane never ran');
 });
 
+// #1239: the screens below are Claude Code 2.1.354's, read with tmux capture-pane -e, with made-up text.
+const RULE = `\x1b[38;5;244m${'─'.repeat(40)}`;
+const NAMED = `\x1b[38;5;244m${'─'.repeat(24)} mock-master ─`;
+const FOOT = '\x1b[39m  \x1b[38;5;220m⏵⏵ auto mode on \x1b[38;5;248m(shift+tab to cycle)\x1b[39m';
+const PLAIN = (rows) => rows.map((r) => r.replace(/\x1b\[[0-9;:]*m/g, ''));
+const BOXES = [
+  ['empty', 'an empty box', [NAMED, '\x1b[39m❯\xa0', RULE, FOOT]],
+  ['empty', 'a dim hint', [RULE, '\x1b[39m❯ \x1b[2mTry "fix lint errors"\x1b[0m', RULE, FOOT]],
+  ['empty', 'a dim hint in a colour', [RULE, '\x1b[39m❯ \x1b[2m\x1b[38;5;248mmock hint\x1b[0m', RULE, FOOT]],
+  ['draft', 'a draft', [NAMED, '\x1b[39m❯ mock draft one', RULE, FOOT]],
+  ['draft', 'a draft in colour 2 of 256 (no dim)', [NAMED, '\x1b[39m❯ \x1b[38;5;2mmock', RULE, FOOT]],
+  ['draft', 'a draft whose first line is empty', [NAMED, '\x1b[39m❯\xa0', '  second line', RULE, FOOT]],
+  ['draft', 'a long draft, scrolled', [`\x1b[38;5;244m───\x1b[39m \x1b[38;5;248m↑ 31 more \x1b[38;5;244m${'─'.repeat(12)} mock-master ─`, '\x1b[38;5;248m  \x1b[39mline 32', '  line 33', RULE, FOOT]],
+  ['draft', 'shell mode', [NAMED, '\x1b[38;5;211m! \x1b[39mls mock', RULE, FOOT]],
+  ['draft', 'a draft put aside with Ctrl+S', ['      \x1b[38;5;248mctrl+y to paste deleted text · draft stashed\x1b[39m', NAMED, '\x1b[39m❯\xa0', RULE, FOOT]],
+  ['draft', 'a paste, folded', [NAMED, '\x1b[39m❯ [Pasted text #1 +20 lines]', RULE, FOOT]],
+  ['draft', 'an image', [NAMED, '\x1b[39m❯ [Image #1]', RULE, FOOT]],
+  ['draft', 'a pasted box with rules and a prompt sign in it', [NAMED, '\x1b[39m❯ mock box', `  ${'─'.repeat(20)}`, '  ❯', `  ${'─'.repeat(20)}`, RULE, FOOT]],
+  ['draft', 'a sent message that waits its turn', ['\x1b[49m  \x1b[38;5;248m⎿  Running…\x1b[39m', '     \x1b[38;5;248m(ctrl+b to run in background)\x1b[39m', '\x1b[38;5;248m\x1b[48;5;236m❯ mock queued one\x1b[39m', NAMED, '\x1b[38;5;248m❯ \x1b[2m\x1b[39mPress up to edit queued messages\x1b[0m', RULE, FOOT]],
+  ['draft', 'a waiting message above a band, with no hint', ['✻ Working…', '\x1b[38;5;248m❯ mock queued one', '🎯 mock band', NAMED, '\x1b[39m❯\xa0', RULE, FOOT]],
+  ['draft', 'the waiting hint alone', [NAMED, '\x1b[38;5;248m❯ \x1b[2mPress up to edit queued messages\x1b[0m', RULE, FOOT]],
+  ['draft', 'two boxes on the screen', [NAMED, '❯\xa0', RULE, '❯ mock', RULE, FOOT]],
+  ['empty', "this turn's own prompt above its tool rows", ['❯ mock prompt', '⏺ Bash(mock)', '✻ Working…', NAMED, '\x1b[39m❯\xa0', RULE, FOOT]],
+  ['draft', 'a draft in a 58:2::r:g:b colour (no dim)', [NAMED, '❯ \x1b[58:2::1:2:3mmock', RULE, FOOT]],
+  ['draft', 'a draft in a 38;2;;r;g;b colour (no dim)', [NAMED, '❯ \x1b[38;2;;1;2;3mmock', RULE, FOOT]],
+  ['unread', 'a dialog in place of the box', [RULE, ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No']],
+  ['unread', 'a shell after claude ended', ['~/work', '❯ claude --name mock-master', '❯ ']],
+  ['unread', 'nothing', []],
+];
+test('boxState tells an empty input box from text in it and from no box, with the screen colours or without', () => {
+  for (const [state, what, rows] of BOXES) assert.equal(boxState(rows, 'colours'), state, what);
+  // Without colours only the "Try …" form may be a hint; any other text is a draft.
+  const plain = { 'a dim hint': 'maybe', 'a dim hint in a colour': 'draft' };
+  for (const [state, what, rows] of BOXES) assert.equal(boxState(PLAIN(rows), 'plain'), plain[what] ?? state, `${what}, plain`);
+  assert.equal(boxState([NAMED, '❯ Try "mock" and more', RULE], 'plain'), 'draft');
+  assert.equal(boxState([NAMED, '❯ one', '  two', RULE], 'plain'), 'draft');
+  // Orca cuts typed text out: one row left after ❯ is a hint, more rows or a folded paste are not.
+  for (const [state, what, rows] of BOXES) if (!/^a draft(?:$| in)/.test(what)) assert.equal(boxState(PLAIN(rows), 'cut'), state, `${what}, cut`);
+  // An older prompt in the conversation above is not the box.
+  assert.equal(boxState(['❯ an old prompt', RULE, 'mock answer', NAMED, '❯\xa0', RULE, FOOT], 'colours'), 'empty');
+});
+
+test('restart.mjs --self never ends a master with a draft in its input box, and one it cannot read only when the owner asked', () => {
+  const dir = tempDir();
+  const fake = join(dir, 'tmux');
+  writeFileSync(fake, `#!/bin/sh\n${SCREEN}[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\nkill $PPID\n`);
+  chmodSync(fake, 0o755);
+  const env = { ...masterEnv(), HOME: dir, ONSCOPE_TMUX: fake, FAKE_SCREEN: join(dir, 'screen') };
+  const before = readFileSync(join(env.ONSCOPE_MASTER, 'master-settings.json'), 'utf8');
+  const self = (...args) => underClaude(['--self', '--resume-same', ...args], env);
+  const kept = (r, why) => {
+    assert.equal(r.code, 1, r.stdout);
+    assert.match(r.stdout, why);
+    assert.equal(r.stdout.trim().split('\n').length, 1, 'one line');
+    assert.ok(!r.stdout.includes('mock'), 'the draft is never printed');
+    assert.ok(!existsSync(join(dir, 'args')), 'nothing was respawned');
+    assert.equal(readFileSync(join(env.ONSCOPE_MASTER, 'master-settings.json'), 'utf8'), before);
+  };
+  kept(self(), /skipped: the input box could not be read/); // the screen read fails: no such file
+  writeFileSync(env.FAKE_SCREEN, [NAMED, '❯ mock draft', RULE, FOOT].join('\n'));
+  kept(self(), /skipped: the input box holds an unsent draft/);
+  kept(self('--owner-asked'), /skipped: the input box holds an unsent draft/);
+  writeFileSync(env.FAKE_SCREEN, 'a dialog\n');
+  kept(self(), /skipped: the input box could not be read.*--owner-asked$/m);
+  assert.equal(self('--owner-asked').code, 143, 'the owner asked: respawned');
+  assert.ok(existsSync(join(dir, 'args')));
+});
+
 test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also with a stray TMUX_PANE (#669)', () => {
   const dir = tempDir();
   const fake = join(dir, 'tmux');
@@ -190,7 +261,7 @@ test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also w
   assert.ok(!none.stdout.includes('type in its tab'), none.stdout);
   // An installed orca-bridge (Claude Code's record): its orca.mjs restart runs, with --dry-run passed on, and its
   // output and exit code are restart.mjs's.
-  const root = join(dir, '.claude', 'plugins', 'cache', 'onscope', 'orca-bridge', '0.2.2');
+  const root = join(dir, '.claude', 'plugins', 'cache', 'onscope', 'orca-bridge', '0.2.8');
   mkdirSync(join(root, 'scripts'), { recursive: true });
   // The fake prints the TMUX_PANE it got (restart.mjs clears a stray one for what it starts) and, with FAKE_ORCA_KILL,
   // is killed by a signal before it ends.
@@ -199,7 +270,7 @@ test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also w
     mkdirSync(join(root, '.claude-plugin'), { recursive: true });
     writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'orca-bridge', version: v }));
   };
-  version('0.2.2');
+  version('0.2.8');
   writeFileSync(join(dir, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'onscope@onscope': [], 'orca-bridge@onscope': [{ scope: 'user', installPath: root }] } }));
   const dry = underClaude([...same, '--dry-run'], env);
   assert.equal(dry.code, 0, dry.stdout);
@@ -207,6 +278,7 @@ test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also w
   const real = underClaude(same, env);
   assert.equal(real.code, 3);
   assert.match(real.stdout, /\norca restart pane=\n$/);
+  assert.match(underClaude([...same, '--owner-asked'], env).stdout, /\norca restart --owner-asked pane=\n$/, "the owner's ask is passed on");
   // A fresh restart (--thread) in Orca resumes the same conversation, and says so.
   assert.match(underClaude(['--self', '--thread', 'main', '--dry-run'], env).stdout, /note: in Orca the master comes back on the same conversation \(--resume\), not as a fresh session\norca restart --dry-run pane=\n$/);
   // TMUX inherited with no %N pane at all, or one of another shape (even where tmux would answer for it): not tmux.
@@ -218,11 +290,11 @@ test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also w
   const killed = underClaude(same, { ...env, FAKE_ORCA_KILL: '1' });
   assert.equal(killed.code, 1);
   assert.match(killed.stdout, /failed: orca.mjs restart did not finish \(SIGKILL\)\n$/);
-  // An orca-bridge older than 0.2.2 has no restart: said in plain words, orca.mjs not run.
-  version('0.2.1');
+  // An orca-bridge older than 0.2.8 does not look for an unsent draft (#1239): said in plain words, orca.mjs not run.
+  version('0.2.7');
   const old = underClaude([...same, '--dry-run'], env);
   assert.equal(old.code, 1);
-  assert.match(old.stdout, /skipped: orca-bridge 0\.2\.1 cannot restart the master; update it to 0\.2\.2 or later, then restart again\n$/);
+  assert.match(old.stdout, /skipped: orca-bridge 0\.2\.7 cannot restart the master without risking an unsent draft; update it to 0\.2\.8 or later, then restart again\n$/);
   assert.ok(!old.stdout.includes('orca restart'), old.stdout);
   version('0.10.0');
   assert.match(underClaude([...same, '--dry-run'], env).stdout, /\norca restart --dry-run pane=\n$/, 'versions compare by number');
@@ -241,7 +313,7 @@ test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also w
 // Orca tab: orca-bridge's restart refuses it, and there is no tab to type into; it is told so, and nothing runs.
 test('restart.mjs --self in an Orca chat skips with one line, never orca-bridge, tmux or a line typed into a tab', () => {
   const dir = tempDir();
-  const root = join(dir, '.claude', 'plugins', 'cache', 'onscope', 'orca-bridge', '0.2.2');
+  const root = join(dir, '.claude', 'plugins', 'cache', 'onscope', 'orca-bridge', '0.2.8');
   mkdirSync(join(root, 'scripts'), { recursive: true });
   writeFileSync(join(root, 'scripts', 'orca.mjs'), "process.stdout.write('orca ran\\n');\n");
   writeFileSync(join(dir, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'orca-bridge@onscope': [{ scope: 'user', installPath: root }] } }));
@@ -275,7 +347,7 @@ test('orcaScript finds an installed orca-bridge orca.mjs, user installs first, a
 test('restart.mjs --self starts a fresh master only once its handoff is in a thread it owns, and records where', () => {
   const dir = tempDir();
   const fake = join(dir, 'tmux');
-  writeFileSync(fake, `#!/bin/sh\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\n[ -n "$FAKE_REFUSE" ] && { echo "no" >&2; exit 1; }\nkill $PPID\n`);
+  writeFileSync(fake, `#!/bin/sh\n${SCREEN}[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\n[ -n "$FAKE_REFUSE" ] && { echo "no" >&2; exit 1; }\nkill $PPID\n`);
   chmodSync(fake, 0o755);
   const env = { ...masterEnv(), HOME: dir, ONSCOPE_TMUX: fake };
   const threads = join(dir, '.claude', 'onscope', 'domains', 'work', 'threads');
@@ -562,7 +634,7 @@ test('restart.mjs --self in a cmux surface ends the master and types its line th
   // A fake cmux: top lists this run's claude (restart.mjs's parent) under the surface, unless FAKE_OTHER; send records its arguments,
   // whole: the helper that sends runs on after restart.mjs ends, and a redirect makes the file empty before printf fills it
   // (#725), so the wait below must see args only once it is written.
-  writeFileSync(join(dir, 'cmux'), `#!/bin/sh\nif [ "$3" = top ]; then [ "$4" = --all ] || exit 2; [ -n "$FAKE_FAIL" ] && { echo 'socket gone' >&2; exit 1; }; c=$(ps -o ppid= -p $PPID | tr -d ' '); [ -n "$FAKE_OTHER" ] && c=1; printf '0\\t1\\t1\\tworkspace\\tWS-1\\tWIN\\tw\\n0\\t1\\t1\\tpane\\tP\\tWS-1\\t\\n0\\t1\\t1\\tsurface\\t${SURF}\\tP\\tx\\n0\\t1\\t1\\tprocess\\t%s\\t${SURF}\\tclaude\\n' "$c"; exit 0; fi\nprintf '%s\\n' "$@" > "${dir}/args.tmp" && mv "${dir}/args.tmp" "${dir}/args"\n`);
+  writeFileSync(join(dir, 'cmux'), `#!/bin/sh\n${SCREEN}if [ "$3" = top ]; then [ "$4" = --all ] || exit 2; [ -n "$FAKE_FAIL" ] && { echo 'socket gone' >&2; exit 1; }; c=$(ps -o ppid= -p $PPID | tr -d ' '); [ -n "$FAKE_OTHER" ] && c=1; printf '0\\t1\\t1\\tworkspace\\tWS-1\\tWIN\\tw\\n0\\t1\\t1\\tpane\\tP\\tWS-1\\t\\n0\\t1\\t1\\tsurface\\t${SURF}\\tP\\tx\\n0\\t1\\t1\\tprocess\\t%s\\t${SURF}\\tclaude\\n' "$c"; exit 0; fi\nprintf '%s\\n' "$@" > "${dir}/args.tmp" && mv "${dir}/args.tmp" "${dir}/args"\n`);
   chmodSync(join(dir, 'cmux'), 0o755);
   const env = { ...masterEnv(CMUX_MASTER), HOME: dir, PATH: `${dir}:${CLAUDE_DIR}:/usr/bin:/bin` };
   // As in a cmux surface, a shell runs the master's claude: sh, kept by the command after it, starts bash, which becomes it.
@@ -599,8 +671,21 @@ test('restart.mjs --self in a cmux surface ends the master and types its line th
   assert.equal(other.code, 1);
   assert.match(other.stdout, /^onscope-master: skipped: cmux surface .* does not run this master \(its CMUX_SURFACE_ID or CMUX_WORKSPACE_ID came from elsewhere\); to restart it, quit it and type in its tab: cd /);
   assert.ok(!existsSync(join(dir, 'args')), 'nothing was sent');
+  // Text in the surface's input box (#1239): refused, nothing sent.
+  writeFileSync(join(dir, 'screen'), [NAMED, '❯ mock draft', RULE].join('\n'));
+  const drafted = inShell(['--self', '--resume-same'], { FAKE_SCREEN: join(dir, 'screen') });
+  assert.equal(drafted.code, 1);
+  assert.match(drafted.stdout, /^onscope-master: skipped: the input box holds an unsent draft/);
+  // A row in the hint's own form may be one: refused until the owner asked, as below; a draft even then.
+  writeFileSync(join(dir, 'screen'), [NAMED, '❯ Try "mock hint"', RULE].join('\n'));
+  assert.match(inShell(['--self', '--resume-same'], { FAKE_SCREEN: join(dir, 'screen') }).stdout, /^onscope-master: skipped: the input box holds text that may be an unsent draft; .*--owner-asked$/m);
+  writeFileSync(join(dir, 'screen'), [NAMED, '❯ mock draft', RULE].join('\n'));
+  assert.match(inShell(['--self', '--resume-same', '--owner-asked'], { FAKE_SCREEN: join(dir, 'screen') }).stdout, /^onscope-master: skipped: the input box holds an unsent draft/);
+  assert.ok(!existsSync(join(dir, 'args')), 'nothing was sent');
   // The master's claude stays on after restart.mjs ends, as a live master does: the helper ends it, then types the line.
-  const r = inShell(['--self', '--resume-same'], {}, { idle: true });
+  // Its box shows one row that may be a hint, and the owner asked.
+  writeFileSync(join(dir, 'screen'), [NAMED, '❯ Try "mock hint"', RULE].join('\n'));
+  const r = inShell(['--self', '--resume-same', '--owner-asked'], { FAKE_SCREEN: join(dir, 'screen') }, { idle: true });
   assert.equal(r.code, 143, 'the idle claude was ended (SIGTERM) by the helper');
   assert.match(r.stdout, /^onscope-master: restarting; this turn ends here: \/bin\/sh /);
   assert.match(r.stdout, /if it is not back in a few seconds, type in its tab: cd /);

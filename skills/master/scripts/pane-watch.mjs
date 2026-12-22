@@ -82,9 +82,9 @@ function tailLines(path) {
 const RESTART = join(pluginRoot(), 'skills/master/scripts/restart.mjs');
 const GONE = `onscope: the master pane has logged nothing to pane-events.jsonl for ${STALE_MS / 60_000} minutes or more, though its poll logs poll.alive every ${ALIVE_MIN}, so its mods are likely unloaded (a Claude Code update in the background, or a resume of a big transcript). Unless the pane is on screen:`;
 // No /master-pane or /restart for the owner to type (#753): a master that lost its mods gets them back only from a new
-// session, and a resume of its big transcript is what lost them, so the master starts a fresh one itself, where
-// restart.mjs --self really starts one (tmux, cmux; elsewhere it skips).
-export const NOTICE = `${GONE} tell the owner in one line, before the rest of your reply, that the pane is gone and you are starting a fresh master; then write your handoff to your thread (master skill) and run \`node "${RESTART}" --self --thread <that thread>\`, a new session with the mods, not a resume. Where that skips: ask the owner in one line to quit this master and open a new master session, not a resume of this one.`;
+// session, and a resume of its big transcript is what lost them, so the master starts a fresh one, once the owner
+// says yes (#1239: they may be typing), where restart.mjs --self really starts one (tmux, cmux; elsewhere it skips).
+export const NOTICE = `${GONE} tell the owner in one line, before the rest of your reply, that the pane is gone and ask whether to start a fresh master now; only on the owner's yes, write your handoff to your thread (master skill) and run \`node "${RESTART}" --self --thread <that thread>\`, a new session with the mods, not a resume (add \`--owner-asked\`: the owner's last message was that yes; an unsent draft still stops it). Where that skips: ask the owner in one line to quit this master and open a new master session, not a resume of this one.`;
 // In an Orca tab restart.mjs --self brings the master back on the same conversation (orca-bridge resumes it), in an
 // Orca chat it cannot restart at all (#864: the shared inOrcaSession reads both), and a
 // desktop master has no restart: there only the owner can start a fresh one. Orca counts with a TMUX set too, since a

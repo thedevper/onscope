@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, copyFileSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine, modeFlags } from '../scripts/lib/master.mjs';
@@ -159,7 +159,7 @@ test('a master restored with an older settings copy is told so, though the setti
 // and runs `respawn` for respawn-pane.
 function fakeTmux(s, masterEnv, respawn) {
   const tmux = join(s.env.HOME, 'bin', 'tmux');
-  writeFileSync(tmux, `#!/bin/sh\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\n${respawn}\n`);
+  writeFileSync(tmux, `#!/bin/sh\n[ "$1" = capture-pane ] && { printf '────────────\\n❯\\n────────────\\n'; exit 0; }\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\n${respawn}\n`);
   chmodSync(tmux, 0o755);
   return { ...s.env, ...masterEnv, TMUX: '/tmp/tmux-501/default,7,0', TMUX_PANE: '%4', CLAUDE_CODE_SESSION_ID: '6f1c2d3e-0000-4000-8000-00000000abcd', ONSCOPE_TMUX: tmux };
 }
@@ -202,6 +202,17 @@ test('one master restart after an update: --self writes the installed version\'s
   const refused = restartSelf(['--self', '--resume-same'], env);
   assert.match(refused.stdout, /failed: tmux refused/);
   assert.deepEqual(s.settings(), JSON.parse(old), 'put back');
+  // A draft that appears while the settings are written (#1239): the second look refuses, and the files are as before.
+  writeFileSync(s.file, old);
+  const rule = '─'.repeat(20);
+  const looks = join(s.env.HOME, 'looks');
+  writeFileSync(join(s.env.HOME, 'bin', 'tmux'), `#!/bin/sh\n[ "$1" = capture-pane ] && { echo x >> '${looks}'; echo '${rule}'; [ $(wc -l < '${looks}') -gt 1 ] && echo '❯ mock draft' || echo '❯'; echo '${rule}'; exit 0; }\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\n[ "$1" = respawn-pane ] && echo ran > '${looks}.respawn'\nexit 0\n`);
+  const late = restartSelf(['--self', '--resume-same', '--owner-asked'], env);
+  assert.equal(late.code, 1);
+  assert.match(late.stdout, /^onscope-master: skipped: the input box holds an unsent draft/);
+  assert.equal(readFileSync(looks, 'utf8'), 'x\nx\n');
+  assert.deepEqual(s.settings(), JSON.parse(old), 'put back');
+  assert.ok(!existsSync(`${looks}.respawn`) && !existsSync(join(s.data, 'master-handoff.json')), 'nothing ended, no handoff left');
   // A newer write while tmux ran (session start, another --master-settings) is kept, never put back over.
   writeFileSync(s.file, old);
   const newer = JSON.stringify({ ...fresh, newer: true });

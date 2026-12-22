@@ -3,7 +3,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { cleanLine, keptFlags, resumeTarget, startLineIn, waitOld } from '../../plugins/orca-bridge/scripts/orca.mjs';
+import { boxState as onscopeBoxState } from '../../skills/master/scripts/lib/input-box.mjs';
+import { boxState, cleanLine, keptFlags, resumeTarget, startLineIn, waitOld } from '../../plugins/orca-bridge/scripts/orca.mjs';
 import { ROOT, run, tempDir } from '../helpers.mjs';
 
 const SCRIPT = 'plugins/orca-bridge/scripts/orca.mjs';
@@ -60,7 +61,7 @@ function setup(answers) {
   const log = join(home, 'orca.log');
   writeFileSync(join(home, 'answers.json'), JSON.stringify(typeof answers === 'function' ? answers(desk) : answers));
   const orca = join(bin, 'orca');
-  writeFileSync(orca, `#!${process.execPath}\nconst fs = require('node:fs');\nconst a = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ a, env: Object.keys(process.env), path: process.env.PATH }) + '\\n');\nconst r = JSON.parse(fs.readFileSync(${JSON.stringify(join(home, 'answers.json'))}, 'utf8'))[a.filter((w) => !w.startsWith('-')).slice(0, 2).join(' ')];\nprocess.stdout.write(JSON.stringify(r ? { ok: true, result: r } : { ok: false, error: { message: 'made-up failure' } }));\n`);
+  writeFileSync(orca, `#!${process.execPath}\nconst fs = require('node:fs');\nconst a = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ a, env: Object.keys(process.env), path: process.env.PATH }) + '\\n');\nconst all = JSON.parse(fs.readFileSync(${JSON.stringify(join(home, 'answers.json'))}, 'utf8'));\nconst h = a[a.indexOf('--terminal') + 1];\nconst r = h in all && a[1] === 'read' ? all[h] : all[a.filter((w) => !w.startsWith('-')).slice(0, 2).join(' ')];\nprocess.stdout.write(JSON.stringify(r ? { ok: true, result: r } : { ok: false, error: { message: 'made-up failure' } }));\n`);
   chmodSync(orca, 0o755);
   const env = { HOME: home, CLAUDE_CONFIG_DIR: cfg, PATH: `${bin}:${process.env.PATH}`, ONSCOPE_ORCA: orca, ...ORCA_TAB };
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
@@ -195,8 +196,68 @@ function asMaster(s, record = {}) {
   return { ONSCOPE_MASTER: join(s.cfg, 'onscope'), TERM_PROGRAM: 'Orca', CLAUDE_CODE_SESSION_ID: 'stale-after-a-clear' };
 }
 
+// The master's tab as Orca 1.4.316 lists and reads it (#1239), an older master tab left at its shell, and another
+// folder's claude. Orca cuts a draft out of the screen and gives it as `draft`.
+const BOX = (row) => ['─'.repeat(24) + ' onscope-master ─', row, '─'.repeat(40), '  auto mode on'];
+const tabs = (desk, screen, more = []) => ({
+  'terminal list': { terminals: [{ handle: 't-old', connected: true, worktreePath: desk }, { handle: 't-gone', connected: false, agentIdentity: 'claude', worktreePath: desk }, { handle: 't-other', connected: true, agentIdentity: 'claude', worktreePath: '/elsewhere' }, { handle: 't-1', connected: true, agentIdentity: 'claude', worktreePath: desk }, ...more] },
+  'terminal read': { terminal: { source: 'screen', tail: BOX('❯'), ...screen } },
+});
+
+test('onscope and orca-bridge read the input box by the same function (#1239)', () => {
+  assert.equal(boxState.toString(), onscopeBoxState.toString());
+});
+
+test('restart opens nothing while the input box holds a draft, and with one it cannot read only when the owner asked (#1239)', () => {
+  const at = (screen, args = [], change = (x) => x) => {
+    const s = setup((desk) => change({ ...READY, 'repo list': { repos: [{ path: desk }] }, ...TERMINAL, ...tabs(desk, screen) }));
+    const r = s.open(asMaster(s), ['restart', ...args]);
+    const calls = s.calls().map((c) => c.a);
+    return { ...r, opened: calls.some((a) => a[1] === 'create'), read: calls.filter((a) => a[1] === 'read').map((a) => a[a.indexOf('--terminal') + 1]), shim: existsSync(join(s.home, 'shim-cwd')) };
+  };
+  for (const args of [[], ['--owner-asked']]) {
+    for (const screen of [{ draft: 'mock draft' }, { tail: BOX('! ls mock') }]) {
+      const r = at(screen, args);
+      assert.equal(r.code, 1);
+      assert.match(r.stderr, /the input box holds an unsent draft.*nothing was opened/);
+      assert.ok(!r.stderr.includes('mock'), 'the draft is never printed');
+      assert.ok(!r.opened && !r.shim, 'nothing opened, no settings written');
+      assert.deepEqual(r.read, ['t-1'], 'only the tab of this folder that runs a claude is read');
+    }
+  }
+  const unread = [[{ source: 'screen-unavailable' }], [{ tail: ['a dialog'] }], [{}, (x) => ({ ...x, 'terminal list': { terminals: [] } })], [{}, (x) => ({ ...x, 'terminal read': undefined })]];
+  for (const [screen, change] of unread) {
+    const r = at(screen, [], change);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /the input box could not be read.*--owner-asked/);
+    assert.ok(!r.opened);
+    assert.ok(at(screen, ['--owner-asked'], change).opened, 'the owner asked');
+  }
+  // Of two live tabs, one that cannot be read never hides a draft in the other, nor passes for empty beside an empty one.
+  const two = (first, second) => {
+    const s = setup((desk) => ({ ...READY, 'repo list': { repos: [{ path: desk }] }, ...TERMINAL, ...tabs(desk, {}, [{ handle: 't-2', connected: true, agentIdentity: 'claude', worktreePath: desk }]), 't-1': first, 't-2': second }));
+    return (args) => s.open(asMaster(s), ['restart', ...args]);
+  };
+  const EMPTY = { terminal: { source: 'screen', tail: BOX('❯') } };
+  assert.match(two(null, { terminal: { source: 'screen', tail: BOX('❯'), draft: 'mock' } })(['--owner-asked']).stderr, /holds an unsent draft/);
+  assert.match(two(EMPTY, null)([]).stderr, /could not be read/);
+  assert.equal(two(EMPTY, EMPTY)([]).code, 0);
+  // A draft that appears while onscope's start line is made: nothing opened, the settings file as before.
+  const late = setup((desk) => ({ ...READY, 'repo list': { repos: [{ path: desk }] }, ...TERMINAL, ...tabs(desk) }));
+  const settings = join(late.cfg, 'onscope', 'master-settings.json');
+  const before = readFileSync(settings, 'utf8');
+  const shim = join(late.cfg, 'onscope', 'bin', 'worker.mjs');
+  const answers = JSON.stringify({ ...READY, ...TERMINAL, ...tabs(late.desk, { draft: 'mock' }) });
+  writeFileSync(shim, `${readFileSync(shim, 'utf8')}{ const fs = process.getBuiltinModule('node:fs'); fs.writeFileSync(${JSON.stringify(settings)}, ${JSON.stringify(before + '\n')}); fs.writeFileSync(${JSON.stringify(join(late.home, 'answers.json'))}, ${JSON.stringify(answers)}); }\n`);
+  assert.match(late.open(asMaster(late), ['restart']).stderr, /holds an unsent draft/);
+  assert.ok(existsSync(join(late.home, 'shim-cwd')) && !late.calls().some((c) => c.a[1] === 'create'));
+  assert.equal(readFileSync(settings, 'utf8'), before);
+  assert.ok(at({}).opened, 'an empty box');
+  assert.ok(at({ tail: BOX('❯ Try "mock hint"') }).opened, 'a hint, which Orca leaves in the screen, holds nothing back');
+});
+
 test("restart opens a tab that resumes this conversation as the master, with Orca's variables cleaned", () => {
-  const s = setup({ ...READY, 'repo list': { repos: [{ path: '/elsewhere' }] }, 'repo add': { repo: { displayName: 'desk' } }, ...TERMINAL });
+  const s = setup((desk) => ({ ...READY, 'repo list': { repos: [{ path: '/elsewhere' }] }, 'repo add': { repo: { displayName: 'desk' } }, ...TERMINAL, ...tabs(desk) }));
   const r = s.open(asMaster(s), ['restart']);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, new RegExp(`^restarting the master in Orca: tab "onscope master" in project desk .*terminal term_1\\. In about 2 s it ends this master \\(pid ${process.pid}\\) and starts it there again with --resume ${SID}`));
@@ -374,5 +435,6 @@ test('open --resume --dry-run prints the plan and calls Orca for nothing; a bad 
   assert.match(none.open({}, ['open', '--resume']).stderr, /no earlier master conversation/);
   assert.equal(none.open({}, ['open', SID]).code, 1, 'an id needs --resume');
   assert.equal(none.open({}, ['restart', '--resume']).code, 1);
+  assert.match(none.open({}, ['open', '--owner-asked']).stderr, /^usage: /);
   assert.deepEqual(s.calls().concat(none.calls()), []);
 });

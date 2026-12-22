@@ -703,7 +703,7 @@ Append-only, one JSON object per line, beside `gemini-runs.jsonl` and apart from
 - **Counted by** `gemini-review.mjs runs [--since <date>]` as `asks: {asks, answered, kept, dismissed, kept_rate, by_kind}`: a refusal before sending (`off`, `input`, `size`, `secret`) and a `quota` skip with no `bytes` (inside a recorded window, nothing sent) are no ask.
 
 ## Heavy-check slots: heavy-slots.json
-At most `limit` heavy checks (a full test suite or a build) run at once on the machine (#481); the rest wait in a first-come queue. Written only by `scripts/lib/heavy-slot.mjs`, always under its lock (`heavy-slots.json.lock`, the side files above) and atomically. Taken by onscope's `npm test` (the whole suite; a run of named files takes none) and by the dev and dev-ops (trusted runs) checks, through each plugin's `scripts/lib/slot.mjs`.
+At most `limit` heavy checks (a full test suite or a build) run at once on the machine (#481); the rest wait in a first-come queue. Written only by `scripts/lib/heavy-slot.mjs`, always under its lock (`heavy-slots.json.lock`, the side files above) and atomically. Taken by onscope's `npm test` (the whole suite; a run of named files takes none) and by the dev and dev-ops (trusted runs) checks, through each plugin's `scripts/lib/slot.mjs`; and by the review lens's test and probe runs, through `heavy-slot.mjs run` (#1243).
 ```json
 { "limit": 2,
   "holders": [{ "id": "3f0c…", "pid": 41872, "start": "Sun Nov 22 02:14:03 2026", "label": "npm test", "cwd": "/Users/me/work/example-app", "since": "2026-11-22T02:14:05.120Z", "seen": 1795313645120 }],
