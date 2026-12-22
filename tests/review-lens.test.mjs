@@ -149,7 +149,7 @@ test('the self-tune gate reads the newest note from the last line, and its steps
 });
 
 // 2026-12-19: reviews report one finding per pattern with file:line evidence, nits capped at five and sent only to the
-// weekly follow-up issue; step 7 tunes daily on any missed, fixed or dismissed finding and self-tune.md keeps the old trigger.
+// weekly follow-up issue; step 7 tunes daily on any missed, fixed or dismissed finding.
 test('reviews group findings by pattern, need file:line, cap nits, and the self-tune gate is daily', () => {
   const step4 = read('skills/review/SKILL.md').split('## 4. Fix or card')[1].split('## 5.')[0];
   assert.match(step4, /one line listing every location \(`file:line`, comma-separated, cut at 10 with `and N more like it`\); the instances inside the destination are fixed and the rest of the same pattern is carded/);
@@ -164,7 +164,6 @@ test('reviews group findings by pattern, need file:line, cap nits, and the self-
   const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
   assert.match(step7, /Tune once a day: when the summary's `checks` show any `missed`, `fixed` or `dismissed` finding/);
   assert.doesNotMatch(step7, /30 or more/);
-  assert.match(read('skills/review/references/self-tune.md'), /Trigger text kept to restore[^\n]*`"reviews"` of 30 or more, or that note is more than 30 days old/);
 });
 
 // #813: a lens wrote guard samples with a shell here-document closed by EOF; one sample held its own EOF line, the

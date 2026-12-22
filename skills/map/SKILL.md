@@ -21,14 +21,14 @@ Run every step with `node "<onscope data>/bin/map.mjs" <command>`, where `<onsco
 ## Read before acting
 - `overview <domain>`: most-linked things, open threads, facts expiring soon, inbox count.
 - `show <domain> <type:name>` (a work thread too: `thread:<name>`), `search <domain> <words>`.
-- Read the map before a change across modules or folders. Show stale or struck facts as old, never as current truth.
+- Show stale or struck facts as old, never as current truth.
 
 ## Work thread (autosaved by you, never asks)
 `thread <domain> <name> --session ${CLAUDE_SESSION_ID} [options]`, whenever a step finishes or a decision is made:
 - `--destination "<in the user's words>"` at the start (rule 6). Set it yourself; a change keeps the old one in Decisions.
 - `--next`, `--decision`, `--blocker`, `--status in-progress|waiting|done|parked`, `--waiting "<question> [choice a | choice b]"` (once per open question, the choices in brackets at the end: map.mjs refuses a bare question; `[]` only for a truly open one; `--waiting ""` clears), `--nodes a,b`. A call with `--waiting` replaces every open question with the ones it gives, so a call with one `--waiting` drops the others: give every question still open, one `--waiting` each, in that one call. It replaces because the line is the open set: an answered question leaves by being left out.
-- `--decision`, `--blocker`, `--note`, `--park` and `--done` may repeat, kept in order, as `--waiting` and `--folder` do; any other flag with a value given twice is refused (nothing written).
-- Each value is folded to one line. A `--note` keeps up to 4000 characters (an Understanding fits); a longer one is refused with its length and the cap, and nothing is written. Every other one-line field keeps 500 characters; a longer one is cut, with a warning on stderr naming the field and both lengths.
+- `--decision`, `--blocker`, `--note`, `--park` and `--done` may repeat, kept in order, as `--waiting` and `--folder` do; no other flag may.
+- Each value is folded to one line. A `--note` holds up to 4000 characters (an Understanding fits; a longer one is refused), every other one-line field 500 (a longer one is cut).
 - `--done "<item> | <check and result>"`, once per item (repeats): the destination's done list. `<item>` alone or `<item> | unchecked: <why>` leaves it open; the same item again with a check replaces its line (bare, it keeps it); `--done ""` clears.
 - `--check ⏳|✅|"⚠️ <gap>"` at the end, after checking the result against the destination.
 - One session owns a thread (the first to write it). Another session only adds `--note "<text>"`, or starts on its own thread. `--take` makes it the owner when the user hands the work over and the owner no longer holds it: map.mjs refuses while the owner session still runs (the master included) or a worker is registered on that thread (a background one until it is closed), and allows it once the owner has ended, or to the master once it has moved that worker to another thread.

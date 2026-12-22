@@ -37,14 +37,12 @@ test('the master writes only an approval waiting, an owner question and one batc
   assert.doesNotMatch(rules, /outcomes only: one line each for a PR merged/);
   assert.doesNotMatch(rules, /report in one line what changed and `N still waiting`/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
-  const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, text only for three things:**'));
+  // 2026-12-22 (#1230): the skill points at rule 5 instead of repeating it.
+  const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, text only for the three things rules/master.md rule 5 names**'));
   assert.ok(line);
-  assert.match(line, /Nothing else gets text: not a worker's plan, a review or its findings, a go line, a single merge mid-batch, a watch re-armed/);
   // #1058: after the quiet rule the master still ended silent turns with a "(nothing to report)" line.
   assert.match(rules, /A silent event ends the turn with no reply text at all, never a placeholder such as `\(nothing to report\)`/);
-  assert.match(line, /ends the turn with no text at all, never a placeholder such as `\(nothing to report\)`/);
   assert.match(line, /Never repeat the whole pending list/);
-  assert.match(line, /No `N still waiting` trailer/);
   assert.doesNotMatch(skill, /PR merged; 1 still waiting/);
 });
 
@@ -108,8 +106,7 @@ test('the master starts its one line per worker message with [worker-name] and n
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
   assert.match(rules, /A line about a worker starts with its name in brackets, `\[api-refunds\] a7 deploy to live, รอในแท็บ pane`/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
-  const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, text only for three things:**'));
-  assert.match(line, /A line about a worker starts with `\[<worker>\]`/);
+  const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, text only for the three things'));
   assert.match(line, /no plugin can hide them/);
   assert.match(line, /`Skills restored`/);
 });
