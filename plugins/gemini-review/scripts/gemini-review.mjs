@@ -432,7 +432,11 @@ const MEMBER = new RegExp(`^${NAME}!?(?:\\??\\.${NAME}!?|\\??\\.?\\[(?:\\d{1,10}
 const memberRead = (v) => MEMBER.test(v) && /\??\.[A-Za-z_$]/.test(v);
 const inCode = (before) => {
   const b = before.replace(/\\./g, '');
-  return !/#|\/\/|\/\*/.test(b) && ['"', "'", '`'].every((q) => b.split(q).length % 2 === 1);
+  // A quote of one kind inside another opens nothing ('"', #1201), so the pairs are read in order too; the count stays, as
+  // a quote in a regex reads as a string's start.
+  let open = '';
+  for (const c of b) if (open ? c === open : /["'`]/.test(c)) open = open ? '' : c;
+  return !open && !/#|\/\/|\/\*/.test(b) && ['"', "'", '`'].every((q) => b.split(q).length % 2 === 1);
 };
 const regexLike = (v) => /\\[$()[\]{}.^*+?|/dDwWsSb]/.test(v) && /\[[^\]]{1,100}\]/.test(v) && !/[A-Za-z0-9]{20}/.test(v);
 // #1232: a verdict label in a code file's prose ("PASS: fail-closed works", beside the word FAIL), not a password: the key
@@ -483,6 +487,12 @@ const SECRET_FILES = [
   ['a Terraform variables or state file', (n) => /\.tfvars(\.json)?$/.test(n) || n === 'terraform.tfstate'],
 ];
 const unbackup = (n) => n.replace(/(?:\.(?:bak|backup|old|orig|save|swp)|~)+$/, '');
+// #1201: the refusal names the key, and a secret may sit in the key itself ("<token>_token": …): one with a part that is no
+// plain word (over 15 letters, more than 3 digits, or digits inside), or cut into many short parts as random letters are, is not shown.
+const shownKey = (k) => {
+  const p = parts(k).split('_').filter(Boolean);
+  return p.every((x) => /^[a-z]{0,15}\d{0,3}$/.test(x)) && (p.length < 4 || p.join('').length >= 3 * p.length) ? k : `not shown, ${k.length} characters`;
+};
 export function secretIn(diff, files = []) {
   for (const f of files) {
     const p = unbackup(f.toLowerCase());
@@ -503,11 +513,13 @@ export function secretIn(diff, files = []) {
     cont = /^[ +-]/.test(raw) && raw.endsWith('\\') && !raw.startsWith('+++') && !raw.startsWith('---') ? line.slice(1, -1).slice(-2000) : ''; // capped: a long chain stays linear
     if (line.startsWith('diff --git ')) { file = 'the diff'; old = null; inHeader = true; oldN = newN = null; } else if (line.startsWith('@@ ')) inHeader = false;
     const header = (inHeader || !whole) && headerFile(line);
-    if (header) { file = header; if (line[0] === '-') old = header; }
+    // A new file's lines have no number before its own @@ (#1201: a text with no diff --git line kept the last file's count).
+    if (header) { file = header; oldN = newN = null; if (line[0] === '-') old = header; }
     const hunk = /^@@ -(\d{1,10})(?:,\d{1,10})? \+(\d{1,10})(?:,\d{1,10})? @@/.exec(line);
     let at;
-    if (hunk) { oldN = +hunk[1]; newN = +hunk[2]; } else if (!header && newN !== null && /^[ +-]/.test(raw)) {
-      if (raw[0] === '-') at = oldN++; else { at = newN++; if (raw[0] === ' ') oldN++; }
+    if (hunk) { oldN = +hunk[1]; newN = +hunk[2]; } else if (!header && newN !== null && /^(?:[ +-]|$)/.test(raw)) {
+      // An empty line is a blank context line whose one space a paste lost.
+      if (raw[0] === '-') at = oldN++; else { at = newN++; if (raw[0] !== '+') oldN++; }
     }
     const where = (found) => ({ file, ...found, ...(at !== undefined ? { line: at } : {}) });
     const test = testPath(file) && (old === null || testPath(old));
@@ -521,9 +533,9 @@ export function secretIn(diff, files = []) {
     for (const [i, m] of [...own, ...pairs.matchAll(ASSIGN)].entries()) {
       const value = m[3] ?? m[4];
       const read = m[4] && code && i < own.length && !PROVIDER.test(value) && memberRead(value) && inCode(line.slice(1, m.index))
-        && !/#|\/\//.test(line.slice(m.index + m[0].length));
+        && !/#|\/\/|\/\*/.test(line.slice(m.index + m[0].length));
       if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && !fetchCredentials(m[1], value)
-        && !read && !(code && i < own.length && verdictLabel(line, m)) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return where({ kind: 'a password or token value', key: m[1] });
+        && !read && !(code && i < own.length && verdictLabel(line, m)) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return where({ kind: 'a password or token value', key: shownKey(m[1]) });
     }
   }
   return null;

@@ -34,7 +34,7 @@ const alive = (pid) => { try { return process.kill(pid, 0), true; } catch { retu
 
 function deafScript(dir, name = 'deaf.sh') {
   const f = join(dir, name);
-  writeFileSync(f, "#!/bin/sh\ntrap '' TERM\n: > \"$0.ready\"\nwhile :; do sleep 1; done\n");
+  writeFileSync(f, "#!/bin/sh\ntrap '' TERM\n: > \"$0.ready\"\ni=0; while [ $((i += 1)) -le 300 ]; do sleep 1; done\n");
   chmodSync(f, 0o755);
   return f;
 }

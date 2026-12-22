@@ -90,7 +90,20 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then slots="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; else slots="$RUNNER_TEMP/slots"; fi
           mkdir -p "$RUNNER_TEMP/home/.claude"
           tmp="/tmp/onscope-ci-${RUNNER_NAME// /-}" # a hosted runner's name has spaces
-          rm -rf "$tmp" && mkdir "$tmp"
+          # A child of a cancelled run may still write there (#1201: rm said "Directory not empty" and failed a green job): the
+          # folder is moved aside first, so its name is free, then removed with a few retries, else left with a warning.
+          cat > "$RUNNER_TEMP/clear.sh" <<'CLEAR'
+          if [ -e "$1" ] || [ -L "$1" ]; then mv "$1" "$1.old.$$"; fi
+          for d in "$1".old.*; do
+            for i in 1 2 3 4 5; do
+              rm -rf "$d" 2>/dev/null && continue 2
+              sleep "${CLEAR_WAIT:-1}"
+            done
+            echo "::warning::$d is still in use, left for the next run to clear"
+          done
+          CLEAR
+          bash "$RUNNER_TEMP/clear.sh" "$tmp"
+          mkdir "$tmp"
           {
             echo "HOME=$RUNNER_TEMP/home"
             echo "CLAUDE_CONFIG_DIR=$RUNNER_TEMP/home/.claude"
@@ -186,4 +199,4 @@ jobs:
       # By its own name, never "$TMPDIR": if the first step failed, TMPDIR is still the owner's.
       - name: remove the job's TMPDIR
         if: always()
-        run: rm -rf "/tmp/onscope-ci-${RUNNER_NAME// /-}"
+        run: '[ ! -f "$RUNNER_TEMP/clear.sh" ] || bash "$RUNNER_TEMP/clear.sh" "/tmp/onscope-ci-${RUNNER_NAME// /-}"'

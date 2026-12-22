@@ -202,3 +202,24 @@ test('the real Hurl on the fixture API: started from api-start, checked, and sto
   }
   assert.equal(up, false);
 });
+
+// #1201: node ends on a signal without its exit handlers, so a stopped run left the API it had started.
+test('a run stopped by a signal ends the API that api-start began', async () => {
+  const text = (f) => (existsSync(f) ? readFileSync(f, 'utf8').trim() : '');
+  const until = async (ok) => { for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 50)); return ok(); };
+  const gone = (pid) => { try { return process.kill(pid, 0), false; } catch (e) { return e.code === 'ESRCH'; } };
+  for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
+    const env = setup();
+    const file = join(env.root, 'qa', 'requirements.md');
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^api-start:.*$/m, () => 'api-start: echo $$ > api.pid; exec sleep 120'));
+    const k = spawn(process.execPath, [QA, 'run', '--url', 'http://127.0.0.1:1', '--root', env.root], { env, stdio: 'ignore' });
+    const ended = new Promise((r) => k.on('exit', (c, s) => r(c ?? s)));
+    assert.ok(await until(() => text(join(env.root, 'api.pid'))), sig);
+    const pid = Number(text(join(env.root, 'api.pid')));
+    k.kill(sig);
+    assert.equal(await ended, code, sig);
+    const stopped = await until(() => gone(pid));
+    if (!stopped) process.kill(pid, 'SIGKILL');
+    assert.ok(stopped, `${sig}: the API is gone`);
+  }
+});

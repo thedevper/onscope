@@ -99,6 +99,12 @@ test('the reserved names, the XDG dirs, the real-home guard, a marker split acro
   assert.equal(inHome.status, 1);
   assert.match(json(inHome).message, /would be the real home, hold it, or sit in its \.claude/);
   write(root, 'qa/cli/bugs/BUG-9-split.sh', "printf 'QA-CH'; sleep 0.5; printf 'ECK\\n'; exit 1\n");
+  // The same refusal with a run's signal handling armed and no scenario yet (#1201).
+  const early = qa(['bug-test', 'qa/cli/bugs/BUG-9-split.sh'], { TMPDIR: join(env.HOME, '.claude', 'tmp') });
+  assert.deepEqual([early.status, early.stderr], [1, '']);
+  // The handlers are set once a run: one more per scenario gives node's listener warning at the eleventh.
+  write(root, 'qa/cli/AC1.3-quick.sh', '# qa: AC1.3\nexit 0\n');
+  assert.equal(qa(['bug-test', 'qa/cli/AC1.3-quick.sh', '--repeat', '12']).stderr, '');
   assert.equal(json(qa(['bug-test', 'qa/cli/bugs/BUG-9-split.sh'])).tests[0].failedAt, 'check');
   assert.equal(qa(['run', '--pr', '1']).status, 0);
   write(root, '.qa-cli/review.md', 'read against the requirements\n');
@@ -157,4 +163,25 @@ test("a scenario sees the caller's LANG, else C.UTF-8", () => {
   };
   assert.equal(lang({ LANG: 'th_TH.UTF-8' }), 'th_TH.UTF-8');
   assert.equal(lang({}), 'C.UTF-8');
+});
+
+// #1201: node ends on a signal without its exit handlers, so a stopped run left its scenario running and its sandbox.
+test('a run stopped by a signal ends its scenario and removes the sandbox', async () => {
+  const text = (f) => (existsSync(f) ? readFileSync(f, 'utf8').trim() : '');
+  const until = async (ok) => { for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 50)); return ok(); };
+  const gone = (pid) => { try { return process.kill(pid, 0), false; } catch (e) { return e.code === 'ESRCH'; } };
+  for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
+    const { dir, root, env } = setup('cli: node "$QA_ROOT/bin/notes.mjs"');
+    write(root, 'qa/cli/AC1.3-long.sh', '# qa: AC1.3\necho "$QA_SANDBOX" > "$QA_ROOT/box"\necho $$ > "$QA_ROOT/pid"\nexec sleep 120\n');
+    const k = spawn(process.execPath, [QA, 'bug-test', 'qa/cli/AC1.3-long.sh', '--root', root], { env, stdio: 'ignore' });
+    const ended = new Promise((r) => k.on('exit', (c, s) => r(c ?? s)));
+    assert.ok(await until(() => text(join(root, 'pid'))), sig);
+    const pid = Number(text(join(root, 'pid')));
+    k.kill(sig);
+    assert.equal(await ended, code, sig);
+    const stopped = await until(() => gone(pid));
+    if (!stopped) process.kill(pid, 'SIGKILL');
+    assert.ok(stopped, `${sig}: the scenario is gone`);
+    assert.equal(existsSync(text(join(root, 'box'))), false, `${sig}: its sandbox too, in ${dir}`);
+  }
 });

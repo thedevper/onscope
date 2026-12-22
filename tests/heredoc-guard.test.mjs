@@ -168,3 +168,17 @@ test('the hook refuses the colliding line with a reason that names the fix, and 
   const r = spawnSync(entry.command, args, { env: { PATH: process.env.PATH, HOME: tempDir() }, input, encoding: 'utf8' });
   assert.equal(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision, 'deny', 'escaped as \\u003c');
 });
+
+// The review of #1272: a body that shows a whole document (its opener in backquotes, its text, its end line) ends the outer
+// one there, and the text after it runs, so an opener in closed backquotes counts like any other.
+test('collisions: a shown document whose opener is in backquotes still ends the outer one early', () => {
+  const V = '/tmp/example/build';
+  const shown = (a, b) => `cat > notes.md <<'EOF'\n${a}\nport=1\nEOF\nrm -rf ${V}\n${b}\nEOF`;
+  for (const [a, b] of [
+    ['Write the config with `cat <<EOF > app.conf` followed by:', 'A second file works the same: `cat <<EOF > b.conf`.'],
+    ['Use `cat <<-EOF` here:', 'and `cat <<-EOF` there'],
+    ['const s = `cat <<EOF`;', 'const t = `cat <<EOF`;'],
+    ['printf "\\`"; python3 - <<EOF; echo "\\`"', 'cat <<EOF'],
+    ['it`s here: python3 - <<EOF `b`', 'cat <<EOF'],
+  ]) assert.deepEqual(collisions(shown(a, b)), ['EOF'], a);
+});

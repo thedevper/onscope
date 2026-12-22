@@ -26,7 +26,7 @@ const OLD = { pid: 4242, start: 'Mon Nov 16 10:00:00 2026' };
 // SIGHUP, as a master did when respawn-pane -k hung its pane up (2026-11-15); it ends only when something ends it.
 function underClaude(args, env, { idle = false } = {}) {
   if (!env.HOME) throw new Error('tests must pass a temp HOME');
-  const body = idle ? 'trap "" HUP; "$@"; while :; do sleep 1; done' : '"$@"; exit $?';
+  const body = idle ? 'trap "" HUP; "$@"; i=0; while [ $((i += 1)) -le 300 ]; do sleep 1; done' : '"$@"; exit $?';
   const r = spawnSync('/bin/bash', ['-c', `exec -a claude /bin/sh -c '${body}' sh "$@"`, 'bash', process.execPath, join(ROOT, 'skills/master/scripts/restart.mjs'), ...args], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 20000 });
   return { code: r.status, signal: r.signal, stdout: r.stdout, error: r.error };
 }
@@ -645,7 +645,7 @@ test('restart.mjs --self in a cmux surface ends the master and types its line th
   writeFileSync(shell, '#!/bin/sh\n/bin/bash -c \'exec -a claude /bin/sh -c "$0" sh "$@"\' "$BODY" "$@"\nexit $?\n');
   chmodSync(shell, 0o755);
   const inShell = (args, extra = {}, { idle = false } = {}) => {
-    const BODY = idle ? 'trap "" HUP; "$@"; while :; do sleep 1; done' : '"$@"; exit $?';
+    const BODY = idle ? 'trap "" HUP; "$@"; i=0; while [ $((i += 1)) -le 300 ]; do sleep 1; done' : '"$@"; exit $?';
     const r = spawnSync(shell, [process.execPath, join(ROOT, 'skills/master/scripts/restart.mjs'), ...args], { env: { ...env, ...extra, BODY }, encoding: 'utf8', timeout: 20000 });
     return { code: r.status, stdout: r.stdout };
   };

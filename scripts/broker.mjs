@@ -241,8 +241,23 @@ const ECHO = /^echo(?: (?:(?!=)(?:[\w./:=,+%@-]|\$\?)+|"(?:[^"$\x60\\!]|\$\?)*"|
 const BARE = /^git push(?: (?:-q|--quiet))*((?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?)$/;
 // A read part in words the shell and the reader split alike: no glob, brace, redirect (2>&1 aside), backslash or expansion,
 // each of which can add an option or a file the reader did not see.
-// And no tail or head with no file: it would read the call's own stdin.
-const plainPart = (text) => !/^(?:tail|head)(?: -\S+)*$/.test(text) && !/[<>\\*?{}[\]$\x60!()#&]/.test(text.replace(/ 2>&1(?= |$)/g, '').replace(/'[^']*'|"[^"$\x60\\!]*"/g, '_'));
+const plainPart = (text) => !/[<>\\*?{}[\]$\x60!()#&]/.test(text.replace(/ 2>&1(?= |$)/g, '').replace(/'[^']*'|"[^"$\x60\\!]*"/g, '_'));
+// #1201: a read that names no file (cat, grep x, wc -l) reads the call's own stdin, and tail -f never ends: the push would hang.
+function neverEnds([prog, ...a]) {
+  if (!/^(?:cat|head|tail|wc|grep|rg)$/.test(prog)) return false;
+  if (prog === 'tail' && a.some((x) => /^-[a-zA-Z0-9]*[fF]|^--(?:follow|retry)/.test(x))) return true;
+  const search = /^(?:grep|rg)$/.test(prog);
+  const valued = search ? /^(?:-[a-zA-Z]*[ABCmef]|--(?:regexp|file|max-count|context))$/ : /^(?:-[a-zA-Z]*[nc]|--(?:lines|bytes))$/;
+  let pattern = search; // the first plain word is the pattern, unless -e or -f gives it
+  let files = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (search && /^(?:-[a-zA-Z]*[ef]$|--(?:regexp|file)\b)/.test(a[i])) pattern = false;
+    if (prog === 'grep' && /^(?:-[a-zA-Z]*[rR]|--(?:dereference-)?recursive$)/.test(a[i])) return false; // reads the folder
+    if (prog !== 'wc' && prog !== 'cat' && valued.test(a[i])) i++;
+    else if (!a[i].startsWith('-')) files++;
+  }
+  return files < (pattern ? 2 : 1);
+}
 async function joinedPush(input, worker, own, why) {
   const command = String(input.tool_input?.command ?? '').trim();
   if (/[^\S \n]|[\x00-\x09\x0b-\x1f\x7f]/.test(command)) return false; // a blank the shell keeps inside a word
@@ -284,7 +299,7 @@ async function joinedPush(input, worker, own, why) {
   };
   let push;
   let moved = false; // a fetch or a check before the push: it may refresh origin/<b>, which a bare lease compares against
-  let checked = false; // a check before the push: a bare push then waits, since its branch is read before the line runs
+  let checked = false; // a check before the push: a bare push, or one of HEAD, then waits, since its branch is read before the line runs
   for (const p of parts) {
     const [s, ...pipes] = p.steps;
     if (isPush(s)) {
@@ -301,6 +316,8 @@ async function joinedPush(input, worker, own, why) {
       if (fetch && !push) moved = true;
     } else if (p.steps.some((x) => words(x)[0] === 'cd')) {
       return no(p.text); // a second cd: the parts after it run in a folder not read here
+    } else if (neverEnds(words(s))) {
+      return no(p.text);
     } else if (!plainPart(p.text) || !folders.every((d) => readsOnly(p.text, { cwd: d, root: worker.worktree }))) {
       const line = command.slice(s.start, s.end).trim();
       if (!isCheck(line, words(s), s.out, folders, (path) => folders.every((d) => insideTree(path, d, worker.worktree)))) return no(p.text);
@@ -309,7 +326,7 @@ async function joinedPush(input, worker, own, why) {
   }
   if (moved && /--force-with-lease(?!=)/.test(push)) return no('a fetch or a check before a bare --force-with-lease');
   const bare = BARE.exec(push);
-  if (bare && checked) return no('a check before a push that names no branch');
+  if (checked && (bare || /[ :]HEAD(?![\w./-])/.test(push))) return no('a check before a push that names no branch');
   if (parts.length > 1) {
     if (await ofDeclared(input, dataDir())) return no('a deploy or a spend the owner declared');
     const asked = askedBySettings(worker.worktree, parts.filter((p) => p.text !== push).flatMap((p) => p.steps.map((s) => command.slice(s.start, s.end).trim())));
@@ -341,10 +358,10 @@ function bareOwn(worktree) {
 // The done-check: npm test (or npm run test, lint or build), node --test on plain words, a role's scripts/check.mjs, or one of
 // them run by onscope's done-check.mjs and heavy-slot.mjs, each script a real file of the worktree, of this onscope or of an
 // installed plugin. Whatever command stands after their `--` must be one of these too, so neither carries another.
-const CHECK_WORDS = /^((?:[\w./:@%+,~-][\w./:@%+,~=-]*|"[^"$\x60\\!]*"|'[^']*')(?: (?:[\w./:@%+,~-][\w./:@%+,~=-]*|"[^"$\x60\\!]*"|'[^']*'))*)(?: >>? ?(?:"?\$CLAUDE_JOB_DIR\/tmp\/[\w-][\w.-]*"?|([\w./-]+)))?(?: 2>&1)?$/;
+const CHECK_WORDS = /^((?:[\w./:@%+,~-][\w./:@%+,~=-]*|"[^"$\x60\\!]*"|'[^']*')(?: (?:[\w./:@%+,~-][\w./:@%+,~=-]*|"[^"$\x60\\!]*"|'[^']*'))*)(?: >>? ?(?:(?<q>"?)\$CLAUDE_JOB_DIR\/tmp\/[\w-][\w.-]*\k<q>|(?<to>[\w./-]+)))?(?: 2>&1)?$/;
 function isCheck(line, words, out, folders, within) {
   const m = CHECK_WORDS.exec(line);
-  if (!m || out.length > 1 || (m[2] && m[2] !== '/dev/null' && !within(m[2]))) return false;
+  if (!m || out.length > 1 || (m.groups.to && m.groups.to !== '/dev/null' && !within(m.groups.to))) return false;
   const plugins = join(configDir(), 'plugins');
   const script = (w, name) => {
     const p = w.replace(/^~(?=\/)/, () => homedir());
@@ -930,7 +947,8 @@ async function tagPush(input, worker, D, why = {}) {
     if (run(wt, 'config', '--bool', 'push.followTags').stdout.trim() === 'true') return no('push.followTags is true, so the push sends other tags too');
     const commitOf = (rev) => run(wt, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${rev}^{commit}`).stdout.trim();
     const at = commitOf(`refs/tags/${tag}`);
-    if (!at) return no(`${tag} is no tag of a commit in your clone`);
+    // On a disk blind to case, refs/tags/V1.2.3 resolves to the tag v1.2.3, and the push would make another name on origin (#1201).
+    if (!at || !run(wt, 'for-each-ref', '--format=%(refname)', `refs/tags/${tag}`).stdout.split('\n').includes(`refs/tags/${tag}`)) return no(`${tag} is no tag of a commit in your clone`);
     const ask = `ask \`[อนุมัติ] push tag ${tag} at ${at.slice(0, 12)} and publish the release? [push and publish | not yet]\`, run --approved on the answer, then run this same push`;
     const since = startedMs(worker);
     if (!Number.isFinite(since)) return no('your started in workers.json is not an ISO time, so no yes can be dated after it: ask the master, never edit workers.json');

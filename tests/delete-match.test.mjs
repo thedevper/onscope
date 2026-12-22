@@ -337,3 +337,26 @@ test('a single file, a file named for the call, and a delete outside interpreter
   ])
     assert.equal(interpDelete(cmd), undefined, cmd);
 });
+
+// #1201: the shell expands an unquoted here-document before any script reads it, and a script an earlier step of the
+// line wrote or replaced is not known to keep its stdin as data.
+test('an expansion in an unquoted here-document, and a script the line itself wrote, make the text code', () => {
+  const V = '/tmp/example/build';
+  const doc = (pre, post = '') => `${pre}node x.mjs <<'EOF'${post}\nrm -r ${V}\nEOF`;
+  for (const cmd of [doc(''), doc('git status && '), doc('head -3 x.mjs; '), doc("cat > y.mjs <<'A'\nq\nA\n"), doc('node x.mjs --inbox w && '), doc('node --check x.mjs && '), doc('git add x.mjs && '), `node x.mjs <<EOF\nrm -r ${V}\nEOF`, `node x.mjs <<'EOF'\n\${ rm -r ${V}; }\nEOF`])
+    assert.equal(interpDelete(cmd), undefined, cmd);
+  for (const cmd of [
+    `node x.mjs <<EOF\n$\\\n(rm -r ${V})\nEOF`,
+    `node x.mjs <<EOF\n\${ rm -r ${V}; }\nEOF`,
+    `node x.mjs <<EOF\n\${| rm -r ${V}; }\nEOF`,
+    `node x.mjs <<EOF\n\`rm -r ${V}\`\nEOF`,
+    doc("echo 'x' > x.mjs; "), doc('echo x >> ./x.mjs && '), doc('cp /bin/sh x.mjs && '), doc('printf x | tee x.mjs; '),
+    doc('ln -sf run.sh "x.mjs"\n'), doc("cat > x.mjs <<'A'\nq\nA\n"), doc('node() { sh; }; '), doc('node gen.mjs x.mjs; '), doc('node x.mjs --out x.mjs; '), doc('node y.mjs > x.mjs; '), doc('git mv y.mjs x.mjs; '), doc('git checkout main x.mjs; '), doc('alias node=sh\n'),
+    // Review of #1247: each clause of outputRuns that no case needed before.
+    `sh -c "echo 'rm -r ${V}' | node x.mjs"; git status`,
+    `(node x.mjs <<< 'rm -r ${V}')`,
+    `${doc('', ' > a.log')}\n$SHELL a.log`,
+    `${doc('', ' > a.log')}\nenv -S 'sh a.log'`,
+  ])
+    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+});

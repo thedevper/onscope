@@ -130,6 +130,9 @@ const answers = async (url) => {
 async function upServer(where) {
   if (await answers(where.url)) return null;
   if (!where.start) fail(3, `the API does not answer at ${where.url} and the requirements have no api-start: to start it: start it, or add api-start:`);
+  // A signal ends node without its exit handlers, and the API is in a group of its own, so it ran on (#1201). While Hurl
+  // runs (spawnSync) the signal is taken when Hurl ends.
+  for (const [sig, code] of [['SIGHUP', 129], ['SIGINT', 130], ['SIGTERM', 143]]) process.once(sig, () => process.exit(code));
   const child = spawn(where.start, { cwd: root, shell: true, detached: true, stdio: ['ignore', 2, 2] });
   const stop = () => {
     try {

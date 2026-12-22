@@ -54,7 +54,7 @@ for (const [shape, env] of [['an inherited env', ''], ['a clean env with a temp 
   test(`the preload fails the run, naming it, when a test leaves a detached child running (${shape}), and ends it`, () => {
     const pidFile = join(tempDir(), 'child.pid');
     const r = runOne(`const require = process.getBuiltinModule('node:module').createRequire(import.meta.url);
-  const c = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'leftover-468'], { ${env}detached: true, stdio: 'ignore' });
+  const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)', 'leftover-468'], { ${env}detached: true, stdio: 'ignore' });
   c.unref();
   writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));`);
     const pid = Number(readFileSync(pidFile, 'utf8'));
@@ -64,7 +64,7 @@ for (const [shape, env] of [['an inherited env', ''], ['a clean env with a temp 
     const left = alive(pid);
     if (left) process.kill(pid, 'SIGKILL');
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, new RegExp(`still running after it ended \\(now ended\\):\\n(# )?  pid ${pid}: \\S+ -e setInterval\\(\\(\\) => \\{\\}, 1000\\) leftover-468`));
+    assert.match(r.out, new RegExp(`still running after it ended \\(now ended\\):\\n(# )?  pid ${pid}: \\S+ -e setTimeout\\(\\(\\) => \\{\\}, 300000\\) leftover-468`));
     assert.equal(left, false, 'the leftover was ended');
   });
 }
@@ -85,7 +85,7 @@ for (const [sig, detached] of [['SIGTERM', true], ['SIGINT', false]]) {
 import { spawn } from 'node:child_process';
 import { renameSync, writeFileSync } from 'node:fs';
 test('slow', async () => {
-  const loop = (detached, code = '') => spawn(process.execPath, ['-e', code + 'setInterval(() => {}, 1000)', process.env.HOME], { detached, stdio: 'ignore' });
+  const loop = (detached, code = '') => spawn(process.execPath, ['-e', code + 'setTimeout(() => {}, 300000)', process.env.HOME], { detached, stdio: 'ignore' });
   const kids = [loop(false).pid, ${detached ? 'loop(true).pid' : 'loop(false, "process.on(\'SIGINT\', () => {});").pid'}];
   writeFileSync(${JSON.stringify(ready + '.part')}, JSON.stringify({ home: process.env.HOME, pids: [process.pid, process.ppid, ...kids] }));
   renameSync(${JSON.stringify(ready + '.part')}, ${JSON.stringify(ready)});
@@ -146,7 +146,7 @@ test('a node --test step stopped from outside before its summary is named, and t
 import { spawn } from 'node:child_process';
 import { renameSync, writeFileSync } from 'node:fs';
 test('slow', async () => {
-  const kid = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.env.HOME], { detached: true, stdio: 'ignore' });
+  const kid = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)', process.env.HOME], { detached: true, stdio: 'ignore' });
   writeFileSync(${JSON.stringify(ready + '.part')}, JSON.stringify({ step: process.ppid, kid: kid.pid }));
   renameSync(${JSON.stringify(ready + '.part')}, ${JSON.stringify(ready)});
   await new Promise((r) => setTimeout(r, 120000));
@@ -217,7 +217,7 @@ test('a run still going past its run limit (a test file that never ends) is stop
   writeFileSync(file, `import { test } from 'node:test';
 import { spawn } from 'node:child_process';
 test('passes, but leaves a check running', () => {
-  spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ${JSON.stringify(mark)}], { stdio: 'pipe' });
+  spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)', ${JSON.stringify(mark)}], { stdio: 'pipe' });
 });
 `);
   const env = { PATH: process.env.PATH, HOME: dir, ONSCOPE_TEST_RUN_LIMIT_S: '3', ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) };
@@ -259,7 +259,7 @@ test('a run that ends its children passes the leftover check', () => {
 // nothing: no throwaway HOME is made while it waits, and a SIGTERM then ends it at once.
 test('npm test waits for a heavy-check slot when they are all held, saying so; a file run does not wait', async (t) => {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)'], { stdio: 'ignore' });
   let runner;
   // Before tempDir()'s hook: the runner's HOME is that dir. SIGTERM, not SIGKILL: a runner that wrongly started the
   // suite stops all of it on SIGTERM (#472).
@@ -358,7 +358,7 @@ test('a run whose own HOME was removed while it ran says so and names the sweep 
   mkdirSync(join(dir, 'real-tmp'));
   symlinkSync(join(dir, 'real-tmp'), join(dir, 'link-tmp'));
   const r = runOne(`const { rmSync, realpathSync } = process.getBuiltinModule('node:fs');
-  const c = process.getBuiltinModule('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', realpathSync.native(process.env.HOME) + '/swept-845'], { env: { PATH: process.env.PATH }, detached: true, stdio: 'ignore' });
+  const c = process.getBuiltinModule('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)', realpathSync.native(process.env.HOME) + '/swept-845'], { env: { PATH: process.env.PATH }, detached: true, stdio: 'ignore' });
   c.unref();
   writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));
   rmSync(process.env.HOME, { recursive: true, force: true });
@@ -373,4 +373,37 @@ test('a run whose own HOME was removed while it ran says so and names the sweep 
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /this run's HOME \(\S+link-tmp\/onscope-suite-\S+\) was removed while the run lived; each sweep removal is logged in \S+onscope-sweep\.log/);
   assert.doesNotMatch(r.out, /could not list the processes|wrote the onscope data folder/, 'the removal is the one cause named');
+});
+
+// #1201: a green job went red when the last step's rm met a folder a cancelled run's child still wrote to.
+test("the workflow's cleanup frees the job's folder name, retries, and leaves a busy folder with a warning", () => {
+  const yml = readFileSync(join(ROOT, '.github/workflows/test.yml'), 'utf8');
+  const script = /<<'CLEAR'\n([\s\S]*?)\n *CLEAR\n/.exec(yml)[1].replace(/^ {10}/gm, '');
+  assert.equal(yml.match(/bash "\$RUNNER_TEMP\/clear\.sh"/g).length, 2, 'the first and the last step');
+  const dir = tempDir();
+  const tmp = join(dir, 'ci-x');
+  writeFileSync(join(dir, 'clear.sh'), script);
+  const clear = (env) => spawnSync('bash', ['-e', join(dir, 'clear.sh'), tmp], { encoding: 'utf8', env: { PATH: process.env.PATH, CLEAR_WAIT: '0.05', ...env } });
+  assert.deepEqual([clear().status, readdirSync(dir)], [0, ['clear.sh']], 'nothing to clear');
+  mkdirSync(join(tmp, 'a', 'b'), { recursive: true });
+  assert.deepEqual([clear().status, readdirSync(dir)], [0, ['clear.sh']]);
+  // A leftover link that leads nowhere holds the name too.
+  symlinkSync(join(dir, 'gone'), tmp);
+  assert.deepEqual([clear().status, readdirSync(dir)], [0, ['clear.sh']]);
+  // Emptied at the fifth try: no warning.
+  mkdirSync(tmp);
+  const bin = tempDir();
+  writeFileSync(join(bin, 'rm'), `#!/bin/sh\necho x >> '${bin}/tries'\n[ "$(wc -l < '${bin}/tries')" -ge 5 ] && exec /bin/rm "$@"\nexit 1\n`, { mode: 0o755 });
+  const late = clear({ PATH: `${bin}:${process.env.PATH}` });
+  assert.deepEqual([late.status, late.stdout, readdirSync(dir)], [0, '', ['clear.sh']]);
+  // A folder that cannot be emptied stands for one still written to: the name is free, the job goes on.
+  mkdirSync(join(tmp, 'busy'), { recursive: true });
+  writeFileSync(join(tmp, 'busy', 'f'), '');
+  chmodSync(join(tmp, 'busy'), 0o500);
+  const r = clear();
+  for (const d of readdirSync(dir)) if (d.startsWith('ci-x')) chmodSync(join(dir, d, 'busy'), 0o700);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^::warning::.*ci-x\.old\.\S+ is still in use/m);
+  assert.equal(existsSync(tmp), false);
+  assert.deepEqual([clear().status, readdirSync(dir)], [0, ['clear.sh']], 'the next run clears it');
 });

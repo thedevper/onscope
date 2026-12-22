@@ -257,31 +257,44 @@ export const usedNames = (x) => [...(x.src ?? x.t).matchAll(/\$(?:\{([A-Za-z_]\w
 
 // A here-document's delimiter word from i (after << or <<-), read as the shell reads it: quotes and backslashes
 // dropped, and any of them makes its text literal (quoted: no $(…) runs in it). end: the index after the word.
+// <<$'EOF' ends at EOF; <<$"EOF" ends at EOF in bash and sh and at $EOF in zsh (alt), so the first of the two ends it (#1201).
 function delimiter(line, i) {
   while (/[ \t]/.test(line[i] ?? '')) i++;
   let word = '';
+  let alt = ''; // zsh's reading, kept beside word: it differs only by the $ of each $"
   let quoted = false;
+  const add = (t, z = t) => {
+    word += t;
+    alt += z;
+  };
   for (; i < line.length && !/[\s;&|<>()]/.test(line[i]); i++) {
     const ch = line[i];
-    if (ch === '\\') {
+    if (ch === '$' && line[i + 1] === "'") {
       quoted = true;
-      word += line[++i] ?? '';
+      const [t, e] = ansiC(line, i + 2);
+      add(t);
+      i = e;
+    } else if (ch === '$' && line[i + 1] === '"') add('', '$');
+    else if (ch === '\\') {
+      quoted = true;
+      add(line[++i] ?? '');
     } else if (ch === "'" || ch === '"') {
       quoted = true;
       const e = line.indexOf(ch, i + 1);
-      word += line.slice(i + 1, e < 0 ? line.length : e);
+      add(line.slice(i + 1, e < 0 ? line.length : e));
       i = e < 0 ? line.length : e;
-    } else word += ch;
+    } else add(ch);
   }
-  return { word, quoted, end: i };
+  return { word, alt, quoted, end: i };
 }
+const ends = (text, h) => [h.word, h.alt].includes(h.strip ? text.replace(/^\t+/, '') : text);
 // The index of the newline that ends here-document h's delimiter line, its text starting after the newline at k (or
 // the line's end when no such line comes).
 function docEnd(line, k, h) {
   for (let j = k + 1; ; ) {
     const e = line.indexOf('\n', j);
     const text = line.slice(j, e < 0 ? line.length : e);
-    if ((h.strip ? text.replace(/^\t+/, '') : text) === h.word || e < 0) return e < 0 ? line.length : e;
+    if (ends(text, h) || e < 0) return e < 0 ? line.length : e;
     j = e + 1;
   }
 }
@@ -457,6 +470,12 @@ export function shellWords(line, depth = 0, offset = 0, tick = false, seen = new
   const cut = (piped = false) => {
     end();
     next = '';
+    // env expands ${NAME} in its -S string itself, so quotes do not make that text literal (env -S '${X} push', #1201).
+    const env = cur.w.findIndex((x) => /(?:^|\/)env$/.test(x.t));
+    if (env >= 0) cur.w.forEach((x, i) => {
+      const split = /^(?:-[a-zA-Z]*S|--s)/;
+      if (i > env && x.t.includes('${') && (split.test(x.t) || (i > env + 1 && split.test(cur.w[i - 1].t)))) x.dyn = true;
+    });
     // unsure: the command holds a $(( )) the shells may end in different places, in any word (a < target too), or a
     // funsub.
     if (cur.w.length || cur.here || cur.out.length || cur.unsure) {
@@ -539,8 +558,8 @@ export function shellWords(line, depth = 0, offset = 0, tick = false, seen = new
         for (let j = k + 1; ; ) {
           const e = line.indexOf('\n', j);
           const text = line.slice(j, e < 0 ? line.length : e);
-          if ((h.strip ? text.replace(/^\t+/, '') : text) === h.word || e < 0) {
-            h.cmd.body += line.slice(k + 1, e < 0 && text !== h.word ? line.length : j);
+          if (ends(text, h) || e < 0) {
+            h.cmd.body += line.slice(k + 1, e < 0 && !ends(text, h) ? line.length : j);
             k = e < 0 ? line.length : e;
             break;
           }
@@ -570,7 +589,7 @@ export function shellWords(line, depth = 0, offset = 0, tick = false, seen = new
       else {
         const h = delimiter(line, k + 1);
         if (h.word) {
-          heredocs.push({ word: h.word, strip, cmd: cur });
+          heredocs.push({ ...h, strip, cmd: cur });
           cur.hereQuoted = h.quoted && cur.hereQuoted !== false; // 'EOF', "E"OF or \EOF: the text runs no $(…)
           k = h.end - 1;
         }

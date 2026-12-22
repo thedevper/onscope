@@ -76,7 +76,7 @@ test('leaves a folder it cannot remove', (t) => {
 // #488: an after hook gets no test timeout, so endChild must never wait forever: a spawn that failed has no pid and
 // never emits 'exit'.
 test('endChild ends a live child and waits for it, and returns at once for one whose spawn failed', async () => {
-  const live = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const live = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)'], { stdio: 'ignore' });
   await Promise.all([live].map(endChild)); // as the hooks call it: map's index must not become a signal
   assert.equal(live.signalCode, 'SIGKILL');
   const failed = spawn(join(tmpdir(), 'onscope-no-such-binary-488'), [], { stdio: 'ignore' });

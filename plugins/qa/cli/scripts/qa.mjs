@@ -230,7 +230,19 @@ function removeBox(dir) {
   }
 }
 
+// The scenario running now: a signal ends node without its exit handlers, and the scenario is in a group of its own, so
+// it ran on, its sandbox left behind (#1201).
+let stopScenario = () => {};
+let armed = false;
+function stopOnSignal() {
+  if (armed) return;
+  armed = true;
+  process.on('exit', () => stopScenario());
+  for (const [sig, code] of [['SIGHUP', 129], ['SIGINT', 130], ['SIGTERM', 143]]) process.once(sig, () => process.exit(code));
+}
+
 function runScenario(meta, file, sessions) {
+  stopOnSignal();
   const box = sandbox(meta, sessions);
   const cmd = file.endsWith('.sh') ? 'bash' : process.execPath;
   const ms = setting(meta, 'cli-timeout') * 1000;
@@ -248,6 +260,10 @@ function runScenario(meta, file, sessions) {
         process.kill(-child.pid, 'SIGKILL');
       } catch {}
     };
+    stopScenario = () => {
+      kill();
+      removeBox(box.dir);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       kill();
@@ -258,6 +274,7 @@ function runScenario(meta, file, sessions) {
     });
     child.stderr.on('data', (d) => (stderr = keep(stderr, d)));
     const end = (p) => {
+      stopScenario = () => {};
       removeBox(box.dir);
       const r = scenarioResult({ ...p, stdout, stderr, timedOut, marked: mark.seen });
       done({ file, ...r, ids: testIds(file, readFileSync(join(root, file), 'utf8')), output: `${stdout}${stderr}`.slice(-4000) });

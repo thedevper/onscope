@@ -245,3 +245,22 @@ test('nested $(( )) read in linear time', () => {
   assert.ok(shellWords(funs).length < 200, `${shellWords(funs).length} commands`);
   assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
 });
+
+// #1201: bash and zsh end <<$'EOF' at EOF; <<$"EOF" ends at EOF in bash and at $EOF in zsh, so what follows either is read.
+test("a here-document tag in $'…' or $\"…\" ends where the shell ends it", () => {
+  const names = (line) => shellWords(line).map((c) => c.w.map((x) => x.t).join(' '));
+  assert.deepEqual(names("cat <<$'EOF'\nhi $(x)\nEOF\nls -l"), ['cat', 'ls -l']);
+  assert.deepEqual(names("cat <<-E$'O\\x46'\nhi\n\tEOF\nls -l"), ['cat', 'ls -l']);
+  assert.deepEqual(names('cat <<$"EOF"\nhi\nEOF\nls -l'), ['cat', 'ls -l']);
+  assert.deepEqual(names('cat <<$"EOF"\nhi\n$EOF\nls -l'), ['cat', 'ls -l']);
+  for (const end of ['EOF', '$EOF']) assert.deepEqual(names(`cat <<$"E"OF\nhi\n${end}\nls -l`), ['cat', 'ls -l'], end);
+  assert.deepEqual(names("cat <<\\$'E'\nhi\n$E\nls -l"), ['cat', 'ls -l']); // an escaped $ is a plain one
+  assert.deepEqual(names('x=$(cat <<$"EOF"\n)\nEOF\n); ls -l').at(-1), 'ls -l');
+  assert.deepEqual(names('cat <<$EOF\nhi\nEOF\n$EOF\nls -l'), ['cat', 'ls -l']); // a bare $ is part of the tag
+});
+
+test('env expands ${NAME} in its -S string, so such a word is no literal in any quotes', () => {
+  const dyn = (line) => shellWords(line)[0].w.at(-1).dyn;
+  for (const line of ["env -S '${X} push'", "env -i -S'${X} push'", "/usr/bin/env --split-string='${X} push'", "sudo env -S '${X} push'"]) assert.equal(dyn(line), true, line);
+  for (const line of ["env -S 'ls -l'", "env A=1 echo '${X}'", "grep -S '${X}'", "env -S 'ls' '${X}'"]) assert.equal(dyn(line), false, line);
+});

@@ -365,6 +365,13 @@ function xargsSafe(w) {
 const isShell = (name) => /^(eval|source|\.)$/.test(name) || SHELLS.test(name);
 // A wrapper or shell named by its path (/usr/bin/env, /usr/bin/sudo) is that program; only a word in program place.
 const byName = (x) => (x && !x.dyn && x.t.includes('/') && Object.hasOwn(WRAPPERS, basename(x.t)) ? { ...x, t: basename(x.t) } : x);
+// zsh runs =pkill as the pkill its PATH names (#1201), a wrapper too (=sudo kill 1); bash finds no such command.
+const unEquals = (w) => (w?.[0]?.src?.startsWith('=') ? [{ ...w[0], t: w[0].t.slice(1), src: w[0].src.slice(1) }, ...w.slice(1)] : w);
+const unwrap = (w, onSet) => {
+  let r = skipWrapper(w, onSet);
+  while (!r.uncertain && unEquals(r.w) !== r.w) r = skipWrapper(unEquals(r.w), onSet);
+  return r;
+};
 // A word the shell expands where pgrep would read it as it is: ~ and zsh's =cmd at its start, or a { } brace.
 const expands = (x) => x.dyn || x.sub || x.glob || x.br || /^[~=]/.test(x.src ?? x.t);
 // The compound commands a pipeline stage may be ({ }, if, while, until, for, select, case), by their first words.
@@ -406,8 +413,8 @@ export function killCommands(line, named = mentions(line)) {
     const fed = unread || c.here;
     let set = false; // a leading assignment or env word names the word (PAGER='pkill …' man ls)
     const onSet = (x) => ((set ||= mentions(x.t)), true);
-    let r = skipWrapper(c.w, onSet);
-    while (!r.uncertain && r.w?.length && byName(r.w[0]) !== r.w[0]) r = skipWrapper([byName(r.w[0]), ...r.w.slice(1)], onSet);
+    let r = unwrap(c.w, onSet);
+    while (!r.uncertain && r.w?.length && byName(r.w[0]) !== r.w[0]) r = unwrap([byName(r.w[0]), ...r.w.slice(1)], onSet);
     const w = r.w;
     if (r.uncertain) {
       if (mentions(raw) || (fed && named)) out.push(unreadable(raw));
@@ -607,13 +614,13 @@ export function killPids(line, depth = 0) {
   // A text a runner runs is read only when it may hold a kill, and to a fixed depth.
   if (depth && (depth > 8 || !mayKill(line))) return out;
   for (const c of shellWords(line)) {
-    const r = skipWrapper(c.w, () => true);
+    const r = unwrap(c.w, () => true);
     let w = r.uncertain ? undefined : r.w;
     // coproc runs the command after it, or after a NAME a compound command follows (coproc X { kill 1; }, coproc X if
     // kill 1; …), and a coproc inside its { … } is read the same way (coproc { coproc kill 1; }, #1122).
     while (w?.[0]?.t === 'coproc' && !w[0].dyn) {
       const rest = w.slice(/^[A-Za-z_]\w*$/.test(w[1]?.t ?? '') && /^(\(|(\{|\[\[|if|while|until|for|case|select)$)/.test(w[2]?.t ?? '') ? 2 : 1);
-      const r2 = skipWrapper(rest, () => true);
+      const r2 = unwrap(rest, () => true);
       w = r2.uncertain ? undefined : r2.w;
     }
     // sudo -s, sudo -i: the wrapper's own shell reads the here-document or here-string (sudo -s <<< 'kill 1').

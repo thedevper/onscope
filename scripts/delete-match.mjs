@@ -195,8 +195,11 @@ const runsFile = (name, args) => {
 // the interpreter is the stage's first word (no VAR=…, env or sudo before it: PYTHONINSPECT, NODE_OPTIONS), at the top
 // level of the line itself (no group, loop, substitution or sh -c string), every file the line writes from there on is
 // plain text (LOGS), the stages it is piped into only show text (READERS) or are such a script too, and no later command
-// is a shell, source, eval, inline code or a file of LOGS. An unquoted here-document's $(…) or backquote is run by the
-// shell itself, before the script reads it. Any other shape is read as code, as before #1244.
+// is a shell, source, eval, inline code or a file of LOGS. Any $ or backquote in an unquoted here-document makes it code:
+// the shell runs $(…), also as $, a backslash-newline and (…), and bash 5.3's ${ …; }, before the script reads it (#1201).
+// So does an earlier command of the line that writes or names the script's file (cp /bin/sh x.mjs; node x.mjs <<…), unless
+// it only shows text, stages it (git add) or is a run or a --check of that same script. Any other shape is read as code,
+// as before #1244.
 const LOGS = /^\/dev\/null$|\.(?:log|txt|jsonl?|md|csv|out|err)$/
 // No sort (-o FILE), uniq (IN OUT), rg (--pre CMD), sed or awk: each can write a file or run a command.
 const READERS = /^(?:cat|head|tail|grep|egrep|fgrep|jq|wc|cut|tr|nl|column|tee)$/
@@ -205,10 +208,17 @@ const outputRuns = (all, i, command) => {
   const c = all[i]
   const first = n => base(n.w[0]?.t ?? '')
   const top = all.filter(n => n.line === command)
-  // For a worker's report any $ counts: the shell also runs $, a backslash-newline and (…), and bash 5.3's ${ …; }.
-  const runs = ownReport(first(c), c.w.slice(1)) ? /[$`]/ : /\$\(|`/
-  if (c.line !== command || c.depth || !INTERP.test(first(c)) || (c.here && !c.hereQuoted && runs.test(c.body))) return true
+  if (c.line !== command || c.depth || !INTERP.test(first(c)) || (c.here && !c.hereQuoted && /[$`]/.test(c.body))) return true
   if (top.some(n => n.inSub || BLOCK.test(first(n)))) return true
+  const script = base(c.w.slice(1).find(x => !x.t.startsWith('-'))?.t ?? '')
+  const names = x => base(x.t) === script
+  const runsIt = a => {
+    const at = a.findIndex(x => x.t !== '--check')
+    return at >= 0 && names(a[at]) && a.filter(names).length === 1
+  }
+  const shows = n => READERS.test(first(n)) ? first(n) !== 'tee'
+    : first(n) === 'git' ? n.w[1]?.t === 'add' : first(n) === first(c) && runsIt(n.w.slice(1))
+  if (top.slice(0, top.indexOf(c)).some(n => [...n.out, ...(shows(n) ? [] : n.w)].some(names))) return true
   let stage = true
   for (const n of top.slice(top.indexOf(c))) {
     if (n.out.some(x => !LOGS.test(x.t))) return true

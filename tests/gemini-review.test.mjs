@@ -1814,3 +1814,19 @@ test('run log: a run that sent a diff logs bytes, files, findings, agy version a
   const empty = run(dir, 'clean', ['run', 'HEAD', 'HEAD']);
   assert.deepEqual([empty.runs[0].bytes, empty.runs[0].files], [undefined, undefined]);
 });
+
+// #1201: found in the review of #1227.
+test('the secret refusal names the right line, never a key that may be a secret, and reads /* and nested quotes', () => {
+  const V = 'Zq8vK2mXLp9wR4tY';
+  const found = (body, name = 'a.js') => secretIn(`diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n${body}`);
+  assert.equal(found(`@@ -1,3 +1,4 @@\n one\n\n two\n+password = "${V}"`).line, 4, 'a blank context line that lost its space');
+  assert.equal(found(`@@ -7,3 +1,2 @@\n one\n\n-password = "${V}"`).line, 9, 'on the old side too');
+  const two = (hunk) => secretIn(`--- a/a.py\n+++ b/a.py\n@@ -10 +10 @@\n one\n--- a/b.py\n+++ b/b.py\n${hunk}+password = "${V}"`);
+  assert.deepEqual([two('').file, two('').line, two('@@ -3 +3 @@\n').line], ['b.py', undefined, 3], "the last file's count is not the next one's");
+  const key = (k) => found(`@@ -1 +1 @@\n+"${k}": "${V}"`, 'a.json').key;
+  for (const k of [`${V}_token`, `${V.toLowerCase()}_token`, 'ZqKvKmXLpHwRtYbN_secret', 'zqkvkmxlphwrtybn_token', 'a1b2c3d4_password']) assert.equal(key(k), `not shown, ${k.length} characters`, k);
+  for (const k of ['password', 'githubToken', 'AWS_SECRET_ACCESS_KEY2', 'my_db_password1', 'SECRET_KEY_BASE', 'x-api-token']) assert.equal(key(k), k);
+  const js = (l) => found(`@@ -1 +1 @@\n+${l}`)?.kind;
+  for (const l of ['password: My.Password! /* the real one */', `const q = '"'; const t = " password: My.Password! ";`, 'const q = "\'", t = \' password: My.Password! \';']) assert.equal(js(l), 'a password or token value', l);
+  for (const l of ['password: url.password!', `const q = "'x'", o = { password: url.password! };`]) assert.equal(js(l), undefined, l);
+});

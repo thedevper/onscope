@@ -325,4 +325,29 @@ test('#1264: a yes given after a no counts, and a window never carries one from 
   yes(s, windowed(4));
   assert.match((await outcome(s, TAG)).queued.pushAsks, /^no yes names tag v1\.2\.3/);
 });
+
+// #1201: found in the review of #1267.
+test('#1201: a push of HEAD after a check, an unbalanced redirect quote and a read with no file wait', async () => {
+  const s = setup();
+  git(s.wt, 'commit', '-q', '--allow-empty', '-m', 'work');
+  writeFileSync(join(s.wt, 'a.txt'), 'x\n');
+  const T = '$CLAUDE_JOB_DIR/tmp/t.log';
+  for (const c of ['git push origin HEAD; npm test', 'git status && git push origin HEAD', `${OWN}; npm test > "${T}" 2>&1`, `${OWN}; npm test > ${T}`,
+    `${OWN}; grep -c x a.txt`, `${OWN}; grep -e x a.txt`, `${OWN}; grep -rn x`, `${OWN}; tail -n 3 a.txt`, `${OWN}; wc -l a.txt`, `${OWN}; cat a.txt | tail -1`, `${OWN}; cat -- a.txt`, `${OWN}; grep -c -- x a.txt`])
+    assert.deepEqual(await outcome(s, c), { allow: true }, c);
+  for (const [c, part] of [
+    ['npm test && git push origin HEAD', 'a check before a push that names no branch'],
+    ['npm test; git push -u origin HEAD 2>&1 | tail -3', 'a check before a push that names no branch'],
+    [`${OWN}; npm test > "${T}`, 'npm test'], [`${OWN}; npm test > ${T}"`, 'npm test'],
+    ...['cat', 'cat -', 'grep x', 'grep -e x', 'grep -A 3 x', 'wc', 'wc -l', 'tail -n 3', 'tail -f a.txt', 'tail -5F a.txt', 'tail --follow=name a.txt', 'head -c 9', 'cat | tail -1', 'cat --', 'grep -- x', 'grep -e x --'].map((x) => [`${OWN}; ${x}`, x]),
+  ]) {
+    const { queued } = await outcome(s, c);
+    assert.ok(queued?.pushAsks?.startsWith(`"${part}`), `${c}: ${queued?.pushAsks}`);
+  }
+});
+
+test('#1201: a yes for a tag name that only a case-blind disk finds pushes nothing', async () => {
+  const s = setup({ approvals: (c) => [question(c, { what: `[อนุมัติ] push tag V1.2.3 at ${c.slice(0, 12)} and publish the release? [push and publish | not yet]` })] });
+  assert.match((await outcome(s, 'git push origin refs/tags/V1.2.3')).queued.pushAsks, /^V1\.2\.3 is no tag of a commit in your clone/);
+});
 });

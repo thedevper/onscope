@@ -9,7 +9,7 @@ import { copyFileSync, linkSync, mkdirSync, readFileSync, symlinkSync, writeFile
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
-import { exeLink, isClaudeExe, killCommands, outside, pgrepArgs, processTable } from '../scripts/kill-guard.mjs';
+import { exeLink, isClaudeExe, killCommands, killPids, outside, pgrepArgs, processTable } from '../scripts/kill-guard.mjs';
 import { dataDir } from '../scripts/lib/paths.mjs';
 
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
@@ -775,4 +775,13 @@ test('an interpreter\'s code that names the tool in an argv list is unreadable',
     assert.ok(killCommands(c).some((k) => k.unreadable), c);
   assert.deepEqual(killCommands(`python3 tools/report.py --args "['${T}', '-f', 'x']"`), [], 'a script file\'s argument is its data');
   assert.deepEqual(killCommands(`python3 tools/report.py -e "['${T}', '-f', 'x']"`), [], 'a script file\'s -e is its own option');
+});
+
+// #1201: zsh runs =pkill as pkill, and a kill after a <<$'EOF' document is a command, not its text.
+test("zsh's =pkill and a line after a <<$'EOF' document are read", () => {
+  const x = { prog: 'pkill', args: ['-f', 'x'] };
+  for (const line of ['=pkill -f x', 'sudo =pkill -f x', 'ls; =pkill -f x', "cat <<$'EOF'\nhi\nEOF\npkill -f x", 'cat <<$"EOF"\nhi\nEOF\npkill -f x']) assert.deepEqual(killCommands(line), [x], line);
+  assert.deepEqual(killCommands("grep '=pkill -f x' notes.md"), []);
+  for (const line of ['=kill -9 1', '=env kill 1', '=sudo kill 1', 'sudo =env kill 1', '=sudo =kill 1']) assert.deepEqual(killPids(line), [1], line);
+  for (const line of ['=sudo pkill -f x', '=sudo =pkill -f x']) assert.deepEqual(killCommands(line), [x], line);
 });

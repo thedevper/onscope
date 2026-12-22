@@ -62,7 +62,7 @@ const a = process.argv.slice(2);
 const prompt = a[a.indexOf('-p') + 1];
 const conv = a.includes('--conversation') ? a[a.indexOf('--conversation') + 1] : 'c-new';
 const [verb, ...rest] = prompt.split(' ');
-if (verb === 'sleep') { writeFileSync(rest[0], String(process.pid)); setInterval(() => {}, 1000); }
+if (verb === 'sleep') { writeFileSync(rest[0], String(process.pid)); setTimeout(() => {}, 300000); }
 else if (verb === 'exit') process.exit(Number(rest[0]));
 else if (verb === 'nohook') console.log(JSON.stringify({ status: 'SUCCESS', conversation_id: conv, response: 'done', num_turns: 1 }));
 else {
@@ -303,20 +303,27 @@ test('the wrapper fails closed: missing policy, no node, crash, hang, junk or ba
   }
 });
 
+// A pid file is there before its text is: read then, it gave pid 0, the test's own group, which is never gone (#1201).
+const pidIn = async (f) => {
+  for (let i = 0; i < 200 && !(existsSync(f) && readFileSync(f, 'utf8')); i++) await new Promise((r) => setTimeout(r, 50));
+  const text = readFileSync(f, 'utf8');
+  assert.match(text, /^[1-9]\d*$/, `${f} holds a pid`);
+  return Number(text);
+};
+
 test('a TERM, INT or HUP to the wrapper prints the deny, ends the policy and leaves no temp file, under each shell', async () => {
   for (const shell of SHELLS) {
     for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
       const dir = tempDir();
       const log = runFiles();
       const pidFile = join(dir, 'policy.pid');
-      const hang = script(dir, 'hang.mjs', `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 1e6);`);
+      const hang = script(dir, 'hang.mjs', `import { writeFileSync } from 'node:fs'; const f = ${JSON.stringify(pidFile)}; writeFileSync(f, ''); setTimeout(() => writeFileSync(f, String(process.pid)), 200); setTimeout(() => {}, 1e6);`);
       // Detached, with no tty, as agy runs it: dash has no job control there.
       const k = spawn(shell, [GUARD_SH, hang, WT, BRANCH, log, `${log}.tmp`], { env: ENV, stdio: ['pipe', 'pipe', 'ignore'], detached: true });
       let out = '';
       k.stdout.on('data', (d) => (out += d));
       k.stdin.end(payload('ls'));
-      for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
-      const policyPid = Number(readFileSync(pidFile, 'utf8'));
+      const policyPid = await pidIn(pidFile);
       k.kill(sig);
       const code = await new Promise((r) => k.on('close', r));
       const what = `${shell} ${sig}`;
@@ -343,8 +350,7 @@ test('the wrapper exits only when the policy it killed is gone, under each shell
     const code = new Promise((r) => k.on('exit', r));
     const closed = new Promise((r) => k.on('close', r));
     k.stdin.end(payload('ls'));
-    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
-    const policyPid = Number(readFileSync(pidFile, 'utf8'));
+    const policyPid = await pidIn(pidFile);
     k.kill('SIGTERM');
     assert.equal(await code, 0, shell);
     assert.throws(() => process.kill(policyPid, 0), /ESRCH/, `${shell}: the policy is gone`);
@@ -599,8 +605,7 @@ test('a signal between the start of agy and the return of spawn still takes agy 
       runAgy(['-p', ${JSON.stringify(`sleep ${join(dir, `${sig}.agy`)}`)}], ${JSON.stringify(dir)}, process.env);
     `], { env: STUB_ENV, stdio: 'ignore' });
     const closed = new Promise((res) => parent.on('close', (code, signal) => res({ code, signal })));
-    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((res) => setTimeout(res, 50));
-    const agyPid = Number(readFileSync(pidFile, 'utf8'));
+    const agyPid = await pidIn(pidFile);
     t.after(() => {
       try {
         process.kill(-agyPid, 'SIGKILL');

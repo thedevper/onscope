@@ -325,7 +325,7 @@ test('the restart tab starts the new master only once the old one has ended, and
   // `at` is when this process heard of the exit, which can trail the reap a little under load.
   assert.ok(Number(r.out.split(' ')[1]) >= at - 1000, `the new one starts after the old one ended (${r.out} vs ${at})`);
   // A master that does not end on TERM is killed 10 s later, and only then does the new one start.
-  const deaf = spawn('/bin/sh', ['-c', 'trap "" TERM; while :; do /bin/sleep 0.2; done'], { stdio: 'ignore' });
+  const deaf = spawn('/bin/sh', ['-c', 'trap "" TERM; i=0; while [ $((i += 1)) -le 1500 ]; do /bin/sleep 0.2; done'], { stdio: 'ignore' });
   const killed = exited(deaf);
   await new Promise((res) => setTimeout(res, 300));
   const k = await runWait(waitOld(deaf.pid, lstart(deaf.pid)));

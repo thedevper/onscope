@@ -97,7 +97,11 @@ test('#1135 AC8.11: a stated window end is when a merge yes lapses, read in loca
     ['[อนุมัติ] merge PR #1 into main in window Fri 05:00-12:00 [merge | not yet]', mon20, mon20 + 24 * HOUR],
     ['[อนุมัติ] merge PR #1 into main until 2026-12-20 12:00 [merge | not yet]', mon20, mon20 + 24 * HOUR],
   ];
-  for (const [q, yesAt, end] of cases) assert.equal(mergeUntil(q, yesAt), end, q);
+  for (const [q, yesAt, end] of cases) {
+    assert.equal(mergeUntil(q, yesAt), end, q);
+    const first = /\[([^\]|]*) \|/.exec(q)[1];
+    assert.equal(mergeYes(q, first), true, `${first}: the question's own first choice`);
+  }
   // The master's review of #1140, round 2: a yes inside an undated overnight window, after midnight, ends that same night.
   assert.equal(mergeUntil('[อนุมัติ] merge PR #1 into main in window 23:00-02:00 [merge | not yet]', at(2026, 12, 15, 0, 30)), at(2026, 12, 15, 2, 0));
   // A weekday's overnight window still ends the day after.
@@ -153,4 +157,15 @@ test('#1122: isStop reads รอบนี้ and a numbered round as no stop, an
   for (const t of ['merge รอบนี้', 'merge refund รอบนี้เลย', 'merge รอบ 2', 'merge รอบที่ 2', 'merge รอบแรก', 'merge อีกรอบ']) assert.equal(isStop(t), false, t);
   for (const t of ['merge รอ', 'merge รอก่อน', 'merge รอผมสั่ง', 'merge รอบหน้า', 'merge รอบถัดไป', 'merge รอบอสสั่ง', 'merge next round', 'merge next time', 'merge later'])
     assert.equal(isStop(t), true, t);
+});
+
+// #1201: a choice with no approve word was read by a list of refused words, so any deferral not on it was a yes.
+test('#1201: a merge choice in words outside the closed list is no merge yes, with or without an approve word', () => {
+  const merge = '[อนุมัติ] merge PR #12 into main after #11 [merge | not yet]';
+  const no = ['after you confirm', 'หลังคุณยืนยัน', 'หลังจากคุณตรวจ', 'none', 'tomorrow', 'พรุ่งนี้', 'tonight', 'on Monday', 'only the docs', '#13', 'after #11 and QA', 'before our window ends', 'until 24:30', 'ก่อนคุณยืนยัน', 'at 25:00', 'at noon', 'ได้ไหม', 'ok?', 'to master after QA', 'today if green', 'and deploy'];
+  const yes = ['', 'it now', 'now please', '#12', 'PR #12 into main', 'หลังจาก #11', 'before our 12:00 window ends', 'before 12:00', 'until 24:00', 'ก่อน 12:00', 'ภายใน 23:30', 'this round', 'รอบแรก', 'at 06:00', 'ตอน 06:00', 'เวลา 6:00', '05:00-12:00', 'in window 05:00 to 12:00', '05:00 ถึง 12:00', 'ในช่วงนั้น', 'ได้', 'ได้เลย', 'ok', 'today', 'วันนี้', 'ทันที', 'right now', 'this PR', 'to master', 'นะ', 'now.', 'เลย!'];
+  for (const lead of ['', 'approve ', 'อนุมัติ ']) {
+    for (const t of no) assert.equal(mergeYes(merge, `${lead}merge ${t}`), false, `${lead}merge ${t}`);
+    for (const t of yes) assert.equal(mergeYes(merge, `${lead}merge ${t}`), true, `${lead}merge ${t}`);
+  }
 });

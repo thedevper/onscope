@@ -614,7 +614,7 @@ test('#915: done-check stopped by SIGTERM or SIGINT leaves no check running', as
     const s = setup();
     const pidFile = join(s.home, 'pid');
     let pid;
-    const k = spawn(process.execPath, [join(ROOT, SCRIPT), '--', process.execPath, '-e', `${trap}require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`],
+    const k = spawn(process.execPath, [join(ROOT, SCRIPT), '--', process.execPath, '-e', `${trap}require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 300000)`],
       { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, stdio: 'ignore' });
     try {
       // the file exists before the child's write is whole (#973 7): wait for a whole pid, not for the file

@@ -338,3 +338,10 @@ test('#1122: "master อนุมัติ" is no yes for the master\'s own ques
   for (const s of ['master อนุมัติ', 'master yes', 'approve master']) assert.equal(ownerProof(all(s), A, 'master', now, o).ok, false, s);
   for (const s of ['อนุมัติ', `master อนุมัติ ${A}`, `yes ${A}`]) assert.equal(ownerProof(all(s), A, 'master', now, o).ok, true, s);
 });
+
+test('#1201: a typed order to merge nothing or on a later day is no merge order now', () => {
+  const shown = { ...reply('worker-a PR #3 is ready to merge'), timestamp: ts(5000) };
+  const order = (text) => orderProof([shown, { ...typed(text), timestamp: ts(3000) }], 'worker-a', now, { pr: '3' });
+  for (const t of ['merge', 'merge worker-a', 'merge worker-a วันนี้', 'merge worker-a now, nothing else is open', 'merge worker-a in main', 'merge worker-a หน้า login']) assert.equal(order(t).ok, true, t);
+  for (const t of ['merge none', 'merge, nothing', 'merge tomorrow', 'merge worker-a tonight', 'merge worker-a on Friday', 'merge worker-a พรุ่งนี้', 'merge วันจันทร์', 'merge worker-a คืนนี้', 'merge worker-a มะรืน', 'merge worker-a in an hour', 'merge worker-a in 2 days', 'merge worker-a in 30 minutes', 'merge worker-a at 18:00', 'merge worker-a ตอน 18:00', 'merge worker-a อีก 2 ชั่วโมง', 'merge worker-a อีกสองวัน', 'merge worker-a this weekend', 'merge worker-a this month', 'merge worker-a เย็นนี้', 'merge worker-a สัปดาห์หน้า', 'merge worker-a เดือนหน้า']) assert.match(order(t).why, /is not for now/, t);
+});
