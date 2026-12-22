@@ -56,6 +56,6 @@ test('the import scan catches static, dynamic, require and built-path forms', ()
   assert.ok(BUILT.test("realpathSync.native(join(pluginRoot(), 'skills', 'master', 'scripts', 'worker.mjs'))"));
   assert.ok(BUILT.test('const w = `${root}/skills/master/scripts/worker.mjs`;'));
   assert.ok(!BUILT.test("// skills/master/scripts/master-start.mjs: this core hook imports nothing of the master."));
-  assert.ok(!BUILT.test("join(pluginRoot(), 'skills', 'map', 'scripts', 'scan.mjs')"));
+  assert.ok(!BUILT.test("join(pluginRoot(), 'skills', 'map', 'scripts', 'map.mjs')"));
   assert.deepEqual(caught("import { readStdin } from './lib/io.mjs';\nimport { x } from '../skills/map/scripts/store.mjs';"), []);
 });

@@ -27,7 +27,7 @@ Sizes are non-blank lines, counted the way `scripts/budget-check.mjs` (B7) count
 | Part | Item | Core | Master | Notes |
 |---|---|:-:|:-:|---|
 | Skill | `git` | ✓ | | |
-| Skill | `map` (+ `map.mjs`, `store.mjs`, `scan.mjs`) | ✓ | | The `waiting_on_owner` set and `[อนุมัติ]` rules in `map.mjs` were built for the pane, but they are plain thread data and work without it. |
+| Skill | `map` (+ `map.mjs`, `store.mjs`) | ✓ | | The `waiting_on_owner` set and `[อนุมัติ]` rules in `map.mjs` were built for the pane, but they are plain thread data and work without it. |
 | Skill | `master` (+ `brief.md`, `worker.mjs`, `registry.mjs`, `restart.mjs`, `terminal.mjs`, `cmux.mjs`, `cmux-ids.mjs`) | | ✓ | |
 | Skill | `persona` (+ `scripts/compose.mjs`) | ✓ | | |
 | Skill | `recommend` (+ `catalog.json`, `scripts/recommend.mjs`, `scripts/install-command.mjs`) | ✓ | | |
@@ -68,7 +68,7 @@ tests and a few others touch both. All of them already run on Linux in CI (`.git
 
 | Core | Master |
 |---|---|
-| `domains/` (map), `scan/`, `review-log.jsonl`, `recommend.json`, `setup-state.json`, `safety*.json` | `workers.json`, `broker.json`, `master-settings.json`, `worker-settings.json`, `briefs/`, `sessions/`, `queue/`, `pane-events.jsonl`, `incidents/` |
+| `domains/` (map), `review-log.jsonl`, `recommend.json`, `setup-state.json`, `safety*.json` | `workers.json`, `broker.json`, `master-settings.json`, `worker-settings.json`, `briefs/`, `sessions/`, `queue/`, `pane-events.jsonl`, `incidents/` |
 
 Because onscope keeps its own folder rather than `${CLAUDE_PLUGIN_DATA}` (which is keyed by plugin id and
 deleted on uninstall [D5]), a split or rename moves no data.

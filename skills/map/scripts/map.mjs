@@ -1,7 +1,7 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
 import { execFileSync } from 'node:child_process';
-import { accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
-import { delimiter, dirname, join, resolve, sep } from 'node:path';
+import { accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, statSync, writeSync } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson, readStdinText } from '../../../scripts/lib/io.mjs';
 import { liveSessions, quiet, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
@@ -167,11 +167,11 @@ const cmds = {
     const nodes = S.listFiles(dir).map((n) => {
       const text = S.readText(join(dir, n));
       const f = S.frontmatter(text);
-      const facts = text.split('\n').filter((l) => S.FACT.test(l) && !l.includes('] ~~')).length;
-      return { id: f.stale === undefined ? f.id : `${f.id} [stale]`, links: (f.links || []).filter((l) => !S.STALE_LINK.test(`  - ${l}`)).length, facts, summary: /^# .*\n+([^#\n-].*)/m.exec(text)?.[1] || '' };
+      const facts = text.split('\n').filter((l) => S.FACT.test(l) && !l.includes('] ~~') && S.markLine(l) === l).length;
+      return { id: f.stale === undefined ? f.id : `${f.id} [stale]`, links: (f.links || []).filter((l) => !S.SCAN_LINK.test(`  - ${l}`)).length, facts, summary: /^# .*\n+([^#\n-].*)/m.exec(text)?.[1] || '' };
     });
-    const out = [`# ${d}`, '## Nodes (most linked first)'];
-    for (const n of nodes.sort((a, b) => b.links - a.links)) out.push(`- ${n.id}: ${n.links} links, ${n.facts} facts. ${n.summary}`);
+    const out = [`# ${d}`, '## Nodes (most facts first)'];
+    for (const n of nodes.sort((a, b) => b.facts - a.facts || b.links - a.links)) out.push(`- ${n.id}: ${n.links} links, ${n.facts} facts. ${n.summary}`);
     out.push('## Open threads');
     for (const t of threads(d).filter((t) => t.status !== 'done')) out.push(`- ${t.name} (${t.status}, ${t.updated}): ${t.destination}`);
     out.push('## Expiring within 7 days');
@@ -183,7 +183,8 @@ const cmds = {
   show() {
     const t = /^thread:(.+)$/.exec(pos[1] || '');
     const file = t ? join(S.domainDir(domain()), 'threads', `${S.checkName(t[1], 'thread')}.md`) : S.nodeFile(domain(), pos[1]);
-    process.stdout.write(S.markStale(S.readText(file) || fail(t ? `no thread ${pos[1]}: looked for ${file}` : `no node ${pos[1]}`)));
+    const text = S.readText(file) || fail(t ? `no thread ${pos[1]}: looked for ${file}` : `no node ${pos[1]}`);
+    process.stdout.write(text.split('\n').map((l) => S.markLine(l)).join('\n'));
   },
 
   search() {
@@ -195,9 +196,63 @@ const cmds = {
         const text = S.readText(join(dir, n));
         const id = S.frontmatter(text).id || n;
         const gone = typeof S.frontmatter(text).stale === 'string' ? ' [stale]' : '';
-        for (const l of text.split('\n')) if (l.toLowerCase().includes(words)) console.log(`${id}${gone}: ${l.trim()}${S.STALE_LINK.test(l) ? ' [stale]' : ''}`);
+        for (const l of text.split('\n')) if (l.toLowerCase().includes(words)) console.log(`${id}${gone}: ${S.markLine(l).trim()}`);
       }
     }
+  },
+
+  // #1268: moves what the retired code scan left to the Trash, in every domain: the nodes that hold only what it wrote,
+  // its scan/ folder, and a folder an earlier prune could not hand over. Without --yes it only counts and names them. A
+  // node with a fact (struck or past too), a link or any other line a person saved stays.
+  async prune() {
+    const scanned = (text) => {
+      const [, fm, body] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text) ?? [];
+      const name = /^id: (?:module|table|service|repo):(.+)$/m.exec(fm)?.[1];
+      return !!name && /^source: scan@/m.test(fm) && body.trimEnd() === `# ${name}\n\n## Facts`
+        && fm.split('\n').every((l) => S.SCAN_LINK.test(l) || /^(?:(?:id|domain|stale): .*|type: (?:module|table|service|repo)|source: scan@[0-9a-f]+|aliases: \[\]|links:(?: \[\])?)$/.test(l));
+    };
+    const found = S.listDomains().map((d) => {
+      const dir = join(S.domainDir(d), 'nodes');
+      const all = S.listFiles(dir);
+      return { d, dir, all, bare: all.filter((n) => scanned(S.readText(join(dir, n)))) };
+    }).filter((x) => x.bare.length);
+    const state = join(dataDir(), 'scan');
+    const waiting = quiet(() => readdirSync(dataDir()), []).filter((n) => /^onscope-scan-nodes-\d+$/.test(n)).map((n) => join(dataDir(), n));
+    for (const { d, all, bare } of found) console.log(`${d}: ${bare.length} of ${all.length} nodes: ${bare.map((n) => n.slice(0, -3)).join(', ')}`);
+    console.log(`${found.reduce((n, x) => n + x.bare.length, 0)} node(s) hold only what the retired code scan wrote${existsSync(state) ? `, and its folder ${state} is left` : ''}`);
+    for (const p of waiting) console.log(`An earlier prune took nodes out of the map that did not reach the Trash: ${p}`);
+    if (!found.length && !existsSync(state) && !waiting.length) return;
+    if (!o.yes) return console.log('Nothing was moved. Run it again with --yes to move them to the Trash.');
+    const { toTrash } = await import('../../../scripts/lib/judge-backup.mjs');
+    // One folder goes to the Trash, laid out as the data folder is, so putting it back is one copy.
+    const out = join(dataDir(), `onscope-scan-nodes-${Date.now()}`);
+    const failed = [];
+    let moved = 0;
+    // One that is locked or cannot be moved is skipped and named, so the ones already moved still reach the Trash.
+    const move = (from, to) => {
+      mkdirSync(dirname(to), { recursive: true });
+      renameSync(from, to);
+    };
+    const attempt = (what, fn) => {
+      try {
+        fn();
+      } catch (err) {
+        failed.push(`${what}: ${err.message}`);
+      }
+    };
+    for (const { d, dir, bare } of found) for (const n of bare) attempt(`${d} ${n.slice(0, -3)}`, () => S.withLock(join(dir, n), () => {
+      if (!scanned(S.readText(join(dir, n)))) return; // written since it was counted
+      move(join(dir, n), join(out, 'domains', d, 'nodes', n));
+      moved++;
+    }));
+    if (existsSync(state)) attempt(state, () => move(state, join(out, 'scan')));
+    const stuck = [out, ...waiting].filter((p) => existsSync(p) && !toTrash(p));
+    if (!stuck.includes(out)) console.log(`${moved} node(s) moved to the Trash${moved ? `, in the folder ${basename(out)}` : ''}`);
+    const wrong = [
+      ...(failed.length ? [`${failed.length} skipped, still in place: ${failed.join('; ')}`] : []),
+      ...stuck.map((p) => `the Trash could not be reached: ${p === out ? `${moved} node(s) were taken out of the map and wait` : 'an earlier prune\'s nodes still wait'} in ${p}`),
+    ];
+    if (wrong.length) fail(`${wrong.join('\n')}\nRun prune --yes again to retry.`);
   },
 
   thread() {
@@ -550,10 +605,10 @@ function nodeText(d, it, text) {
   if (it.kind === 'fact') {
     text = section(text, 'Facts', [`- [${date} → ${/^\d{4}-\d{2}-\d{2}$/.test(it.until || '') ? it.until : ''}] ${it.text}`, `  source: ${it.source}`], true);
   } else if (it.kind === 'link') {
-    // The braces hold one link: type and source lose characters that could end or split it, and a hand source is never the importer's.
+    // The braces hold one link: type and source lose characters that could end or split it, and a hand source is never the retired code scan's (prune would take it).
     const type = /^[\w-]+$/.test(it.type || 'relates-to') ? it.type || 'relates-to' : fail(`bad link type ${JSON.stringify(it.type)}`);
     const source = String(it.source).replace(/[{},]/g, ' ').trim();
-    if (source.startsWith('scan@')) fail('a scan@ source is the importer\'s; propose it from the chat or the owner');
+    if (source.startsWith('scan@')) fail('a scan@ source is the retired code scan\'s; propose it from the chat or the owner');
     const line = `  - {to: ${nodeId(d, it.to)}, type: ${type}, source: ${source}}`;
     text = text.replace(/^links:.*$/m, (l) => `links:${l.slice(6).trim() === '[]' ? '' : l.slice(6)}\n${line}`);
   } else {
@@ -607,6 +662,7 @@ const FORMS = {
   overview: [1, 'overview <domain>', []],
   show: [2, 'show <domain> <node | thread:<name>>', []],
   search: [Infinity, 'search <domain> <words>…', []],
+  prune: [0, 'prune [--yes] (what the retired code scan left, in every domain)', ['yes']],
   thread: [2, 'thread <domain> <name> --session <id> [--next "<text>"] [--decision "<text>"] … (each value goes after its flag, quoted)', THREAD_OPTS],
   propose: [1, 'propose <domain> (the items as JSON on stdin or --items)', ['items', 'session']],
   asked: [Infinity, 'asked <domain> <id>… --session <id>', ['session']],
@@ -637,7 +693,7 @@ const HELP = {
   folder: '<path>  a project folder of the domain (may repeat)',
   alias: '<name>  another name for the domain (may repeat)',
   items: '\'<JSON array>\'  the items, instead of stdin',
-  yes: 'save the items to their nodes',
+  yes: 'answer: save the items to their nodes; prune: move the nodes to the Trash',
   no: 'drop the items',
   domain: '<domain>  the domain (with --thread, or outside a repo)',
   thread: '<name>  also add the card to this thread\'s Parked',

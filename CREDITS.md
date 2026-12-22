@@ -43,9 +43,6 @@ Every borrowed piece is listed here: what we took, from whom, and under what lic
 | [second-opinion](https://github.com/trailofbits/skills/tree/main/plugins/second-opinion) | Trail of Bits | CC-BY-SA-4.0 (checked 2026-11-25), ideas only | `plugins/gemini-review`: a missing reply, a denied tool or a reply that is not the review is a failed run, never a clean one, since headless agy can exit 0 after a refusal; the diff passed inline in the prompt, with agy run in an empty temp folder outside the checkout; external findings kept apart from our own until verified. Own words |
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`docs/postmortem`) | DeepSeek (deepseek-ai) and contributors | MIT (checked 2026-11-09) | `docs/postmortem.md`: a write-up section on why every check missed the bug, one line per check, and the guards added, each linked. Own words |
 
-## Ported code
-- Code importer (`skills/map/scripts/scan.mjs`): ported from dotclaude scripts/sysmap.mjs, the owner's own code (TS/JS and Go imports, SQL tables, compose services; simplified).
-
 ## Used, not bundled (qa, web surface)
 - [Playwright](https://github.com/microsoft/playwright) and [playwright-cli](https://github.com/microsoft/playwright-cli): Apache-2.0, Microsoft. `plugins/qa` (its web surface) drives the copy the target repo installs; no code copied.
 - [axe-core](https://github.com/dequelabs/axe-core) through `@axe-core/playwright`: MPL-2.0, Deque Systems. Used only when the target repo installs it.

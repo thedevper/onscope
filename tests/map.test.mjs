@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -478,6 +478,173 @@ test('overview, show and search read the domain', () => {
   assert.ok(ov.length <= 4000);
   assert.match(ok(['show', 'shop-demo', 'table:orders']), /status never goes back/);
   assert.match(ok(['search', 'shop-demo', 'PENDING']), /table:orders: .*pending/);
+});
+
+// #1268: a scan node as the retired code scan wrote it.
+const scanNode = (id, { links = '', facts = '', aliases = '[]', stale = '' } = {}) => `---\nid: ${id}\ntype: module\ndomain: shop-demo\naliases: ${aliases}\nsource: scan@abc1234\nlinks:${links || ' []'}\n${stale}---\n# ${id.split(':')[1]}\n\n## Facts\n${facts}`;
+const SCAN_TO = '\n  - {to: module:db, type: imports, source: scan@abc1234}';
+
+test('a fact past its end date and a code-scan link are never shown as current (#1268)', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  mkdirSync(dom('nodes'));
+  writeFileSync(dom('nodes', 'module-api.md'), scanNode('module:api', { links: `${SCAN_TO}\n  - {to: module:x, type: uses, source: scan@abc1234, stale: 2026-11-01}\n  - {to: a:b, type: uses, source: chat}`, facts: `- [2026-01-01 → 2026-01-31] promo old\n- [2026-01-01 → ${today()}] promo last day\n- [2026-01-01 → ] promo open\n- [2026-01-01 → 2026-01-31] ~~promo struck~~\n` }));
+  for (const out of [ok(['show', 'shop-demo', 'module:api']), ok(['search', 'shop-demo', 'promo'])]) {
+    assert.match(out, /promo old \[expired\]$/m);
+    assert.equal(out.match(/\[expired\]/g).length, 1, 'its last day, an open end and a struck fact are not marked');
+  }
+  const show = ok(['show', 'shop-demo', 'module:api']);
+  assert.equal(show.match(/scan@abc1234.*\} \[stale\]$/gm).length, 2);
+  assert.match(show, /source: chat\}$/m);
+  assert.match(ok(['search', 'shop-demo', 'module:db']), /\[stale\]$/m);
+  writeFileSync(dom('nodes', 'module-bare.md'), scanNode('module:bare', { links: SCAN_TO }));
+  assert.match(ok(['overview', 'shop-demo']), /facts first\)\n- module:api: 1 links, 2 facts\. \n- module:bare: 0 links, 0 facts/);
+});
+
+test('a scan node reads [stale] in search and overview, and text that quotes a scan link is no link (#1268)', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  mkdirSync(dom('nodes'));
+  writeFileSync(dom('nodes', 'module-gone.md'), scanNode('module:gone', { stale: 'stale: 2026-11-01\n' }));
+  writeFileSync(dom('nodes', 'module-db.md'), scanNode('module:db', { links: '\n  - {to: a:b, type: t, source: note scan@abc1234}' }) + 'Notes: a link {to: x:y, type: t, source: scan@abc1234, stale: 2026-01-01} is only text.\n');
+  assert.match(ok(['search', 'shop-demo', '# gone']), /^module:gone \[stale\]: # gone$/m);
+  assert.match(ok(['overview', 'shop-demo']), /^- module:db: 1 links, 0 facts.*\n- module:gone \[stale\]: 0 links, 0 facts/m);
+  for (const out of [ok(['show', 'shop-demo', 'module:db']), ok(['search', 'shop-demo', 'only text']), ok(['search', 'shop-demo', 'a:b'])]) assert.doesNotMatch(out, /\[stale\]/);
+});
+
+test('overview lists the nodes with the most facts first, then the most links', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  mkdirSync(dom('nodes'));
+  const hand = (n) => Array.from({ length: n }, (_, i) => `\n  - {to: a:b${i}, type: uses, source: chat}`).join('');
+  const fact = '- [2026-01-01 → ] f\n';
+  for (const [n, links, facts] of [['a', 0, 0], ['b', 3, 0], ['c', 0, 1], ['d', 1, 1], ['e', 0, 2]]) writeFileSync(dom('nodes', `module-${n}.md`), scanNode(`module:${n}`, { links: hand(links), facts: fact.repeat(facts) }));
+  assert.deepEqual([...ok(['overview', 'shop-demo']).matchAll(/^- module:(\w): /gm)].map((m) => m[1]), ['e', 'd', 'c', 'b', 'a']);
+});
+
+// A home with a `trash` that moves into its .Trash (or fails), and prune run in it.
+function pruning() {
+  const s = setup();
+  const bin = join(s.home, 'bin');
+  mkdirSync(bin);
+  mkdirSync(join(s.home, '.Trash'));
+  const trash = (script) => writeFileSync(join(bin, 'trash'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  trash('mv "$1" "$HOME/.Trash/"');
+  writeFileSync(join(bin, 'gio'), '#!/bin/sh\nexit 1\n', { mode: 0o755 }); // never the machine's own
+  const PATH = `${bin}${delimiter}${process.env.PATH}`;
+  return { ...s, trash, PATH, prune: (...args) => s.map(['prune', ...args], '', { PATH, ONSCOPE_LOCK_WAIT_MS: '100' }) };
+}
+const leftovers = (data) => readdirSync(data).filter((n) => n.startsWith('onscope-scan-nodes-'));
+
+test('prune --yes skips and names a locked node, and the others reach the Trash', () => {
+  const { home, data, map, dom, prune } = pruning();
+  map(['init', 'shop-demo']);
+  mkdirSync(dom('nodes'));
+  for (const n of ['a', 'b', 'c', 'd', 'e']) writeFileSync(dom('nodes', `module-${n}.md`), scanNode(`module:${n}`));
+  writeFileSync(dom('nodes', 'module-c.md.lock'), `${process.pid} held`);
+  const res = prune('--yes');
+  assert.equal(res.code, 1);
+  assert.match(res.stdout, /^4 node\(s\) moved to the Trash/m);
+  assert.match(res.stderr, /1 .*skipped.*module-c.*locked/s);
+  assert.deepEqual(leftovers(data), []);
+  const [folder] = readdirSync(join(home, '.Trash'));
+  assert.deepEqual(readdirSync(join(home, '.Trash', folder, 'domains', 'shop-demo', 'nodes')), ['a', 'b', 'd', 'e'].map((n) => `module-${n}.md`));
+  rmSync(dom('nodes', 'module-c.md.lock'));
+  assert.equal(prune('--yes').code, 0);
+  assert.deepEqual(readdirSync(dom('nodes')), []);
+});
+
+test('prune names a folder the Trash did not take, now and at the next dry run, and --yes tries it again', () => {
+  const { home, data, map, dom, prune, trash } = pruning();
+  map(['init', 'shop-demo']);
+  mkdirSync(dom('nodes'));
+  writeFileSync(dom('nodes', 'module-a.md'), scanNode('module:a'));
+  trash('exit 1');
+  rmSync(join(home, '.Trash'), { recursive: true }); // the fallback has nowhere to move it either
+  const res = prune('--yes');
+  assert.equal(res.code, 1);
+  const [left] = leftovers(data);
+  assert.ok(left && res.stderr.includes(join(data, left)), res.stderr);
+  const dry = prune();
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.ok(dry.stdout.includes(join(data, left)), dry.stdout);
+  assert.deepEqual(leftovers(data), [left], 'a dry run moves nothing');
+  mkdirSync(join(home, '.Trash'));
+  trash('mv "$1" "$HOME/.Trash/"');
+  assert.equal(prune('--yes').code, 0);
+  assert.deepEqual(leftovers(data), []);
+  assert.deepEqual(readdirSync(join(home, '.Trash')), [left]);
+});
+
+test('prune --yes keeps a node someone wrote to after it was counted', async () => {
+  const { env, map, dom, PATH } = pruning();
+  map(['init', 'shop-demo']);
+  mkdirSync(dom('nodes'));
+  const file = dom('nodes', 'module-a.md');
+  writeFileSync(file, scanNode('module:a'));
+  writeFileSync(`${file}.lock`, `${process.pid} held`);
+  const child = spawn(process.execPath, [MAP, 'prune', '--yes'], { env: { PATH, ...env, ONSCOPE_LOCK_WAIT_MS: '60000' } });
+  const ended = new Promise((done) => child.on('close', done));
+  let out = '';
+  await new Promise((counted, gone) => {
+    child.stdout.on('data', (b) => { out += b; if (out.includes('hold only what')) counted(); });
+    child.on('close', () => gone(new Error(`ended before it counted: ${out}`)));
+  });
+  const text = scanNode('module:a', { facts: '- [2026-01-01 → ] saved meanwhile\n' });
+  writeFileSync(file, text);
+  rmSync(`${file}.lock`);
+  assert.equal(await ended, 0);
+  assert.equal(readFileSync(file, 'utf8'), text);
+  assert.match(out, /^0 node\(s\) moved/m);
+});
+
+test('prune names the nodes only the code scan wrote, and moves them to the Trash with --yes alone (#1268)', () => {
+  const { home, data, map, dom, prune } = pruning();
+  map(['init', 'shop-demo']);
+  assert.match(prune('--yes').stdout, /^0 node\(s\)/);
+  mkdirSync(dom('nodes'));
+  mkdirSync(join(data, 'scan'));
+  writeFileSync(join(data, 'scan', 'shop-demo.json'), '{}');
+  const keep = {
+    fact: scanNode('module:fact', { facts: '- [2026-01-01 → ] a fact\n' }),
+    struck: scanNode('module:struck', { facts: '- [2026-01-01 → 2026-01-31] ~~a fact~~\n' }),
+    handlink: scanNode('module:handlink', { links: `${SCAN_TO}\n  - {to: a:b, type: uses, source: chat}` }),
+    alias: scanNode('module:alias', { aliases: '[ร้าน]' }),
+    prose: scanNode('module:prose').replace('## Facts', 'One line by hand.\n\n## Facts'),
+    open: scanNode('module:open').replace('\n---\n', '\n'),
+    hand: scanNode('module:hand').replace('source: scan@abc1234\n', ''),
+    heading: scanNode('module:heading').replace('# heading', '# The orders desk'),
+    type: scanNode('module:type').replace('type: module', 'type: shop'),
+    source: scanNode('module:source').replace('scan@abc1234', 'scan@abc1234 and the owner'),
+    linksource: scanNode('module:linksource', { links: '\n  - {to: a:b, type: uses, source: scan@the shop desk}' }),
+  };
+  for (const [n, text] of Object.entries(keep)) writeFileSync(dom('nodes', `module-${n}.md`), text);
+  writeFileSync(dom('nodes', 'module-bare.md'), scanNode('module:bare'));
+  writeFileSync(dom('nodes', 'module-gone.md'), scanNode('module:gone', { links: SCAN_TO, stale: 'stale: 2026-11-01\n' }));
+  const all = readdirSync(dom('nodes'));
+  const dry = prune();
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.match(dry.stdout, /^shop-demo: 2 of 13 nodes: module-bare, module-gone\n2 node\(s\).*\nNothing was moved\./);
+  assert.deepEqual(readdirSync(dom('nodes')), all, 'nothing moves without --yes');
+  assert.ok(existsSync(join(data, 'scan')));
+  const res = prune('--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(readdirSync(dom('nodes')), Object.keys(keep).map((n) => `module-${n}.md`).sort());
+  for (const [n, text] of Object.entries(keep)) assert.equal(readFileSync(dom('nodes', `module-${n}.md`), 'utf8'), text);
+  const [folder] = readdirSync(join(home, '.Trash'));
+  assert.deepEqual(readdirSync(join(home, '.Trash', folder, 'domains', 'shop-demo', 'nodes')), ['module-bare.md', 'module-gone.md']);
+  assert.ok(existsSync(join(home, '.Trash', folder, 'scan', 'shop-demo.json')) && !existsSync(join(data, 'scan')));
+});
+
+test('answering a link proposal refuses a type or source that could split the link or pass for the code scan\'s', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  for (const bad of [{ type: 'x, source: owner}', source: 'chat' }, { type: 'uses', source: 'scan@abc1234' }]) {
+    const id = /^(\S+): link/m.exec(ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'link', node: 'table:a', to: 'table:b', text: 't', ...bad }])))[1];
+    assert.equal(map(['answer', 'shop-demo', id, '--yes']).code, 1);
+    assert.equal(existsSync(dom('nodes', 'table-a.md')), false, 'nothing written');
+    ok(['answer', 'shop-demo', id, '--no']);
+  }
 });
 
 test('show reads a thread by its thread:<name> id, and a missing one names the path it looked for (#1149)', () => {

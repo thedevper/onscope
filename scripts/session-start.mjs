@@ -1,15 +1,16 @@
 // SessionStart hook: inject onscope's rules page, then the memory part (resume + expiring facts, ≤2,000 chars).
 // The master's own start (worker claim, master page, master settings notes) is its own SessionStart entry,
 // skills/master/scripts/master-start.mjs: this core hook imports nothing of the master.
-// With --subagent (the SubagentStart hook) it prints only the short subagent block: no memory or scan.
+// With --subagent (the SubagentStart hook) it prints only the short subagent block: no memory.
 // Memory it reads and never writes (domain-map-examples.md); its one write is the daily version-check cache. A broken
-// memory file, or a memory scan past its deadline, never stops the rules: the memory part is skipped instead.
-import { spawn, spawnSync } from 'node:child_process';
+// memory file, or a memory read past its deadline, never stops the rules: the memory part is skipped instead.
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
-import { configDir, dataDir, pluginRoot, real, setupStatePath } from './lib/paths.mjs';
+import { configDir, dataDir, pluginRoot, real, setupStatePath, under } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
+import { liveSessions } from './lib/sessions.mjs';
 import * as S from '../skills/map/scripts/store.mjs';
 
 // Ledger §2.1: only the lensed rules a subagent can act on; plugin tool hooks already carry the hard lines into it.
@@ -35,23 +36,61 @@ function tick() {
 
 const { cut } = S;
 
+// This session's entry in the worker registry: by its session id, else (a background worker's first start comes before
+// its session is bound, and a restart may run under a new id) by the innermost worktree it runs in. While that worker's
+// own session is live, another one there is the user's: a plain session.
+function workerOf(session, cwd) {
+  let ws;
+  try { ws = readJson(join(dataDir(), 'workers.json'))?.workers; } catch {}
+  ws = Array.isArray(ws) ? ws.filter((w) => w && typeof w === 'object') : [];
+  const bound = ws.find((w) => session && w.session === session);
+  if (bound || !cwd) return bound;
+  const [at] = ws.filter((w) => w.kind === 'bg' && typeof w.worktree === 'string' && w.worktree && !S.atOrAboveHome(w.worktree) && under(real(cwd), real(w.worktree)))
+    .sort((a, b) => real(b.worktree).length - real(a.worktree).length);
+  return at?.session && liveSessions().some((s) => s.sessionId === at.session) ? undefined : at;
+}
+
+// Is cwd in a linked git worktree? Its .git is a file that points into the repo's worktrees/ folder.
+function inWorktree(cwd) {
+  for (let d = cwd ? real(cwd) : '/'; d !== dirname(d); d = dirname(d)) {
+    if (existsSync(join(d, '.git'))) try { return /^gitdir: .*\/worktrees\//.test(readFileSync(join(d, '.git'), 'utf8')); } catch { return false; }
+  }
+  return false;
+}
+
 function resume({ cwd, session_id }) {
   tick();
   const out = [];
   const here = S.domainForSession(session_id, cwd);
   const domains = new Set([...S.boundDomains(cwd), ...(here === '_unsorted' ? [] : [here])]);
   const asking = [];
+  let shown = false;
+  // #1268: a session sees its own thread: the one its worker entry names (in whatever domain holds it), else one it
+  // owns. Only a plain session outside a worktree falls back to the last open thread: that is how a person resumes.
+  const entry = workerOf(session_id, cwd);
+  const worker = !!entry || !!process.env.ONSCOPE_CLAIM;
+  const lastOpen = !worker && !inWorktree(cwd);
+  const file = typeof entry?.thread === 'string' ? `${entry.thread.replace(/^thread:/, '')}.md` : '';
+  const holds = (d) => S.listFiles(join(S.domainDir(d), 'threads')).includes(file);
+  const far = file && ![...domains].some(holds) && S.listDomains().find(holds);
+  if (far) domains.add(far);
   for (const d of domains) {
     tick();
     const dir = join(S.domainDir(d), 'threads');
-    const open = S.listFiles(dir).map((n) => S.readText(join(dir, n))).filter((t) => /^(in-progress|waiting)$/.test(S.frontmatter(t).status || ''));
-    const t = open.sort((a, b) => String(S.frontmatter(b).updated).localeCompare(String(S.frontmatter(a).updated)))[0];
+    const all = S.listFiles(dir).map((n) => {
+      const t = S.readText(join(dir, n));
+      return { n, t, f: S.frontmatter(t) };
+    });
+    const open = all.filter(({ f }) => /^(in-progress|waiting)$/.test(f.status || '')).sort((a, b) => String(b.f.updated).localeCompare(String(a.f.updated)));
+    const own = all.find(({ n }) => n === file) ?? open.find(({ f }) => session_id && f.owner === S.sessionSlug(session_id));
+    const { t, f } = own ?? (lastOpen ? open[0] : undefined) ?? {};
     if (t) {
-      const f = S.frontmatter(t);
+      shown = true;
       const next = /^## Next\n([\s\S]*?)(?:\n## |$)/m.exec(t)?.[1].trim().replace(/^- /, '') || '-';
       out.push(`[${d}] thread "${/^# (.*)$/m.exec(t)?.[1] || f.id}" (${f.status}, updated ${f.updated})`);
       out.push(`  destination: ${cut(/^\*\*Destination:\*\* ?(.*)$/m.exec(t)?.[1] || '-', 200)}`, `  next: ${cut(next.split('\n')[0], 200)}`);
     }
+    if (worker) continue; // no journal or inbox: a worker does not talk to the owner
     tick();
     const last = S.journalFiles(d).map((n) => join(S.journalDir(d), n)).sort((a, b) => S.mtime(b) - S.mtime(a))[0];
     if (last) for (const l of S.readText(last).trimEnd().split('\n').slice(-3)) out.push(`  last: ${cut(l, 160)}`);
@@ -73,7 +112,8 @@ function resume({ cwd, session_id }) {
   const shim = join(dataDir(), 'bin', 'map.mjs');
   const mapCmd = `node "${existsSync(shim) ? shim : join(pluginRoot(), 'skills', 'map', 'scripts', 'map.mjs')}"`;
   const head = [
-    "onscope memory, recorded by earlier sessions, below. If work is pending, say in one line where it stopped (user's language), then wait: do not continue the work until the user says so.",
+    // An adopted worker is the user's own open session: it waits as a plain one does.
+    worker && entry?.kind !== 'adopted' ? `onscope memory, ${shown ? 'your own thread as last saved, below. Check it, then go' : 'recorded by earlier sessions, below. Go'} on with your brief.` : "onscope memory, recorded by earlier sessions, below. If work is pending, say in one line where it stopped (user's language), then wait: do not continue the work until the user says so.",
     ...(asking.length ? [`Ask the open questions once, then record that you asked: ${mapCmd} asked <domain> <id>… --session ${S.sessionSlug(session_id)}. Save answers with map answer.`] : []),
   ].join('\n');
   // Stored text is data: drop credential lines (a hand-edited file skips the writers' filter), quote
@@ -201,13 +241,5 @@ try {
 try {
   const line = ['resume', 'compact'].includes(input.source) || process.env.ONSCOPE_CLAIM ? '' : versionLine(isMaster(input.session_id, input.cwd));
   if (line) context += `\n\n${line}`;
-} catch {}
-// The code importer runs detached and silent, only for a folder bound to a domain; it never delays the hook.
-try {
-  if (input.cwd && S.boundDomains(input.cwd).length) {
-    const child = spawn(process.execPath, [join(pluginRoot(), 'skills', 'map', 'scripts', 'scan.mjs')], { cwd: input.cwd, detached: true, stdio: 'ignore' });
-    child.on('error', () => {});
-    child.unref();
-  }
 } catch {}
 process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } }));

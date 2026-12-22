@@ -79,20 +79,12 @@ D/
   media/spend.jsonl       the media role's spend ledger (plugins/media/scripts/gen.mjs): one JSON line per change of a paid job, `{id: "<worker>:<job>", worker, job, approvalId, estUsd, actualUsd, sent, state, refused, heldSince, approvedAt, at}`; the last line of an id is the job; `refused` is how many times the provider refused the request with a 4xx other than 401, 408 or 429 (a whole number; a job at 2 is never sent again; a `sent: false` line without it counts as 1); `heldSince` is when the submit wrote the job and `approvedAt` the time of the owner's yes (a record from before `heldSince` is aged by `approvedAt`, else `at`; a time in the future or one that does not parse is listed as stuck with `since` null); a job running or submitting with no `actualUsd` holds `estUsd` x 1.5 against the cap and the yes; written before the job store's line; mode 0600
   media/budget.json       the owner's cap per worker, `{"defaultUsd": 5, "workers": {"<worker>": <USD>}}` (default $5 when absent); a file that is not a JSON object, or a cap that `Number()` does not read as a finite number of 0 or more (a string such as "2.5" is read as that number), stops every paid call (fail closed)
   media/locks/<worker>.lock  holds the pid of the one paid submit running for that worker; a lock whose process is gone is taken over; removed when the submit ends
-  scan/<domain>.json       code importer state per repo: {<repo top>: {commit, nodes: [id...], links: ["from|type|to"...], proposed: [id...]}}
-                           `commit` is the last HEAD scanned. A scan that kept a gone node unwritten saves the previous commit instead, so the next scan at the same HEAD retries. `nodes` also holds a gone node whose file could not be written. `proposed` holds the ids already proposed to the inbox as gone: a node is proposed once while it stays gone, whatever the owner answered, and leaves the list when a scan sees it again or the node is retired (marked stale).
-  scan/<domain>.json also: a state file that cannot be read or is not a JSON object skips the scan (one `skip:` line in the log) and is never rewritten.
-  scan/<domain>.json entry shape: `commit` a string; `nodes`, `links`, `proposed` arrays of strings. An entry of another shape is skipped (another repo's: ignored for gone detection and kept in the file as written) or read as a first scan (this repo's own: the next save replaces it).
-  scan/<domain>.json pruning: when a scan saves, entries of other repos that are no longer under a folder bound to the domain are dropped; one that is still bound but whose folder is missing (an unmounted volume) is kept as written, still claims its nodes, and the scan logs a `keep:` line, and they no longer count when deciding that a node is gone.
-  scan/<domain>.lock       the importer's lock for the domain (a scan already running is skipped)
-  scan/scan.log            one line per scan, skip, refused write or error
+  scan/                    left by the code scan that #1268 removed; nothing reads it, `map.mjs prune --yes` moves it to the Trash
 
 **Growth, and what is not trimmed.** Nothing here is trimmed automatically; each file has a known bound or a known reason to stay whole:
 - `safety.json` `log` grows by one entry per `set`. It is not trimmed: `confirmed()` reads the newest entry of each scope and line, and the replay rule reads the first entry that carries a request, so cutting old entries could change which switches count. A trim would have to keep, for every scope and line, the first and last entry. At a few entries a day this is small; if it ever matters, add that trim.
 - `safety.confirmed.json` keeps used marks and any mark whose request is in the log (see the retention rule), so it grows with the log; unused marks go after 15 minutes.
 - `safety.pending.json` drops unconsumed entries after 60 s (armed previews, set tokens) or 15 minutes (a proposed request).
-- `scan/scan.log` gets one line per scan, skip or error and is never rotated; delete it by hand when it is long.
-- `scan/<domain>.json` holds one entry per repo still bound and present (others are pruned).
 - `media/spend.jsonl` is append-only and never trimmed; every paid submit reads it whole (a few hundred bytes per job, so it stays small for the money a cap allows). Do not edit or cut it by hand: the cap and the no-resend rule count from it, and a line that cannot be read stops paid calls. `media/locks/` holds at most one small file per worker; `media/budget.json` is one small file the owner edits.
 - Journals are append-only, one file per session per day, and are never trimmed.
 - `skill-usage.jsonl` gets one line per skill run and one per settled signal (about 200 bytes each), never trimmed.
@@ -133,7 +125,7 @@ type: table
 domain: shop-demo
 aliases: [orders, คำสั่งซื้อ]
 links:
-  - {to: service:payment, type: written-by, source: scan@a1b2c3d}
+  - {to: service:payment, type: written-by, source: chat 2026-10-20}
 ---
 # orders
 One row per purchase.
@@ -146,11 +138,10 @@ One row per purchase.
 ```
 - **Fact line:** `- [valid_from → valid_to] text`. An empty end means still true. The next line is indented and starts `source:`.
 - **Invalidated fact:** text wrapped in `~~ ~~`, end date set, an optional `superseded-by:` line. Never deleted.
-- **Link sources:** `scan@<commit>` (code importer), `chat YYYY-MM-DD`, `owner`, `session YYYY-MM-DD`.
-- **Node keys written by the code importer:** `source: scan@<short commit>` marks a node the importer created; only such nodes are ever marked stale. `stale: YYYY-MM-DD` means the importer no longer sees the node; it is removed when the node is seen again.
-- **Link `stale:` field:** an importer link (source `scan@…`) that a later scan no longer sees, and no other repo of the domain still sees, gets `stale: YYYY-MM-DD` inside its braces, for example `  - {to: table:orders, type: uses, source: scan@a1b2c3d, stale: 2026-11-01}`. It stays in the file, never deleted. A hand link (any other source) is never marked. Seen again, the field is removed and the commit refreshed.
-- **Readers:** `map show` puts `[stale since <date>: the importer no longer sees this node]` above a stale node and `[stale]` after each stale link line; `map search` prefixes `[stale]` to the node id and suffixes stale link lines; `map overview` shows `[stale]` after the id and leaves stale links out of the link count. The importer proposes each node it marks stale to the inbox as a `fact` with source `scan@<commit>`.
-- **Expiry:** a fact with an end date in the next 7 days is shown at session start.
+- **Link sources:** `chat YYYY-MM-DD`, `owner`, `session YYYY-MM-DD`.
+- **`scan@<commit>`:** the source of a node or link the code scan wrote, before #1268 removed it (a `stale: YYYY-MM-DD` key: it no longer saw it). Nothing writes or checks one now. `map.mjs prune` counts and names, in every domain, the nodes that hold nothing else (type module, table, service or repo, the heading equal to the name); `prune --yes` moves them to the Trash in one folder, `onscope-scan-nodes-<ms>`, laid out as this one: copy its content back here to undo. A locked node is skipped and named; a folder the Trash did not take stays in this one, is named, and the next `prune --yes` tries it again. A node with a fact (struck or expired too), a link or any other line a person saved stays.
+- **Readers:** `map show` and `map search` put `[stale]` after a scan link and `[expired]` after a fact past its end date; `map overview` counts neither, and lists the nodes with the most facts first. `search` and `overview` put `[stale]` after the id of a node with a `stale:` key.
+- **Expiry:** a fact with an end date in the next 7 days is shown at session start; the end date is its last current day.
 
 ## Thread: threads/<name>.md
 The single source for the destination band, resume and the master digest.
@@ -249,6 +240,8 @@ A repo or rodu workspace at HOME or above it (a dotfiles repo) never counts.
 
 ## Resume
 The SessionStart hook injects the resume as quoted data, at most **2,000 units**: an ASCII character counts 1, any other character 2, and the cut never splits a grapheme. When the frame alone reaches the cap, no memory part is injected.
+- **Thread (#1268):** the one the session's `workers.json` entry names (matched by session id, else a background worker's by the innermost registered worktree the session runs in, while that worker's own session is not live; a worktree at or above HOME never counts), whatever its status and in whatever domain holds it; else the open one the session owns. With neither, a worker and a session in a git worktree get none, and any other session gets the domain's last updated open thread.
+- **A worker** (an entry, or `ONSCOPE_CLAIM` set) gets no journal lines and no inbox questions, and is told to go on with its brief; an adopted one waits for the user, as a plain session does.
 
 ## safety.json
 One switch per safety line, per scope, plus a log of every change.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -41,8 +41,6 @@ const day = (offset) => {
 function twoDomains() {
   const home = tempDir();
   const cfg = join(home, 'config');
-  // The folder is bound but never made: for a folder that exists, the start spawns a detached scan that
-  // writes into the temp home while the test's cleanup removes it (ENOTEMPTY under load), as resume.test.mjs avoids too.
   const repo = join(home, 'work', 'app');
   for (const [d, folders, facts] of [
     ['here', `folders:\n  - ${repo}\n`, [`- [2026-10-28 → ${day(3)}] bound fact b\n`, `- [2026-10-28 → ${day(3)}] bound fact a\n`, `- [2026-10-28 → ${day(2)}] bound fact first\n`]],
@@ -66,6 +64,124 @@ test('expiring facts come only from the domains bound to the folder or the sessi
   const ctx = twoDomains().start();
   assert.match(ctx, /\[here\] thing:x: bound fact a/);
   assert.doesNotMatch(ctx, /unbound fact|\[elsewhere\]/);
+});
+
+// #1268: which thread a start shows, and to whom the journal and the inbox go.
+function threads({ workers = [], worktree = false, git = '' } = {}) {
+  const home = realpathSync(tempDir());
+  const cfg = join(home, 'config');
+  const data = join(cfg, 'onscope');
+  const repo = join(home, 'work', 'app');
+  const cwd = worktree ? join(repo, '.claude', 'worktrees', 'w1') : repo;
+  mkdirSync(cwd, { recursive: true });
+  if (worktree) writeFileSync(join(cwd, '.git'), git || `gitdir: ${repo}/.git/worktrees/w1\n`);
+  if (typeof workers === 'function') workers = workers({ home, repo });
+  const put = (d, name, { status = 'in-progress', owner = '', updated = '2026-12-01T10:00' } = {}) => {
+    mkdirSync(join(data, 'domains', d, 'threads'), { recursive: true });
+    writeFileSync(join(data, 'domains', d, 'threads', `${name}.md`), `---\nid: thread:${name}\nstatus: ${status}\nowner: ${owner}\nupdated: ${updated}\n---\n# title ${name}\n**Destination:** x\n\n## Next\n- y\n`);
+  };
+  put('app', 'mine', { owner: 's1' });
+  put('app', 'newest', { owner: 'other', updated: '2026-12-20T10:00' });
+  writeFileSync(join(data, 'domains', 'app', 'domain.md'), `---\nname: app\nkind: tech\nfolders:\n  - ${repo}\n---\n# app\n`);
+  mkdirSync(join(data, 'domains', 'app', 'journal'));
+  writeFileSync(join(data, 'domains', 'app', 'journal', '2026-12-20-other.md'), '10:00 prompt  journal line\n');
+  writeFileSync(join(data, 'domains', 'app', 'inbox.md'), '- id: 2026-12-20-1\n  asked: 0\n  kind: fact\n  node: a:b\n  text: inbox question\n  asked_by: []\n');
+  writeFileSync(join(data, 'workers.json'), typeof workers === 'string' ? workers : JSON.stringify({ version: 1, workers: workers.map((w) => ({ name: 'w1', kind: 'bg', worktree: cwd, ...w })) }));
+  const start = (session_id, env = {}) => {
+    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: ROOT, ONSCOPE_MEMORY_MS: '60000', ...env }, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id, cwd }) });
+    assert.equal(res.code, 0, res.stderr);
+    const ctx = JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+    return { ctx, shown: [...ctx.matchAll(/thread "title (\S+)"/g)].map((m) => m[1]), talk: /journal line/.test(ctx) + /inbox question/.test(ctx) };
+  };
+  const live = (sessionId) => {
+    mkdirSync(join(cfg, 'sessions'), { recursive: true });
+    writeFileSync(join(cfg, 'sessions', `${process.pid}.json`), JSON.stringify({ sessionId, kind: 'bg', pid: process.pid }));
+  };
+  return { start, put, cwd, data, live };
+}
+const seen = ({ shown, talk }) => ({ shown, talk });
+
+test('a plain session is shown the thread it owns, else the last open one, with the journal and the inbox', () => {
+  const { start, data } = threads();
+  assert.deepEqual(seen(start('s1')), { shown: ['mine'], talk: 2 });
+  assert.deepEqual(seen(start('s2')), { shown: ['newest'], talk: 2 });
+  assert.match(start('s2').ctx, /then wait: do not continue/);
+  assert.equal(existsSync(join(data, 'scan')), false, 'no code scan is started');
+});
+
+test('a session in a git worktree is shown the thread it owns, else none; an unreadable registry changes nothing', () => {
+  for (const workers of [[], 'not json', '{"workers": [null, 3, {"kind": "bg"}]}']) {
+    const { start } = threads({ worktree: true, workers });
+    assert.deepEqual(seen(start('s1')), { shown: ['mine'], talk: 2 });
+    assert.deepEqual(seen(start('s2')), { shown: [], talk: 2 });
+  }
+});
+
+test('a worker is shown the thread its registration names, by session or by worktree, and no journal or inbox', () => {
+  for (const session of ['s9', undefined, 'an-older-id']) {
+    const { start, put } = threads({ worktree: true, workers: [{ session, thread: 'thread:task' }] });
+    assert.deepEqual(seen(start('s9')), { shown: [], talk: 0 }, 'its thread is not written yet');
+    put('elsewhere', 'task', { status: 'done' });
+    const got = start('s9');
+    assert.deepEqual(seen(got), { shown: ['task'], talk: 0 }, 'in any domain, whatever its status');
+    assert.match(got.ctx, /go on with your brief/);
+    assert.doesNotMatch(got.ctx, /then wait: do not continue/);
+  }
+});
+
+test('an adopted worker is known by its session only, and a claimed session with no entry is a worker with no thread', () => {
+  const { start } = threads({ workers: [{ session: 's9', kind: 'adopted', thread: 'thread:mine' }] });
+  assert.deepEqual(seen(start('s9')), { shown: ['mine'], talk: 0 });
+  assert.deepEqual(seen(start('s2')), { shown: ['newest'], talk: 2 }, 'another session in the same folder is plain');
+  assert.deepEqual(seen(start('s3', { ONSCOPE_CLAIM: 'token' })), { shown: [], talk: 0 });
+});
+
+test('of nested worker worktrees the innermost one names the worker, whatever the registry order', () => {
+  for (const order of [(a) => a, (a) => a.reverse()]) {
+    const { start } = threads({ worktree: true, workers: ({ repo }) => order([{ name: 'outer', worktree: repo, thread: 'thread:newest' }, { name: 'inner', session: null, thread: 'thread:mine' }]) });
+    assert.deepEqual(seen(start('s9')), { shown: ['mine'], talk: 0 });
+  }
+});
+
+test('a session opened in the worktree of a worker whose own session is live is a plain one', () => {
+  const { start, live } = threads({ worktree: true, workers: ({ repo }) => [{ name: 'outer', worktree: repo, thread: 'thread:newest' }, { session: 's9', thread: 'thread:mine' }] });
+  assert.deepEqual(seen(start('s2')), { shown: ['mine'], talk: 0 }, 'its session is gone: a restart under a new id');
+  live('s9');
+  const got = start('s2');
+  assert.deepEqual(seen(got), { shown: [], talk: 2 }, 'nor is it the outer worker');
+  assert.doesNotMatch(got.ctx, /your brief/);
+  assert.deepEqual(seen(start('s9')), { shown: ['mine'], talk: 0 }, 'the worker itself');
+});
+
+test('a registered worktree at or above home claims no session', () => {
+  for (const pick of [() => '/', ({ home }) => home, ({ home }) => dirname(home)]) {
+    const { start } = threads({ workers: (at) => [{ worktree: pick(at), thread: 'thread:mine' }] });
+    assert.deepEqual(seen(start('s2')), { shown: ['newest'], talk: 2 });
+  }
+});
+
+test('a .git file that is no worktree (a submodule) leaves the last open thread', () => {
+  const { start } = threads({ worktree: true, git: 'gitdir: ../../../.git/modules/w1\n' });
+  assert.deepEqual(seen(start('s2')), { shown: ['newest'], talk: 2 });
+});
+
+test('the head fits the session: a worker goes on with its brief, an adopted or plain session waits', () => {
+  const expiring = (data) => {
+    mkdirSync(join(data, 'domains', 'app', 'nodes'));
+    writeFileSync(join(data, 'domains', 'app', 'nodes', 'a-b.md'), `---\nid: a:b\n---\n# b\n\n## Facts\n- [2026-10-28 → ${day(3)}] ends soon\n`);
+  };
+  const head = (kind, thread, env) => {
+    const { start, data } = threads({ workers: env ? [] : [{ session: 's9', kind, thread }] });
+    expiring(data);
+    const { ctx } = start('s9', env);
+    return { own: /your own thread/.test(ctx), brief: /go on with your brief/i.test(ctx), wait: /then wait: do not continue/.test(ctx) };
+  };
+  const go = { own: true, brief: true, wait: false };
+  assert.deepEqual(head('bg', 'thread:mine'), go);
+  assert.deepEqual(head(undefined, 'thread:mine'), go, 'a terminal worker of an old version');
+  assert.deepEqual(head('bg', 'thread:none'), { ...go, own: false }, 'no thread is shown, so none is announced');
+  assert.deepEqual(head('', '', { ONSCOPE_CLAIM: 'token' }), { ...go, own: false });
+  assert.deepEqual(head('adopted', 'thread:mine'), { own: false, brief: false, wait: true });
 });
 
 test('two starts with the same memory print the same block, facts in a fixed order', () => {

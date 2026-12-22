@@ -196,14 +196,14 @@ export function mergeJournal(from, to) {
 // Fact lines: `- [from → to] text`, an indented `source:` and optional `superseded-by:` below.
 export const FACT = /^- \[(\d{4}-\d{2}-\d{2}) → (\d{4}-\d{2}-\d{2})?\s*\] (.*)$/;
 
-// A link the importer no longer sees: its own `stale:` field, never prose.
-export const STALE_LINK = /^ {2}- \{to: \S+, type: [\w-]+, source: [^,}]+, stale: \d{4}-\d{2}-\d{2}\}$/;
+// A link the retired code scan wrote (#1268): nothing checks it any more, so it is never current.
+export const SCAN_LINK = /^ {2}- \{to: \S+, type: [\w-]+, source: scan@[0-9a-f]+(?:, stale: [\d-]+)?\}$/;
 
-// A node file as a reader prints it: a stale node and each stale link line say so.
-export function markStale(text) {
-  const since = frontmatter(text).stale;
-  const body = text.split('\n').map((l) => (STALE_LINK.test(l) ? `${l} [stale]` : l)).join('\n');
-  return typeof since === 'string' ? `[stale since ${since}: the importer no longer sees this node]\n${body}` : body;
+// A line as a reader prints it: a code-scan link and a fact past its end date say so. A struck fact shows it already.
+export function markLine(line, today = stamp().date) {
+  const m = FACT.exec(line);
+  const old = SCAN_LINK.test(line) ? ' [stale]' : m?.[2] && m[2] < today && !m[3].startsWith('~~') ? ' [expired]' : '';
+  return line + old;
 }
 
 export function nodeFile(d, id) {
