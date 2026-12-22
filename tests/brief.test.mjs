@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -274,4 +274,174 @@ test('the worker rules say to wait on a worker\'s own check by task notice or pi
   const rules = readFileSync(join(ROOT, 'skills', 'master', 'references', 'worker-rules.md'), 'utf8');
   assert.match(rules, /run it with `run_in_background` and wait for its task notice, or wait by pid \(`wait <pid>`, or `while kill -0 <pid>`\)\. Never a `pgrep -f <name>` loop/);
   assert.doesNotMatch(readBrief(), /while pgrep -f/);
+});
+
+// #1235 step 8: while approvals is judge, a worker runs what the judge can allow itself instead of raising an [อนุมัติ].
+// It runs in bypassPermissions, where only an ask rule of its settings makes a call a request: words with no rule behind
+// them would let a gate call run with nobody asked. So the words, the rules and the registry come from one list.
+const PUSH_RULES = ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)'];
+const CLEAN_RULES = ['Bash(git clean *)', 'Bash(git -C * clean *)'];
+const JUDGE = /^- \*\*Approvals are on `judge`.*\n/m;
+function approvalsTo(s, to, { marked = true } = {}) {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const change = { scope: 'global', line: 'approvals', to, request: 'req-judge' };
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: to.split(/[ ;]/)[0] } }, log: [{ ...change, from: 'ask', by: 'owner yes', at }] }));
+  writeFileSync(join(s.data, 'safety.confirmed.json'), JSON.stringify({ marks: marked ? [{ ...change, at, used: true, usedAt: at }] : [] }));
+}
+const judgeConfig = (s, judge) => {
+  const file = join(s.data, 'broker.json'); // the fixture's own holds the registered repos
+  writeFileSync(file, JSON.stringify({ ...(existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}), judge }));
+};
+const deployOf = (repo, command) => ({ repo, command, rollback: 'npm run rollback', health: 'https://shop.example.com/healthz', sha256: 'a'.repeat(64) });
+const asksIn = (s, name) => JSON.parse(readFileSync(join(s.data, 'worker-settings', `${name}.json`), 'utf8')).permissions.ask;
+const briefFile = (s, name) => readFileSync(join(s.data, 'briefs', `${name}.md`), 'utf8');
+const startOne = (s, name) => {
+  const r = fx.start(s, name, ['--thread', `shop-demo/${name}`]);
+  assert.equal(r.code, 0, r.stderr);
+};
+
+test('approvals judge: the brief names the judge\'s calls, the worker\'s settings ask for exactly those, and nothing else changes', () => {
+  const s = fx.setup();
+  const off = fx.briefOf(s, 'refund');
+  assert.doesNotMatch(off, /`judge`|\{\{/);
+  approvalsTo(s, 'judge; money: 12; send: a test result comment');
+  judgeConfig(s, { hosts: ['hooks.example.com'], deploys: [deployOf(s.repo, 'npm run deploy'), deployOf('/somewhere/else', 'npm run ship')], spends: [{ repo: s.repo, command: 'npm run render', maxUsd: 1, sha256: 'b'.repeat(64) }] });
+  const on = fx.briefOf(s, 'refund');
+  const line = JUDGE.exec(on)?.[0];
+  assert.ok(line, 'the judge line is in the brief');
+  assert.equal(on.replace(JUDGE, ''), off, 'the judge line is the only difference');
+  for (const form of ['npm run deploy', 'npm run render', 'curl … hooks.example.com…', 'wget --max-redirect=0 … hooks.example.com…', 'git clean -f -d <path>']) assert.ok(line.includes(`\`${form}\``), form);
+  assert.doesNotMatch(line, /npm run ship/, 'another repo\'s deploy');
+  // Measured: `npm run deploy --silent` raises no request, so a word added to a declared command runs unseen.
+  assert.match(line, /word for word \(only a `…` or `<path>` takes words of yours; the path is never the whole worktree\)/);
+  assert.match(line, /with a word added, by a script, a wrapper, an env prefix or another tool is not seen by the judge: it stays an `\[อนุมัติ\]`, as does every other gate and any other new spend/);
+  startOne(s, 'refund');
+  assert.deepEqual(asksIn(s, 'refund'), [...PUSH_RULES, 'Bash(npm run deploy)', 'Bash(npm run render)', 'Bash(curl *hooks.example.com*)', 'Bash(wget *hooks.example.com*)', ...CLEAN_RULES]);
+});
+
+test('approvals judge: with nothing declared only git clean moves; a listed host needs a send pattern and a declared spend a monthly line', () => {
+  const s = fx.setup();
+  approvalsTo(s, 'judge');
+  judgeConfig(s, { hosts: ['hooks.example.com'], spends: [{ repo: s.repo, command: 'npm run render', maxUsd: 1, sha256: 'b'.repeat(64) }] });
+  startOne(s, 'refund');
+  assert.deepEqual(asksIn(s, 'refund'), [...PUSH_RULES, ...CLEAN_RULES]);
+  assert.doesNotMatch(briefFile(s, 'refund'), /hooks\.example\.com|npm run render/);
+});
+
+test('approvals ask, auto, an unconfirmed judge or a broken judge config keep today\'s brief and ask rules', () => {
+  const s = fx.setup();
+  const off = fx.briefOf(s, 'refund');
+  const same = (why) => assert.equal(fx.briefOf(s, 'refund'), off, why);
+  approvalsTo(s, 'auto');
+  same('auto');
+  approvalsTo(s, 'judge', { marked: false });
+  same('judge with no yes of the owner');
+  approvalsTo(s, 'judge');
+  judgeConfig(s, { hosts: 'not a list' });
+  same('a config that stops the judge');
+  startOne(s, 'refund');
+  assert.deepEqual(asksIn(s, 'refund'), PUSH_RULES);
+});
+
+test('approvals judge: a later start keeps each worker\'s own ask rules, and --rebrief never gives judge words to a session started without them', () => {
+  const s = fx.setup();
+  startOne(s, 'before');
+  approvalsTo(s, 'judge');
+  startOne(s, 'during');
+  assert.deepEqual(asksIn(s, 'before'), PUSH_RULES, 'no rule its brief does not name');
+  approvalsTo(s, 'ask');
+  startOne(s, 'after');
+  assert.deepEqual(asksIn(s, 'during'), [...PUSH_RULES, ...CLEAN_RULES], 'its brief still says to run these');
+  approvalsTo(s, 'judge');
+  judgeConfig(s, { deploys: [deployOf(s.repo, 'npm run deploy')] });
+  assert.equal(fx.run(s, ['--rebrief', 'all']).code, 0);
+  assert.doesNotMatch(briefFile(s, 'before'), JUDGE);
+  assert.match(briefFile(s, 'during'), JUDGE);
+  assert.doesNotMatch(briefFile(s, 'during'), /npm run deploy/, 'declared after its start: no rule asks for it');
+  approvalsTo(s, 'ask');
+  assert.equal(fx.run(s, ['--rebrief', 'all']).code, 0);
+  assert.doesNotMatch(briefFile(s, 'during'), JUDGE);
+});
+
+test('the worker rules quote the judge line as the brief prints it', () => {
+  const s = fx.setup();
+  approvalsTo(s, 'judge');
+  const opening = /^- \*\*(.+?)\*\*/.exec(JUDGE.exec(fx.briefOf(s, 'refund'))[0])[1];
+  assert.ok(readFileSync(join(ROOT, 'skills', 'master', 'references', 'worker-rules.md'), 'utf8').includes(opening), opening);
+});
+
+test('approvals judge: an adopted session gets no judge line, since no ask rule of ours is in its settings', () => {
+  const s = fx.setup();
+  approvalsTo(s, 'judge');
+  fx.ownSession(s);
+  const res = fx.adopt(s, 'mbp-own');
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(briefFile(s, 'refund'), JUDGE);
+  assert.equal(fx.workers(s)[0].judgeForms, undefined);
+});
+
+test('approvals judge: the shared settings file of a worker from before #580 takes no judge rules', () => {
+  const s = fx.setup();
+  startOne(s, 'pre');
+  rmSync(join(s.data, 'worker-settings', 'pre.json'));
+  const legacy = join(s.data, 'worker-settings.json');
+  writeFileSync(legacy, '{}');
+  approvalsTo(s, 'judge');
+  startOne(s, 'next');
+  assert.deepEqual(asksIn(s, 'next'), [...PUSH_RULES, ...CLEAN_RULES]);
+  assert.deepEqual(JSON.parse(readFileSync(legacy, 'utf8')).permissions.ask, PUSH_RULES);
+});
+
+test('a malformed judgeForms in the registry gives no rules and no line, one word on stderr, and never a throw', () => {
+  const s = fx.setup();
+  startOne(s, 'odd');
+  approvalsTo(s, 'judge');
+  const good = { form: 'git clean -f -d <path>', rules: CLEAN_RULES };
+  const shapes = ['abc', null, {}, 7, [null], ['abc'], [{ form: 'x' }], [{ rules: CLEAN_RULES }], [{ form: '', rules: CLEAN_RULES }], [{ form: 'x', rules: [] }], [{ form: 'x', rules: 'Bash(x)' }], [{ form: 'x', rules: [null] }], [{ form: 'x', rules: [''] }], [good, null]];
+  const setForms = (judgeForms) => {
+    const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+    reg.workers.find((w) => w.name === 'odd').judgeForms = judgeForms;
+    writeFileSync(s.registry, JSON.stringify(reg));
+  };
+  const said = /judgeForms of odd in workers\.json are malformed/g;
+  for (const shape of shapes) {
+    setForms(shape);
+    const r = fx.run(s, ['--rebrief', 'odd']);
+    assert.equal(r.code, 0, JSON.stringify(shape) + r.stderr);
+    assert.equal(r.stderr.match(said)?.length, 1, JSON.stringify(shape));
+    assert.doesNotMatch(briefFile(s, 'odd'), JUDGE, JSON.stringify(shape));
+  }
+  const next = fx.start(s, 'next', ['--thread', 'shop-demo/next']); // the settings' reader, on the last shape
+  assert.equal(next.code, 0, next.stderr);
+  assert.equal(next.stderr.match(said)?.length, 1);
+  assert.deepEqual(asksIn(s, 'odd'), PUSH_RULES);
+  setForms([good]);
+  const r = fx.run(s, ['--rebrief', 'odd']);
+  assert.doesNotMatch(r.stderr, said);
+  assert.match(briefFile(s, 'odd'), JUDGE);
+});
+
+test('a start reads the registry under the settings lock, so a worker registered while it waits keeps its judge rules', async () => {
+  const s = fx.setup();
+  const dir = join(realpathSync(s.data), 'worker-settings');
+  mkdirSync(dir, { recursive: true });
+  const lock = join(dir, 'files.lock');
+  writeFileSync(lock, `${process.pid} test`);
+  const child = spawn(process.execPath, [fx.WORKER, '--repo', s.repo, '--name', 'late', ...fx.BASE], { env: { ...s.env, ONSCOPE_LOCK_WAIT_MS: '60000' }, cwd: s.cwd, stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = '';
+  child.stderr.on('data', (d) => { err += d; });
+  const exited = new Promise((r) => child.on('exit', r));
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    while (!fx.workers(s).some((w) => w.name === 'late') && child.exitCode === null) await pause(20);
+    await pause(1500); // until it waits at the lock; too short only makes the test easier, never red
+    const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+    reg.workers.push({ ...reg.workers[0], name: 'other', judgeForms: [{ form: 'git clean -f -d <path>', rules: CLEAN_RULES }] });
+    writeFileSync(s.registry, JSON.stringify(reg));
+    writeFileSync(join(dir, 'other.json'), '{}');
+  } finally {
+    rmSync(lock, { force: true });
+  }
+  assert.equal(await exited, 0, err);
+  assert.deepEqual(asksIn(s, 'other'), [...PUSH_RULES, ...CLEAN_RULES]);
 });

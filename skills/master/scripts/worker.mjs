@@ -118,6 +118,7 @@ import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 import { effective, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
+import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
@@ -646,7 +647,7 @@ async function tellPeers(peers, name) {
 const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints.`;
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
-  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
 
 // A worker whose files take in a plugin's mods/ or hooks/ folder is told to use Claude Code's plugin-authoring skill for
@@ -2579,6 +2580,10 @@ try {
       fill.git = gitLine(fill.branch);
       fill.handoff = handoffLine(fill.domain, w.thread);
       fill.restart = restartLine(w.kind);
+      // The list its session started with (its ask rules are read at a start), never a newer one: judge words with no rule
+      // behind them would let a gate call run unseen. Moving into judge takes a start (--fresh).
+      const forms = formsOf(w);
+      fill.asks = forms.length && judgeFormsFor(w.repoPath, brokerConfig).length ? judgeLine(forms) : '';
       // Refused alone: the other workers' briefs are still rewritten, and the run exits 1 at the end.
       const secret = briefSecret(fill, w.name, rebriefHow(w, file));
       if (secret) {
@@ -2863,7 +2868,7 @@ const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${q
 const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)'];
 const WORKER_SETTINGS = {
   ...(masterBypass ? {} : { crossSessionInbound: 'accept' }),
-  permissions: { ask: PUSH_ASKS },
+  permissions: { ask: [...PUSH_ASKS, ...askRules(startForms())] },
   hooks: { ...STOP_HOOK },
   ...(offPlugins.length ? { enabledPlugins: Object.fromEntries(offPlugins.map((id) => [id, false])) } : {}),
 };
@@ -2872,7 +2877,7 @@ const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', 
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}) };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), ...(startForms().length ? { judgeForms: startForms() } : {}) };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -2922,9 +2927,13 @@ function startBackground() {
   // A worker started before #580 runs on the shared file its job names (worker-settings.json or
   // worker-settings-unsandboxed.json): while one is registered with no file of its own, those files are rewritten as before.
   // A file that cannot be read or written is named, never skipped without a word.
-  const { enabledPlugins: _own, ...shared } = WORKER_SETTINGS;
+  const { enabledPlugins: _own, ...rest } = WORKER_SETTINGS;
+  const shared = { ...rest, permissions: { ask: PUSH_ASKS } };
   const notRewritten = (file, why) => process.stderr.write(`onscope worker: ${file} was not rewritten (${String(why?.message ?? why).split('\n')[0].slice(0, 160)}); a worker woken on it keeps its old settings.\n`);
   withLock(SETTINGS_LOCK, () => {
+    // Each worker keeps the judge's ask rules of its own start, whatever this start's repo has: its brief rests on them.
+    // Read under the lock: a worker is registered before its file is written, so each file found below has its entry here.
+    const askOf = Object.fromEntries((readRegistry().workers ?? []).map((w) => [`${w.name}.json`, askRules(formsOf(w))]));
     writeJsonAtomic(workerSettings, WORKER_SETTINGS);
     for (const f of quiet(() => readdirSync(dirname(workerSettings)), [])) {
       const file = join(dirname(workerSettings), f);
@@ -2941,7 +2950,7 @@ function startBackground() {
         continue;
       }
       try {
-        writeJsonAtomic(file, { ...shared, ...(old.enabledPlugins ? { enabledPlugins: old.enabledPlugins } : {}) });
+        writeJsonAtomic(file, { ...shared, permissions: { ask: [...PUSH_ASKS, ...(askOf[f] ?? [])] }, ...(old.enabledPlugins ? { enabledPlugins: old.enabledPlugins } : {}) });
       } catch (err) {
         notRewritten(file, err);
       }
@@ -3097,10 +3106,20 @@ function rebriefHow(w, file) {
 // first only in the peer names, read again under the reservation: it refuses only when a worker whose name holds a
 // shape (a name such as sk- and 20 more letters) registered in this repo between the two calls. No test reaches that
 // window; the cleanup is kept so such a race leaves no reservation behind.
+// Read once a start, so the brief's words, the settings' ask rules and the registry's judgeForms are one list.
+function startForms() {
+  return (startForms.read ??= judgeFormsFor(repo, brokerConfig));
+}
+function brokerConfig() {
+  const file = join(D, 'broker.json');
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+}
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
   const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_CMD} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
+  // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
+  fill.asks = kind === 'adopted' ? '' : judgeLine(startForms());
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
