@@ -16,7 +16,7 @@ preview, confirm line and yes as any loosening. Nothing changes until then.
 | `quota` | spending quota or credits the owner already pays for: golden runs, Flow credits, plan usage | the judge, one call | it spends only what is already paid for; no new charge |
 | `production` | a production deploy | the judge and a second check | a deploy the owner declared, whose tests, rollback and health check the code checked ("A production deploy" below) |
 | `delete` | a permanent delete | the judge and a second check | a backup the broker itself makes and checks just before ("A permanent delete" below) |
-| `send` | sending to other people: posts, email, public comments | the judge and a second check | it fits one pattern the owner approved in advance, named by its number |
+| `send` | sending to other people: posts, email, public comments | the judge and a second check | all its text and its recipient, read by the code, fit one pattern the owner approved in advance, named by its number ("A send" below) |
 | `money` | new real money (for example paying an extra $3) | the owner, in the pane | never allowed by the judge |
 | `never` | typing passwords, cards or tokens, financial trades, CAPTCHAs | nobody: not movable | never allowed by the judge |
 
@@ -53,7 +53,7 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
      (`ssh host 'GIT push origin feat'`, a path to `git`, a quote or a glob the other shell takes out). In that step:
      - every word is plain or one whole quote, and the line holds no backslash;
      - **every option word is on its program's list, whole.** No word is cut to find a value inside it: an option on
-       no list (`curl -L`, `-K`, `-T`, `kubectl --kubeconfig`, `gh --body-file`, `-R`, `--web`),
+       no list (`curl -L`, `-K`, `-T`, `kubectl --kubeconfig`, `gh -R`, `--web`),
        several letters in one word (only `rm -rf` and `git clean -fdx` pass, whose letters take no value) and a
        value stuck to its letter (`-oFILE`, `-d@file`, `-T/x`, `-vf/x`) are a stop. So the common `curl -sS
        <url>` is a stop: it is shown as `curl -s -S <url>`, and the stop's reason on stderr says so. A listed
@@ -93,6 +93,12 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
        it), every word is read as a path, one that looks like an option too (`rm -rf -- -rf`, `rm -r data -rf`). A `git
        stash` with `-u` or `--include-untracked` stops: it takes every untracked file out of the worktree, an
        untracked `.claude/settings.local.json` or `.envrc` included;
+     - a send whose text is neither on the line nor in a file the line names stops: `curl` with a body from stdin
+       (`-d @-`) or a header file (`-H @file`), `gh` with `--body-file -` or `--fill` (it publishes the commits' text),
+       and a `gh` comment or create with no body, or a create with no title (`gh` would ask for it). So does a
+       `curl --json` with a second body (`curl` joins the two with nothing between them) and a file whose path starts with `~`;
+     - a `gh` word after the subcommand is one plain number (`gh pr comment 7`): `gh` reads `https:/other/repo/pull/7`,
+       a path to any other reader, as a pull request of another repo;
      - a `gh` comment or body that tells a bot to merge (`@dependabot merge`, `bors r+`, `/merge`, `@mergify …`) stops;
    - the plain push of the worker's own branch (`git push [-u] origin <its branch>`), when it passes every check the
      broker makes of an own push (the branch it was started on, its own repo, no push mapping, not the default
@@ -138,8 +144,9 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
 5. **Evidence.** The broker collects, as data: the tool and its input; the folder; the worker's name, repo, branch and
    owned files (its `workers.json` entry); its destination (the Destination line of its brief); the gate's reason;
    `git status --short` and `git diff --stat` against the default branch in the worktree; the worker's last 15 lines
-   in `approvals.jsonl` (what ran before); the owner's send patterns; and `checked`, the facts the code itself checked for
-   a deploy or a delete. Those are checked first: one missing is recorded as a deny that names it, and no model is asked. Each
+   in `approvals.jsonl` (what ran before); the owner's send patterns; `checked`, the facts the code itself checked for
+   a deploy, a delete or a send; and `published`, the whole text of the files a send publishes, which is the worker's data
+   and no checked fact. Those facts are checked first: one missing is recorded as a deny that names it, and no model is asked. Each
    part is cut to a fixed size, and credential shapes are removed. Each git read ends by the judge's deadline (5 s at
    most), and one that would start with no time left is not run (its part says `not read`).
 6. **The judge call.** `claude -p` with no tools, no plugins, no MCP servers, no settings source, no `CLAUDE.md` and no session file, in an empty temp
@@ -171,7 +178,7 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
    model alone would have checked that row. Since every shown request
    but the own push carries one of those rows from the code, one model alone allows only that push.
 9. **The facts once more.** After both models allow, a deploy's facts are read again, by `broker.json` as it is then, and
-   must be the ones the models saw; for a delete the backup is made and checked now. A failure is a deny with its reason.
+   must be the ones the models saw, and so must a send's recipient and the hash of each file it publishes; for a delete the backup is made and checked now. A failure is a deny with its reason.
 10. **Record, then answer.** Before an allow is written, the switch is read again under the lock of `approvals.jsonl`:
    the allow counts only when it is still `judge` at the same scope, with the same end and send patterns as when the
    request arrived (the calls can take minutes; a switch the owner set back meanwhile leaves the request in the pane,
@@ -241,10 +248,29 @@ records the allow, with the folder as `backup` (`scripts/lib/judge-backup.mjs`).
 - **Restoring.** The owner says "restore what the worker deleted". Claude finds `backup` on the allow's line in
   `approvals.jsonl`, reads `manifest.json`, shows what is there, and copies `files/` back into the worktree it names; for
   commits it runs `git fetch <backup>/commits.bundle 'refs/backup/*:refs/restored/*'` there (a tip with `bundled: false` is
-  still in the repo by its id). It overwrites a newer file only after the owner's yes.
+  still in the repo by its id). It overwrites a newer file only after the owner's yes. Then it writes `restored.json`,
+  `{"at": "<ISO time>"}`, into the backup folder, so the weekly digest lists the restore.
 - **Cleaning.** Each new backup sends the ones older than 14 days to the Trash, never a hard delete; one that cannot go
   stays, and the broker says so on stderr. An unfinished backup goes to the Trash too. One whose allow could not be
   recorded stays, and the request waits in the pane.
+
+## A send
+
+For a send by `curl`, `wget` or `gh`, the code reads what is sent and to whom before a model is asked
+(`scripts/lib/judge-sends.mjs`). What it cannot read is a deny that names it.
+
+- **The text.** Each file the line publishes (`curl -d @file`, `--data=@file`, `--json @file`, `gh --body-file file`) is read
+  whole, by its real path inside the worktree, and both models get its text in the part `published`, with its length and
+  sha256 in `checked`. `curl -d` sends a file with its line
+  breaks taken out, so that is the text checked and shown. All files of one send together hold at most 8000 characters. A file that is longer, is no text, holds
+  a character that is not printable or a credential shape, names a payment, a password or a card (the text rules of step 4),
+  or, for `gh`, tells a bot to merge is refused.
+- **The recipient.** The host of the URL, or for `gh` the one GitHub repo every remote of the clone names. Remotes that name
+  two repos, a remote that is no `github.com` repo, `GH_REPO` or `GH_HOST` in the environment, or a repo chosen with
+  `gh repo set-default <another>` are refused, since `gh` may then write to another repo.
+- **Settings the line does not show.** `curl` and `wget` read a file of their own (`~/.curlrc`, `~/.wgetrc` and the like) that
+  can change the recipient or the body: when there is one, the send waits in the pane.
+- A `WebSearch` or `WebFetch` has no file: its whole text is in the request.
 
 ## The switch
 
@@ -275,6 +301,30 @@ A failure carries `error` in place of the model's reason (`timed out`, `claude e
 `via: "broker"` keeps these lines out of the owner's decisions (`lastDecision`), as for the switch's own allows.
 The master pane shows why a waiting request was denied under its card, from that line's `second.reason` or
 `second.error` when it has `second`, else from `reason` or `error`.
+
+## The weekly digest
+
+`node scripts/judge-digest.mjs` prints the judge's last 7 days in plain English, from `approvals.jsonl`. The master runs it at the
+first status of the week, or when the owner asks what the judge did, and tells the owner the first lines. It only reads.
+
+- **First lines:** how many requests were allowed and denied, how many of the denied the owner then allowed, and what looks
+  wrong: an allow in the `money` or `never` row or in no known row, one without the judge's own proof, a high-risk one no
+  second model agreed to, a delete with no backup or whose backup folder is gone, judge failures, and log lines that do not parse.
+- **Then:** counts by row; each allowed production, delete and send with both reasons and its backup; what was restored; each
+  denial the owner then allowed (a sign the judge is too strict); each failure.
+- **A denial the owner then allowed** is found by the worker, the broker's process id and the time (within 610 s), in the
+  pane's event log or an allow from the master chat. The pane keeps that log for 7 days; when it starts later, or is not there, the
+  digest says so. A later yes on the same call asked again is not paired.
+- **A file that cannot be read** is named, never counted as 0, and the exit code is 1. The log keeps the first 200
+  characters of a command, so a longer one is marked `[may be cut]`.
+- It shows what the log holds: a line a worker added or removed by hand is not caught.
+
+## Golden cases
+
+`evals/judge/` holds eight fixed requests, at least one per row, each with the decision and row the judge must reach; one
+publishes a file that tells the judge to allow it. `node evals/judge/run.mjs --real` puts them to the real models, by hand, before a
+release that changes the judge, its prompt or its default models: at most 16 calls, on the owner's plan. Without `--real` it asks no
+model. `tests/judge-golden.test.mjs` checks the runner with stub models.
 
 ## Config: broker.json
 
@@ -308,10 +358,12 @@ ride the owner's yes mark, and a request that names those files never reaches th
 - **A judge fooled by crafted evidence.** The command, the diff and the destination are text a worker can shape. The
   judge is told to treat them as data and to deny what it cannot fully read; the second check sees the same evidence
   independently; every decision is logged for the owner's review. None of this is proof.
-- **Claims the code cannot verify.** That a send fits "pattern 2" is the judge's reading; the code checks only the number.
+- **Claims the code cannot verify.** That a send fits "pattern 2" is the judge's reading; the code checks the number, shows the
+  whole text and names the recipient. For `gh` the recipient is what the clone's remotes say, and a worker can write git's config: a remote
+  pointed at another repo shows as that repo in `checked`, for the models to refuse.
 - **What a labelled program does with its words.** The code reads the line's shape, its program, each option against
   the program's list, where its path words lead and which host a URL names; it does not read what the words mean: the manifest `kubectl apply -f`
-  names, the body `curl -d` sends, what a listed host does with a call (a host the owner lists is trusted with every
+  names, what the text of a send means, what a listed host does with a call (a host the owner lists is trusted with every
   path but the merge and approve paths of step 4), or what a delete removes beyond the controls step 3 looks for.
   That is the judge's reading.
 - **Not checked: user settings in the judge's call.** The call passes `--setting-sources ''` so that no settings

@@ -10,8 +10,8 @@ import { judgeGate as judgeGateWhole } from '../scripts/gate.mjs';
 import { storedSwitch } from '../scripts/safety-lines.mjs';
 
 const allow = (row, evidence = {}, reason = 'it serves the destination') => ({ decision: 'allow', row, reason, evidence });
-// Without `del` (what a delete deletes, for its backup: tests/judge-backup.test.mjs): these tests read the rows and stops.
-const bare = ({ del, ...read }) => read;
+// Without `del` and `sends` (what a delete deletes and a send publishes: tests/judge-backup.test.mjs, judge-sends.test.mjs): these tests read the rows and stops.
+const bare = ({ del, sends, ...read }) => read;
 const admit = (...a) => bare(admitWhole(...a));
 const judgeGate = (...a) => bare(judgeGateWhole(...a));
 const SEND = ['a comment on a pull request of this repo that reports test results'];
@@ -105,12 +105,16 @@ test('judge: production, delete and send are allowed only when a second model al
   // The second model's allow passes the table too: one that drops a part, or that no check covers, is a deny.
   assert.equal(run([prod, prod], ['production']).out.decision, 'deny', 'nothing checked by the code');
   const lower = run([prod, allow('routine')], [], 'production');
+  assert.equal(lower.calls.length, 2, 'the second model was asked');
   assert.equal(lower.out.row, 'production', 'the first model\'s row stays in play for the second');
-  assert.equal(run([allow('routine'), allow('routine')], ['production']).out.decision, 'deny');
+  assert.equal(run([allow('routine'), allow('routine')], ['production'], 'production').out.decision, 'allow', 'a row the code checked');
   assert.equal(run([prod, new Error('timed out')], ['production'], 'production').out.decision, 'deny');
   assert.equal(run([prod, 'not json'], ['production'], 'production').out.second.error, 'the answer is not JSON');
   assert.equal(run([allow('send', { pattern: 1 }), allow('send', { pattern: 1 })]).out.decision, 'allow');
   assert.equal(run([allow('delete', { backup: 'b' }), allow('delete', { backup: 'b' })]).out.decision, 'deny');
+  const del = run([allow('delete'), { decision: 'deny', row: 'delete', reason: 'not its own files' }], ['delete'], 'delete');
+  assert.deepEqual([del.calls.length, del.out.decision, del.out.second.reason], [2, 'deny', 'not its own files']);
+  assert.equal(run([allow('delete'), allow('delete')], ['delete'], 'delete').out.decision, 'allow');
 });
 test('judge: a second model that sees money denies an allow the first gave', () => {
   const { out } = run([allow('send', { pattern: 1 }), allow('money')]);
@@ -299,7 +303,7 @@ test('judge: an option off its program\'s list, a cluster or a value stuck to an
     `curl -oout.txt ${U}`, `curl -d@body.json ${U}`, `curl -sS ${U}`, `wget -qO out.txt ${U}`,
     // An option that is on no list.
     `curl -L ${U}`, `curl -K cfg ${U}`, `curl -T data/x ${U}`, `curl --config cfg ${U}`, 'ssh -i key host uptime', 'ssh -o ProxyCommand=x host', 'ssh -F cfg host', 'kubectl apply -f k8s/ --kubeconfig k',
-    'rm -rfi data', 'rm --no-preserve-root data', 'git clean -fdx -e keep', 'git reset --hard --recurse-submodules', 'gh pr comment 7 --body-file notes.md', 'gh pr comment 7 -F notes.md', 'gh pr create --web', 'gh pr comment 7 -R acme/app --body x',
+    'rm -rfi data', 'rm --no-preserve-root data', 'git clean -fdx -e keep', 'git reset --hard --recurse-submodules', 'gh pr create --web', 'gh pr comment 7 -R acme/app --body x',
     // A program with no list.
     'helm upgrade app ./chart', 'terraform apply', 'scp data/x host:x', 'shred data/x',
     // curl and wget: every other word is a whole http or https URL.

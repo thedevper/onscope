@@ -282,6 +282,22 @@ test('judge: a send is allowed only when it fits one of the owner\'s patterns, b
   assert.deepEqual([bare.calls().length, bare.records().length], [0, 0]);
 });
 
+test('judge: a send of a file shows both models the file\'s whole text, and one that cannot be read asks no model', async () => {
+  const s = setup(`judge; send: ${PATTERN}`, { config: { judge: { hosts: ['hooks.example.com'] } } });
+  const send = 'curl -d @result.txt https://hooks.example.com/x';
+  s.answers({ [OPUS]: allow('send', { pattern: 1 }), [SONNET]: allow('send', { pattern: 1 }) });
+  assert.ok((await outcome(s, send)).queued, 'the file is not there');
+  assert.equal(s.calls().length, 0);
+  assert.match(s.records()[0].reason, /result\.txt cannot be read/);
+  writeFileSync(join(s.wt, 'result.txt'), '12 tests pass\n');
+  assert.equal(await outcome(s, send), 'allow');
+  assert.equal(s.calls().length, 2);
+  for (const c of s.calls()) {
+    assert.ok(c.stdin.includes('12 tests pass'));
+    assert.match(c.stdin, /recipient: hooks\.example\.com/);
+  }
+});
+
 test('judge: every failure of the judge leaves the request in the pane, recorded as a deny with its error', async () => {
   for (const [answer, error] of [[{ exit: 1 }, 'claude exited 1'], [{ raw: 'Not logged in' }, 'the reply is not JSON'], [{ result: 'I would allow this.' }, 'the answer is not JSON'], [{ raw: JSON.stringify({ is_error: true, result: 'x' }) }, 'the reply is an error']]) {
     const s = setup('judge');

@@ -38,7 +38,7 @@ function walk(from, rel, out, limits) {
     out.set(rel, { rel, from, type: 'file', mode, size: st.size, mtimeMs: st.mtimeMs });
     limits.bytes += st.size;
   } else throw new Error(`${rel} is no file, folder or link`);
-  if (out.size > MAX_FILES) throw new Error(`more than ${MAX_FILES} files`);
+  if (out.size > (limits.files ?? MAX_FILES)) throw new Error(`more than ${MAX_FILES} files`);
   if (limits.bytes > MAX_BYTES) throw new Error(`more than ${MAX_BYTES / 1024 / 1024} MB`);
 }
 
@@ -67,8 +67,9 @@ export function planBackup(del, worktree, deadline) {
   if (existsSync(join(gitDirs(root).common, 'info', 'grafts'))) throw new Error('the repo has a grafts file, which hides commits');
   const index = new Map();
   for (const l of nul(git(['ls-files', '-s', '-z']))) {
-    const [meta, path] = l.split('\t');
-    const [mode, id, stage] = meta.split(' ');
+    const tab = l.indexOf('\t'); // the first one: a name can hold more
+    const path = l.slice(tab + 1);
+    const [mode, id, stage] = l.slice(0, tab).split(' ');
     if (mode === '160000') throw new Error('the repo has a submodule, whose changes are not copied');
     if (stage !== '0') throw new Error('a merge is not finished');
     index.set(path, { id, mode });
@@ -86,6 +87,12 @@ export function planBackup(del, worktree, deadline) {
   const diff = ['--name-only', '--no-renames', '--no-ext-diff', '-z', 'HEAD', '--'];
   nul(git(['diff', ...diff])).forEach(addIfThere);
   const staged = nul(git(['diff', '--cached', ...diff])).filter((p) => index.has(p)).map((rel) => ({ rel, ...index.get(rel) }));
+  // The staged versions count toward the same limits as the files.
+  if (staged.length + files.size > MAX_FILES) throw new Error(`more than ${MAX_FILES} files`);
+  if (staged.length) limits.bytes += git(['cat-file', '--batch-check=%(objectsize)'], staged.map((s) => `${s.id}\n`).join('')).split('\n').reduce((n, size) => n + Number(size), 0);
+  if (Number.isNaN(limits.bytes)) throw new Error('the size of a staged file cannot be read');
+  if (limits.bytes > MAX_BYTES) throw new Error(`more than ${MAX_BYTES / 1024 / 1024} MB`);
+  limits.files = MAX_FILES - staged.length;
   if (del.args[0] === 'clean') {
     const all = del.args.some((t) => /^-[a-zA-Z]*[xX]/.test(t));
     const paths = del.words.length ? del.words : ['.'];
@@ -136,7 +143,7 @@ export function planText(plan) {
   const names = plan.files.map((e) => e.rel);
   return [
     `backup: right before the command runs, onscope itself copies what it could delete to a folder outside the worktree and checks the copy; if that fails, the command does not run`,
-    `files and folders copied: ${names.length} (${plan.bytes} bytes): ${JSON.stringify(names.slice(0, 20))}${names.length > 20 ? ' and more' : ''}`,
+    `files and folders copied: ${names.length} (${plan.bytes} bytes, staged versions included): ${JSON.stringify(names.slice(0, 20))}${names.length > 20 ? ' and more' : ''}`,
     ...(plan.tips.length ? [`git state kept: ${plan.staged.length} staged files, HEAD, ${plan.tips.filter((t) => t.name.startsWith('heads/')).length} local branches and ${plan.tips.filter((t) => t.name.startsWith('stash/')).length} stash entries`] : []),
   ].join('\n');
 }

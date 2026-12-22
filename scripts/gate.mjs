@@ -693,6 +693,9 @@ export function judgeGate(input) {
   // `values`: the words that are a listed option's value.
   const read = [];
   const values = [];
+  // `pairs`: the same values with their option.
+  const pairs = [];
+  const took = (name, v) => (values.push(v), pairs.push([name, v]));
   // After a listed --, and for rm and rmdir after their first path (`first`: on macOS they read no option after
   // it), every word is an operand, one that looks like an option too (unlink has no option: any such word stops).
   let operands = false;
@@ -704,8 +707,8 @@ export function judgeGate(input) {
       if (list.urls && !/^https?:\/\//i.test(t)) return stop(`${prog} with a word that is no http or https URL`);
       read.push(t);
       if (list.first) operands = true;
-    } else if (eq > 0 && list.value?.test(t.slice(0, eq))) values.push(t.slice(eq + 1));
-    else if (list.value?.test(t) && i + 1 < a.length && !a[i + 1].startsWith('-')) values.push(a[++i]);
+    } else if (eq > 0 && list.value?.test(t.slice(0, eq))) took(t.slice(0, eq), t.slice(eq + 1));
+    else if (list.value?.test(t) && i + 1 < a.length && !a[i + 1].startsWith('-')) took(t, a[++i]);
     else if (!list.flag?.test(t)) return stop(`${prog} ${t.slice(0, 24)} is not an option the judge is shown${/^-[A-Za-z]{2,}$/.test(t) ? ' (several letters in one word: each option is its own word, as in -s -S)' : ''}`);
   }
   const forges = remoteHosts(root);
@@ -744,7 +747,40 @@ export function judgeGate(input) {
   // `del`: a delete as judge-backup.mjs backs it up: the paths of rm, rmdir and unlink, or git's words after its
   // subcommand (values too).
   if (why === DELETE) return { rows: ['delete'], del: { prog, args: a, words: prog === 'git' ? [...read.slice(1), ...values] : read, paths: prog === 'git' ? [] : read.map((t) => pathOf({ t }, cwd)), cwd } };
+  if (why === SEND) {
+    // gh reads a pull request or an issue out of many spellings, https:/other/repo/pull/7 (a path to the reader above)
+    // too: only the plain number names one of this repo.
+    if (prog === 'gh' && (read.length > 3 || read.slice(2).some((t) => !/^\d+$/.test(t)))) return stop(`gh ${a[0]} ${a[1]} with a word that is no plain number`);
+    const body = sendsOf(prog, a, pairs);
+    if (body.stop) return stop(body.stop);
+    // A ~ the shell leaves (@~/x, "~/x") is a folder of that name to the program, and the home folder to pathOf.
+    if (body.files.some((t) => t.startsWith('~'))) return stop('a file to send whose path starts with ~');
+    // `sends`: a send as judge-sends.mjs reads it: the files whose text it sends (`flat`: with no line break), its URLs
+    // and the step's folder.
+    return { rows: ['send'], sends: { prog, files: body.files.map((t) => pathOf({ t }, cwd)), flat: Boolean(body.flat), urls: read.filter(isUrl), cwd } };
+  }
   return { rows: [ROW_OF[why]] };
+}
+
+// The files a send publishes, as { files }, or { stop } when its text is in no word and no file the code can read
+// (stdin, a header file, the commits' own text, an editor or a prompt).
+function sendsOf(prog, a, pairs) {
+  const has = (re) => pairs.some(([name]) => re.test(name));
+  if (prog === 'curl') {
+    if (pairs.some(([name, v]) => /^(-H|--header)$/.test(name) && v.startsWith('@'))) return { stop: 'curl with headers from a file' };
+    const files = pairs.filter(([name, v]) => /^(-d|--data|--json)$/.test(name) && v.startsWith('@')).map(([, v]) => v.slice(1));
+    // curl joins a --json to any other body with nothing between them, so a text split over two is read by no check.
+    if (has(/^--json$/) && pairs.filter(([name]) => /^(-d|--data|--data-raw|--json)$/.test(name)).length > 1) return { stop: 'curl --json with a second body' };
+    // `flat`: curl -d takes the line breaks out of a file, --json keeps them.
+    return files.some((f) => !f || f === '-') ? { stop: 'curl with a body from stdin' } : { files, flat: !has(/^--json$/) };
+  }
+  if (prog !== 'gh') return { files: [] };
+  const files = pairs.filter(([name]) => /^(-F|--body-file)$/.test(name)).map(([, v]) => v);
+  if (files.some((f) => !f || f === '-')) return { stop: 'gh with a body from stdin' };
+  if (a.includes('--fill')) return { stop: 'gh --fill (it publishes the commits\' text, which is not on the line)' };
+  if (/^(create|comment)$/.test(a[1]) && !has(/^(-b|--body|-F|--body-file)$/)) return { stop: `gh ${a[0]} ${a[1]} with no body on the line` };
+  if (a[1] === 'create' && !has(/^(-t|--title)$/)) return { stop: `gh ${a[0]} create with no title on the line` };
+  return { files };
 }
 
 // Whether a delete of path p takes a control with it: p is the worktree itself, or a folder with a .git or .claude
@@ -794,10 +830,10 @@ const SHOWN = {
     flag: /^(-[fdxXn]+|-q|-r|-u|-D|--force|--dry-run|--quiet|--cached|--hard|--soft|--mixed|--staged|--worktree|--include-untracked|--delete|--)$/,
     value: /^(-m|--message|-b|-B|-s|--source)$/,
   },
-  gh: { flag: /^(--draft|-d|--fill|--exit-status|--log|--log-failed|--failed|--comments)$/, value: /^(--body|-b|--title|-t|--base|-B|--head|-H|--json|--jq|-q|--state|-s|--limit|-L|--branch)$/ },
+  gh: { flag: /^(--draft|-d|--fill|--exit-status|--log|--log-failed|--failed|--comments)$/, value: /^(--body|-b|--body-file|-F|--title|-t|--base|-B|--head|-H|--json|--jq|-q|--state|-s|--limit|-L|--branch)$/ },
 };
 // A comment a merge bot acts on (a merge runs only on the master's go).
-const BOT_MERGE = /@[\w-]+(\[bot\])?\s+(squash\s+and\s+)?merge\b|@(dependabot|mergify|mergifyio|renovate|bors|kodiakhq)\b|\bbors\s+(r[+=]|merge|try|delegate)|(^|\s)\/(merge|approve|lgtm)\b/i;
+export const BOT_MERGE = /@[\w-]+(\[bot\])?\s+(squash\s+and\s+)?merge\b|@(dependabot|mergify|mergifyio|renovate|bors|kodiakhq)\b|\bbors\s+(r[+=]|merge|try|delegate)|(^|\s)\/(merge|approve|lgtm)\b/i;
 // A code forge's API and web hosts: a call there can merge, push a file or approve, in spellings no text rule reads.
 const FORGE = /(^|\.)(github\.com|githubusercontent\.com|bitbucket\.org|codeberg\.org)$|(^|\.)(gitlab|gitea)\./;
 // The hosts the repo's own remotes name (url and pushurl of the main repo's config), in lower case.

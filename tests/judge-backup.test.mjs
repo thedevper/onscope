@@ -109,6 +109,34 @@ test('backup: a hard reset gives back its working files, staged versions and com
   assert.ok(!existsSync(join(at, 'tmp.git')));
 });
 
+test('backup: a staged file whose name holds a tab keeps its staged version', () => {
+  const s = setup();
+  write(s.wt, { 'a\tb\tc.txt': 'staged\n' });
+  git(s.wt, 'add', '.');
+  write(s.wt, { 'a\tb\tc.txt': 'working\n' });
+  const at = s.backup('git reset --hard');
+  assert.equal(readFileSync(join(at, 'staged', 'a\tb\tc.txt'), 'utf8'), 'staged\n');
+  assert.equal(readFileSync(join(at, 'files', 'a\tb\tc.txt'), 'utf8'), 'working\n');
+});
+
+test('backup: staged versions count toward the limits on bytes and files', () => {
+  const s = setup();
+  const plan = () => planBackup(s.read('git reset --hard'), s.wt, Date.now() + 60_000);
+  // Staged big, small in the worktree: only the staged version is over the limit.
+  writeFileSync(join(s.wt, 'a.txt'), Buffer.alloc(201 * 1024 * 1024));
+  git(s.wt, 'add', 'a.txt');
+  write(s.wt, { 'a.txt': 'small\n' });
+  assert.throws(plan, /more than 200 MB/);
+  git(s.wt, 'reset', '-q', '--hard');
+  // 2600 staged versions and 2600 files: each is under 5000, together they are not.
+  const id = git(s.wt, 'rev-parse', 'HEAD:a.txt');
+  mkdirSync(join(s.wt, 'm'));
+  for (let i = 0; i < 2600; i++) writeFileSync(join(s.wt, 'm', String(i)), 'a1\n');
+  const input = Array.from({ length: 2600 }, (_, i) => `100644 ${id} 0\tm/${i}\n`).join('');
+  assert.equal(spawnSync('git', ['-C', s.wt, 'update-index', '--index-info'], { input }).status, 0);
+  assert.throws(plan, /more than 5000 files/);
+});
+
 test('backup: a deleted branch and every stash entry are in the bundle', () => {
   const s = setup();
   git(s.wt, 'switch', '-q', '-c', 'feat/x');
@@ -253,7 +281,8 @@ test('backup: a source that changes, or a file that appears, while it is copied 
 
 test('backup: a staged version or a bundle that is not whole is refused', () => {
   const s = busy();
-  withGit('cat-file', 'echo other', () => assert.throws(() => s.backup('git reset --hard'), /staged src\/b\.txt was not copied whole/));
+  withGit('--batch-check=%(objectsize)', 'echo other', () => assert.throws(() => s.backup('git reset --hard'), /size of a staged file/));
+  withGit('blob', 'echo other', () => assert.throws(() => s.backup('git reset --hard'), /staged src\/b\.txt was not copied whole/));
   withGit('unbundle', 'exit 0', () => assert.throws(() => s.backup('git reset --hard'), /is not in the bundle/));
   // The bundle's last byte is part of its checksum.
   withGit('create', `"${REAL}" "$@" && for f in "${s.dir}"/*/commits.bundle; do n=$(wc -c < "$f"); head -c $((n - 1)) "$f" > "$f.x"; printf '\\001' >> "$f.x"; mv "$f.x" "$f"; done`, () => assert.throws(() => s.backup('git reset --hard'), /git .*exited/));
