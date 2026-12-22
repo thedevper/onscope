@@ -349,7 +349,9 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
       }
     });
     if (r.code === 0) return;
-    const said = String(r.out ?? '').trim().split('\n')[0].slice(0, 400);
+    // #1229: a running worker's line (code 3) ends with the nudge to send word for word, so it is never cut; an error is.
+    const first = String(r.out ?? '').trim().split('\n')[0];
+    const said = r.code === 3 ? first : first.slice(0, 400);
     // A wake that may have reached it (a copy started, a reply not confirmed) or was stopped is not sent twice.
     const twice = r.code === 'killed' || /again|may have reached/i.test(said);
     out.push([`pr-event:${id}`, r.code === 3

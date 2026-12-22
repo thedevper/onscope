@@ -435,6 +435,12 @@ const inCode = (before) => {
   return !/#|\/\/|\/\*/.test(b) && ['"', "'", '`'].every((q) => b.split(q).length % 2 === 1);
 };
 const regexLike = (v) => /\\[$()[\]{}.^*+?|/dDwWsSb]/.test(v) && /\[[^\]]{1,100}\]/.test(v) && !/[A-Za-z0-9]{20}/.test(v);
+// #1232: a verdict label in a code file's prose ("PASS: fail-closed works", beside the word FAIL), not a password: the key
+// is PASS alone in capitals, then a colon and a space, the value two or three lower-case words joined by -, unquoted, and
+// FAIL stands on the line outside the pair. DB_PASS, a digit, a capital, a fourth word, PASS=, a value
+// that runs on (#, ;) or a config file still counts.
+const verdictLabel = (line, m) => /^["']?PASS:\s{1,20}[a-z]{1,20}(?:-[a-z]{1,20}){1,2}$/.test(m[0])
+  && /^(?:[\s,)\]}"'`]|$)/.test(line.slice(m.index + m[0].length)) && /\bFAIL\b/.test(`${line.slice(0, m.index)} ${line.slice(m.index + m[0].length)}`);
 // #980: an obvious made-up value set to a key, on any path, by an allowlist: one character repeated (xxxxxxxx, ********),
 // or ASCII letters, - and _ alone, then at most a number of 4 digits, read as words at - _ and a case change
 // (MyTestKey123: my test key), where every word is from PLACEHOLDER_WORDS or is xxx (x of 3 or more), and one is a
@@ -517,7 +523,7 @@ export function secretIn(diff, files = []) {
       const read = m[4] && code && i < own.length && !PROVIDER.test(value) && memberRead(value) && inCode(line.slice(1, m.index))
         && !/#|\/\//.test(line.slice(m.index + m[0].length));
       if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && !fetchCredentials(m[1], value)
-        && !read && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return where({ kind: 'a password or token value', key: m[1] });
+        && !read && !(code && i < own.length && verdictLabel(line, m)) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return where({ kind: 'a password or token value', key: m[1] });
     }
   }
   return null;

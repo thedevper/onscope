@@ -146,6 +146,110 @@ test('a folder tree deleted by an interpreter\'s inline code is refused, in ever
     assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
 });
 
+// #1244: stdin is code only where the interpreter reads its program from it; for a script file it is the script's data.
+test('text piped or fed to an interpreter is code unless the interpreter runs a script file', () => {
+  const V = '/tmp/example/build';
+  const js = `require("fs").rmSync("${V}", {recursive: true})`;
+  const py = `import shutil; shutil.rmtree("${V}")`;
+  for (const cmd of [
+    `echo '${js}' | node`,
+    `echo '${js}' | node -`,
+    `echo '${js}' | node - --depth 2`,
+    `echo '${js}' | node --no-warnings`,
+    `echo '${js}' | node --input-type=commonjs`,
+    `echo '${js}' | node --require ./setup.js`, // the file is the option's value
+    `echo '${js}' | node -r ./setup.js`,
+    `echo '${js}' | node /dev/stdin`,
+    `echo '${js}' | node "$SCRIPT"`, // unsure: a name built at run time
+    `echo '${py}' | python3 -`,
+    `echo '${py}' | python3 -u`,
+    `echo '${py}' | python3 - scripts/x.py`,
+    `echo '${py}' | python3 -i scripts/x.py`, // -i reads stdin as code after the script
+    `echo '${py}' | python3 -c 'import sys; exec(sys.stdin.read())'`,
+    `python3 - <<'EOF'\n${py}\nEOF`,
+    `python3 <<< '${py}'`,
+    `cd /tmp/example && echo '${py}' | sudo python3 /dev/fd/0`,
+    `echo 'unlink("${V}", recursive = TRUE)' | R --no-save`,
+    `echo 'unlink("${V}", recursive = TRUE)' | R scripts/x.R`, // R runs no file named so
+    `echo "node -e '${js.replaceAll('"', '\\"')}'" | bash -s`,
+    `echo '${js}' | node scripts/x.mjs; echo '${js}' | node`,
+    `node -e '${js}' scripts/x.mjs`,
+    // A script that runs its own stdin as code: a framework's shell, a REPL or runner, or one told to read stdin (-).
+    `python manage.py shell <<'EOF'\n${py}\nEOF`,
+    `echo '${py}' | sudo -u app env A=1 python3 manage.py shell_plus`,
+    `echo 'FileUtils.rm_rf("${V}")' | ruby bin/rails runner -`,
+    `echo 'FileUtils.rm_rf("${V}")' | ruby script/rails.rb console`,
+    `echo '${js}' | node ./node_modules/.bin/tsx`,
+    `echo '${js}' | node node_modules/tsx/dist/cli.mjs`,
+    `echo '${py}' | python3 .venv/bin/ipython`,
+    `echo '${js}' | node scripts/run.mjs -`,
+    // Its name is built at run time, though it ends like a script's.
+    `python3 "$F.py" <<< '${py}'`,
+    `python3 "$(pwd)/x.py" <<< '${py}'`,
+    `python3 {a,b}.py <<< '${py}'`,
+    // The script's output is run: piped on into a shell or an interpreter, a substitution, a script file.
+    `echo '${js}' | node pass.js | sh`,
+    `echo 'rm -rf ${V}' | node pass.js | sudo bash`,
+    `echo '${py}' | python3 cat.py | python3`,
+    `echo '${js}' | node pass.js | tee /tmp/example/a.log | node -`,
+    `echo 'rm -rf ${V}' | node pass.js | node pass.js | sh`,
+    `echo 'rm -rf ${V}' | node pass.js | source /dev/stdin`,
+    `python3 cat.py <<'EOF' | python3\n${py}\nEOF`,
+    `bash <(echo 'rm -rf ${V}' | node pass.js)`,
+    `echo 'rm -rf ${V}' | node pass.js > /tmp/example/run.sh`,
+    // The script is no plain top-level stage: a group, a loop, a nested shell or a function whose output goes on.
+    `{ echo '${js}' | node x.mjs; } | node`,
+    `(echo '${js}' | node x.mjs) | node`,
+    `(echo 'rm -rf ${V}' | node x.mjs) > /tmp/example/run.sh`,
+    `{ echo 'rm -rf ${V}' | node x.mjs; } > /tmp/example/run.sh`,
+    `for i in 1; do echo '${py}' | python3 x.py; done | python3`,
+    `if true; then echo '${py}' | python3 x.py; fi | python3`,
+    `sh -c "echo 'rm -rf ${V}' | node x.mjs" | sh`,
+    `sh -c "echo 'rm -rf ${V}' | node scripts/x.mjs"`,
+    // A process substitution, a loop, a file or a program that runs what it reads, later on the line.
+    `echo '${py}' | python3 x.py | tee >(python3)`,
+    `exec > >(python3); echo '${py}' | python3 x.py`,
+    `echo '${py}' | python3 x.py | while read l; do python3 -c "$l"; done`,
+    `echo 'rm -rf ${V}' | node x.mjs | cat > /tmp/example/run.sh`,
+    `echo 'rm -rf ${V}' | node x.mjs | tee /tmp/example/run.sh`,
+    `echo 'rm -rf ${V}' | node x.mjs | xargs -I{} sh -c '{}'`,
+    `echo 'rm -rf ${V}' | node x.mjs | parallel`,
+    `echo 'rm -rf ${V}' | node x.mjs | ssh build.example.com`,
+    `echo 'rm -rf ${V}' | node x.mjs > /tmp/example/a.log; sh /tmp/example/a.log`,
+    `echo 'rm -rf ${V}' | node x.mjs > /tmp/example/a.log\nsource /tmp/example/a.log`,
+    `echo 'rm -rf ${V}' | node x.mjs > /tmp/example/a.log && eval "$(cat /tmp/example/a.log)"`,
+    `echo 'rm -rf ${V}' | node x.mjs > /tmp/example/a.log && chmod +x /tmp/example/a.log && /tmp/example/a.log`,
+    // The environment may make the interpreter read stdin after all.
+    `echo '${py}' | PYTHONINSPECT=1 python3 x.py`,
+    `echo '${js}' | NODE_OPTIONS='--require ./run-stdin.js' node x.mjs`,
+    `echo '${py}' | env PYTHONINSPECT=1 python3 x.py`,
+    `export PYTHONINSPECT=1; echo '${py}' | python3 x.py`,
+    // The shell runs a substitution in an unquoted here-document itself.
+    `node x.js <<EOF\n$(python3 -c '${py}')\nEOF`,
+    `node x.js <<EOF\n\`python3 -c '${py}'\`\nEOF`,
+  ])
+    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+  for (const cmd of [
+    `echo '[{"finding":"a word after -- that looks like an option (rm -rf -- -rf) was dropped"}]' | node ~/work/example-app/scripts/log.mjs add --depth 2`,
+    `echo '${js}' | node scripts/x.mjs`,
+    `printf '%s\\n' '${py}' | python3 tools/report.py`,
+    `echo '${py}' | python3 -u tools/report.py`,
+    `echo '${js}' | node --no-warnings scripts/x.mjs`,
+    `cd /tmp/example && echo '${js}' | node scripts/x.mjs`,
+    `node scripts/x.mjs <<'EOF'\n${js}\nEOF`,
+    `python3 tools/report.py <<< 'rm -rf ${V}'`,
+    `echo 'rm -rf ${V}' | ruby tools/report.rb`,
+    `echo 'rm -rf ${V}' | node scripts/log.mjs add | tail -3`,
+    `echo 'rm -rf ${V}' | node scripts/log.mjs add | python3 tools/report.py`,
+    `echo 'rm -rf ${V}' | node scripts/log.mjs add > /tmp/example/a.log 2>&1`,
+    `echo 'rm -rf ${V}' | node scripts/log.mjs add && git status`,
+    `echo 'rm -rf ${V}' | node scripts/log.mjs add | tee -a /tmp/example/a.log | grep -c ok`,
+    `node x.js <<'EOF'\n$(python3 -c '${py}')\nEOF`,
+    `node x.js <<EOF\n${js}\nEOF`,
+  ])
+    assert.equal(interpDelete(cmd), undefined, cmd);
+});
+
 test('a single file, a file named for the call, and a delete outside interpreter code are not refused here', () => {
   for (const cmd of [
     `python3 -c "import os; os.remove('/tmp/example/a.txt')"`,

@@ -769,6 +769,27 @@ test('bad options are refused before agy is called: a flag-like --model, --timeo
 // The file and kind of what secretIn found, without the line and key it names too.
 const found = (...a) => { const r = secretIn(...a); return r && { file: r.file, kind: r.kind }; };
 
+test('#1232: a PASS/FAIL verdict label is no password key; a regex source is none; a DB_PASS or a real value still is', () => {
+  const at = (line, file = 'scripts/cross-judge.mjs') => found(`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`);
+  for (const line of [
+    '  // the bare verdict word first, so "PASS: fail-closed works" is a PASS; a label (never PASS or FAIL itself) second',
+    '// answer PASS: well-formed output, or FAIL: what is wrong',
+    '    const m = /^[\\s*#>`_~-]*(PASS|FAIL)\\b[*_`]*[\\s.:,—–-]*(.*)$/i.exec(first)',
+  ]) assert.equal(at(line), null, line);
+  const kind = 'a password or token value';
+  for (const [line, file] of [
+    ['// PASS: fail-closed works'], // no FAIL beside it: not known to be a verdict
+    ['// PASS: xk7-closed or FAIL'], ['// PASS: Blue-Falcon or FAIL'], ['// PASS: red-blue-green-gold or FAIL'], ['// PASS=fail-closed or FAIL'],
+    ['// DB_PASS: fail-closed or FAIL'], ['// pass: fail-closed or FAIL'], ['const c = { PASS: "fail-closed" } // or FAIL'],
+    ['PASS: fail-closed # or FAIL', 'deploy/app.yml'], ['PASS: fail-closed or FAIL', '.env.example'],
+    ['// PASS: fail-closed or FAIL; DB_PASS: xk7-9Qz2w'],
+    // a digit in any of the words
+    ['// PASS: fail-closed9 or FAIL'], ['// PASS: red-blue-gold7 or FAIL'],
+    // the value runs on past the words
+    ['// PASS: correct-horse-battery#Ab9 FAIL'], ['// PASS: correct-horse-battery;Ab9 FAIL'],
+  ]) assert.equal(at(line, file)?.kind, kind, line);
+});
+
 test('#1216: ordinary code passes the secret check; a refusal names the line and the key, never the value', () => {
   const ts = (lines, file = 'src/app/x.ts') => secretIn(`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -10,2 +40,3 @@\n${lines.join('\n')}\n`);
   const pw = 'pass' + 'word';

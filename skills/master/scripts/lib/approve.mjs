@@ -349,18 +349,42 @@ export const isStop = (text) => STOP.test(String(text));
 // question's words name a merge, in any language, and the choice pressed (undefined: a typed yes, no choice) starts with
 // the merge word and says no no in it. A condition the owner chose ("merge หลัง #11", "merge in window") is still a yes:
 // the master times the go; a typed earlier order is stricter (--approved adds isStop).
+// #1223: one approve word may stand right before the merge word ("อนุมัติ merge ขึ้น production", "yes, merge"); alone, or
+// before anything else ("approve the push"), it is no merge yes. After it the rest is read by a closed list (TAIL).
 const MERGE_FIRST = /^(?:merge|squash|เมิร์จ|เมิร์ส)(?![A-Za-z])/i;
+const APPROVED_MERGE = /^(?:(?:approve|yes)[\s,]+|(?:อนุมัติ|ใช่|ตกลง)[\s,]*)(?:squash\s+and\s+merge|merge|squash|เมิร์จ|เมิร์ส)(?![A-Za-z])/i;
+// What may follow an approved merge word, whole and in any order: a plain go, the question's own PR (group 1 its number),
+// where it goes, this or a numbered round, an outside order or a window. Any other word is no yes: the owner is asked
+// again, the safe side (a list of refused words leaked one each review round of PR #1247).
+const TAIL = new RegExp(String.raw`[\s,()]+|(?:now|in window|(?:to|into)\s+(?:production|live|main|(?:the )?default branch)|PR(?!\s*#))(?![A-Za-z])|(?:PR\s*)?#(\d+)(?![\w-])|(?:after|หลัง)\s*(?:PR\s*)?#\d+(?![\w-])|(?:until|before)\s+(?:[01]?\d|2[0-3]):[0-5]\d(?![\d:])|(?:ขึ้น|เข้า)\s*(?:production|live|main|default branch)(?![A-Za-z])|ได้เลย|เลย|ครับ|ค่ะ|รอบนี้|รอบ(?:ที่)?\s*\d+(?!\d)`, 'giy');
+const ownPr = (asked) => {
+  const ids = new Set([...asked.replace(/(?:after|หลัง)\s*(?:PR\s*)?#\d+/gi, '').matchAll(/#(\d+)/g)].map((m) => m[1]));
+  return ids.size === 1 ? [...ids][0] : undefined;
+};
+const approvedMerge = (label, asked) => {
+  const head = APPROVED_MERGE.exec(label);
+  if (!head) return false;
+  const tail = label.slice(head[0].length);
+  let end = 0;
+  for (const m of tail.matchAll(TAIL)) {
+    if (m[1] && m[1] !== ownPr(asked)) return false;
+    end = m.index + m[0].length;
+  }
+  return end === tail.length;
+};
 // The self-check's security review of #1138: a choice that waits on the owner ("when I confirm", "รอผมสั่ง", "hold"),
 // sets a condition ("if", "unless", "ถ้า") or leaves part out ("without deploying", "except") is still no yes; only an
 // outside order ("after #11", "หลัง #11") or a window ("in window", "until 12:00") is.
 // #1122: รอ is not read inside รอบ when the round is this one or a numbered one ("merge รอบนี้", "รอบ 2", "รอบที่ 2",
 // "รอบแรก", "รอบเดียว", "อีกรอบ"), and only there: รอบอส, รอยืนยัน and รอดู wait, and a later round defers ("รอบหน้า",
 // "รอบถัดไป", "รอบที่ผมสั่ง"), so it is no yes; nor is a next round or time in English ("merge next round").
-const NO_IN_CHOICE = new RegExp(String.raw`\b(?:no|not|never|don'?t|can'?t|cannot|cancel|stop|skip|wait|hold|later|next|when|if|unless|without|except|but|once)\b|\?|ไม่|อย่า(?!ง)|ห้าม|ยกเลิก|หยุด|${WAIT}|ถ้า|ยกเว้น|เว้น|เมื่อ|ทีหลัง|ไว้ก่อน`, 'i');
+// The review of #1223: so do pending, ask me, a wait on the owner's own step ("after I check", "หลังผมตรวจ", "ให้ผมดูก่อน";
+// "ให้ผมเลย" is a plain yes), a question (ไหม, หรือยัง) and a merge of nothing ("merge now, nothing else is open" is a yes).
+const NO_IN_CHOICE = new RegExp(String.raw`\b(?:no|not|never|don'?t|can'?t|cannot|cancel|stop|skip|wait|hold|later|next|when|if|unless|without|except|but|once|pending|conflicts?|ask (?:me|us)|(?:after|before|until) (?:i|we|my|our))\b|\?|ไหม|มั้ย|มั๊ย|(?:หรือ|รึ)(?:ยัง|เปล่า)|(?:หลัง|ก่อน)(?:จาก)?(?:ที่)?\s*(?:ผม|ฉัน|ดิฉัน|เรา)|ให้\s*(?:ผม|ฉัน|ดิฉัน|เรา)\s*(?:ขอ|ได้|ไป)?\s*(?:ก่อน|ดู|ตรวจ|เช็[คก]|ทดสอบ|เทสต?์?|ลอง|ยืนยัน|อ่าน|รีวิว|สั่ง|บอก)|(?:merge|squash|เมิร์จ|เมิร์ส)[\s,]+nothing\b|ไม่|อย่า(?!ง)|ห้าม|ยกเลิก|หยุด|${WAIT}|ถ้า|ยกเว้น|เว้น|เมื่อ|ทีหลัง|ไว้ก่อน`, 'i');
 // The question's own words, without its tag and its trailing [a | b] choices: what it asks, not what it offers.
 const askedWords = (question) => unTagged(String(question ?? '')).replace(/\[[^\]]*\|[^\]]*\][^[]*$/, '');
 export const mergeYes = (question, choice) => isMerge(askedWords(question))
-  && (choice === undefined || (MERGE_FIRST.test(choiceLabel(choice)) && !NO_IN_CHOICE.test(choice)));
+  && (choice === undefined || approvedMerge(choiceLabel(choice), askedWords(question)) || (MERGE_FIRST.test(choiceLabel(choice)) && !NO_IN_CHOICE.test(choice)));
 // #1135: when a merge yes lapses, as ms, if its question names a window: a range ("05:00-12:00", "05:00 ถึง 12:00")
 // ends at its end, "until"/"ถึง"/"ก่อน" a time at that time, "at"/"ตอน"/"เวลา" a time an hour after it. Times are the
 // master's local time (as the owner reads the pane), HH:MM only; the day is a YYYY-MM-DD before the time, else a weekday

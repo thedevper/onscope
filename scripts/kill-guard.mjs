@@ -707,17 +707,19 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   if (k?.deny) {
     // Name the grant path only where a grant can lift the refusal.
     const reason = k.grantable
-      ? `onscope: ${k.deny}. Kill only the PIDs you started; for a process of your own user the owner names, the master asks kill-grant.mjs --ask <pid> and the owner's typed yes grants one kill.`
+      ? `onscope: ${k.deny}. Read the pid's process again (ps -p <pid>) before any kill; for a process of your own user the owner names, the master asks kill-grant.mjs --ask <pid> and the owner's typed yes grants one kill.`
       : `onscope: ${k.deny}. No kill grant lifts this.`;
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
   } else if (k?.allow) {
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: k.allow } }));
   }
   if (why) {
+    // #1242: what is enforced and the way that works: a kill by PID passes outside the session's tree too (killPid).
+    const BY_PID = 'find the PID (pgrep -fl <pattern>, or $! of what you start), check it is the process you or the user mean, and kill <pid>.';
     const fix = why.startsWith(UNREAD)
-      ? 'This line names pkill or killall in a form the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable); if the word is only text a program reads (a message, a note), not code it or a shell runs, write that text to a file and pass "$(cat file)"; if it kills, record the PID of what you start ($!) and kill <pid>.'
-      : 'Record the PID of what you start ($!) and kill <pid>.';
-    const reason = `onscope: kill only the PIDs you started. ${why}. ${fix}`;
+      ? 'This line names pkill or killall in a form the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable); if the word is only text a program reads (a message, a note), not code it or a shell runs, write that text to a file and pass "$(cat file)"; if it kills, ' + BY_PID
+      : BY_PID[0].toUpperCase() + BY_PID.slice(1);
+    const reason = `onscope: pkill and killall run only when every process they reach is this session's own; else kill only the PIDs you have checked. ${why}. ${fix}`;
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
   }
 }

@@ -54,7 +54,7 @@ test('no line, an allow, another writer, worker, command or process, or a line w
   assert.equal(reason([line({})]), undefined);
 });
 
-test('the line must be within a moment of the request, and the newest one wins', () => {
+test('the line must be within a moment of the request, and the nearest one wins', () => {
   assert.equal(reason([line({ reason: 'edge', at: at(-JUDGE_NEAR_MS) })]), 'edge');
   assert.equal(reason([line({ reason: 'x', at: at(-JUDGE_NEAR_MS - 1) })]), undefined);
   assert.equal(reason([line({ reason: 'x', at: at(JUDGE_NEAR_MS + 1) })]), undefined);
@@ -74,4 +74,17 @@ test('a torn or foreign line is skipped; the reason is one cut line with no cont
   const out = reason(['{"torn', 'null', '[]', line({ reason: long })]);
   assert.ok(out && !out.includes('\n') && out.length === MAX_REASON && out.endsWith('…'));
   assert.equal(reason([line({ reason: 'ok \u001b[2J \u009b2J \u202epress\u200b approve' })]), 'ok [2J 2J press approve');
+});
+
+test('#1245: the cut never splits a character, and counts characters', () => {
+  const out = reason([line({ reason: `${'x'.repeat(MAX_REASON - 2)}😀 and the rest` })]);
+  assert.ok(out.isWellFormed(), 'no half of a surrogate pair');
+  assert.equal(out, `${'x'.repeat(MAX_REASON - 2)}😀…`);
+  assert.equal(reason([line({ reason: '😀'.repeat(MAX_REASON) })]), '😀'.repeat(MAX_REASON), 'exactly at the limit: whole');
+});
+
+test('#1245: of several lines that fit, the nearest to the request is shown; its own id beats a nearer one', () => {
+  assert.equal(reason([line({ reason: 'own', at: at(-50) }), line({ reason: 'the next ask', at: at(9000) })]), 'own');
+  assert.equal(reason([line({ reason: 'the next ask', at: at(9000) }), line({ reason: 'own', at: at(-50) })]), 'own');
+  assert.equal(reason([line({ reason: 'by id', id: req.id, at: at(-5000) }), line({ reason: 'near', at: at(-1) })]), 'by id');
 });

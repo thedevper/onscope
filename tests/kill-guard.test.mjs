@@ -430,9 +430,15 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
   const res = guard(bad);
   bad.forEach((c, i) => {
     assert.ok(denied(res[i]), `not refused: ${JSON.stringify(c)} -> ${JSON.stringify(res[i])}`);
-    assert.match(JSON.parse(res[i].stdout).hookSpecificOutput.permissionDecisionReason, /kill only the PIDs you started/);
+    assert.match(JSON.parse(res[i].stdout).hookSpecificOutput.permissionDecisionReason, /pkill and killall run only when every process they reach is this session's own; else kill only the PIDs you have checked/);
   });
   assert.match(JSON.parse(res[bad.indexOf(`pkill -f '${PEER}'`)].stdout).hookSpecificOutput.permissionDecisionReason, /claude process/);
+  // #1242: the reason names what is enforced and the way that works, which the guard lets through; it never says that
+  // only a PID the session started can be killed.
+  const said = JSON.parse(res[bad.indexOf(`pkill -f '${OUT}'`)].stdout).hookSpecificOutput.permissionDecisionReason;
+  assert.match(said, /find the PID \(pgrep -fl <pattern>, or \$! of what you start\), check .* kill <pid>/i);
+  assert.doesNotMatch(said, /you started/);
+  assert.ok(guard([`pgrep -fl '${OUT}'`, `kill ${outsider.pid}`]).every((r) => !denied(r)), 'the way it names passes');
   // An unreadable line is told how to write a line that kills nothing; a read one is not.
   const reason = (c) => JSON.parse(res[bad.indexOf(c)].stdout).hookSpecificOutput.permissionDecisionReason;
   assert.match(reason(`trap 'pkill -f ${OUT}' EXIT; true`), /write it without the word/);

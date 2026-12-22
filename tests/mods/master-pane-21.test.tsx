@@ -38,3 +38,13 @@ for (const [layout, mounted] of [['desk', () => pane('terminal', 140)], ['phone'
     await ui.unmount()
   })
 }
+
+test('#1245: a change of approvals.jsonl is read once, for the chat decisions and the judge lines together', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), ...request(), ...judged() })
+  const reads = () => w.reads.filter((p) => p === `${DATA}/approvals.jsonl`).length
+  await $.session.start(START)
+  await w.clock.advance(2000)
+  expect(reads()).toBe(1)
+  await w.clock.advance(4000)
+  expect(reads()).toBe(1)
+})

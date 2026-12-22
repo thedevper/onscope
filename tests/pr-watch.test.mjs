@@ -182,6 +182,15 @@ test('a worker that runs gets the SendMessage line in the master\'s watch; a fai
   assert.equal(unread(E, 'refund').length, 0);
 });
 
+test('#1229: the word for word nudge of a running worker is printed whole; a failed wake\'s text is still cut', async () => {
+  const nudge = `Your onscope master "onscope-master" asks you to read your inbox first, with node /home/dev/${'x'.repeat(200)}/bin/worker.mjs --inbox refund, and act on what it holds; then, if your PR is open and your report to the master is not sent yet, send it now with node /home/dev/${'x'.repeat(200)}/bin/worker.mjs --report refund "<report>". (nudge 10:00:00 UTC)`;
+  const out = `refund is running (session s1, busy): not woken. Nudge it with SendMessage to "refund", word for word: ${nudge}\n`;
+  const [[, line]] = await watcher(tempDir(), [answer({ ...RED })], 0, { wake: async () => ({ code: 3, out }) }).lines();
+  assert.ok(line.endsWith(nudge), line);
+  const [[, failed]] = await watcher(tempDir(), [answer({ ...RED })], 0, { wake: async () => ({ code: 1, out: `boom ${'y'.repeat(2000)}` }) }).lines();
+  assert.ok(failed.length < 700, 'an error text stays short');
+});
+
 test('a merged PR writes its metrics line and is read no more on that head', async () => {
   const D = tempDir();
   const { lines, calls } = watcher(D, [answer({ ...RED }), answer({ ...RED, state: 'MERGED' })]);

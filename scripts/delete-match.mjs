@@ -143,7 +143,8 @@ export function switchDeny(command) {
 // removeSync and emptyDir(Sync), rimraf, R unlink with recursive = TRUE and fs::dir_delete (#867), and a recursive shell
 // rm in a string or an argv list anywhere in the code but a printed literal (PRINTED). Read in the interpreter's code words (python3 -c, node -e or --eval, perl -e, ruby -e, R or Rscript -e, osascript
 // -e, deno eval, python -m timeit), the here-document or here-string it reads, and an echo or printf piped into it, also inside sh -c, eval
-// and shell here-documents. A script file's own arguments are its data, not code (node x.mjs --note "… rm -rf …", #867).
+// and shell here-documents. A script file's own arguments are its data, not code (node x.mjs --note "… rm -rf …", #867),
+// and so is its stdin (runsFile, #1244).
 // Threat model: a careless delete written in the command itself. A script file that deletes, and code built at run time
 // from pieces, are not read.
 const NEST = String.raw`(?:[^()]|\((?:[^()]|\([^()]*\))*\))*` // a call's text, two calls deep: path.join(…), require('os').tmpdir()
@@ -170,6 +171,49 @@ const deletes = (t) => TREE_DELETE.some((re) => re.test(t)) || (FSE_LOAD.test(t)
 // one each round, PR #925 review), and a printed one counts too when the output goes to a pipe, a file or a substitution (| sh, > x.sh, $(…), <(…)).
 const PRINTED = /(?<![\w.$])(?:print|puts|say|echo|printf|console\.(?:log|error|warn|info))(?:\s*\(\s*(['"])(?:(?!\1)[^\\$`@#]|\\.)*\1\s*\)|\s+(['"])(?:(?!\2)[^\\$`@#]|\\.)*\2\s*(?=;|$))/gm
 const unprinted = (t) => t.replace(PRINTED, ' ')
+// #1244: true when the interpreter surely runs a script file, so its stdin is that script's data: its first word is a file
+// (PLAIN_SCRIPT) with no expansion in it and no name of stdin (/dev/stdin, /dev/fd/0, /proc/self/fd/0). Before it only options
+// that take no value and leave stdin alone: node --no-…, python's -u and the like (never -i, which reads code from stdin
+// after the script). Any other word first (-, -c, -r ./x.js, "$F", run) is unsure and stdin is read as code; R runs no
+// file named on its line. A script may run its stdin as code itself, so it is no plain script when its name has no script
+// extension (bin/rails, .venv/bin/ipython), it is an installed package's (tsx's cli.mjs), or a later word is - or names a
+// shell (manage.py shell, rails.rb console).
+const PLAIN_SCRIPT = /^(?!.*(?:^|\/)(?:node_modules|site-packages|dist-packages)\/).*\.(?:pyw?|[cm]?[jt]s|[jt]sx|rb|p[lm]|php|[Rr]|lua|scpt|applescript)$/
+const RUNS_STDIN = /^(?:-|\w*shell\w*|console|runner|repl|eval|exec)$/i
+const runsFile = (name, args) => {
+  const quiet = /^node/.test(name) ? /^--no-[\w-]+$/ : /^(python|pypy)/.test(name) ? /^-[BEIOSqsu]+$/ : /^(?!)/
+  const x = args.find(a => !quiet.test(a.t))
+  return !!x && !/^[Rr]$/.test(name) && !x.t.startsWith('-') && !x.dyn && !x.br && PLAIN_SCRIPT.test(x.t) && !args.some(a => RUNS_STDIN.test(a.t))
+}
+// What a script makes of its stdin may be run after all, so its stdin is data only in the one plain shape known to be safe:
+// the interpreter is the stage's first word (no VAR=…, env or sudo before it: PYTHONINSPECT, NODE_OPTIONS), at the top
+// level of the line itself (no group, loop, substitution or sh -c string), every file the line writes from there on is
+// plain text (LOGS), the stages it is piped into only show text (READERS) or are such a script too, and no later command
+// is a shell, source, eval, inline code or a file of LOGS. An unquoted here-document's $(…) or backquote is run by the
+// shell itself, before the script reads it. Any other shape is read as code, as before #1244.
+const LOGS = /^\/dev\/null$|\.(?:log|txt|jsonl?|md|csv|out|err)$/
+// No sort (-o FILE), uniq (IN OUT), rg (--pre CMD), sed or awk: each can write a file or run a command.
+const READERS = /^(?:cat|head|tail|grep|egrep|fgrep|jq|wc|cut|tr|nl|column|tee)$/
+const BLOCK = /^(?:then|do|else|elif|if|while|until|for|select|case|function|coproc|done|fi|esac|\{|\}|exec|export|declare|typeset|alias)$/
+const outputRuns = (all, i, command) => {
+  const c = all[i]
+  const first = n => base(n.w[0]?.t ?? '')
+  const top = all.filter(n => n.line === command)
+  if (c.line !== command || c.depth || !INTERP.test(first(c)) || (c.here && !c.hereQuoted && /\$\(|`/.test(c.body))) return true
+  if (top.some(n => n.inSub || BLOCK.test(first(n)))) return true
+  let stage = true
+  for (const n of top.slice(top.indexOf(c))) {
+    if (n.out.some(x => !LOGS.test(x.t))) return true
+    if (n === c) continue
+    stage &&= n.piped
+    const { w, inner } = bare(n.w)
+    const name = stage ? first(n) : base(w[0]?.t ?? '')
+    if (inner || w[0]?.dyn || SHELLS.test(name) || /^(?:source|\.|eval)$/.test(name) || LOGS.test(name)) return true
+    if (INTERP.test(name) ? !runsFile(name, w.slice(1)) : stage && !READERS.test(name)) return true
+    if (name === 'tee' && w.slice(1).some(x => !x.t.startsWith('-') && !LOGS.test(x.t))) return true
+  }
+  return false
+}
 export function interpDelete(command) {
   const all = segments(command)
   for (const [i, c] of all.entries()) {
@@ -177,9 +221,10 @@ export function interpDelete(command) {
     const name = base(w[0]?.t ?? '')
     if (!INTERP.test(name)) continue
     const texts = codeWords(name, w.slice(1)).map(x => x.t)
-    if (c.here && c.body) texts.push(c.body)
+    const data = runsFile(name, w.slice(1)) && !outputRuns(all, i, command)
+    if (!data && c.here && c.body) texts.push(c.body)
     const up = all[i - 1]
-    if (c.piped && up?.line === c.line && /^(echo|printf)$/.test(base(bare(up.w).w[0]?.t ?? ''))) texts.push(...bare(up.w).w.slice(1).map(x => x.t))
+    if (!data && c.piped && up?.line === c.line && /^(echo|printf)$/.test(base(bare(up.w).w[0]?.t ?? ''))) texts.push(...bare(up.w).w.slice(1).map(x => x.t))
     // Each text alone, then all together: a runner and its string may sit in two -e words (osascript -e 'set c to "rm -rf x"'
     // -e 'do shell script c') or two echo arguments.
     const next = all[i + 1]

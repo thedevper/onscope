@@ -33,6 +33,49 @@ test('#1138 AC8.10: a no choice, a choice that is not a merge, or a question tha
   assert.equal(mergeYes('[อนุมัติ] push feat/refund and open the PR?', undefined), false);
 });
 
+test('#1223: one approve word right before the merge word is a merge yes; an approve word alone, or a no, is not', () => {
+  const merge = '[อนุมัติ] merge PR #1 = deploy to production [อนุมัติ merge ขึ้น production | ยังไม่ merge]';
+  for (const c of ['อนุมัติ merge ขึ้น production', 'อนุมัติ merge (แนะนำ)', 'อนุมัติเมิร์จ', 'approve merge to production', 'Approve, merge', 'yes merge now', 'Yes, squash and merge', 'ใช่ merge เลย', 'ตกลง merge หลัง #11'])
+    assert.equal(mergeYes(merge, c), true, c);
+  for (const c of ['อนุมัติ', 'approve', 'yes', 'ใช่', 'ตกลง', 'approve the push', 'อนุมัติ push', 'yes, push then merge', 'approve the plan, merge', 'yesmerge', 'approve mergeable',
+    'อนุมัติ ตกลง merge', 'ยังไม่ merge', 'ยังไม่อนุมัติ merge', 'อนุมัติ ไม่ merge', 'อนุมัติ merge ทีหลัง', 'approve merge later', 'yes merge when I confirm', 'ใช่ merge ไหม?', 'อนุมัติ merge รอผมสั่ง'])
+    assert.equal(mergeYes(merge, c), false, c);
+  assert.equal(mergeYes('[อนุมัติ] push feat/refund? [อนุมัติ merge | wait]', 'อนุมัติ merge'), false, 'the question names no merge');
+});
+
+test('#1223 review: a choice that waits on the owner, asks, or merges nothing is no merge yes, with or without the approve word', () => {
+  const merge = '[อนุมัติ] merge PR #12 into main (deploys to live) [merge | not yet]';
+  const no = ['merge only after I check', 'merge after I test it', "merge after I've looked", 'merge after we talk', 'merge after my review', 'merge before I look', 'merge until I say stop', 'merge pending my review', 'merge, pending QA',
+    'merge, then ask me before deploy', 'merge nothing', 'merge conflict fix', 'merge ให้ผมก่อน', 'merge หลังผมตรวจ', 'merge หลังจากที่ผมตรวจ', 'merge หลัง ฉันดูแล้ว', 'merge หรือยัง', 'merge ได้ไหม', 'merge ไหม', 'merge มั้ย', 'merge หรือเปล่า', 'merge now?'];
+  const yes = ['merge', 'merge now', 'merge after #11', 'merge หลัง #11', 'merge in window', 'merge until 12:00', 'merge before 12:00', 'merge ขึ้น production'];
+  for (const lead of ['', 'approve ', 'yes, ', 'อนุมัติ ', 'ใช่ ', 'ตกลง ']) {
+    for (const c of no) assert.equal(mergeYes(merge, lead + c), false, lead + c);
+    for (const c of yes) assert.equal(mergeYes(merge, lead + c), true, lead + c);
+  }
+});
+
+test('#1223 review 2: after an approve word only a closed list of tails is a merge yes; anything else asks again', () => {
+  const merge = '[อนุมัติ] merge PR #12 into main after #11 (deploys to live) [merge | not yet]';
+  const leads = ['approve ', 'yes, ', 'อนุมัติ ', 'ใช่ ', 'ตกลง '];
+  const no = ['ผมขอดูก่อน', 'ตอนผมสั่ง', 'หลังคุณยืนยัน', 'after you confirm', 'none', '#13 แทน', 'ได้ยัง', 'รึ', 'postponed', 'เลื่อนไปก่อน', 'tomorrow', 'provided CI passes', 'แต่พัก deploy',
+    '#13', 'PR #1', 'PR #120', 'after #11 and QA', 'after #11x', 'until 12:00 tomorrow', 'until 99:00', 'nowhere', 'to staging', 'into mainline', 'รอบหน้า', 'รอบ 2 หรือ 3', 'now, nothing else is open', 'เวอร์ชันใหม่', 'ให้ผมเลย'];
+  const yes = ['', 'now', 'เลย', 'ได้เลย', 'ได้เลยครับ', 'ครับ', 'ค่ะ', '(แนะนำ)', '(recommended)', '#12', 'PR #12', 'PR #12 เลย', 'ขึ้น production', 'เข้า main', 'to live', 'into the default branch',
+    'รอบนี้', 'รอบ 2', 'after #11', 'หลัง #11', 'in window', 'until 12:00', 'before 05:30', 'PR #12 into main, now', 'PR #12 (after #11) to production', 'ขึ้น production รอบนี้เลยครับ'];
+  for (const lead of leads) {
+    for (const t of no) assert.equal(mergeYes(merge, `${lead}merge ${t}`), false, `${lead}merge ${t}`);
+    for (const t of yes) assert.equal(mergeYes(merge, `${lead}merge ${t}`), true, `${lead}merge ${t}`);
+  }
+  // The question's own PR is known only when it names one: of two, one number would leave the other out.
+  assert.equal(mergeYes('[อนุมัติ] merge PR #12 and #13 into main? [merge | not yet]', 'approve merge #12'), false);
+  assert.equal(mergeYes('[อนุมัติ] merge the refund PR into main? [merge | not yet]', 'approve merge #12'), false);
+});
+
+test('#1223 review 2: a plain merge choice is not refused for ให้ผม, ให้เรา or a later "nothing"', () => {
+  const merge = '[อนุมัติ] merge PR #12 into main (deploys to live) [merge | not yet]';
+  for (const c of ['merge ให้ผมเลย', 'merge ให้เราด้วย', 'merge now, nothing else is open', 'merge เวอร์ชันใหม่']) assert.equal(mergeYes(merge, c), true, c);
+  for (const c of ['merge ให้ผมก่อน', 'merge ให้ผมดูก่อน', 'merge ให้เราตรวจ', 'merge ให้ผมขอเช็กก่อน', 'merge nothing', 'merge, nothing', 'squash and merge nothing']) assert.equal(mergeYes(merge, c), false, c);
+});
+
 // Local times, as the owner reads them in the pane.
 const at = (y, mo, d, h, mi) => new Date(y, mo - 1, d, h, mi).getTime();
 const HOUR = 3_600_000;

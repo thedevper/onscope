@@ -10,10 +10,12 @@ export const MAX_REASON = 200;
 export const SWITCH_CHANGED = 'the approvals switch changed while the judge was asked';
 
 const text = (v) => (typeof v === 'string' ? v : '');
-// One line, no control (C0 and C1), bidi or zero-width characters, cut at MAX_REASON.
+// One line, no control (C0 and C1), bidi or zero-width characters, cut at MAX_REASON characters (code points, so no surrogate
+// pair is split, #1245).
 const oneLine = (s) => {
   const t = s.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return t.length > MAX_REASON ? `${t.slice(0, MAX_REASON - 1)}…` : t;
+  const chars = [...t];
+  return chars.length > MAX_REASON ? `${chars.slice(0, MAX_REASON - 1).join('')}…` : t;
 };
 
 // The judge's deny lines in an approvals.jsonl text, oldest first; a torn or foreign line is skipped. `what` is kept
@@ -51,14 +53,20 @@ const pidOf = (id) => /^\d{1,16}-(\d{1,10})$/.exec(id)?.[1];
 
 // The line to show under the request, or undefined. req: { id, worker, createdMs, tool, input }. A line matches by
 // worker and the same id, or by worker, the same pid in its id, an equal `what` and a time within JUDGE_NEAR_MS of
-// the request's creation. The newest match wins.
+// the request's creation. The same id wins, then the nearest in time, then the later line (#1245). No field ties a judge
+// line to its queue file: the two ids are made at different moments, and only the pid is shared. So a line of an ended
+// broker process whose pid was reused, for the same worker and command within JUDGE_NEAR_MS, still shows when the
+// request has no nearer line of its own; it is display only, and a real key would have to be written by the broker.
 export function judgeReason(denials, req) {
   const what = requestWhat(req.tool, req.input);
   const pid = pidOf(req.id);
   let hit;
+  let near = Infinity;
   for (const d of denials) {
-    const same = d.worker === req.worker && (d.id === req.id || (d.what === what && Math.abs(d.at - req.createdMs) <= JUDGE_NEAR_MS && pid !== undefined && pidOf(d.id) === pid));
-    if (same && (!hit || !(d.at < hit.at))) hit = d;
+    if (d.worker !== req.worker) continue;
+    const own = d.id === req.id;
+    const off = own ? -1 : Math.abs(d.at - req.createdMs);
+    if ((own || (d.what === what && off <= JUDGE_NEAR_MS && pid !== undefined && pidOf(d.id) === pid)) && off <= near) [hit, near] = [d, off];
   }
   if (!hit) return undefined;
   const why = !hit.error ? hit.reason : hit.error === SWITCH_CHANGED ? hit.error : `judge failed: ${hit.error}`;

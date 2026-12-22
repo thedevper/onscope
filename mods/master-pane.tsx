@@ -389,13 +389,17 @@ type ChatDecision = { decision: string; choice?: string; at: number; unsent?: st
 const NO_DECISIONS = new Map<string, ChatDecision>()
 let chatDecided = NO_DECISIONS
 let chatReadAt = 0 // the poll's clock when chatDecided was read, for the checks made outside a drawing
-async function readChatDecided($: EngineInterface, D: string, listed?: Listed): Promise<Map<string, ChatDecision>> {
+// The judge's deny lines in approvals.jsonl (docs/judge.md): shown under a waiting request as its reason. Display only.
+let judged: JudgeDenial[] = []
+// Both come from one read of approvals.jsonl per change (#1245).
+type Approvals = { chat: Map<string, ChatDecision>; judged: JudgeDenial[] }
+async function readApprovals($: EngineInterface, D: string, listed?: Listed): Promise<Approvals> {
   const path = `${D}/${APPROVALS_FILE}`
-  if (!listed) return NO_DECISIONS
+  if (!listed) return { chat: NO_DECISIONS, judged }
   const had = unchanged(path, listed)
-  if (had) return had.value as Map<string, ChatDecision>
+  if (had) return had.value as Approvals
   const text = await $.fs.read(path).catch(() => undefined)
-  if (text === undefined) return chatDecided // unreadable says nothing: keep what was read last
+  if (text === undefined) return { chat: chatDecided, judged } // unreadable says nothing: keep what was read last
   const map = new Map<string, ChatDecision>()
   for (const line of text.split('\n')) {
     try {
@@ -412,19 +416,7 @@ async function readChatDecided($: EngineInterface, D: string, listed?: Listed): 
       // a torn or foreign line decides nothing
     }
   }
-  keepParsed(path, listed, map)
-  return map
-}
-// The judge's deny lines in approvals.jsonl (docs/judge.md): shown under a waiting request as its reason. Display only.
-let judged: JudgeDenial[] = []
-async function readJudged($: EngineInterface, D: string, listed?: Listed) {
-  if (!listed) return judged
-  const path = `${D}/${APPROVALS_FILE}#judge`
-  const had = unchanged(path, listed)
-  if (had) return had.value as JudgeDenial[]
-  const text = await $.fs.read(`${D}/${APPROVALS_FILE}`).catch(() => undefined)
-  if (text === undefined) return judged // unreadable says nothing: keep what was read last
-  const out = judgeDenials(text)
+  const out = { chat: map, judged: judgeDenials(text) }
   keepParsed(path, listed, out)
   return out
 }
@@ -3457,12 +3449,10 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const reg = await readWorkers($, D, inD('workers.json'))
   if (top) {
     const was = chatDecided
-    chatDecided = await readChatDecided($, D, inD(APPROVALS_FILE))
-    chatReadAt = now
     const wasJudged = judged
-    judged = await readJudged($, D, inD(APPROVALS_FILE))
-    if (judged !== wasJudged) $.ui.invalidate('ui.render')
-    if (chatDecided !== was) $.ui.invalidate('ui.render')
+    ;({ chat: chatDecided, judged } = await readApprovals($, D, inD(APPROVALS_FILE)))
+    chatReadAt = now
+    if (chatDecided !== was || judged !== wasJudged) $.ui.invalidate('ui.render')
   }
   // A worker gone from workers.json loses its STATUS, so the same name registered again starts clean. The STATUS and
   // report taker reads this registry (registry).
