@@ -355,7 +355,17 @@ test('judge: a broker.json or a list in it that cannot be read stops the switch\
   }
   writeFileSync(join(s.data, 'broker.json'), '{"judge": ');
   assert.equal(await outcome(s, 'node scripts/x.mjs'), 'deny', 'torn');
+  // A file that parses to no object says nothing about what is declared; a missing one and a null judge declare nothing.
+  for (const text of ['[]', '"x"', '5', 'null']) {
+    writeFileSync(join(s.data, 'broker.json'), text);
+    for (const c of ['node scripts/x.mjs', 'npm publish']) assert.ok((await outcome(s, c)).queued, `${text}: ${c}`);
+  }
+  assert.equal(s.calls().length, 0, 'and no model was asked');
   assert.equal(s.records().length, n);
+  write(null);
+  assert.equal(await outcome(s, 'node scripts/x.mjs'), 'allow', 'judge: null');
+  rmSync(join(s.data, 'broker.json'));
+  assert.equal(await outcome(s, 'node scripts/x.mjs'), 'allow', 'no file');
   // The switch on auto reads none of this, as before.
   const auto = setup('auto');
   writeFileSync(join(auto.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge: { spends: {} } }));

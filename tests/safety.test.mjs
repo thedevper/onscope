@@ -2082,10 +2082,86 @@ test('judge: a lower monthly line does not take in folders added to the domain s
   folders(repo);
   assert.equal(owner(...judge('20')).code, 0);
   folders(repo, more);
-  assert.equal(safetyCli('set', ...judge('10'), '--yes').code, 2);
+  const low = safetyCli('set', ...judge('10'), '--yes');
+  assert.equal(low.code, 0, 'a lower line needs no yes');
+  assert.ok(low.stdout.includes(`Not taken in, though domain.md names it: ${realpathSync(more)}`), low.stdout);
   assert.match(safetyCli('show', '--cwd', more).stdout, /approvals +ask/);
-  folders(repo);
-  assert.equal(safetyCli('set', ...judge('10'), '--yes').code, 0, 'the same folders: no yes needed');
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /approvals +judge/);
+  assert.equal(safetyCli('set', ...judge('10'), '--yes').code, 2, 'the same line again would take the folder in: that needs a yes');
+  assert.match(safetyCli('show', '--cwd', more).stdout, /approvals +ask/);
+});
+test('a domain set with no owner yes never puts a new folder under a loosened switch, nor lets one go (#1256)', () => {
+  for (const [line, value] of [['production', 'auto'], ['push', 'off'], ['secret-scan', 'off'], ['approvals', 'auto'], ['approvals', 'judge']]) {
+    const { home, repo, domainFile, safetyFile, safetyCli, owner } = sandbox();
+    const more = join(home, 'more');
+    mkdirSync(more);
+    const [was, added] = [realpathSync(repo), realpathSync(more)];
+    const folders = (...list) => writeFileSync(domainFile, `---\nname: shop-demo\nfolders:\n${list.map((f) => `  - ${f}\n`).join('')}---\n`);
+    const at = ['--scope', 'domain:shop-demo'];
+    const stored = () => load(safetyFile).domains['shop-demo'];
+    assert.equal(owner(line, value, ...at).code, 0);
+    folders(repo, more);
+    // Written the first time, already set the second: both say what was left out.
+    for (const n of [1, 2]) {
+      const res = safetyCli('set', 'commit', 'ask', ...at, '--yes');
+      assert.equal(res.code, 0, res.stderr);
+      assert.ok(res.stdout.includes(`Not taken in, though domain.md names it: ${added}`), `${line} ${n}: ${res.stdout}`);
+      assert.deepEqual(stored(), [was], `${line} ${value}`);
+    }
+    folders(more);
+    const gone = safetyCli('set', 'commit', 'ask', ...at, '--yes');
+    assert.ok(gone.stdout.includes(`Kept, though domain.md no longer names it: ${was}`), gone.stdout);
+    assert.deepEqual(stored(), [was], 'its commit ask would fall to a looser value with no yes');
+    assert.equal(owner(line, value, ...at).code, 0, 'the same switch again, with a yes, reads domain.md');
+    assert.deepEqual(stored(), [added]);
+  }
+});
+test('a loosened domain switch with no stored folders takes none in with no yes (#1256)', () => {
+  for (const [switches, args, says, again] of [
+    [{ production: 'auto' }, ['commit', 'ask'], 'production auto', ['production', 'auto']],
+    [{ approvals: 'judge; money: 20' }, ['commit', 'ask'], 'approvals judge; money: 20', ['approvals', 'judge', '--money', '20']],
+    [{ approvals: 'judge; money: 20' }, ['approvals', 'judge', '--money', '10'], 'approvals judge; money: 10', ['approvals', 'judge', '--money', '10']],
+  ]) {
+    const { repo, safetyFile, marksFile, safetyCli, owner } = sandbox();
+    const at = ['--scope', 'domain:shop-demo'];
+    const log = confirmedLog({ 'domain:shop-demo': switches });
+    const stored = Object.fromEntries(Object.entries(switches).map(([l, to]) => [l, to.split(';')[0]]));
+    writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { 'domain:shop-demo': stored }, log }));
+    writeFileSync(marksFile, marksFor(log));
+    const res = safetyCli('set', ...args, ...at, '--yes');
+    assert.equal(res.code, 0, res.stderr);
+    assert.ok(res.stdout.includes(`Not taken in, though domain.md names it: ${realpathSync(repo)}`), res.stdout);
+    assert.ok(res.stdout.includes(`set ${says} for it again`), res.stdout);
+    assert.deepEqual(load(safetyFile).domains['shop-demo'], []);
+    assert.match(safetyCli('show', '--cwd', repo).stdout, new RegExp(`${again[0]} +ask`));
+    assert.equal(owner(...again, ...at).code, 0);
+    assert.deepEqual(load(safetyFile).domains['shop-demo'], [realpathSync(repo)]);
+  }
+});
+test('a stored line or value onscope does not know is no loosened switch of a domain (#1256)', () => {
+  const { home, repo, domainFile, safetyFile, safetyCli } = sandbox();
+  const more = join(home, 'more');
+  mkdirSync(more);
+  const [was, added] = [realpathSync(repo), realpathSync(more)];
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { 'domain:shop-demo': { 'rm-trash': 'off', production: 'judge' } }, domains: { 'shop-demo': [was] }, log: [] }));
+  writeFileSync(domainFile, `---\nname: shop-demo\nfolders:\n  - ${repo}\n  - ${more}\n---\n`);
+  const res = safetyCli('set', 'commit', 'ask', '--scope', 'domain:shop-demo', '--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(load(safetyFile).domains['shop-demo'], [was, added]);
+  assert.doesNotMatch(res.stdout, /Not taken in|again/);
+});
+test('a domain whose switches are all ask takes in a new folder with no yes, and lets none go (#1256)', () => {
+  const { home, repo, domainFile, safetyFile, safetyCli, owner } = sandbox();
+  const more = join(home, 'more');
+  mkdirSync(more);
+  const [was, added] = [realpathSync(repo), realpathSync(more)];
+  const at = ['--scope', 'domain:shop-demo'];
+  assert.equal(owner('production', 'auto', ...at).code, 0);
+  writeFileSync(domainFile, `---\nname: shop-demo\nfolders:\n  - ${more}\n---\n`);
+  const res = safetyCli('set', 'production', 'ask', ...at, '--yes'); // the last loosened switch goes in this very set
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(load(safetyFile).domains['shop-demo'], [was, added]);
+  assert.match(safetyCli('show', '--cwd', more).stdout, /production +ask +\(domain:shop-demo\)/);
 });
 test('judge: --money goes only with approvals judge and is a plain amount', () => {
   const { safetyCli } = sandbox();

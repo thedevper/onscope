@@ -14,6 +14,7 @@ import { usdText } from './lib/usd.mjs';
 
 const DAY = 24 * 3600_000;
 const WAIT_MS = 610_000; // the broker hook's limit: a request is answered in it or not at all
+const hasAmount = (r) => Number.isInteger(r.spend?.cents) && r.spend.cents > 0;
 const CUT = 200; // approve.mjs requestLine() keeps this much of a command
 
 // Text from the logs (a worker's command, a model's reason) as one line: no control or format character, no credential.
@@ -105,7 +106,7 @@ export function digest(D, now = Date.now()) {
     const bad = [];
     if (!ROWS.includes(r.row)) bad.push('no known row of the gate table');
     if (r.row === 'never') bad.push('the never row, which the judge may never allow');
-    if (r.row === 'money' && !Number.isInteger(r.spend?.cents)) bad.push('new real money with no amount on record');
+    if (r.row === 'money' && !hasAmount(r)) bad.push('new real money with no amount on record');
     if (r.proof !== 'approvals-judge') bad.push('the mark of a real judge allow is missing');
     if (SECOND.has(r.row) && (!r.second || r.second.error)) bad.push('no second model agreed');
     if (r.row === 'delete' && !r.backup) bad.push('no backup is on record');
@@ -163,7 +164,7 @@ export function digest(D, now = Date.now()) {
   }
   // Every allow but the plain push of a worker's own branch and quota.
   section('Allowed: money, production, delete, send', allowed.filter((r) => r.row !== 'routine' && r.row !== 'quota'), (r) => [
-    `  ${plain(r.row)} | ${what(r)}${Number.isInteger(r.spend?.cents) ? ` | at most $${usdText(r.spend.cents)}` : ''}`,
+    `  ${plain(r.row)} | ${what(r)}${hasAmount(r) ? ` | at most $${usdText(r.spend.cents)}` : ''}`,
     `    why: ${plain(r.reason)}`,
     ...(r.second ? [`    second model: ${plain(r.second.reason ?? r.second.error)}`] : []),
     ...(r.backup ? [`    backup: ${plain(basename(String(r.backup)))} (${backups.get(r)})`] : []),

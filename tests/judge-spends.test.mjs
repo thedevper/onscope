@@ -59,6 +59,16 @@ test('spends: a log that cannot show the whole month is a throw, never a low cou
   assert.throws(() => spentIn(log(OLD, b.replace('"by":"judge"', '"by":"x"')), NOW), /missing or changed/, 'a spend line counts whoever it names');
   for (const [c, l] of [[0, 100], [-1, 100], [1.5, 100], [NaN, 100], [undefined, 100], [1, 0], [1, NaN], [1, undefined], [1, 10.5], [1, Infinity]]) assert.throws(() => nextSpend(log(OLD), c, l, NOW), /whole cents above 0/, `${c} ${l}`);
   assert.deepEqual(spentIn(log('{"torn', OLD, a), NOW), { n: 1, cents: 500 }, 'a line torn before the month is no matter');
+  // After the first older line, a torn line is older only when every time it still shows is from before the month.
+  const cut = (l) => l.slice(0, -9);
+  for (const [name, l] of Object.entries({ 'no time': '{"torn', 'its time cut': '{"at":"2026-11-2', 'a time of the month': cut(a), 'a line of the month glued on': cut(OLD) + a, 'a time that is none': '{"at":"x"}',
+    'a line glued on, its time cut': cut(OLD) + '{"at":"2026-12-2', 'its key cut': cut(OLD) + '{"at', 'only its start left': cut(OLD) + '{"', 'its time spaced': cut(OLD) + a.replace('"at":', '"at": '), 'its time a number': `${cut(OLD)}{"at":${t},"x` })) {
+    assert.throws(() => spentIn(log(OLD, l, OLD, a), NOW), /does not parse/, `${name}: the older line after it proves nothing`);
+  }
+  assert.deepEqual(spentIn(log(OLD, cut(OLD), a), NOW), { n: 1, cents: 500 }, 'its own time is older');
+  assert.deepEqual(spentIn(log(OLD, cut(OLD).replace('"at":', '"at" : '), a), NOW), { n: 1, cents: 500 }, 'spaced too');
+  assert.throws(() => spentIn(log(OLD, '{"torn', a), NOW), /line 2 can be of this month and does not parse; while it is there, a later month can be a deny too/);
+  assert.throws(() => spentIn(log(OLD, a, cut(OLD)), NOW), /does not parse/, 'not once the month has begun');
   // Known limit (docs/judge.md): the last lines cut off are not seen.
   assert.deepEqual(spentIn(log(OLD, a), NOW), { n: 1, cents: 500 });
 });

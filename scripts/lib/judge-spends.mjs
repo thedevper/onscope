@@ -43,6 +43,13 @@ const monthOf = (ms) => {
   const d = new Date(ms);
   return d.getFullYear() * 12 + d.getMonth();
 };
+// Whether a line that does not parse is from before `month`: only when it shows a time and every
+// "at" in it is a whole time from before the month. One cut off, or a second line that only starts at its end, can hide a newer time.
+const shownOlder = (l, month) => {
+  if (/\{\s*(?:"a?t?)?$|"at$/.test(l)) return false;
+  const times = [...l.matchAll(/"at"(?:\s*:\s*"([^"]*)")?/g)].map((m) => Date.parse(m[1]));
+  return times.length > 0 && times.every((at) => monthOf(at) < month);
+};
 export const isSpend = (r) => r?.decision === 'allow' && (r.row === 'money' || r.spend !== undefined);
 
 // What the judge allowed in the local month of `now`, as { n, cents }, from the log `file`. A throw, never a low count, when
@@ -62,8 +69,9 @@ export function spentIn(file, now) {
   const out = { n: 0, cents: 0 };
   let older = false; // a line from before the month was seen
   let begun = false; // a line of the month was seen
-  let torn = false; // a line that does not parse, and no later one shows it is from before the month
-  for (const l of text.split('\n').filter((x) => x.trim())) {
+  let torn = 0; // the first line after an older one that does not parse, with nothing in it to show it is older too
+  for (const [i, l] of text.split('\n').entries()) {
+    if (!l.trim()) continue;
     let r;
     try {
       r = JSON.parse(l);
@@ -71,12 +79,11 @@ export function spentIn(file, now) {
     const at = Date.parse(r?.at);
     if (!Number.isFinite(at)) {
       if (isSpend(r)) bad('a spend has no readable time');
-      torn = true;
+      if (older && (begun || !shownOlder(l, month))) torn ||= i + 1;
       continue;
     }
     if (monthOf(at) < month) {
       older = true;
-      if (!begun) torn = false;
       continue;
     }
     if (!older) bad('approvals.jsonl does not start before this month');
@@ -89,7 +96,7 @@ export function spentIn(file, now) {
     out.cents = total;
   }
   if (!older) bad('approvals.jsonl does not start before this month');
-  if (torn) bad('a line of this month does not parse');
+  if (torn) bad(`its line ${torn} can be of this month and does not parse; while it is there, a later month can be a deny too (docs/judge.md, A spend)`);
   return out;
 }
 // The `spend` an allow of `cents` at `now` is recorded with, or a throw when it would pass the month's line (`limit`, cents).

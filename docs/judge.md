@@ -280,7 +280,8 @@ room for the most it can cost. A model that calls any other request money is sti
 
 - **The line.** `approvals judge --money <USD>` sets how much a calendar month may cost, all scopes and workers together. It
   is part of the confirmed change (`judge; money: 20; send: …`), so the owner's yes names it. With none, every spend waits in the pane.
-  Raising it takes a new yes; lowering it, with nothing else changed, takes none.
+  Raising it takes a new yes; lowering it, with nothing else changed, takes none (and
+  leaves a project's folders as they are).
 - **The declaration**, in `broker.json` `judge.spends` (none by default):
   `{"repo": "/Users/me/work/shop", "command": "npm run render", "maxUsd": 2.50, "files": ["scripts/render.sh"], "sha256": "<the pin>"}`.
   `maxUsd` is the most one run can cost: the owner's word, since the code cannot see the bill. The other keys are a
@@ -296,14 +297,19 @@ room for the most it can cost. A model that calls any other request money is sti
   the month) and `total` (the month so far). It is counted and written in one step under the file's lock, so two spends at
   once cannot both take the last room. The month is the local one of the line's own `at`.
 - **A month that cannot be counted is a deny,** never a low sum: the file cannot be read, does not start before the month (it was
-  turned over or trimmed, or onscope is new on this Mac: spends then start with the next month), holds a line of the month
-  that does not parse, or its numbers and totals do not follow. A changed time zone can move a line over the month's edge, so
+  turned over or trimmed, or onscope is new on this Mac: spends then start with the next month), holds a line that can be of
+  the month and does not parse, or its numbers and totals do not follow. A changed time zone can move a line over the month's edge, so
   the numbers no longer follow: that month is a deny too. The request's card in the pane and the weekly digest say which.
+  After the file's first line from before the month, a line that does not parse counts as older only when it stands before the
+  month's first line, shows a time, and every time in it is whole and from before the month.
+- **A line that shows no time stays a deny,** this month and every later one, until the owner moves it out of `approvals.jsonl`
+  (the reason names its line number). When it was a spend of this month, the numbers no longer follow without it, so spends start again
+  with the next month.
 
 ## What reaches the judge from a background worker
 
 A background worker raises a request for a gate call only through an ask rule in its settings: under `judge` these are,
-beyond pushes and merges, the repo's declared deploys and spends, `curl` and `wget` to a listed host when the switch has a send
+beyond pushes and merges, the repo's declared deploys, its declared spends when the switch has a monthly line, `curl` and `wget` to a listed host when the switch has a send
 pattern, and `git clean`. The list is made at the worker's start from `broker.json` `judge` by
 `skills/master/scripts/lib/judge-asks.mjs`, so a changed switch or config reaches a worker by a new start (`--fresh`).
 
@@ -343,7 +349,7 @@ The master pane shows why a waiting request was denied under its card, from that
 first status of the week, or when the owner asks what the judge did, and tells the owner the first lines. It only reads.
 
 - **First lines:** how many requests were allowed and denied, how many of the denied the owner then allowed, and what looks
-  wrong: a spend with no amount, a month's spending that cannot be counted, an allow in the `never` row or in no known row, one without the judge's own proof, a high-risk one no
+  wrong: a spend with no amount above 0, a month's spending that cannot be counted, an allow in the `never` row or in no known row, one without the judge's own proof, a high-risk one no
   second model agreed to, a delete with no backup or whose backup folder is gone, judge failures, and log lines that do not parse. In a month
   with a spend, also how much new real money it came to at most.
 - **Then:** counts by row; each allowed money, production, delete and send with both reasons and its backup; what was restored; each

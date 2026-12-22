@@ -772,11 +772,18 @@ async function approvalsAuto(input, worker, D) {
     return false;
   }
 }
-// Whether the call is a deploy or a spend the owner declared (broker.json judge), or names a script of one (namesDeclared). A
-// broker.json that is there and does not parse, or whose judge part is not valid, throws: what it declares is not known.
+// broker.json for the judge: undefined with no file, a throw when it is there and does not parse to an object, since what it
+// declares is not known.
+function judgeCfg(D) {
+  const cfg = readJson(join(D, 'broker.json'));
+  if (cfg !== undefined && (!cfg || typeof cfg !== 'object' || Array.isArray(cfg))) throw new Error('broker.json must be an object');
+  return cfg;
+}
+// Whether the call is a deploy or a spend the owner declared (broker.json judge), or names a script of one (namesDeclared).
+// A judge part that is not valid throws too.
 async function ofDeclared(input, D) {
   const { configOf, namesDeclared } = await import('./judge.mjs');
-  const { deploys, spends } = configOf(readJson(join(D, 'broker.json')));
+  const { deploys, spends } = configOf(judgeCfg(D));
   return namesDeclared(input, [...deploys, ...spends]);
 }
 // The approvals switch in force at the worker's worktree and the gate the request hits there, or undefined when no
@@ -800,7 +807,7 @@ async function approvalsHere(input, worker) {
 // judge, fallback pane) and read as false: the request waits in the pane, or for the morning, as it does today.
 // `asks`: why the push checks left a push line to the owner. `deadline`: epoch ms the evidence's reads and both calls
 // must end by (counted from the request's arrival, so the git reads of the evidence come out of the same time).
-async function judged(input, worker, D, cfg, { held, asks, deadline }) {
+async function judged(input, worker, D, { held, asks, deadline }) {
   try {
     if (held) return false; // a merge call runs only on the master's go: the judge never sees it
     const a = await approvalsHere(input, worker);
@@ -812,7 +819,7 @@ async function judged(input, worker, D, cfg, { held, asks, deadline }) {
     // every check ownPush makes of one (ownLease), in a session whose permission mode left it waiting. Any other push
     // (another branch, a delete, a force, a refused config) is a stop.
     const ownPush = () => Boolean(ownLease({ ...input, permission_mode: 'bypassPermissions' }, worker, PUSH));
-    const config = lib.configOf(cfg);
+    const config = lib.configOf(judgeCfg(D));
     const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: config.deploys, spends: config.spends });
     if (seen.stop) {
       process.stderr.write(`onscope broker: the judge was not asked (${seen.stop})\n`);
@@ -848,7 +855,7 @@ async function judged(input, worker, D, cfg, { held, asks, deadline }) {
     const { decision, ...said } = lib.judge({ ev, rows: seen.rows, send, verified: proof?.row, config, deadline: proof ? deadline - Math.min(15_000, Math.ceil(left / 4)) : deadline });
     if (decision === 'allow') {
       // The deploy's or the spend's facts again, by broker.json as it is now, or the delete's backup.
-      const { deploys, spends } = proof ? lib.configOf(readJson(join(D, 'broker.json'))) : {};
+      const { deploys, spends } = proof ? lib.configOf(judgeCfg(D)) : {};
       const now = proof && lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys, spends });
       const { missing, backup } = proof && now.stop ? { missing: now.stop } : lib.secure({ proof, now, worktree: worker.worktree, deadline, dir: join(D, 'backups'), worker: worker.name, command: input.tool_input?.command, money });
       if (missing) return denied({ row: said.row, model: said.model, reason: missing });
@@ -1031,7 +1038,7 @@ async function serve(input, worker, D) {
   // Its calls take at most half of the pane's wait, and that time comes out of the wait below: the hook's own limit
   // (610 s) starts when the request arrives, so the pane's wait ends when it would have ended with no judge.
   const judgeFrom = Date.now();
-  if (await judged(input, worker, D, cfg, { held, asks: why.text, deadline: judgeFrom + Math.floor(timeoutSeconds * 500) })) answer('allow');
+  if (await judged(input, worker, D, { held, asks: why.text, deadline: judgeFrom + Math.floor(timeoutSeconds * 500) })) answer('allow');
   const judgeMs = Date.now() - judgeFrom;
   // The pane's wait that is left, as the answers and the missed-call record say it.
   const waitSeconds = Math.max(0, timeoutSeconds - Math.floor(judgeMs / 1000));

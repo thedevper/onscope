@@ -577,10 +577,6 @@ function setUnlocked(args, write, key) {
     console.log(`${scope}: no ${line} switch is set here. Nothing to change.`);
     return;
   }
-  // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing. Removing
-  // one never reads domain.md, and keeps the snapshot while other lines of the domain still use it.
-  const domain = scope.startsWith('domain:') && !unset ? scope.slice(7) : undefined;
-  if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
   const read = marksRead(); // once for every lookup below
   const { marks } = read;
   const { value: from, until: fromUntil, scope: fromScope } = effective(state, line, [scope, 'global'], DEFAULTS, marks);
@@ -593,6 +589,29 @@ function setUnlocked(args, write, key) {
       delete next.switches[scope];
       if (scope.startsWith('domain:')) delete next.domains?.[scope.slice(7)];
     }
+  }
+  // Removing a switch always counts as loosening: what the line falls back to depends on the folder (a
+  // project switch can cover a repo), so removing even an "ask" can let a looser value through.
+  // A lower monthly line on a confirmed judge switch, with nothing else changed, only tightens it.
+  const lowered = line === 'approvals' && state.switches[scope]?.[line] === value && confirmed(state, scope, line, value, marks) && lowers(to, lastEntry(state, scope, line)?.to);
+  const loosens = unset || (loosening(line, value) && !lowered);
+  // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing. Removing
+  // one never reads domain.md, and keeps the snapshot while other lines of the domain still use it.
+  const domain = scope.startsWith('domain:') && !unset ? scope.slice(7) : undefined;
+  if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
+  // #1256: the domain's switches share that list, so a set with no owner yes keeps the stored one: a new folder would
+  // come under a loosened switch, and one let go would lose an ask. Only when every switch is ask are new ones added.
+  // A loosened switch with no stored list binds no folder, so none is taken in there either.
+  if (domain && !loosens) {
+    const kept = Array.isArray(state.domains?.[domain]) ? state.domains[domain] : [];
+    const named = next.domains[domain];
+    const loose = LINES.map((l) => [l, storedSwitch(next.switches, scope, l)?.value]).find(([l, v]) => loosening(l, v));
+    const list = loose ? kept : [...new Set([...kept, ...named])];
+    next.domains[domain] = list;
+    const [out, stay] = [named.filter((f) => !list.includes(f)), list.filter((f) => !named.includes(f))];
+    if (out.length) console.log(`Not taken in, though domain.md names it: ${out.join(', ')}`);
+    if (stay.length) console.log(`Kept, though domain.md no longer names it: ${stay.join(', ')}`);
+    if (out.length || stay.length) console.log(`The folders of ${scope} change only with the owner's yes: ${loose ? `set ${loose[0]} ${(loose[0] === line ? to : lastEntry(state, scope, loose[0])?.to) ?? loose[1]} for it again` : 'remove its switches and set them again'}.`);
   }
   // The undo goes back to what was in force. When this scope did not set it and it is already the new value (push
   // auto with no switch), or it is a timed switch of another scope, the undo removes this scope's switch: "back to
@@ -621,12 +640,6 @@ function setUnlocked(args, write, key) {
   let at = isoLocal(Date.now());
   let taken;
   let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
-  // Removing a switch always counts as loosening: what the line falls back to depends on the folder (a
-  // project switch can cover a repo), so removing even an "ask" can let a looser value through.
-  // A lower monthly line on a confirmed judge switch, with nothing else changed (a domain's folders are read again
-  // above), only tightens it.
-  const lowered = line === 'approvals' && state.switches[scope]?.[line] === value && confirmed(state, scope, line, value, marks) && lowers(to, lastEntry(state, scope, line)?.to) && (!domain || JSON.stringify(next.domains[domain]) === JSON.stringify(state.domains?.[domain]));
-  const loosens = unset || (loosening(line, value) && !lowered);
   if (write && loosens) {
     const why = {};
     const mark = takeMark({ scope, line, to }, key, why);

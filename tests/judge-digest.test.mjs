@@ -120,6 +120,11 @@ test('digest: the month\'s new real money is a first line, and a broken count is
     assert.match(top(text), /spending cannot be counted/);
     assert.doesNotMatch(top(text), /at most/);
   }
+  for (const cents of [0, -500, 2.5, '500']) {
+    const { text } = digest(data({ log: [old, spend(T, 1, cents, 1, cents)] }), NOW);
+    assert.match(top(text), /new real money with no amount on record/, String(cents));
+    assert.doesNotMatch(text, /at most/, String(cents));
+  }
 });
 
 test('digest: failures and restores have their own sections, and log text cannot forge a line', () => {
