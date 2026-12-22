@@ -177,10 +177,16 @@ const unprinted = (t) => t.replace(PRINTED, ' ')
 // after the script). Any other word first (-, -c, -r ./x.js, "$F", run) is unsure and stdin is read as code; R runs no
 // file named on its line. A script may run its stdin as code itself, so it is no plain script when its name has no script
 // extension (bin/rails, .venv/bin/ipython), it is an installed package's (tsx's cli.mjs), or a later word is - or names a
-// shell (manage.py shell, rails.rb console).
+// shell (manage.py shell, rails.rb console). One call with a - is known to keep its stdin as text: node, then onscope's own
+// worker.mjs by its full path, then exactly --report <worker> - (#1258).
+const OWN_WORKER = /^~?\/(?:.*\/)?onscope\/bin\/worker\.mjs$/
+const ownReport = (name, [x, flag, worker, dash, ...more]) =>
+  name === 'node' && !!dash && !more.length && [x, flag, worker, dash].every(a => !a.dyn && !a.br && !a.glob) &&
+  OWN_WORKER.test(x.t) && flag.t === '--report' && !worker.t.startsWith('-') && dash.t === '-'
 const PLAIN_SCRIPT = /^(?!.*(?:^|\/)(?:node_modules|site-packages|dist-packages)\/).*\.(?:pyw?|[cm]?[jt]s|[jt]sx|rb|p[lm]|php|[Rr]|lua|scpt|applescript)$/
 const RUNS_STDIN = /^(?:-|\w*shell\w*|console|runner|repl|eval|exec)$/i
 const runsFile = (name, args) => {
+  if (ownReport(name, args)) return true
   const quiet = /^node/.test(name) ? /^--no-[\w-]+$/ : /^(python|pypy)/.test(name) ? /^-[BEIOSqsu]+$/ : /^(?!)/
   const x = args.find(a => !quiet.test(a.t))
   return !!x && !/^[Rr]$/.test(name) && !x.t.startsWith('-') && !x.dyn && !x.br && PLAIN_SCRIPT.test(x.t) && !args.some(a => RUNS_STDIN.test(a.t))
@@ -199,7 +205,9 @@ const outputRuns = (all, i, command) => {
   const c = all[i]
   const first = n => base(n.w[0]?.t ?? '')
   const top = all.filter(n => n.line === command)
-  if (c.line !== command || c.depth || !INTERP.test(first(c)) || (c.here && !c.hereQuoted && /\$\(|`/.test(c.body))) return true
+  // For a worker's report any $ counts: the shell also runs $, a backslash-newline and (…), and bash 5.3's ${ …; }.
+  const runs = ownReport(first(c), c.w.slice(1)) ? /[$`]/ : /\$\(|`/
+  if (c.line !== command || c.depth || !INTERP.test(first(c)) || (c.here && !c.hereQuoted && runs.test(c.body))) return true
   if (top.some(n => n.inSub || BLOCK.test(first(n)))) return true
   let stage = true
   for (const n of top.slice(top.indexOf(c))) {

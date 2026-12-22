@@ -50,6 +50,21 @@ test("an ANSI-C string ends where the shell ends it after \\c, and a backslash-n
   }
 });
 
+// #1201: a $ right before the closing double quote is a plain $ in every shell (a regex end anchor: pkill -f "x$"). Any
+// other $ in double quotes stays an expansion: zsh also expands "$=", "$~", "$^" and "$+y" (measured).
+test('a $ that ends a double-quoted string is literal, any other $ in it is an expansion', () => {
+  for (const [line, text] of [['p "a$"', 'a$'], ['p "$"', '$'], ['p "a$"b', 'a$b'], ['p "a b$" c', 'a b$'], ['p x"a$"\'b\'', 'xa$b']]) {
+    const w = second(line);
+    assert.equal(w.t, text, line);
+    assert.equal(w.dyn, false, line);
+    assert.equal(sh(`p() { printf %s "$1"; }; b=B; ${line}`), text, line);
+  }
+  for (const line of ['p "a$b"', 'p "$X"', 'p "${X}"', 'p "$(cmd)"', 'p "a$="', 'p "a$~"', 'p "a$^"', 'p "$+y"', 'p "$@"', 'p "$$"', 'p "$X$"', 'p "a$\\\nb"', 'p "a$"$b', 'p "a$""$b"', 'p "a$"`cmd`'])
+    assert.equal(second(line).dyn, true, line);
+  // A shell that reads the text again expands what follows the $ then: the body keeps the $.
+  assert.equal(second('eval "pkill $"X').t, 'pkill $X');
+});
+
 test('each word keeps its source text, quotes and substitutions included (#323)', () => {
   assert.deepEqual(shellWords("env -S'-i' $(echo rm -rf /w/x)X=1 \"a b\"").at(-1).w.map((x) => x.src), ['env', "-S'-i'", '$(echo rm -rf /w/x)X=1', '"a b"']);
 });

@@ -17,7 +17,8 @@
 pid='' tin='' tout=''
 log=${4:-}
 cleanup() {
-  [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+  # The wait returns when the policy is gone, not only signalled (#1259: a busy machine still showed it after the exit).
+  [ -n "$pid" ] && { kill -9 "$pid"; wait "$pid"; } 2>/dev/null
   [ -n "$tin" ] && rm -f "$tin"
   [ -n "$tout" ] && rm -f "$tout"
 }

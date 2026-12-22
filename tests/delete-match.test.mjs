@@ -250,6 +250,59 @@ test('text piped or fed to an interpreter is code unless the interpreter runs a 
     assert.equal(interpDelete(cmd), undefined, cmd);
 });
 
+// #1258: worker.mjs --report <name> - keeps its stdin as the report's text, so a report may name a delete. Only that
+// call of onscope's own script, by its full path; any other script, path, option or shape is read as before.
+test("the report text onscope's own worker.mjs reads from stdin is data", () => {
+  const V = '/tmp/example/build';
+  const own = '/home/example/.claude/onscope/bin/worker.mjs';
+  const text = `A worker that runs rm -r ${V} would ask first.`;
+  const doc = (cmd) => `${cmd} <<'EOF'\n${text}\nEOF`;
+  for (const cmd of [
+    doc(`node ${own} --report demo -`),
+    doc('node ~/.claude/onscope/bin/worker.mjs --report demo -'),
+    doc(`node "${own}" --report 'demo' -`),
+    doc(`cd /tmp/example && node ${own} --report demo -`),
+    doc(`git status\nnode ${own} --report demo -`),
+    doc(`node ${own} \\\n  --report demo -`),
+    `echo '${text}' | node ${own} --report demo -`,
+    `node ${own} --report demo - <<'EOF' | tail -3\n${text}\nEOF`,
+    `node ${own} --report demo - <<'EOF'\nIt ran $(date), then rm -r ${V}\nEOF`, // quoted: nothing in it is expanded
+    `node ${own} --report demo - <<EOF\n${text}\nEOF`,
+  ])
+    assert.equal(interpDelete(cmd), undefined, cmd);
+  for (const cmd of [
+    doc('node /home/example/work/worker.mjs --report demo -'), // another script of that name
+    doc('node worker.mjs --report demo -'),
+    doc('node onscope/bin/worker.mjs --report demo -'), // not by its full path
+    doc('node "$D/onscope/bin/worker.mjs" --report demo -'),
+    doc('node /home/example/onscope/bin/other.mjs --report demo -'),
+    doc(`node ${own}.d/run.mjs --report demo -`),
+    doc(`node ${own} -`),
+    doc(`node ${own} --wake demo -`),
+    doc(`node ${own} --report demo - -`),
+    doc(`node ${own} --report "$N" -`),
+    doc(`node --require ./x.js ${own} --report demo -`),
+    doc(`node - ${own} --report demo -`),
+    doc(`python3 ${own} --report demo -`), // not node: nothing onscope runs
+    doc(`NODE_OPTIONS='--require ./x.js' node ${own} --report demo -`),
+    `sh -c "echo '${text}' | node ${own} --report demo -"`,
+    `node ${own} --report demo - <<'EOF' | sh\n${text}\nEOF`,
+    `node ${own} --report demo - <<'EOF' > /tmp/example/run.sh\n${text}\nEOF`,
+    // The shell expands an unquoted here-document first: any $ or backquote in it makes the text code, in every spelling.
+    `node ${own} --report demo - <<EOF\n$(rm -r ${V})\nEOF`,
+    `node ${own} --report demo - <<EOF\n\`rm -r ${V}\`\nEOF`,
+    `node ${own} --report demo - <<EOF\n$\\\n(rm -r ${V})\nEOF`,
+    `node ${own} --report demo - <<EOF\n\${ rm -r ${V}; }\nEOF`,
+    `node ${own} --report demo - <<EOF\n\${| rm -r ${V}; }\nEOF`,
+    doc('node /home/*/onscope/bin/worker.mjs --report demo -'),
+    doc('node /home/{a,b}/onscope/bin/worker.mjs --report demo -'),
+    doc(`node ${own} --report -x -`),
+    doc(`node ${own} --report demo shell`), // a last word that is no -
+    `${doc(`node ${own} --report demo -`)}\necho '${text}' | node`,
+  ])
+    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+});
+
 test('a single file, a file named for the call, and a delete outside interpreter code are not refused here', () => {
   for (const cmd of [
     `python3 -c "import os; os.remove('/tmp/example/a.txt')"`,

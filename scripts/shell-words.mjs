@@ -523,7 +523,8 @@ export function shellWords(line, depth = 0, offset = 0, tick = false, seen = new
     } else if (q === '"') {
       if (c === '"') q = '';
       else {
-        if (c === '$') at().dyn = true;
+        // A $ right before the closing quote is a plain $ (pkill -f "x$", #1201). No other one is let off: zsh expands "$=" too.
+        if (c === '$' && line[k + 1] !== '"') at().dyn = true;
         at().t += c;
       }
     } else if (c === "'" || c === '"') {

@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
+import { probe, report } from '../skills/review/scripts/guard-probe.mjs';
 
 const PROBE = join(ROOT, 'skills/review/scripts/guard-probe.mjs');
 const run = (...args) => spawnSync(process.execPath, [PROBE, ...args], { encoding: 'utf8' });
@@ -95,4 +96,42 @@ test('a guard that is missing or throws is crashed, never a pass: exit 2', () =>
     assert.match(r.stdout, /guards a 1\/1, 0 refused, 0 let through\n  crashed: 1 run\(s\)/);
   }
   assert.match(run(thrower, '--samples', s).stdout, /first: .*(boom from guard|Error)/);
+});
+
+// #1237: a guard that ends before it reads its stdin makes the write to it fail (EPIPE), now and then with a small
+// sample, always with one larger than the pipe holds. The guard ran: its exit status decides, not the write.
+test('a guard that ends without reading a large input is judged by its exit status', () => {
+  const dir = tempDir();
+  const s = samplesFile(dir, [['big', 'x'.repeat(4e6), 'refuse']]);
+  const guard = (name, body) => {
+    const f = join(dir, name);
+    writeFileSync(f, body);
+    return f;
+  };
+  const boom = run(guard('throw.mjs', "throw new Error('boom from guard');\n"), '--samples', s);
+  assert.equal(boom.status, 2, boom.stderr);
+  assert.match(boom.stdout, /guards big 1\/1, 0 refused, 0 let through\n  crashed: 1 run\(s\) of the guard failed, first: .*boom from guard/);
+  const blocks = run(guard('exit2.mjs', 'process.exit(2);\n'), '--samples', s);
+  assert.equal(blocks.status, 0, blocks.stderr);
+  assert.match(blocks.stdout, /guards big 1\/1, 1 refused, 0 let through/);
+});
+
+test('a guard run that hangs or floods its output is crashed in its class, and the other samples still run', () => {
+  const dir = tempDir();
+  const g = join(dir, 'odd-guard.mjs');
+  // On TERM it exits 0, which is no pass: the run was cut short.
+  writeFileSync(g, `let s = ''; for await (const c of process.stdin) s += c;
+const cmd = JSON.parse(s).tool_input.command;
+if (cmd === 'hang') { process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1e6); }
+else if (cmd === 'flood') process.stdout.write('y'.repeat(3e6));
+else process.exit(2);
+`);
+  const got = probe(g, [['odd', 'hang', 'refuse'], ['odd', 'flood', 'refuse'], ['odd', 'zap', 'refuse'], ['next', 'zap', 'refuse']], { timeout: 5000 });
+  const { lines, crashed } = report(got);
+  assert.equal(crashed, true);
+  assert.match(lines.join('\n'), /^guards odd 3\/3, 1 refused, 0 let through\n  crashed: 2 run\(s\) of the guard failed, first: .*ETIMEDOUT\nguards next 1\/1, 1 refused, 0 let through$/);
+});
+
+test('a guard that cannot be started at all still stops the probe', () => {
+  assert.throws(() => probe('x.mjs', [['a', 'echo hi', 'pass']], { cwd: join(tempDir(), 'gone') }), /guard did not run: .*ENOENT/);
 });

@@ -187,6 +187,8 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
     `sh <<'EOF'\npkill -f ${OUT}\nEOF`,
     // Forms whose targets the guard cannot read are refused too.
     `pkill -f "$PATTERN"`,
+    `pkill -f "$PATTERN$"`,
+    `pkill -f "${OUT}$"`, // read, and it reaches another session's process (#1201)
     `pkill -f $(echo ${OUT})`,
     `echo ${OUT} | xargs pkill -f`,
     `echo 'pkill -f ${OUT}' | sh`,
@@ -455,6 +457,7 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
   const good = [
     `pkill -f ${IN}`, // a helper the session started
     `pkill -9 -f '${IN}'`,
+    `pkill -f "${IN}$"`, // a $ before the closing quote is the pattern's end anchor (#1201)
     `killall ${IN}`,
     `pkill -f nothing-matches-${tag}`,
     `killall nothing-matches-${tag}`,

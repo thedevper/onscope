@@ -328,6 +328,32 @@ test('a TERM, INT or HUP to the wrapper prints the deny, ends the policy and lea
   }
 });
 
+// #1259: a killed policy can take a while to go on a busy machine. Here its kill -9 lands 1 s late (a kill function in the
+// shell that sources the wrapper), so a wrapper that exits at once or after a short pause fails: it must wait for the policy.
+test('the wrapper exits only when the policy it killed is gone, under each shell', async () => {
+  const slowKill = 'kill() { if [ "$1" = -9 ]; then (sleep 1; command kill "$@") & else command kill "$@"; fi; }; guard=$1; shift; . "$guard"';
+  for (const shell of SHELLS) {
+    const dir = tempDir();
+    const log = runFiles();
+    const pidFile = join(dir, 'policy.pid');
+    const hang = script(dir, 'hang.mjs', `import { renameSync, writeFileSync } from 'node:fs'; const f = ${JSON.stringify(pidFile)}; writeFileSync(f + '.new', String(process.pid)); renameSync(f + '.new', f); setTimeout(() => {}, 1e6);`);
+    const k = spawn(shell, ['-c', slowKill, 'sh', GUARD_SH, hang, WT, BRANCH, log, `${log}.tmp`], { env: ENV, stdio: ['pipe', 'pipe', 'ignore'], detached: true });
+    let out = '';
+    k.stdout.on('data', (d) => (out += d));
+    const code = new Promise((r) => k.on('exit', r));
+    const closed = new Promise((r) => k.on('close', r));
+    k.stdin.end(payload('ls'));
+    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
+    const policyPid = Number(readFileSync(pidFile, 'utf8'));
+    k.kill('SIGTERM');
+    assert.equal(await code, 0, shell);
+    assert.throws(() => process.kill(policyPid, 0), /ESRCH/, `${shell}: the policy is gone`);
+    await closed; // all of its stdout is read only now
+    assert.match(JSON.parse(out).reason, /stopped by a signal/, shell);
+    assert.deepEqual(readdirSync(`${log}.tmp`), [], `${shell}: no temp file left`);
+  }
+});
+
 // The wrapper with one tool slowed by a PATH stub that marks when it starts: a signal sent then lands mid-step.
 async function signalDuring(shell, tool, policyBody, sig) {
   const dir = tempDir();

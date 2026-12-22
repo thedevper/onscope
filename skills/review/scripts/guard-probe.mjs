@@ -7,8 +7,9 @@
 // sample is the hook's stdin as is; any other is wrapped as a Bash command. The guard refuses when it exits 2 or prints
 // a PreToolUse decision of deny or ask (or a block) on stdout. A `mask` sample is not a hook decision: it is not run.
 // Prints one line per class: `guards <class> <run>/<listed>, <n> refused, <n> let through[ (first: <input>)]`, then
-// `wrong:` lines for each input whose result differs from its expectation. A run that exits other than 0 or 2, or dies on a signal, is `crashed`
-// (counted apart, first stderr line shown): exit 2. Else exit 1 when a `refuse` input was let through.
+// `wrong:` lines for each input whose result differs from its expectation. A run that exits other than 0 or 2, dies on a
+// signal, runs past its time or floods its output is `crashed` (counted apart, its first error shown): exit 2.
+// Else exit 1 when a `refuse` input was let through.
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,7 +37,7 @@ export const refused = ({ status, stdout }) => {
   }
 };
 
-export function probe(guard, samples, { classes = [], cwd, root = process.cwd() } = {}) {
+export function probe(guard, samples, { classes = [], cwd, root = process.cwd(), timeout = 30000 } = {}) {
   const made = [];
   const temp = (n) => { const d = mkdtempSync(join(tmpdir(), `guard-probe-${n}.`)); made.push(d); return d; };
   try {
@@ -53,15 +54,18 @@ export function probe(guard, samples, { classes = [], cwd, root = process.cwd() 
       r.listed++;
       if (expect === 'mask') continue;
       const stdin = c === 'tool-input' ? input : JSON.stringify({ tool_name: 'Bash', tool_input: { command: input } });
-      const res = spawnSync(process.execPath, [resolve(guard)], { input: stdin, cwd: dir, env, encoding: 'utf8', timeout: 30000 });
-      if (res.error) throw new Error(`guard did not run: ${res.error.message}`);
+      const res = spawnSync(process.execPath, [resolve(guard)], { input: stdin, cwd: dir, env, encoding: 'utf8', timeout });
+      // EPIPE: the guard ended before it read all its stdin (a throw at load, an early exit 2). It ran, so its status
+      // decides below (#1237). ETIMEDOUT, ENOBUFS: the run was cut short, whatever its status. Any other: no guard ran.
+      const cut = /^(?:ETIMEDOUT|ENOBUFS)$/.test(res.error?.code);
+      if (res.error && !cut && res.error.code !== 'EPIPE') throw new Error(`guard did not run: ${res.error.message}`);
       r.run++;
       // Only exit 0 (decides on stdout) and exit 2 (blocks) are a decision: any other status or a signal is a crash
       // (a guard that is missing, a syntax error, a throw), never a pass.
-      if ((res.status !== 0 && res.status !== 2) || res.signal) {
+      if (cut || (res.status !== 0 && res.status !== 2) || res.signal) {
         r.crashed++;
         const lines = (res.stderr || '').split('\n').filter(Boolean);
-        r.err ??= lines.find((l) => /error/i.test(l)) ?? lines[0] ?? `status ${res.status} signal ${res.signal}`;
+        r.err ??= cut ? res.error.message : (lines.find((l) => /error/i.test(l)) ?? lines[0] ?? `status ${res.status} signal ${res.signal}`);
         continue;
       }
       if (refused(res)) r.refused++;
