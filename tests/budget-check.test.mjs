@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { alive } from '../scripts/lib/sessions.mjs';
-import { ROOT, run, tempDir } from './helpers.mjs';
+import { endChild, ROOT, run, tempDir } from './helpers.mjs';
 
 test('prints the B1-B7 table for this repo and exits 0', () => {
   const res = run('scripts/budget-check.mjs', { env: { HOME: tempDir() } });
@@ -255,7 +257,9 @@ const pane = set.ONSCOPE_MASTER && process.env.FAKE_MODE !== 'nopane' ? \`requir
 const sessions = set.CLAUDE_CONFIG_DIR + '/sessions';
 fs.mkdirSync(sessions, { recursive: true });
 const own = set.ONSCOPE_MASTER ? '' : \`require('fs').writeFileSync(\${JSON.stringify(sessions)} + '/' + process.pid + '.json', JSON.stringify({ pid: process.pid, jobId: 'b' + process.pid }));\`;
-const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.FAKE_MODE === 'busy' ? pane + own + 'for (;;);' : 'setInterval(() => {}, 1000);' + pane + own], { detached: true, stdio: 'ignore' });
+// #1266: a stopped run never calls "stop", so the child ends by itself: 120 s, past fastCpu's 60 s start wait and window.
+const life = Number(process.env.FAKE_LIFE_MS) || 120e3;
+const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.FAKE_MODE === 'busy' ? pane + own + \`for (const end = Date.now() + \${life}; Date.now() < end;);\` : \`setTimeout(() => {}, \${life});\` + pane + own], { detached: true, stdio: 'ignore' });
 c.unref();
 const id = (set.ONSCOPE_MASTER ? 'a' : 'b') + c.pid;
 if (set.ONSCOPE_MASTER) fs.writeFileSync(sessions + '/' + c.pid + '.json', JSON.stringify({ pid: c.pid, jobId: id }));
@@ -329,5 +333,30 @@ for (const [mode, why, stopped] of [['untrusted', 'not measured: claude --bg gav
     assert.equal(stops.length, stopped);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
     for (const id of stops) assert.ok(!alive(Number(id.slice(1))), `session ${id} still running`);
+  });
+}
+
+// #1266: a killed run never reaches the check's own stop, and its detached fakes once span for 28 hours.
+for (const mode of ['busy', 'idle']) {
+  test(`--cpu killed inside the measuring window leaves no ${mode} fake session after its deadline`, async () => {
+    const fake = fakeBgClaude();
+    const tmp = tempDir();
+    const check = spawn(process.execPath, [join(ROOT, 'scripts/budget-check.mjs'), '--cpu'], { stdio: 'ignore', env: { PATH: process.env.PATH, HOME: tempDir(), TMPDIR: tmp, ONSCOPE_CLAUDE_BIN: fake.bin, FAKE_MODE: mode, FAKE_LIFE_MS: '3000', ...fastCpu, ONSCOPE_CPU_WINDOW_MS: '60000' } });
+    // The fakes' pids, from the session files they are named after.
+    const pids = () => readdirSync(tmp).filter((d) => d.startsWith('onscope-cpu-')).flatMap((d) => ['pane', 'bare'].map((k) => join(tmp, d, k, 'config', 'sessions'))).filter((s) => existsSync(s)).flatMap((s) => readdirSync(s).map((f) => parseInt(f, 10)));
+    const until = async (ok, ms) => {
+      for (const end = Date.now() + ms; !ok() && Date.now() < end;) await sleep(50);
+      return ok();
+    };
+    try {
+      assert.ok(await until(() => pids().length === 2, 60e3), 'both fake sessions started');
+      await sleep(500); // past the check's 250 ms poll: it is in its 60 s window now
+      await endChild(check);
+      assert.equal(check.signalCode, 'SIGKILL', 'the check was killed, it did not end by itself');
+      assert.ok(await until(() => !pids().some(alive), 30e3), `fake sessions still running: ${pids().filter(alive)}`);
+    } finally {
+      await endChild(check);
+      for (const pid of pids().filter(alive)) process.kill(pid, 'SIGKILL');
+    }
   });
 }
