@@ -627,6 +627,66 @@ test('--go --deploys <id>: AC8.10 a Thai merge question pressed "merge หลั
   assert.equal(a.records().filter((r) => r.kind === 'go').length, 2);
 });
 
+// #1261: --approved said NOT APPROVED an hour after a yes whose question named a later window, while --go took it.
+test('#1261: a yes for a named window counts for --approved and --go alike until that window ends', () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'reviewed');
+  const head = git('rev-parse', 'HEAD');
+  const local = (ms) => { const d = new Date(ms); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const until = (ms) => `[อนุมัติ] merge PR #12 into main only in the window, until ${local(Date.now() + ms)} [merge in window | not yet]`;
+  const HOUR = 3_600_000;
+  for (const [id, what, choice, ago, good] of [
+    ['a-20001000', until(2 * HOUR), 'merge in window', 3 * HOUR, true],
+    ['a-20002000', until(-600_000), 'merge in window', 3 * HOUR, false],
+    ['a-20003000', '[อนุมัติ] merge PR #12 into main [merge | not yet]', 'merge', 3 * HOUR, false],
+    ['a-20004000', '[อนุมัติ] merge PR #12 into main [merge | not yet]', 'merge', 60_000, true],
+  ]) {
+    appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - ago).toISOString(), worker: 'refund', kind: 'question', what, decision: 'allow', choice, by: 'owner', via: 'master', id })}\n`);
+    assert.match(run(s, ['--approved', 'refund', id]).stdout, good ? /^APPROVED \{/ : /^NOT APPROVED/, `--approved ${id}`);
+    assert.equal(run(s, ['--go', 'refund', head, '--deploys', id]).code, good ? 0 : 1, `--go ${id}`);
+  }
+});
+
+// #1264: the master's go for one tag, only on the owner's own typed order that names it.
+test('#1264: --go --tag records a tag go on the owner\'s release order naming the tag, else refuses with the question to ask', () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'release');
+  const head = git('rev-parse', 'HEAD');
+  const go = (tag = 'v1.2.3', ...more) => run(s, ['--go', 'refund', head, '--tag', tag, ...more]);
+  const tagGos = () => a.records().filter((r) => r.kind === 'tag-go');
+  for (const say of [
+    [a.prompt('ok')], [a.prompt('what is the status of release 1.2.3?')], [a.prompt('release 1.2.3 later')], [a.prompt('release 1.2.30')],
+    [a.prompt('release 1.2.3'), a.prompt('no')], [a.prompt('release 1.2.3'), a.prompt('release 1.2.4')], [a.reply('release 1.2.3')], [a.prompt('release')], [a.prompt('release 1.2.3'), a.prompt('stop the other worker')], [a.prompt('release 1.2.3'), a.prompt('is it ready?')], [a.prompt('release 1.2.3'), a.prompt('พักไว้ก่อน')],
+    ...['write the v1.2.3 release notes', 'delete tag v1.2.3', 'ลบ tag v1.2.3', 'release notes for v1.2.3 look good', 'v1.2.3 ออกไปแล้วพังหมด', 'release 1.2.3 when CI is green', 'release 1.2.3?', 'release 1.2.3 and 1.2.4'].map((x) => [a.prompt(x)]),
+  ]) {
+    a.say(say);
+    const no = go();
+    assert.equal(no.code, 1, JSON.stringify(say));
+    assert.match(no.stderr, /no tag go: .*\[อนุมัติ\] push tag v1\.2\.3 at [0-9a-f]{12} and publish the release\? \[push and publish \| not yet\]/s);
+  }
+  assert.equal(tagGos().length, 0);
+  for (const x of ['ปล่อย v1.2.3 เลยครับ', 'ok, release version 1.2.3', 'Publish v1.2.3 please.']) {
+    a.say([a.prompt(x)]);
+    assert.equal(go().code, 0, x);
+  }
+  writeFileSync(join(s.data, 'approvals.jsonl'), '');
+  a.say([a.prompt('release 1.2.3 now')]);
+  for (const bad of [go('v1.2.3', '--deploys', 'no'), go('--force'), go('v1 x'), run(s, ['--scope', 'refund', '--tag', 'v1.2.3'])]) assert.equal(bad.code, 1);
+  assert.equal(run(s, ['--go', 'refund', head, '--tag', 'v1.2.3'], { ONSCOPE_MASTER: '' }).code, 1, 'only the master');
+  const ok = go();
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.deepEqual(tagGos().map((r) => [r.tag, r.commit, r.by, r.prompt]), [['v1.2.3', head, 'master', 'release 1.2.3 now']]);
+  assert.match(run(s, ['--approved', 'refund', tagGos()[0].id]).stdout, /^NOT APPROVED/, 'no answer to a question');
+});
+
 // #864 item 3: a flag where it does not apply was ignored; it is refused, and nothing runs.
 test('--deploys outside --go and --respawn-all with any other flag are refused (#864)', () => {
   const s = setup();

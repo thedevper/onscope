@@ -115,6 +115,17 @@ test('AC8.12 #1132: a worker\'s merge call with no go is denied even when the ow
   assert.ok((await outcome(s, 'gh pr merge 1 --merge', { press: 'deny' })).deny);
 });
 
+test('#1253: a merge through the owner\'s declared gh wrapper is held wherever it stands on the line', async () => {
+  const s = setup();
+  const path = join(tempDir(), 'gh-as');
+  writeFileSync(path, 'exec gh "$@"\n'); // its hash is not the pin's: the hold needs none
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge: { ghWrapper: { path, sha256: '0'.repeat(64) } } }));
+  for (const command of [`bash ${path} pr merge 1`, `cd ${s.wt} && bash ${path} pr merge 1 --squash`, `gh pr view 1; bash ${path} pr merge 1`, `GH_REPO=a/b /bin/bash -o pipefail "${path}" pr merge 1`, `${path} pr merge 1`, `git status\nbash ${path} api -X PUT repos/a/b/pulls/7/merge`])
+    assert.match((await outcome(s, command, { press: 'allow' })).deny ?? '', /runs only on the master's recorded go/, command);
+  for (const command of [`bash ${path} pr comment 1 --body "pr merge"`, `bash ${path}x pr merge 1`, `cat ${path} pr merge 1`])
+    assert.deepEqual(await outcome(s, command, { press: 'allow' }), { allow: true, queued: true }, command);
+});
+
 test('AC8.12 #1132: a push to the clone\'s default branch other than main is a merge too', async () => {
   const s = setup({ defaultBranch: 'develop' });
   for (const command of ['git push origin fix/demo:develop', 'git push origin HEAD:develop']) assert.match((await outcome(s, command, { press: 'allow' })).deny ?? '', /runs only on the master's recorded go/, command);

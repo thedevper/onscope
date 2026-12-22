@@ -319,6 +319,17 @@ test('#876: git add of named files and git commit -m before the worker\'s own pu
     `git commit -qam "m" && git push --force-with-lease origin fix/demo`, // no fetch: the lease can still refuse
     `cd ${s.wt} && git fetch -q origin && git commit -qam "m" && git push origin fix/demo`,
   ];
+  // #1255: joined by ; or a new line too, and reads alone before the push; after `cd <dir> &&` a ; is fine when the starting
+  // folder is the worktree's as well (from any other folder it waits: the `away` cases below).
+  const own = 'git push origin fix/demo';
+  lines.push(
+    `git add a.mjs; git commit -m "x"; ${own}`,
+    `git add a.mjs\ngit commit -m "x" && ${own}`,
+    `git log --oneline -1; ${own}`,
+    `cd ${s.wt} && git add a.mjs && git commit -m "x" && git status --short; ${own}`,
+    `cd ${s.wt} && git fetch -q origin; ${own}`,
+    `cd ${s.wt} && git log -1; git add a.mjs && git commit -m "m" && git push origin HEAD`,
+  );
   for (const c of lines) assert.deepEqual(await outcome(s, c), { allow: true }, c);
   assert.deepEqual(records(s).map((r) => [r.by, r.proof]), lines.map((c) => ['switch', /lease/.test(c) ? 'own-lease' : 'push-auto']));
 });
@@ -330,7 +341,6 @@ test('#876: any other step before the own push, or add and commit before another
     `git add a.mjs && git commit -m "x" && git push origin feat/a`, // another branch
     `git add a.mjs && git commit -m "x" && git push origin +fix/demo`, // a force
     `git add a.mjs && git switch feat/a && ${own}`, // a switch changes what HEAD names
-    `git add a.mjs; git commit -m "x"; ${own}`, // ; runs the push after a failed commit too
     `git add a.mjs && git commit -m "x" || ${own}`,
     `git add -A && ${own}`, // more than the named files
     `git add . && ${own}`,
@@ -352,8 +362,6 @@ test('#876: any other step before the own push, or add and commit before another
     `git commit -anm "x" && ${own}`,
     `git commit -asm "x" && ${own}`,
     `git commit -qnm "x" && ${own}`,
-    // #989: after `cd <dir> &&` a read joined by ; (not only a fetch) is refused: a failed cd would run what follows elsewhere.
-    `cd ${s.wt} && git add a.mjs && git commit -m "x" && git status --short; ${own}`,
     `git commit -am "x" --amend && ${own}`,
     `git commit -a --no-verify -m "x" && ${own}`,
     `git commit -am "$(date)" && ${own}`,
@@ -367,8 +375,6 @@ test('#876: any other step before the own push, or add and commit before another
     `git fetch -q origin && git push --force-with-lease origin fix/demo`,
     `git fetch origin; git push --force-with-lease origin fix/demo`,
     `git commit -qam "m" && git fetch -q origin && git push origin fix/demo --force-with-lease`,
-    `cd ${s.wt} && git fetch -q origin; ${own}`, // a failed cd would run the fetch elsewhere
-    `git log --oneline -1; ${own}`, // reads alone, no add, commit or fetch
     `git fetch -q; ${own}`, // a bare fetch takes the branch's upstream remote
     `git fetch && ${own}`,
     `git fetch origin main:main && ${own}`, // a fetch that writes a local branch
@@ -384,7 +390,6 @@ test('#876: any other step before the own push, or add and commit before another
     `git --git-dir=x commit -m "x" && ${own}`,
     `git -C x commit -m "x" && ${own}`,
     `git add a.mjs | tail -1 && ${own}`,
-    `git add a.mjs\ngit commit -m "x" && ${own}`,
     `git add -f .env && ${own}`,
     `git add $(ls) && ${own}`,
     `git add *.mjs && ${own}`,
@@ -412,15 +417,12 @@ test('#876: any other step before the own push, or add and commit before another
     `git add a.mjs && git commit -m "x" && git log "$(rm -rf tmp)" && ${own}`,
     `git add a.mjs && git commit -m "x" && git log | sh && ${own}`,
     `cd tmp; git add a.mjs && git commit -m "x" && ${own}`, // a relative cd (CDPATH)
-    // After cd … &&, a ; runs what follows in the starting folder when the cd fails.
-    `cd ${s.wt} && git log -1; git add a.mjs && git commit -m "m" && git push origin HEAD`,
-    `cd ${s.wt} && git add a.mjs && git commit -m "m" && git status; ${own}`,
   ]) assert.ok((await outcome(s, c)).queued, c);
   // From a folder outside the worktree (the owner's checkout), a commit there and a push named into the worktree.
   const away = tempDir();
   git(away, 'init', '-q', '-b', 'main');
   // A cd; into the worktree: when it fails, the commit runs in the starting folder.
-  for (const c of [`git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`, `git commit -m "x" && cd ${s.wt} && ${own}`, `cd ${s.wt}; git add a.mjs && git commit -m "x" && ${own}`]) assert.ok((await outcome(s, c, { cwd: away })).queued, c);
+  for (const c of [`git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`, `git commit -m "x" && cd ${s.wt} && ${own}`, `cd ${s.wt}; git add a.mjs && git commit -m "x" && ${own}`, `cd ${s.wt} && git add a.mjs && git commit -m "x" && git status --short; ${own}`, `cd ${s.wt} && git log -1; git add a.mjs && git commit -m "m" && ${own}`, `cd ${s.wt} && git fetch -q origin; ${own}`]) assert.ok((await outcome(s, c, { cwd: away })).queued, c);
   // A folder outside the worktree whose .git file names the worktree's git dir: the same repo, outside the worktree.
   const alias = tempDir();
   writeFileSync(join(alias, '.git'), `gitdir: ${execFileSync('git', ['-C', s.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trim()}\n`);
@@ -567,7 +569,7 @@ test('#1074: the own push alone with -u and | tail runs; chained, it asks and th
     [`cd ${s.wt}; sleep 20; git push origin fix/demo 2>&1 | tail -4; git log -1 --format=%h`, 'git push origin fix/demo'],
     ['trash bin/__pycache__; git push -u origin fix/demo 2>&1 | tail -2', 'git push -u origin fix/demo'],
     ['git push origin fix/demo 2>&1 | tail -2; gh pr list --head fix/demo --json number -q .[0].number', 'git push origin fix/demo'],
-    ['git push --set-upstream origin fix/demo; npm test', 'git push --set-upstream origin fix/demo'],
+    ['git push --set-upstream origin fix/demo; npm publish', 'git push --set-upstream origin fix/demo'],
   ];
   for (const [c] of chained) assert.ok((await outcome(s, c)).queued, c);
   for (const [c, push] of chained) {

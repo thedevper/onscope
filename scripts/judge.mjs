@@ -12,12 +12,13 @@ import { GIT_SAFE } from './safety-lines.mjs';
 import { makeBackup, planBackup, planText, sweepBackups } from './lib/judge-backup.mjs';
 import { checkDeploys, deployFacts, deployOf, namesDeclared } from './lib/judge-deploys.mjs';
 import { MAX_TEXT, sendFacts } from './lib/judge-sends.mjs';
+import { checkWrapper, ghWords, unwrapped } from './lib/judge-wrapper.mjs';
 import { checkSpends, nextSpend, spendFacts } from './lib/judge-spends.mjs';
 import { configDir, dataDir } from './lib/paths.mjs';
 import { clean, hasCredential } from './lib/redact.mjs';
 import { centsOf } from './lib/usd.mjs';
 
-export { namesDeclared }; // the broker loads the judge's code through this file only
+export { ghWords, namesDeclared, unwrapped }; // the broker loads the judge's code through this file only
 
 // The gate table's rows (the owner's words, 2026-12-21), strictest first: the row a decision is logged under is the
 // strictest one in play.
@@ -40,6 +41,7 @@ export function configOf(cfg) {
   if (!Array.isArray(out.hosts) || out.hosts.length > 50 || out.hosts.some((h) => typeof h !== 'string' || !HOST.test(h))) throw new Error('broker.json judge.hosts must be a list of host names (host or host:port, lower case)');
   out.deploys = checkDeploys(out.deploys);
   out.spends = checkSpends(out.spends);
+  if (out.ghWrapper !== undefined) out.ghWrapper = checkWrapper(out.ghWrapper);
   return out;
 }
 

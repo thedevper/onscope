@@ -55,6 +55,8 @@
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
 //   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|full-control   the master's merge go (#573, #674): the broker passes that worker's next
 //                                       <branch>:main push that fast-forwards origin/main, once
+//   node worker.mjs --go <worker> <commit> --tag <tag>   the master's tag go (#1264), on the owner's own release order naming
+//                                       the tag: the broker passes that one tag's push, at that commit, for an hour
 //   node worker.mjs --scope <name> [--owns <files>] [--shares <files>] [--replace]   add to the files an existing worker
 //                                       owns or shares (--replace sets each list given instead, and names what it replaced)
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
@@ -112,7 +114,7 @@ import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/liv
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeUntil, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
@@ -174,17 +176,20 @@ const settingsFile = join(D, 'master-settings.json');
 const SHIMS = join(dataDir(), 'bin');
 const WORKER_CMD = join(SHIMS, 'worker.mjs');
 const MAP_CMD = join(SHIMS, 'map.mjs');
+// #1201: the same paths as a shell word, for a command line: quoted when a letter in them would split it (a space).
+const shWord = (p) => (/^[\w./@+-]+$/.test(p) ? p : quote(p));
+const [WORKER_SH, MAP_SH] = [WORKER_CMD, MAP_CMD].map(shWord);
 // The check a worker runs on an approval the master relays (brief.md): named in its brief, never taken from a message.
-const approvedLine = (name) => `node ${WORKER_CMD} --approved ${name}`;
-const PENDING_LINE = `node ${WORKER_CMD} --pending`;
+const approvedLine = (name) => `node ${WORKER_SH} --approved ${name}`;
+const PENDING_LINE = `node ${WORKER_SH} --pending`;
 // #1130: the handoff note command whole, so --fresh finds it from the worker's own session (map.mjs writes `nosession`
 // without --session). brief.md's {{handoff}}, with the shell's session id; --fresh's refusal, with the session's own.
-const handoffLine = (domain, thread, sid = '"${CLAUDE_CODE_SESSION_ID}"', next = true) => `node ${MAP_CMD} thread ${/^[\w.-]+$/.test(domain ?? '') ? domain : '<domain>'} ${/^[\w.-]+$/.test(String(thread ?? '').replace(/^thread:/, '')) ? String(thread).replace(/^thread:/, '') : '<thread>'} --session ${sid}${next ? ' --next "…"' : ''} --note "handoff: …"`;
+const handoffLine = (domain, thread, sid = '"${CLAUDE_CODE_SESSION_ID}"', next = true) => `node ${MAP_SH} thread ${/^[\w.-]+$/.test(domain ?? '') ? domain : '<domain>'} ${/^[\w.-]+$/.test(String(thread ?? '').replace(/^thread:/, '')) ? String(thread).replace(/^thread:/, '') : '<thread>'} --session ${sid}${next ? ' --next "…"' : ''} --note "handoff: …"`;
 // brief.md's {{restart}}: a background worker asks for a fresh restart; an adopted one, the owner's own open session that
 // --fresh never restarts, carries on (#1136).
 const restartLine = (kind) => (kind === 'adopted' ? "then go on: you are the owner's own open session, which the master never restarts fresh: carry on; Claude Code compacts your context itself (the owner may also type /compact in your session)" : '`--report` `restart me fresh` (the whole report, or its end after `;`): the master starts you again under your name on that handoff (a resume would carry the whole context over)');
-const CHECKS_LINE = `node ${WORKER_CMD} --checks`; // brief.md's {{checks}} (#821)
-const CONTEXT_LINE = `node ${WORKER_CMD} --context "\${CLAUDE_CODE_SESSION_ID}"`; // brief.md's {{context}} (#964)
+const CHECKS_LINE = `node ${WORKER_SH} --checks`; // brief.md's {{checks}} (#821)
+const CONTEXT_LINE = `node ${WORKER_SH} --context "\${CLAUDE_CODE_SESSION_ID}"`; // brief.md's {{context}} (#964)
 // brief.md's {{drafts}} and {{draftsDoc}} (#1036 item 5): the plugin's skill-drafts script and its usage, by full path.
 const DRAFTS_LINE = `node ${join(ROOT, 'scripts', 'skill-drafts.mjs')} write …`;
 const DRAFTS_DOC = join(ROOT, 'docs', 'skill-drafts.md');
@@ -272,7 +277,7 @@ function masterSettings(cwd) {
 function notInstalled() {
   if (!under(ROOT, real(join(CFG, 'plugins')))) return;
   const installed = installedRoot(CFG);
-  if (ROOT !== (installed && real(installed))) throw new Error(`this is onscope from ${ROOT}, not the installed version${installed ? ` (${installed})` : ''}. ${installed ? `Run worker.mjs only as: node ${WORKER_CMD}` : 'Install onscope first (claude plugin install onscope@onscope), then run worker.mjs as the master skill says'}`);
+  if (ROOT !== (installed && real(installed))) throw new Error(`this is onscope from ${ROOT}, not the installed version${installed ? ` (${installed})` : ''}. ${installed ? `Run worker.mjs only as: node ${WORKER_SH}` : 'Install onscope first (claude plugin install onscope@onscope), then run worker.mjs as the master skill says'}`);
 }
 // Settings from before 0.3.1 recorded the tools' full paths (env ONSCOPE_GIT, ONSCOPE_CLAUDE, ONSCOPE_NODE)
 // and named that node in the allow rules. Such a file, otherwise as onscope wrote it, is read as the current
@@ -437,7 +442,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'context', 'handoff', 'fresh', 'missed-done'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'handoff', 'fresh', 'missed-done'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -476,9 +481,22 @@ if (o.checks) {
 const HANDOFF_SECTION = 1500;
 const HANDOFF_NOTES = 3;
 const HANDOFF_NOTE = 3000;
+// #1201: a thread's text before its Notes, the notes themselves and the name of the section that ends them, if one does. The
+// head ends at the first `## Notes` line. A heading (`## Notes` too) or an unindented bullet inside a note is that note's
+// text: a new note starts only at map.mjs's own `- <date> <time> <session>: `, and the notes end only at a section map.mjs
+// writes, which it writes once: not one the head has already, nor one with a note after it. The view names that section.
+const NOTE_START = /\n(?=- \d{4}-\d\d-\d\d \d\d:\d\d [^\s:]+: )/;
+function splitNotes(text) {
+  const m = /^## Notes$/m.exec(text);
+  if (!m) return [text, ''];
+  const head = text.slice(0, m.index);
+  const rest = text.slice(m.index + m[0].length);
+  const end = [...rest.matchAll(/^## (?:Next|Decisions|Blockers|Done list|Parked)$/gm)].find((h) => !head.split('\n').includes(h[0]) && !NOTE_START.test(rest.slice(h.index)));
+  return end ? [head, rest.slice(0, end.index), end[0]] : [head, rest];
+}
 function handoffView(text, file = 'the thread file') {
   const cut = (s, max) => (s.length > max ? `${s.slice(0, max)}… (cut: ${s.length - max} more characters in ${file})` : s);
-  const [head, rest = ''] = text.replace(/\r\n?/g, '\n').split(/^## Notes$/m);
+  const [head, rest, after] = splitNotes(text.replace(/\r\n?/g, '\n'));
   const parts = head.split(/^(?=## )/m).map((p, i) => {
     if (i === 0) return `${cut(p.trimEnd(), HANDOFF_NOTE)}\n\n`;
     if (p.length <= HANDOFF_SECTION) return p;
@@ -489,11 +507,11 @@ function handoffView(text, file = 'the thread file') {
     if (!kept.length && lines.length > 1) kept.push(cut(lines.pop(), HANDOFF_SECTION));
     return `${lines[0]}\n${lines.length > 1 ? `(${lines.length - 1} earlier lines left out: grep ${file})\n` : ''}${kept.join('\n')}\n\n`;
   });
-  const notes = rest.split(/^## /m)[0].split(/\n(?=- )/).map((n) => n.trim()).filter(Boolean);
+  const notes = rest.split(NOTE_START).map((n) => n.trim()).filter(Boolean);
   const last = notes.findLastIndex((n) => /^- \S+ \S+ [^\s:]+: handoff[: ]/.test(n));
   const keep = last < 0 ? notes.slice(-HANDOFF_NOTES) : [notes[last], ...notes.slice(last + 1).slice(1 - HANDOFF_NOTES)];
   const left = notes.length - keep.length;
-  return `${parts.join('')}## Notes\n${left ? `(${left} other notes left out: grep ${file})\n` : ''}${keep.map((n) => cut(n, HANDOFF_NOTE)).join('\n')}\n`;
+  return `${parts.join('')}## Notes\n${left ? `(${left} other notes left out: grep ${file})\n` : ''}${keep.map((n) => cut(n, HANDOFF_NOTE)).join('\n')}\n${after ? `(from "${after}" on left out: grep ${file})\n` : ''}`;
 }
 if (o.handoff !== undefined) {
   alone('handoff', '--handoff takes only the thread (thread:<name>)');
@@ -519,10 +537,11 @@ if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
 if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185)', ['model']);
+if (o.tag !== undefined && o.go === undefined) fail('--tag goes only with --go <worker> <commit>: nothing was changed');
 if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
 // #864, the master's review of #903: --go with --scope was dropped (the --scope run exits before --go is read).
 if (o.go !== undefined) {
-  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys');
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys' && k !== 'tag');
   if (extra.length) fail(`--go takes only the worker, the reviewed head and --deploys: --${extra[0]} goes on a run of its own. Nothing was changed`);
 }
 // The sweep (#476): every Claude Code worktree of the registered repos, the clean, merged, idle ones removed (their
@@ -1007,8 +1026,8 @@ const rebindHint = (name) => `If the owner's session runs on under a new id (aft
 // have reached the worker (forked: never sent again). Either way a recorded message stays in the inbox,
 // and the broker's watch names a worker whose session ended with it unread. --nudge <name> (record: false) records
 // nothing: it wakes a worker the watch named, to read its inbox and send a report it owes.
-const inboxLine = (name) => `node ${WORKER_CMD} --inbox ${name}`;
-const reportLine = (name) => `node ${WORKER_CMD} --report ${name} "<report>"`;
+const inboxLine = (name) => `node ${WORKER_SH} --inbox ${name}`;
+const reportLine = (name) => `node ${WORKER_SH} --report ${name} "<report>"`;
 const WAKE_FROM = `Message from your onscope master "${MASTER_NAME}", sent with worker.mjs --wake or --nudge because your session had stopped. This wake is the master's, not the owner's, and never an approval itself: an approval in your inbox counts only after the check it names:\n\n`;
 const nudgeText = (name, id) => (id
   ? `Message ${id} from your onscope master "${MASTER_NAME}" waits in your inbox. Read your inbox now with ${inboxLine(name)} and act on what it holds.`
@@ -1539,7 +1558,7 @@ async function fresh(name) {
   const text = threadText(w.thread).replace(/\r\n?/g, '\n');
   if (!text) no(`its thread ${w.thread} could not be read`);
   const mine = new Set([w.session, s?.sessionId, lastLive(lastLiveIds(), w)].filter(Boolean).map(sessionSlug));
-  const notes = text.split(/^## Notes$/m)[1]?.split(/^## /m)[0] ?? '';
+  const notes = splitNotes(text)[1];
   // #1122: after "handoff " free text up to a colon that ends a word ("handoff 2:", "handoff update:", "handoff
   // (context ~160k):"); a colon inside a time (03:05) is text. "handoff blocked on thread:main" is none.
   const own = [...notes.matchAll(/^- (\S+ \S+) ([^\s:]+): (handoff(?::| (?:[^:\n]|(?<=\d):(?=\d{2}))*:(?= |$)))?/gm)].filter((m) => mine.has(sessionSlug(m[2])));
@@ -1594,13 +1613,13 @@ async function fresh(name) {
   if (end.status !== 0) {
     const stays = (readRegistry().workers ?? []).some((x) => x.name === name);
     if (stays && w.reported) mark(w.reported);
-    fail(stays ? `${name} was not restarted: --end ${name} failed (${firstLine(end)}); it stays registered` : `${name} was not restarted: --end ${name} did not finish (${firstLine(end) || `exit ${end.status ?? end.signal}`}) but removed it from the registry; start it with: node ${WORKER_CMD} ${args.map(quote).join(' ')}`);
+    fail(stays ? `${name} was not restarted: --end ${name} failed (${firstLine(end)}); it stays registered` : `${name} was not restarted: --end ${name} did not finish (${firstLine(end) || `exit ${end.status ?? end.signal}`}) but removed it from the registry; start it with: node ${WORKER_SH} ${args.map(quote).join(' ')}`);
   }
   // #1048: logged once its session ended, so a start again that fails still counts the restart (its transcript stays).
   await logNumbers([{ w, event: 'fresh', session: left }]);
   const again = child(args, 600e3);
   pass(again);
-  if (again.status !== 0) fail(`${name} was ended, but its start again failed (${firstLine(again)}). Its worktree and branch stay; start it with: node ${WORKER_CMD} ${args.map(quote).join(' ')}`);
+  if (again.status !== 0) fail(`${name} was ended, but its start again failed (${firstLine(again)}). Its worktree and branch stay; start it with: node ${WORKER_SH} ${args.map(quote).join(' ')}`);
   writeAll(`restarted ${name} fresh: a new session on its handoff in ${w.thread}\n`);
   process.exit(0);
 }
@@ -1651,6 +1670,7 @@ function go(name, [rev, ...more]) {
   const r = spawnSync('git', ['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { encoding: 'utf8', timeout: 10_000 });
   const head = r.status === 0 ? r.stdout.trim() : '';
   if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
+  if (o.tag !== undefined) return tagGo(w, head, o.tag);
   const deploys = deployYes(name, w, o.deploys);
   const unproved = geminiUntried(w.worktree, head);
   if (unproved) fail(unproved);
@@ -1663,6 +1683,22 @@ function go(name, [rev, ...more]) {
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, ...(moved && { branch }), deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
   process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main, or one gh pr merge <n> --match-head-commit ${head}, passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\nGo line to send (#1128), fill in <RULE> first: "This is your go line: you may push to main now, and you run it yourself at once. Merge by <RULE> (the repo's own merge rule, or onscope's squash-and-fast-forward for onscope itself or a repo with no rule); its final push is ${branch ? `git push origin ${branch}:main` : 'git push origin <your branch>:main'}, or gh pr merge <n> --match-head-commit ${head} where the repo merges on GitHub${deploys === 'no' ? '' : `. It deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}."${geminiSaid}${skippedRoles(w)}\n`);
+  process.exit(0);
+}
+// #1264: --go <worker> <commit> --tag <t>: the go for one tag push, on the owner's own typed release order that names the tag
+// (releaseOrder, in this master's transcript). The broker checks the tag, its commit and the default branch at the push
+// (tagPush); the go holds an hour, a push a hook refused spends nothing.
+function tagGo(w, commit, tag) {
+  if (o.deploys !== undefined) fail('--tag takes no --deploys: the owner\'s release order is the yes');
+  if (!TAG.test(tag)) fail(`"${String(tag).slice(0, 60)}" is no tag name a go can carry`);
+  const sid = recordedMaster();
+  const file = transcriptOf(sid);
+  const order = file ? releaseOrder(transcriptEntries(file), tag) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
+  const ask = `[อนุมัติ] push tag ${tag} at ${commit.slice(0, 12)} and publish the release? [push and publish | not yet]`;
+  if (!order.ok) fail(`no tag go: ${order.why}. Have ${w.name} ask it instead: ${ask}`);
+  const rec = { at: new Date().toISOString(), worker: w.name, id: `tag-${randomBytes(4).toString('hex')}`, kind: TAG_GO, tag, commit, by: 'master', via: 'master', master: sid, prompt: order.text.slice(0, 200), promptAt: order.entry.timestamp };
+  recordApproval(D, rec);
+  process.stdout.write(`tag go recorded for ${w.name} (${rec.id}): git push origin refs/tags/${tag} runs without a prompt while the tag is at ${commit.slice(0, 12)}, for an hour or until origin has it; a push its pre-push hook refuses may run again. Send it with --wake ${w.name} "This is your tag go: push it now with git push origin refs/tags/${tag}, as its own call, then publish the release."\n`);
   process.exit(0);
 }
 // #919: a warning, never a refusal: the role skills the worker's brief named (namedRoleSkills) with no row in
@@ -1794,7 +1830,7 @@ function askOwner(name, [question, ...given]) {
   // rewrites its thread; an ask of the id still open here is not recorded twice.
   if (!asksOf(w).some((r) => r.id === id)) appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: name, id, what, master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
   const labels = choicesOf(what);
-  process.stdout.write(`${name} ${id} question ${what}\n${open ? 'already open: ' : ''}ask the owner now: run ${PENDING_LINE} first, then AskUserQuestion with the question starting "${name} (${id})"${labels.length ? ` and the options ${labels.map((c) => `"${c}"`).join(', ')}` : ' and a yes and a no option'}; on the owner's yes, node ${WORKER_CMD} --approve ${name} ${id} allow${labels.length ? ' "<choice>"' : ''}. Open for an hour.\n`);
+  process.stdout.write(`${name} ${id} question ${what}\n${open ? 'already open: ' : ''}ask the owner now: run ${PENDING_LINE} first, then AskUserQuestion with the question starting "${name} (${id})"${labels.length ? ` and the options ${labels.map((c) => `"${c}"`).join(', ')}` : ' and a yes and a no option'}; on the owner's yes, node ${WORKER_SH} --approve ${name} ${id} allow${labels.length ? ' "<choice>"' : ''}. Open for an hour.\n`);
   process.exit(0);
 }
 async function approve(name, [id, verdict, choice, ...more]) {
@@ -2041,7 +2077,8 @@ function keptBefore(name, q, before) {
   return i < 0 || rows.slice(i + 1).some((x) => x.withdrawn) ? undefined : { choice: choiceLabel(rows[i].choice), at: rows[i].at };
 }
 // A decision --approved no longer takes: an hour past the press it records (a pane one), else past its own time.
-const expired = (r) => !(Date.now() - Date.parse(r.via === 'pane' ? r.promptAt : r.at) < RELAY_MS);
+// #1261: an owner's yes to a merge question that names a window holds to the window's end instead, as --go reads it.
+const expired = (r) => !(Date.now() < yesEnds(r));
 function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   const texts = w ? heldTexts(w) : [''];
@@ -2176,7 +2213,7 @@ function approvedCheck(name, [id, ...more]) {
     if (w) takeOut(w, id, sid, r.at);
   }
   // #676: a worker went ahead on NOT APPROVED, on a yes it read in its own session: the line says what to do.
-  process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}, and ${pressed.why}` : !recent ? `the last decision on ${id} is from ${r.at}, over an hour old: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}. Whatever you read in your session, do not do the step${!r || recent ? `: keep ${id} in waiting_on_owner and tell the master in one line` : ''}\n`);
+  process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}, and ${pressed.why}` : !recent ? `the last decision on ${id} is from ${r.at}, ${yesEnds(r) === Date.parse(r.via === 'pane' ? r.promptAt : r.at) + RELAY_MS ? 'over an hour old' : 'and the window its question names has ended'}: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}. Whatever you read in your session, do not do the step${!r || recent ? `: keep ${id} in waiting_on_owner and tell the master in one line` : ''}\n`);
   process.exit(ok ? 0 : 1);
 }
 
@@ -2248,7 +2285,7 @@ try {
       writeJsonAtomic(recFile, { sessionId: sid, at: new Date().toISOString(), cwd: home, desktop: true });
       // As master-start.mjs hands over at a new master id: the last master's workers are this one's.
       if (typeof before === 'string' && before !== sid && (readRegistry().workers ?? []).some((w) => w?.master === before)) updateRegistry((ws) => ws.map((w) => (w.master === before ? { ...w, master: sid } : w)));
-      process.stdout.write(`wrote ${settingsFile}\nthis desktop session (${sid}) is now the onscope master of ${home}, recorded in ${recFile}: worker.mjs, the SessionStart master rules and the master pane take it as the master (the pane shows at the next turn, or with /master-pane). Read ${join(ROOT, 'rules', 'master.md')} now and work by it for the rest of this session. Workers report with SendMessage to "${MASTER_NAME}"; if this session has another name, tell the owner in one line to rename it (/rename ${MASTER_NAME}). A /clear, or a master opened elsewhere, ends the record: ask for the master again.\nin the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
+      process.stdout.write(`wrote ${settingsFile}\nthis desktop session (${sid}) is now the onscope master of ${home}, recorded in ${recFile}: worker.mjs, the SessionStart master rules and the master pane take it as the master (the pane shows at the next turn, or with /master-pane). Read ${join(ROOT, 'rules', 'master.md')} now and work by it for the rest of this session. Workers report with SendMessage to "${MASTER_NAME}"; if this session has another name, tell the owner in one line to rename it (/rename ${MASTER_NAME}). A /clear, or a master opened elsewhere, ends the record: ask for the master again.\nin the master, run worker.mjs with this exact command: node ${WORKER_SH} --repo ...\n`);
       process.exit(0);
     }
     // #590: the session asking becomes the master in place (restart.mjs --into-master: tmux, cmux, Terminal.app, iTerm),
@@ -2292,7 +2329,7 @@ try {
       : ot?.cut ? 'started no master: the terminal opening it did not answer in time (see the note); look there before starting one'
       : ot?.orcaRefused ? `started no master: Orca refused to open a tab (${ot.orcaRefused}).\nstart the master in ${CWD} with: ${startLine()}`
       : `${ot ? `started no master: Terminal reported a failure and no master session showed up in ${wait / 1000} s; look in Terminal before starting one.\n` : ''}start the master in ${CWD} with: ${startLine()}`;
-    process.stdout.write(`wrote ${settingsFile}\n${first}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
+    process.stdout.write(`wrote ${settingsFile}\n${first}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_SH} --repo ...\n`);
     process.exit(0);
   }
   if (o.role !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who || o.scope)) fail('--role is read only when a worker starts or is adopted; --rebrief reads the role its entry already has');
@@ -2571,7 +2608,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_CMD} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -2834,7 +2871,7 @@ const tree = join(repo, '.claude', 'worktrees', o.name);
 const reopen = existsSync(tree);
 const reopened = reopen ? reopenAt(repo, tree) : undefined;
 o.onBranch = reopened?.branch ?? o.branch;
-const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner in the pane (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_CMD} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
+const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner in the pane (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_SH} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
 let { fill, peers, brief, briefFile, fitted } = briefFor(startIn);
 const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
@@ -3117,7 +3154,7 @@ function brokerConfig() {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_CMD} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
   fill.asks = kind === 'adopted' ? '' : judgeLine(startForms());
   const secret = briefSecret(fill);

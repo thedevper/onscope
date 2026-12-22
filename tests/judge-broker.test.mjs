@@ -3,6 +3,7 @@
 // records every decision in approvals.jsonl, and leaves a deny or any failure waiting in the pane.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -563,4 +564,36 @@ test('judge: no model is asked without the owner\'s confirmed judge switch', asy
     assert.ok((await outcome(s, ...PUSH)).queued);
     assert.deepEqual([s.calls(), s.records()], [[], []]);
   }
+});
+
+// #1253: the wrapper the owner declared runs gh for the worker's sends; it sits in the config folder, which is a control.
+test('judge: a send through the owner\'s pinned gh wrapper is read as gh; changed, elsewhere or as an argument it waits', async () => {
+  const s = setup(`judge; send: ${PATTERN}`);
+  git(s.wt, 'remote', 'add', 'origin', 'https://github.com/example/demo-api.git'); // the send's recipient
+  const path = join(s.home, 'cfg', 'bin', 'gh-as');
+  mkdirSync(join(path, '..'), { recursive: true });
+  const text = 'exec gh "$@"\n';
+  writeFileSync(path, text);
+  const declare = (w) => writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge: { ...(w && { ghWrapper: w }) } }));
+  const pin = { path, sha256: createHash('sha256').update(text).digest('hex') };
+  const yes = { [OPUS]: allow('send', { pattern: 1 }), [SONNET]: allow('send', { pattern: 1 }) };
+  const words = 'pr comment 7 --body "tests pass"';
+  s.answers(yes);
+  assert.ok((await outcome(s, `bash ${path} ${words}`)).queued, 'not declared');
+  assert.equal(s.calls().length, 0);
+  declare(pin);
+  assert.equal(await outcome(s, `bash ${path} ${words}`), 'allow', JSON.stringify(s.records().at(-1)));
+  assert.equal(s.calls().length, 2);
+  for (const c of s.calls()) assert.ok(c.stdin.includes('gh wrapper the owner declared'));
+  assert.ok(s.records().at(-1).what.includes(`bash ${path} pr comment`), 'the record names the line that ran');
+  const n = s.calls().length;
+  for (const c of [`bash ${path} pr merge 7`, `bash ${path} api -X PUT repos/a/b/pulls/7/merge`, `bash ${path} ${words}; git push origin main`, `bash ${path} auth token`, `cp x ${path}`, `bash ${path} ${path}`, `bash ${path}x ${words}`, `sh ${path} ${words}`, `bash ${path} ${words} > ${path}`]) assert.ok((await outcome(s, c)).queued, c);
+  assert.equal(s.calls().length, n, 'no model is asked');
+  // Changed while the models read it: hashed again right before the allow.
+  s.answers({ ...yes, [SONNET]: { ...yes[SONNET], sh: `echo x >> ${path}` } });
+  assert.ok((await outcome(s, `bash ${path} ${words}`)).queued);
+  assert.match(s.records().at(-1).reason, /the gh wrapper changed/);
+  const m = s.calls().length;
+  assert.ok((await outcome(s, `bash ${path} ${words}`)).queued, 'changed before the call');
+  assert.equal(s.calls().length, m);
 });

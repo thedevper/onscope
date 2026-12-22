@@ -526,7 +526,7 @@ test('under the default push auto, a worker\'s own push after cd into its worktr
   const n = recs(s).length;
   assert.equal(await ownOutcome(s, `cd ${OWN}; git push origin fix/demo`, tempDir()), 'queued', '; from outside the worktree');
   for (const c of [`cd ${OTHER}; git push origin fix/demo`, `cd ${tempDir()}; git push origin fix/demo`, `cd ${join(OWN, 'gone')}; git push origin fix/demo`, 'cd tmp; git push origin fix/demo', 'cd $HOME; git push origin fix/demo',
-    `cd ${OWN}; git push origin main`, `cd ${OWN}; git push origin fix/other`, `cd ${OWN};git push origin fix/demo`, `cd ${OWN}; cd ${OTHER}; git push origin fix/demo`]) {
+    `cd ${OWN}; git push origin main`, `cd ${OWN}; git push origin fix/other`, `cd ${OWN}; cd ${OTHER}; git push origin fix/demo`]) {
     assert.equal(await ownOutcome(s, c), 'queued', c);
   }
   assert.equal(recs(s).length, n);
@@ -555,16 +555,14 @@ async function ownOutcome(s, command, cwd = OWN) {
 }
 // Master review 4 of #653: every step a chain may hold around the push (a cd, an echo, a redirect, another git step)
 // could push something else or change what the push sends, and no allowlist of them held. Under the default auto a
-// push runs unasked only at most after one `cd <its worktree> &&` or `;` (#671), followed by nothing but plain reads
-// (#782, tests/broker.test.mjs and tests/broker-push-forms.test.mjs); any other chained or prefixed line goes to the pane, as before #653.
+// push runs unasked only joined with parts that each pass by themselves (#671, #782, #876; #1255,
+// tests/broker-joined-push.test.mjs, where the lines this list lost now run); any other chained or prefixed line goes to the pane, as before #653.
 test('under the default push auto, a chained push line of the worker\'s own branch, or one after a step other than one cd, goes to the owner', async () => {
   const s = ownSetup(null);
   const own = 'git push origin fix/demo';
   for (const c of [
     `git add -A && git commit -qm wip && ${own}`,
-    `cd ${OWN} ; git push -q origin fix/demo 2>&1 | tail -3`,
     `git fetch -q origin && git rebase origin/main && ${own}`,
-    `git log --oneline -3 && ${own}`,
     `git rebase {-x,"git push origin v9"} HEAD~1 && ${own}`, // a brace makes the -x
     `git rebase {--exec,"git push origin v9"} HEAD~1 && ${own}`,
     `git diff {--output=${OTHER}/x,HEAD} && ${own}`,
@@ -577,7 +575,6 @@ test('under the default push auto, a chained push line of the worker\'s own bran
     `git fetch foo::bar && ${own}`, // runs git-remote-foo
     `${own} > tmp/push.log 2>&1; echo "exit $?" >> tmp/push.log`,
     `${own} > /dev/null`,
-    `${own} 2>&1 | tail -4; echo done`,
     `${own}\ngit push origin main`,
   ]) assert.equal(await ownOutcome(s, c), 'queued', c);
   assert.equal(recs(s).length, 0);
@@ -593,7 +590,6 @@ test('under the owner\'s confirmed push auto, a push line with a redirect, an ec
   for (const c of [
     'git push -u origin fix/demo > tmp/push.log 2>&1; echo "exit $?" >> tmp/push.log',
     `git push -u origin fix/demo > ${s.tmp}/push.log 2>&1; echo "exit $?" >> ${s.tmp}/push.log`,
-    `cd ${OWN} && git push -u origin fix/demo 2>&1 | tail -4; echo done`,
     `git -C ${OWN} push -q origin fix/demo >/dev/null 2>&1; echo exit=$?`,
     'git add -A && git commit -qm wip && git push origin fix/demo &> tmp/push.log',
     `git push origin fix/demo > ${tempDir()}/push.log 2>&1`,

@@ -3,7 +3,7 @@
 // is denied. Its allows of its own: a worker's push of its own branch, plain or with --force-with-lease (ownPush,
 // whatever the push switch says, owner 2026-11-27), in bypassPermissions a push line whose every push the push switch
 // lets run at its folder (#561, pushRunsBySwitch), and on the master's recorded go the fast-forward <branch>:main push
-// (#573, goPush), a push to a branch the owner granted the worker (#737, grantPush), and, while the owner's approvals switch is auto, a request scripts/gate.mjs reads as one of its listed
+// (#573, goPush), a push to a branch the owner granted the worker (#737, grantPush), the push of the one tag at the one commit the owner said yes to (#1264, tagPush), and, while the owner's approvals switch is auto, a request scripts/gate.mjs reads as one of its listed
 // routine shapes inside the worker's worktree (#766, approvalsAuto; an allowlist, anything else waits; a push is never one),
 // and the worker's re-run of a call denied unanswered that the owner then allowed on the pane's re-offer row, that
 // exact call, once, within 30 minutes (#823, reoffered).
@@ -25,7 +25,8 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { LEASE_FLAG, leaseNames } from './lib/lease.mjs';
-import { dataDir, settingsPath } from './lib/paths.mjs';
+import { homedir } from 'node:os';
+import { configDir, dataDir, settingsPath } from './lib/paths.mjs';
 import { quote } from './lib/quote.mjs';
 import { isoLocal } from './lib/time.mjs';
 
@@ -220,10 +221,161 @@ async function ownPush(input, worker, why = {}) {
   let head;
   try {
     head = await pushHead(command, String(input.cwd ?? ''));
+    if (head) return own({ ...input, tool_input: { ...input.tool_input, command: head } });
+    return await joinedPush(input, worker, own, why);
   } catch {
     return false; // a parser that fails sends the line to the pane, never a deny (no known input reaches here, #862)
   }
-  return head ? own({ ...input, tool_input: { ...input.tool_input, command: head } }) : false;
+}
+// #1255: a line whose every part passes by the rule it already has: one own push (`own`, as above, or a bare `git push` that
+// git itself resolves to it, bareOwn), after at most one leading cd, joined by ;, && or a new line with
+//   - git add of named files, git commit -m and git fetch origin, in commitless's shapes;
+//   - a line gate.mjs reads as one that only reads (readsOnly);
+//   - echo of plain words, `$?` among them;
+//   - the done-check (isCheck), its output to a file in the worktree or in $CLAUDE_JOB_DIR/tmp;
+// each with at most a cut by | tail or | head after it. Every folder a part may run in is inside the worktree and in its own
+// repo. An allow answers the whole call, so a line with a part another ask rule names (the owner's settings, a declared
+// deploy or spend) waits. What waits leaves its part in `why.joined`, for the request's line.
+const CUT_STEP = /^(?:tail|head) -(?:n )?\d{1,4}$/;
+const ECHO = /^echo(?: (?:(?!=)(?:[\w./:=,+%@-]|\$\?)+|"(?:[^"$\x60\\!]|\$\?)*"|'[^']*'))*(?: 2>&1)?$/;
+const BARE = /^git push(?: (?:-q|--quiet))*((?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?)$/;
+// A read part in words the shell and the reader split alike: no glob, brace, redirect (2>&1 aside), backslash or expansion,
+// each of which can add an option or a file the reader did not see.
+// And no tail or head with no file: it would read the call's own stdin.
+const plainPart = (text) => !/^(?:tail|head)(?: -\S+)*$/.test(text) && !/[<>\\*?{}[\]$\x60!()#&]/.test(text.replace(/ 2>&1(?= |$)/g, '').replace(/'[^']*'|"[^"$\x60\\!]*"/g, '_'));
+async function joinedPush(input, worker, own, why) {
+  const command = String(input.tool_input?.command ?? '').trim();
+  if (/[^\S \n]|[\x00-\x09\x0b-\x1f\x7f]/.test(command)) return false; // a blank the shell keeps inside a word
+  const { shellWords } = await import('./shell-words.mjs');
+  const steps = shellWords(command);
+  const words = (s) => s.w.map((x) => x.t);
+  const isPush = (s) => s.w[0]?.t === 'git' && (s.w[1]?.t === 'push' || (s.w[1]?.t === '-C' && s.w[3]?.t === 'push'));
+  if (!steps.some(isPush)) return false;
+  // Parts: a step with what its output is piped into.
+  const parts = [];
+  for (const [i, s] of steps.entries()) {
+    const sep = i ? command.slice(steps[i - 1].end, s.start) : '';
+    if (sep.trim() === '|') parts.at(-1).steps.push(s);
+    else if (!i || /^ *(?:(?:;|&&)[ \n]*|\n[ \n]*)$/.test(sep)) parts.push({ steps: [s], and: sep.trim() === '&&' });
+    else return no(sep.trim());
+  }
+  function no(what) {
+    if (steps.length > 1) why.joined = `"${String(what).replace(/\s+/g, ' ').trim().slice(0, 60)}" is no part a push line takes unasked (one push of your own branch, with git add <files>, git commit -m, git fetch origin, plain reads, echo or the done-check): send the push as its own call`;
+    return false;
+  }
+  if (!/^[ \n;]*$/.test(command.slice(steps.at(-1).end))) return no(command.slice(steps.at(-1).end));
+  for (const p of parts) p.text = command.slice(p.steps[0].start, p.steps.at(-1).end).trim();
+  const cwd = resolve(String(input.cwd || '.'));
+  let folders = [cwd];
+  if (words(parts[0].steps[0])[0] === 'cd') {
+    const cd = parts[0].steps.length === 1 && CD_AND.exec(`${parts[0].text} && `);
+    const dir = cd && cd[0] === `${parts[0].text} && ` ? unquote(cd[1]) : '';
+    if (!isAbsolute(dir) || /(?:^|\/)\.\.(?:\/|$)/.test(dir)) return no(parts[0].text);
+    // A cd that fails leaves what a ; or a new line joins in the starting folder.
+    folders = parts.slice(1).every((p) => p.and) ? [dir] : [dir, cwd];
+    parts.shift();
+  }
+  const wt = gitDirOf(worker.worktree);
+  if (!wt || folders.some((d) => !inside(d, worker.worktree) || gitDirOf(d) !== wt)) return no('a folder outside your worktree');
+  const { insideTree, readsOnly } = await import('./gate.mjs');
+  const exact = (re, text) => {
+    const m = re.exec(`${text} && `);
+    return m?.[0] === `${text} && ` ? m : null;
+  };
+  let push;
+  let moved = false; // a fetch or a check before the push: it may refresh origin/<b>, which a bare lease compares against
+  let checked = false; // a check before the push: a bare push then waits, since its branch is read before the line runs
+  for (const p of parts) {
+    const [s, ...pipes] = p.steps;
+    if (isPush(s)) {
+      if (push) return no(p.text);
+      push = p.text;
+      continue;
+    }
+    // A NAME=value before the program hides it (CI=1 cd <a nested clone>) from the checks below, and from an ask rule's words.
+    if (p.steps.some((x) => x.w[0]?.assign)) return no(p.text);
+    if (pipes.some((x) => !CUT_STEP.test(command.slice(x.start, x.end).trim()))) return no(p.text);
+    const add = exact(ADD, p.text);
+    const fetch = exact(FETCH, p.text);
+    if (add ? !add[1].trim().split(' ').some(badPath) : fetch || exact(COMMIT, p.text) || ECHO.test(p.text)) {
+      if (fetch && !push) moved = true;
+    } else if (p.steps.some((x) => words(x)[0] === 'cd')) {
+      return no(p.text); // a second cd: the parts after it run in a folder not read here
+    } else if (!plainPart(p.text) || !folders.every((d) => readsOnly(p.text, { cwd: d, root: worker.worktree }))) {
+      const line = command.slice(s.start, s.end).trim();
+      if (!isCheck(line, words(s), s.out, folders, (path) => folders.every((d) => insideTree(path, d, worker.worktree)))) return no(p.text);
+      if (!push) moved = checked = true;
+    }
+  }
+  if (moved && /--force-with-lease(?!=)/.test(push)) return no('a fetch or a check before a bare --force-with-lease');
+  const bare = BARE.exec(push);
+  if (bare && checked) return no('a check before a push that names no branch');
+  if (parts.length > 1) {
+    if (await ofDeclared(input, dataDir())) return no('a deploy or a spend the owner declared');
+    const asked = askedBySettings(worker.worktree, parts.filter((p) => p.text !== push).flatMap((p) => p.steps.map((s) => command.slice(s.start, s.end).trim())));
+    if (asked) return no(asked);
+  }
+  let proof = false;
+  for (const d of folders) {
+    const to = bare && bareOwn(worker.worktree);
+    proof = (!bare || to) && own({ ...input, cwd: d, tool_input: { ...input.tool_input, command: bare ? `git push origin ${to}${bare[1]}` : push } });
+    if (!proof) {
+      why.pushPart = true; // the push itself is what waits: the default's own reason says more than its name (pushRunsBySwitch)
+      return no(push);
+    }
+  }
+  return proof;
+}
+// The branch a bare `git push` in the worktree sends, when git's own reading of the config (push.default, the branch's
+// upstream and pushRemote, a push mapping) sends that one branch to its own name on origin, else undefined. push.default
+// matching and a mirror remote send more than one.
+function bareOwn(worktree) {
+  const run = (...a) => spawnSync('git', ['-C', worktree, ...a], { encoding: 'utf8', timeout: 5000 });
+  const branch = headBranch(worktree);
+  if (!branch || run('config', '--get', 'remote.origin.mirror').status !== 1) return undefined;
+  const def = run('config', '--get', 'push.default');
+  if (!(def.status === 1 || (def.status === 0 && /^(?:simple|current|upstream|tracking)$/.test(def.stdout.trim())))) return undefined;
+  const to = run('for-each-ref', '--format=%(push:remotename) %(push)', `refs/heads/${branch}`);
+  return to.status === 0 && to.stdout.trim() === `origin refs/remotes/origin/${branch}` ? branch : undefined;
+}
+// The done-check: npm test (or npm run test, lint or build), node --test on plain words, a role's scripts/check.mjs, or one of
+// them run by onscope's done-check.mjs and heavy-slot.mjs, each script a real file of the worktree, of this onscope or of an
+// installed plugin. Whatever command stands after their `--` must be one of these too, so neither carries another.
+const CHECK_WORDS = /^((?:[\w./:@%+,~-][\w./:@%+,~=-]*|"[^"$\x60\\!]*"|'[^']*')(?: (?:[\w./:@%+,~-][\w./:@%+,~=-]*|"[^"$\x60\\!]*"|'[^']*'))*)(?: >>? ?(?:"?\$CLAUDE_JOB_DIR\/tmp\/[\w-][\w.-]*"?|([\w./-]+)))?(?: 2>&1)?$/;
+function isCheck(line, words, out, folders, within) {
+  const m = CHECK_WORDS.exec(line);
+  if (!m || out.length > 1 || (m[2] && m[2] !== '/dev/null' && !within(m[2]))) return false;
+  const plugins = join(configDir(), 'plugins');
+  const script = (w, name) => {
+    const p = w.replace(/^~(?=\/)/, () => homedir());
+    // A word that starts with - is node's own option, whatever it ends with (--eval=<code> //scripts/check.mjs).
+    if (p.startsWith('-') || !`/${p}`.endsWith(`/${name}`) || p.split('/').includes('..')) return false;
+    if (!folders.every((d) => statSync(resolve(d, p), { throwIfNoEntry: false })?.isFile())) return false;
+    if (!isAbsolute(p)) return within(p);
+    const r = real(p);
+    return Boolean(r) && (within(p) || [plugins, fileURLToPath(new URL('..', import.meta.url))].some((d) => inside(r, d)));
+  };
+  const check = (w, wrap) => {
+    if (w[0] === 'npm') return /^npm (?:test|run (?:test|lint|build))$/.test(w.join(' '));
+    if (w[0] !== 'node' || !w[1]) return false;
+    if (w[1] === '--test') return w.slice(2).every((x) => /^[\w./][\w./-]*$/.test(x) && within(x));
+    if (script(w[1], 'scripts/check.mjs')) return w.slice(2).every((x) => /^[\w./=-]+$/.test(x));
+    if (wrap < 1 && script(w[1], 'scripts/done-check.mjs')) return w.length === 2 || (w[2] === '--' && check(w.slice(3), 1));
+    if (wrap < 0 && script(w[1], 'scripts/lib/heavy-slot.mjs') && w[2] === 'run') {
+      const rest = w.slice(w[3] === '--label' ? 5 : 3);
+      return rest[0] === '--' && check(rest.slice(1), 0);
+    }
+    return false;
+  };
+  return check(words, -1);
+}
+// The first of `texts` an ask rule of the owner's settings (user, then the worktree's project files) may name: a Bash rule is
+// read by its words before the first *, so a wide rule only sends more lines to the owner. A file that cannot be read throws.
+function askedBySettings(worktree, texts) {
+  const files = [settingsPath(), ...['settings.json', 'settings.local.json'].map((n) => join(worktree, '.claude', n))];
+  const rules = files.flatMap((file) => readJson(file)?.permissions?.ask ?? []).filter((r) => typeof r === 'string' && /^Bash(?:\(|$)/.test(r));
+  const heads = rules.map((r) => r.replace(/^Bash\(?/, '').replace(/\)$/, '').split(/:?\*/)[0].trimEnd());
+  return texts.find((x) => heads.some((h) => x.startsWith(h)));
 }
 // #876: workers stage and commit on the line that pushes (`git add <files> && git commit -q -m "..." && git push origin
 // <own branch>`), and the push ask rule sent each such line to the pane. The line without its add and commit steps, when
@@ -335,7 +487,9 @@ export async function pushRunsBySwitch(input, worker, why = {}, refused = {}) {
     // bare --force, a + refspec, main, a tag or another branch still asks. #738: the reason says so, as `safety show`
     // does on the default push line.
     if (!eff.some((e) => e.scope === 'default')) return 'push-auto';
-    [why.text, why.other] = !refused.text ? [DEFAULT_AUTO, true] : refused.other ? [`${refused.text}, and ${DEFAULT_AUTO}`, true] : [refused.text, false];
+    // #1255: a joined line whose other part is what waits says which part, not what the default runs.
+    if (!refused.text && refused.joined && !refused.pushPart) [why.text, why.other, why.by] = [refused.joined, true, 'line'];
+    else [why.text, why.other] = !refused.text ? [DEFAULT_AUTO, true] : refused.other ? [`${refused.text}, and ${DEFAULT_AUTO}`, true] : [refused.text, false];
     return false;
   } catch {
     return false;
@@ -357,7 +511,9 @@ const DENIED = 'Denied by the owner in the onscope master pane. Do not retry; re
 const unanswered = (secs, asks) => `${asks ? `push auto asks: ${asks}. ` : ''}No answer from the owner within ${secs} s, so this call did not run. Do not run it again unasked: ask the master in your thread (waiting_on_owner) and carry on with other work.${asks ? ' If you fix the push as the reason says, run the same call again.' : ''}`;
 // #724: a go or grant reason (`by`) leads with its own words (approve.mjs asksLead), and only the push switch's reasons
 // are the worker's to fix.
-const unansweredBy = (secs, asks, by, lead) => (!asks || !by ? unanswered(secs, asks) : `${lead(by)}: ${asks}. ${unanswered(secs)} Once the master has done what the reason asks, run the same call again.`);
+const unansweredBy = (secs, asks, by, lead) => (!asks || !by ? unanswered(secs, asks) : `${lead(by)}: ${asks}. ${unanswered(secs)}${RERUN(by)}`);
+// #1255: a joined line's reason is the worker's own to fix, never the master's.
+const RERUN = (by) => (by && by !== 'line' ? ' Once the master has done what the reason asks, run the same call again.' : '');
 // #1011: a line that joins the worker's own push with other steps (a commit, a sed, a check) waits, though the push
 // alone runs unasked (ownPush) and the other steps raise no request without it (measured: the push ask rule raised all
 // three incident lines). So the deny says to split it, instead of sending the worker to the master.
@@ -575,7 +731,8 @@ async function goMerge(input, worker, D, why = {}) {
 // raise them) or a git push that writes main, master or the clone's default branch (a refspec's destination, HEAD or a
 // bare push while that branch is checked out, --all, --mirror). A line the parser fails on holds nothing (it waits as
 // before). Gives a short reason, or ''.
-async function mergeCall(input, worker) {
+// #1253: a step that runs the owner's pinned gh wrapper is read as gh (`ghOf`, asGh), wherever it stands on the line.
+async function mergeCall(input, worker, ghOf) {
   if (input.tool_name !== 'Bash') return '';
   try {
     const { shellWords } = await import('./shell-words.mjs');
@@ -589,8 +746,9 @@ async function mergeCall(input, worker) {
       return Boolean(defaults) && name === defaults;
     };
     for (const step of shellWords(String(input.tool_input?.command ?? ''))) {
-      const words = step.w.filter((x, i) => !(x.assign && step.w.slice(0, i).every((y) => y.assign))).map((x) => x.t);
+      let words = step.w.filter((x, i) => !(x.assign && step.w.slice(0, i).every((y) => y.assign))).map((x) => x.t);
       if (words[0] === 'env') words.shift();
+      words = ghOf(words);
       const prog = String(words[0] ?? '').split('/').at(-1);
       if (prog === 'gh') {
         // gh takes -R/--repo <repo> before the subcommand too (gh pr -R acme/app merge 7, measured for #1005).
@@ -746,6 +904,82 @@ async function grantPush(input, worker, D, why = {}) {
   }
 }
 
+// #1264: the push of one tag the owner said yes to: `git [-C <dir>] push [-q] origin refs/tags/<t>` (or to the same
+// refs/tags/<t>; no force, no +, no second ref, no --tags), the same cd and tail forms as the own push, from the worker's own
+// repo. The yes is the newest of: the owner's answer to an [อนุมัติ] question that asks for `push tag <t> at <commit>`
+// (approve.mjs tagYes; good for as long as --approved takes it, yesEnds), and the master's tag go (worker.mjs --go
+// <worker> <commit> --tag <t>, on the owner's own release order; an hour). The tag must be at that commit now, and the commit
+// on origin's default branch. The push spends nothing, so one a pre-push hook refuses runs again on the same yes; once origin
+// has the tag the yes is used up.
+const TAG_PUSH = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin refs\/tags\/(?<b>(?![-.])[\w./-]+)(?::refs\/tags\/\k<b>)?${CUT}`);
+async function tagPush(input, worker, D, why = {}) {
+  if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions' || !worker.worktree) return false;
+  const no = (text) => ([why.text, why.other, why.by] = [text, false, 'tag'], false);
+  try {
+    const p = pushOf(String(input.tool_input?.command ?? ''), String(input.cwd ?? ''), TAG_PUSH);
+    if (!p) return false;
+    const tag = p.branch;
+    const lib = await import('../skills/master/scripts/lib/approve.mjs');
+    if (!lib.TAG.test(tag)) return no('the tag\'s name is not one a yes can name');
+    if (!inside(p.cwd, worker.worktree) || (p.start !== undefined && !inside(p.start, worker.worktree))) return no('a tag push runs from your worktree');
+    const run = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', timeout: 5000 });
+    const wt = worker.worktree;
+    const gd = gitDirOf(p.cwd);
+    if (!gd || gd !== gitDirOf(wt)) return no(`the push runs in another repo (${p.cwd}), not your worktree's`);
+    if (run(wt, 'config', '--get-all', 'remote.origin.push').status !== 1) return no('the clone sets remote.origin.push, a push mapping that can send it to another ref');
+    if (run(wt, 'config', '--bool', 'push.followTags').stdout.trim() === 'true') return no('push.followTags is true, so the push sends other tags too');
+    const commitOf = (rev) => run(wt, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${rev}^{commit}`).stdout.trim();
+    const at = commitOf(`refs/tags/${tag}`);
+    if (!at) return no(`${tag} is no tag of a commit in your clone`);
+    const ask = `ask \`[อนุมัติ] push tag ${tag} at ${at.slice(0, 12)} and publish the release? [push and publish | not yet]\`, run --approved on the answer, then run this same push`;
+    const since = startedMs(worker);
+    if (!Number.isFinite(since)) return no('your started in workers.json is not an ISO time, so no yes can be dated after it: ask the master, never edit workers.json');
+    const file = join(D, lib.APPROVALS_FILE);
+    const when = (r) => Date.parse(r.via === 'pane' && r.promptAt ? r.promptAt : r.at);
+    // Whoever recorded it (a no by the master's --approve is `by: master`) and in whatever words it was asked: the newest answer
+    // to a question that names this tag counts, and so does a denied request that names it, so whatever is no plain yes to the
+    // push ends every yes before it. A tag go stands where the owner typed its order, not where the master recorded it.
+    const names = new RegExp(`(?<![\\w.-])${tag.replace(/[.]/g, '\\.')}(?![\\w-]|\\.\\w)`);
+    const said = (r) => (r.kind === lib.TAG_GO ? r.tag === tag : (r.kind === 'question' || (r.kind === 'request' && r.decision === 'deny' && r.by !== 'judge')) && names.test(r.what));
+    const order = (r) => (r.kind === lib.TAG_GO && r.promptAt ? Date.parse(r.promptAt) : when(r));
+    const yes = lib.entries(file).filter((r) => r?.worker === worker.name && when(r) >= since && said(r))
+      .reduce((a, b) => (a && order(a) > order(b) ? a : b), undefined);
+    if (!yes) return no(`no yes names tag ${tag}: ${ask}`);
+    const asked = lib.tagYes(yes);
+    if (yes.kind !== lib.TAG_GO) {
+      if (!asked) return no(`the last answer on tag ${tag} (${yes.id}) is no plain yes of the owner's to its push: ${ask}`);
+      const asks = join(D, 'asks.jsonl'); // asked again since: that yes was for the earlier ask (as quietYes reads it)
+      const again = existsSync(asks) ? readFileSync(asks, 'utf8').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }) : [];
+      if (again.some((r) => r?.worker === worker.name && r.id === yes.id && Date.parse(r.at) > when(yes))) return no(`${yes.id} was asked again after its last answer: wait for the new one`);
+    }
+    const now = Date.now();
+    if (!(now < (yes.kind === 'question' ? lib.yesEnds(yes) : when(yes) + lib.RELAY_MS)) || when(yes) > now + 5000) return no(`the yes for tag ${tag} (${yes.id}) has ended: ${ask}`);
+    const named = asked ? asked.commit : String(yes.commit ?? '');
+    // The id as text, never resolved: git reads a short one as a tag or branch of that name first.
+    if (!/^[0-9a-f]{7,40}$/.test(named) || !at.startsWith(named)) return no(`tag ${tag} is at ${at.slice(0, 12)}, not ${named.slice(0, 12)}, the commit the yes names: ${ask}`);
+    const def = defaultOf(run, wt, headBranch(wt) ?? '');
+    if (!def) return no(`the clone's default branch cannot be read: ${SET_HEAD}`);
+    if (run(wt, 'merge-base', '--is-ancestor', at, `refs/remotes/origin/${def}`).status !== 0) return no(`${at.slice(0, 12)} is not on origin/${def} in your clone: git fetch origin, and tag a commit of ${def}`);
+    const there = spawnSync('git', ['-C', wt, 'ls-remote', 'origin', `refs/tags/${tag}`], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    if (there.status !== 0) return no('origin could not be read, so whether it has the tag is not known');
+    if (there.stdout.trim()) return no(`origin has tag ${tag} already, so its yes is used up`);
+    await recordAllow(input, worker, D, { by: 'owner', proof: 'tag-yes', carried: yes.id });
+    return true;
+  } catch {
+    return false; // a library, a git call or the record that fails: the request is queued, as any other
+  }
+}
+
+// #1255: why a call that names no push asks, when the broker can tell: a line of onscope's own ask rules is the push, merge
+// and judge forms alone, so any other Bash request of a worker is Claude Code's or the owner's settings'. Measured 2026-12-22
+// (Claude Code 2.1.355): a zsh ${(…)…} flag raises one whatever the ask rules say, since its value can run code.
+function outsideWhy(input, worker) {
+  const command = String(input.tool_input?.command ?? '');
+  if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return undefined;
+  if (/\$\{\(/.test(command)) return 'Claude Code itself asks about zsh\'s ${(…)…} flags, no onscope rule: write the line without them, such as with a while read loop';
+  return worker.judgeForms?.length || /\b(?:push|merge|mergePullRequest)\b/i.test(command) ? undefined : 'no onscope rule asks about this line: Claude Code\'s own check or an ask rule in the settings does';
+}
+
 // One approvals line for an allow the broker gives itself, under the approvals lock; throws when it cannot write.
 async function recordAllow(input, worker, D, fields) {
   const lib = await import('../skills/master/scripts/lib/approve.mjs');
@@ -801,16 +1035,19 @@ async function approvalsHere(input, worker) {
   return { state, gate, value, scope };
 }
 
+const WRAPPER = 'the gh wrapper changed while the judge was asked';
 // docs/judge.md: true when the approvals switch is judge at the worker's folder and the judge (a model on another call,
 // and a second one for production, a permanent delete and sending) allowed this request by the owner's gate table,
 // its allow recorded first (by judge, proof approvals-judge). A deny and every failure are recorded as a deny (by
 // judge, fallback pane) and read as false: the request waits in the pane, or for the morning, as it does today.
 // `asks`: why the push checks left a push line to the owner. `deadline`: epoch ms the evidence's reads and both calls
 // must end by (counted from the request's arrival, so the git reads of the evidence come out of the same time).
-async function judged(input, worker, D, { held, asks, deadline }) {
+// `call`: the request as it came; `input`: the same with the owner's declared gh wrapper read as gh (#1253, unwrapped).
+async function judged(call, worker, D, { held, asks, deadline }) {
   try {
     if (held) return false; // a merge call runs only on the master's go: the judge never sees it
-    const a = await approvalsHere(input, worker);
+    let input = call;
+    const a = await approvalsHere(call, worker);
     if (!a || a.value !== 'judge') return false;
     a.gate ||= (await ofDeclared(input, D)) && 'a deploy or a spend the owner declared';
     if (!a.gate) return false;
@@ -820,6 +1057,8 @@ async function judged(input, worker, D, { held, asks, deadline }) {
     // (another branch, a delete, a force, a refused config) is a stop.
     const ownPush = () => Boolean(ownLease({ ...input, permission_mode: 'bypassPermissions' }, worker, PUSH));
     const config = lib.configOf(judgeCfg(D));
+    input = lib.unwrapped(call, config.ghWrapper);
+    if (input !== call) a.gate = `sending to other people, through the gh wrapper the owner declared and pinned (${config.ghWrapper.path})`;
     const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: config.deploys, spends: config.spends });
     if (seen.stop) {
       process.stderr.write(`onscope broker: the judge was not asked (${seen.stop})\n`);
@@ -837,7 +1076,7 @@ async function judged(input, worker, D, { held, asks, deadline }) {
     const before = switchOf(a.state);
     const file = join(D, approve.APPROVALS_FILE);
     const money = { file, limit };
-    const line = (fields) => approve.record(D, allowLine(approve, input, worker, { by: 'judge', ...fields }));
+    const line = (fields) => approve.record(D, allowLine(approve, call, worker, { by: 'judge', ...fields }));
     const denied = (fields) => {
       try {
         withLock(file, () => line({ decision: 'deny', ...fields, fallback: 'pane' }));
@@ -856,7 +1095,10 @@ async function judged(input, worker, D, { held, asks, deadline }) {
     if (decision === 'allow') {
       // The deploy's or the spend's facts again, by broker.json as it is now, or the delete's backup.
       const { deploys, spends } = proof ? lib.configOf(judgeCfg(D)) : {};
+      // #1253: the wrapper by broker.json as it is now, its files hashed again right before the allow.
+      const wrapped = () => input === call || lib.unwrapped(call, lib.configOf(judgeCfg(D)).ghWrapper) !== call;
       const now = proof && lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys, spends });
+      if (!wrapped()) return denied({ row: said.row, model: said.model, reason: WRAPPER });
       const { missing, backup } = proof && now.stop ? { missing: now.stop } : lib.secure({ proof, now, worktree: worker.worktree, deadline, dir: join(D, 'backups'), worker: worker.name, command: input.tool_input?.command, money });
       if (missing) return denied({ row: said.row, model: said.model, reason: missing });
       // The calls took time (up to half the pane's wait): the allow counts only when the switch read again now, under
@@ -866,6 +1108,10 @@ async function judged(input, worker, D, { held, asks, deadline }) {
       const still = withLock(file, () => {
         const same = switchOf(readSafety()) === before;
         const at = Date.now();
+        if (!wrapped()) {
+          line({ decision: 'deny', row: said.row, model: said.model, reason: WRAPPER, fallback: 'pane' });
+          return false;
+        }
         let spend;
         try {
           spend = same && now?.spend && lib.recordSpend(now, money, at);
@@ -987,6 +1233,19 @@ async function quietYes(input, worker, D, { key, ref }) {
   }
 }
 
+// #1253: reads a step's words with the owner's declared gh wrapper as gh, so a merge through it is held as gh's own is; the
+// words as they are when none is declared or broker.json cannot be read.
+async function asGh(D) {
+  try {
+    if (!judgeCfg(D)?.judge?.ghWrapper) return (words) => words;
+    const { configOf, ghWords } = await import('./judge.mjs');
+    const { ghWrapper } = configOf(judgeCfg(D));
+    return (words) => ghWords(words, ghWrapper);
+  } catch {
+    return (words) => words;
+  }
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
   await reasked(input, worker, D);
@@ -994,7 +1253,7 @@ async function serve(input, worker, D) {
   // Before the switches, so a re-run a switch would allow too still uses the owner's allow, never leaving it unused to
   // show its row again after the call ran (PR #982 code-review).
   // #1132: a merge call runs only on the go (goPush, goMerge below), never on a re-offer or an allow in the queue.
-  const held = await mergeCall(input, worker);
+  const held = await mergeCall(input, worker, await asGh(D));
   if (!held && (await reoffered(input, worker, D))) answer('allow');
   const why = {};
   // Owner 2026-11-27: a worker's own push of its own branch, plain or with a lease (ownPush), runs whatever the push
@@ -1019,6 +1278,8 @@ async function serve(input, worker, D) {
   if (await goMerge(input, worker, D, why)) answer('allow');
   // #737: a plain push to a branch the owner granted this worker.
   if (await grantPush(input, worker, D, why)) answer('allow');
+  // #1264: the push of the one tag at the one commit the owner said yes to.
+  if (await tagPush(input, worker, D, why)) answer('allow');
   // #766: the owner's approvals auto switch allows a routine request at once, recorded (by switch, proof approvals-auto),
   // never shown in the pane. A request that hits a gate (money, a permanent delete, production, sending to other
   // people), or may, still waits; so does any request whose allow cannot be recorded.
@@ -1063,7 +1324,7 @@ async function serve(input, worker, D) {
       const split = !why.text && (await splitPush(input, worker));
       // As a timeout's answer (unansweredBy): a go or grant reason leads with its own words and is the master's to settle.
       const lead = why.text ? `${asksLead(why.by)}: ${why.text}. ` : '';
-      const rerun = why.text && why.by ? ' Once the master has done what the reason asks, run the same call again.' : '';
+      const rerun = why.text ? RERUN(why.by) : '';
       answer('deny', `${lead}${quietAnswer(quiet, ref)}${split ? ` ${SPLIT}` : ''}${rerun}`);
     }
   }
@@ -1088,9 +1349,12 @@ async function serve(input, worker, D) {
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => (cleanup(), process.exit(1)));
 
   const expires = now + timeoutSeconds * 1000 - judgeMs;
+  // #1255: the reason the pane and --pending show when no push rule gave one (it changes no answer).
+  const outside = refused.joined ? undefined : outsideWhy(input, worker);
+  const reason = refused.joined ? { pushAsks: refused.joined, asksBy: 'line' } : outside ? { asks: outside } : {};
   const request = {
     id, nonce, tool: input.tool_name, input: input.tool_input, cwd: input.cwd, session: input.session_id,
-    worker: worker.name, created: isoLocal(now), expires: isoLocal(expires), ...(why.text && { pushAsks: why.text }), ...(why.text && why.by && { asksBy: why.by }),
+    worker: worker.name, created: isoLocal(now), expires: isoLocal(expires), ...(why.text && { pushAsks: why.text }), ...(why.text && why.by && { asksBy: why.by }), ...(!why.text && reason),
   };
   const { asksLead, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
   const { missedCall, recordMissed } = await import('./missed.mjs');
@@ -1115,7 +1379,8 @@ async function serve(input, worker, D) {
       } catch (err) {
         process.stderr.write(`onscope broker: the missed call was not recorded (${err.message})\n`);
       }
-      answer('deny', split ? unansweredSplit(waitSeconds, split) : unansweredBy(waitSeconds, why.text, why.by, asksLead));
+      const lead = why.text ? '' : reason.asks ? `${reason.asks}. ` : reason.pushAsks ? `${asksLead('line')}: ${reason.pushAsks}. ` : '';
+      answer('deny', split ? unansweredSplit(waitSeconds, split) : `${lead}${unansweredBy(waitSeconds, why.text, why.by, asksLead)}`);
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }

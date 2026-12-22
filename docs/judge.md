@@ -371,17 +371,37 @@ model. `tests/judge-golden.test.mjs` checks the runner with stub models.
 ## Config: broker.json
 
 `"judge": {"model": "claude-opus-5-6", "second": "claude-sonnet-5-6", "timeoutSeconds": 60, "hosts": [], "deploys": [], "spends": []}`,
-all optional; `deploys` and `spends` are above. `timeoutSeconds` is 5 to 120. `hosts` is the owner's list of hosts a `curl` or `wget` may be shown for (step
+all optional, as is `ghWrapper` (below); `deploys` and `spends` are above. `timeoutSeconds` is 5 to 120. `hosts` is the owner's list of hosts a `curl` or `wget` may be shown for (step
 3): at most 50 names in lower case, each `host` or `host:port` (`"hooks.example.com"`, `"ci.example.com:8443"`), no
 pattern and no URL. The owner writes it: `broker.json` is one of the controls of step 4, so no request that names it
 reaches the judge. A value of the wrong kind stops the judge (the request waits in the pane) and says so on stderr.
+
+### The owner's gh wrapper: ghWrapper
+
+An owner who sends gh through a script of their own (one that picks the account for the repo, say) declares it once (#1253):
+`"ghWrapper": {"path": "/Users/me/bin/gh-as", "sha256": "<shasum -a 256 of the file>"}`.
+
+- **What it does.** A Bash call that is exactly `bash <path> <gh words>` (the path bare, as declared or with `~`) is read as
+  `gh <gh words>`, and every gh rule applies unchanged: the send patterns, what is never shown. The path may be in the
+  Claude config folder, which any other request that names it does not get past; the path anywhere else in a call still waits.
+  The merge hold reads each step that starts with a shell and the path, or with the path, this way, so `cd <folder> && bash <path> pr
+  merge 7` is held as `gh pr merge 7` is, whatever the file's hash. As with plain gh, a step behind another program (`timeout 60 …`,
+  `env X=1 …`, `bash -c '…'`) is not read: it waits in the pane, where a press runs it.
+- **The pin.** The file is hashed before the models are asked, after they allow, and again as the allow is recorded. A changed
+  file is no wrapper: the request waits in the pane, until the owner writes the new hash.
+- **The window it leaves.** Between the last hash and the moment bash reads the file, a change is not seen: the hash is of the
+  file on disk, not of what bash runs. Another process that writes the file in that short time (the allow's record, the hook's
+  answer, the start of bash) gets its text run. Keep the wrapper where nothing but you writes it.
+- **What the pin does not cover.** The pin is of the wrapper alone. A script or list it reads (an account table) can change
+  what it does with the same hash, unless it is listed too: `"files": [{"path": "…", "sha256": "…"}]`. The code cannot see what a
+  wrapper does: that it runs gh with the words it is given, and nothing else, is the owner's word.
 
 ## Threat model
 
 **What it stops.** A worker's request that breaks the gate table or leaves its destination from running unseen: the
 request is read by a model that did not write it, the high-risk rows by two, and the table's hard lines (money outside a declared spend and the month's line,
 never-movable, a deploy whose tests, rollback or health check, or a delete whose backup, the code did not check, a missing pattern, a downgrade of the gate's own label) are held
-by code whatever the model says. A worker cannot turn the judge on, add a send pattern, raise the monthly line, declare a deploy or a spend or change its config: those
+by code whatever the model says. A worker cannot turn the judge on, add a send pattern, raise the monthly line, declare a deploy, a spend or a gh wrapper or change its config: those
 ride the owner's yes mark, and a request that names those files never reaches the judge.
 
 **What it does not stop.**

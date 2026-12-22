@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, test } from 'node:test';
+import { ROOT, tempDir } from './helpers.mjs';
+import { pushAsksLine } from '../skills/master/scripts/lib/approve.mjs';
+
+// #1255: a worker's own push joined with parts that each pass by themselves runs unasked; #1264: one yes carries the push
+// of one tag at one commit; #1255 too: a request that still asks says why on its --pending line.
+const BROKER = join(ROOT, 'scripts', 'broker.mjs');
+const SESSION = 'session-worker-1';
+const STARTED = new Date(Date.now() - 3 * 3_600_000).toISOString();
+const ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: ENV }).trim();
+
+// A worktree on fix/demo that tracks origin/fix/demo of a real bare origin whose default is main.
+function setup({ approvals = () => [], settings, config = {} } = {}) {
+  const origin = join(tempDir(), 'origin.git');
+  git(tempDir(), 'init', '-q', '--bare', '-b', 'main', origin);
+  const wt = tempDir();
+  git(wt, 'init', '-q', '-b', 'main');
+  git(wt, 'commit', '-q', '--allow-empty', '-m', 'init');
+  git(wt, 'remote', 'add', 'origin', origin);
+  git(wt, 'push', '-q', 'origin', 'main');
+  git(wt, 'fetch', '-q', 'origin');
+  git(wt, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  git(wt, 'tag', 'v1.2.3');
+  git(wt, 'switch', '-q', '-c', 'fix/demo');
+  git(wt, 'push', '-q', '-u', 'origin', 'fix/demo');
+  writeFileSync(join(wt, 'package.json'), '{"scripts":{"test":"node --test"}}');
+  const cfg = join(tempDir(), 'cfg');
+  const data = join(cfg, 'onscope');
+  mkdirSync(data, { recursive: true });
+  const worker = { name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: wt, thread: 'thread:demo', started: STARTED };
+  writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [worker] }));
+  writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, ...config }));
+  if (settings) writeFileSync(join(cfg, 'settings.json'), JSON.stringify(settings));
+  const s = { wt, origin, cfg, data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } };
+  yes(s, ...approvals(git(wt, 'rev-parse', 'main')));
+  return s;
+}
+const yes = (s, ...rows) => writeFileSync(join(s.data, 'approvals.jsonl'), rows.map((r) => `${JSON.stringify(r)}\n`).join(''));
+async function outcome(s, command, { cwd = s.wt, wait = false } = {}) {
+  const child = spawn(process.execPath, [BROKER], { env: s.env });
+  let stdout = '';
+  child.stdout.on('data', (d) => (stdout += d));
+  let ended = false;
+  const done = new Promise((r) => child.on('close', () => ((ended = true), r())));
+  child.stdin.end(JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } }));
+  const end = Date.now() + 120_000;
+  while (!ended && Date.now() < end) {
+    const f = !wait && existsSync(s.queue) && readdirSync(s.queue).find((n) => n.endsWith(`-${child.pid}.json`));
+    if (f) {
+      const queued = JSON.parse(readFileSync(join(s.queue, f), 'utf8'));
+      child.kill('SIGTERM');
+      await done;
+      return { queued };
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  if (!ended) child.kill('SIGKILL');
+  await done;
+  const d = JSON.parse(stdout).hookSpecificOutput.decision;
+  return d.behavior === 'allow' ? { allow: true } : { deny: d.message };
+}
+const proofs = (s) => readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.via === 'broker').map((r) => [r.by, r.proof, r.carried]);
+const OWN = 'git push origin fix/demo';
+const HEAVY = join(ROOT, 'scripts', 'lib', 'heavy-slot.mjs');
+const DONE = join(ROOT, 'scripts', 'done-check.mjs');
+const ROLE = join(ROOT, 'plugins', 'dev', 'scripts', 'check.mjs');
+
+describe('joined push and tag push', { concurrency: 4 }, () => {
+test('#1255: the incident line and other lines of parts that each pass run unasked', async () => {
+  const s = setup();
+  const lines = [
+    `cd ${s.wt}\ngit add src/index.ts && git commit -qm "fix: example\n\nCo-Authored-By: Example <noreply@example.com>" && git push 2>&1 | tail -2; git log -1 --format='%h %ae %s'\nnode ${HEAVY} run --label "example done-check" -- node ${ROLE} > $CLAUDE_JOB_DIR/tmp/check.txt 2>&1; echo "check exit $?"\ngit status --short`,
+    'git push', // git resolves it to origin fix/demo, its own upstream
+    'git push -q -u origin fix/demo; echo push=$?', // a worker's timed-out line of 2026-12-22
+    `git status --short && ${OWN}`,
+    `${OWN}; npm test`,
+    `npm test && ${OWN} 2>&1 | tail -1`,
+    `${OWN} && node ${DONE} -- npm test 2>&1 | tail -20`,
+    `node ${HEAVY} run -- node ${DONE} -- node --test tests/a.test.mjs > tmp/check.log 2>&1; ${OWN}`,
+    `git add a.mjs; git commit -m "x"; ${OWN}`,
+    `git log -1 --format='%h %s'; ${OWN}; ls tmp; grep -n "push" a.mjs`,
+  ];
+  for (const c of lines) assert.deepEqual(await outcome(s, c), { allow: true }, c);
+  assert.deepEqual(proofs(s), lines.map(() => ['switch', 'push-auto', undefined]));
+});
+
+test('#1255: one part that does not pass keeps the whole line waiting, and the --pending line names it', async () => {
+  const s = setup();
+  // tmp is a clone of its own on a branch of the same name, so a push that ran in it would be of another repo.
+  git(s.wt, 'clone', '-q', '-b', 'fix/demo', s.origin, 'tmp');
+  const foreign = join(tempDir(), 'scripts', 'check.mjs');
+  mkdirSync(join(foreign, '..'));
+  writeFileSync(foreign, '');
+  mkdirSync(join(s.wt, 'dir', 'scripts', 'check.mjs'), { recursive: true });
+  for (const d of ['scripts', join('sub', 'myscripts'), join('--import=.', 'scripts')]) { // the last: a real file, still an option to node
+    mkdirSync(join(s.wt, d), { recursive: true });
+    writeFileSync(join(s.wt, d, 'check.mjs'), '');
+  }
+  assert.deepEqual(await outcome(s, `node scripts/check.mjs && ${OWN}`), { allow: true }, 'the worktree\'s own check');
+  yes(s);
+  for (const [c, part] of [
+    [`${OWN}; rm -rf tmp`, 'rm -rf tmp'],
+    [`${OWN}; npm publish`, 'npm publish'],
+    [`${OWN}; npm run deploy`, 'npm run deploy'],
+    [`${OWN}; node tmp/x.mjs`, 'node tmp/x.mjs'],
+    [`${OWN}; node ${foreign}`, `node ${foreign}`.slice(0, 60)], // a real file, but no script of the worktree or a plugin
+    [`${OWN}; node ${DONE} -- node ${DONE} -- npm test`, 'node '], // each wrapper once, the slot outside
+    [`${OWN}; node ${HEAVY} run -- node ${HEAVY} run -- npm test`, 'node '],
+    [`${OWN}; node ${DONE} -- node ${HEAVY} run -- npm test`, 'node '],
+    // A word that only ends like a check's script: an option of node (it can run any code), a file that is not there, a folder,
+    // another folder's name, a wrapper of each kind.
+    [`node --require=scripts/check.mjs other.js && ${OWN}`, 'node --require=scripts/check.mjs other.js'],
+    [`node '--eval=x() //scripts/check.mjs' && ${OWN}`, "node '--eval=x() //scripts/check.mjs'"],
+    [`node --import=./scripts/check.mjs && ${OWN}`, 'node --import=./scripts/check.mjs'],
+    [`node -r./scripts/done-check.mjs -- npm test && ${OWN}`, 'node -r./scripts/done-check.mjs -- npm test'],
+    [`node --require=scripts/lib/heavy-slot.mjs run -- npm test && ${OWN}`, 'node --require=scripts/lib/heavy-slot.mjs run -- npm test'.slice(0, 60)],
+    [`node gone/scripts/check.mjs && ${OWN}`, 'node gone/scripts/check.mjs'],
+    [`node gone/scripts/done-check.mjs -- npm test && ${OWN}`, 'node gone/scripts/done-check.mjs -- npm test'],
+    [`node gone/scripts/lib/heavy-slot.mjs run -- npm test && ${OWN}`, 'node gone/scripts/lib/heavy-slot.mjs run -- npm test'],
+    [`node dir/scripts/check.mjs && ${OWN}`, 'node dir/scripts/check.mjs'],
+    [`node sub/myscripts/check.mjs && ${OWN}`, 'node sub/myscripts/check.mjs'],
+    // Reads by gate.mjs's rules, that the shell runs otherwise than read there: the call's own stdin, a redirect.
+    [`${OWN}; tail -3`, 'tail -3'],
+    [`${OWN}; git log -1 > /dev/null`, 'git log -1 > /dev/null'],
+    [`${OWN}; node ${HEAVY} run -- git push origin main`, 'node '], // a push behind the slot
+    [`${OWN}; node ${HEAVY} run -- rm -rf tmp`, 'node '],
+    [`${OWN}; node ${DONE} -- sh -c x`, 'node '],
+    [`${OWN}; node ${DONE} --mutant x -- npm test`, 'node '],
+    [`${OWN}; npm test > /etc/x`, 'npm test > /etc/x'],
+    [`${OWN}; npm test > .git/config`, 'npm test > .git/config'],
+    [`${OWN}; npm test > $CLAUDE_JOB_DIR/tmp/../x`, 'npm test'],
+    [`${OWN}; npm test | sh`, 'npm test | sh'],
+    [`${OWN}; echo $(rm -rf tmp)`, ''],
+    [`${OWN}; echo "\`id\`"`, ''],
+    [`${OWN}; echo $HOME`, 'echo $HOME'],
+    [`${OWN}; echo x > .git/hooks/pre-push`, 'echo x'],
+    [`${OWN}; cat a > b`, 'cat a > b'],
+    [`${OWN}; echo $? & rm x`, '&'],
+    [`${OWN} || npm test`, '||'],
+    [`npm test &\n${OWN}`, '&'],
+    [`(npm test); ${OWN}`, ''],
+    [`npm test <<EOF\nx\nEOF\n${OWN}`, ''],
+    [`${OWN}; git status <<<x`, ''],
+    [`${OWN}; git log -1 "$(id)"`, ''],
+    [`git switch main; ${OWN}`, 'git switch main'],
+    [`git config push.default matching; ${OWN}`, 'git config push.default matching'],
+    [`${OWN}; ${OWN}`, OWN],
+    [`npm test; git push`, 'a check before a push that names no branch'],
+    [`npm test && git push --force-with-lease origin fix/demo`, 'a fetch or a check before a bare --force-with-lease'],
+    [`git fetch origin; git status; git push --force-with-lease origin fix/demo`, 'a fetch or a check before a bare --force-with-lease'],
+    [`cd /tmp; npm test; ${OWN}`, 'a folder outside your worktree'],
+    [`cd ../x; ${OWN}; npm test`, 'cd ../x'],
+    [`cd tmp; ${OWN}; npm test`, 'cd tmp'],
+    [`git status; cd tmp; ${OWN}`, 'cd tmp'], // a repo nested in the worktree
+    [`git status && cd tmp && ${OWN}`, 'cd tmp'],
+    // An assignment before the program hides its name: the second cd ran the push in a nested clone.
+    [`CI=1 cd tmp && ${OWN}`, 'CI=1 cd tmp'],
+    ['CI=1 cd tmp && git push', 'CI=1 cd tmp'],
+    [`CI=1 git status; ${OWN}`, 'CI=1 git status'],
+    [`${OWN}; CI=1 npm test`, 'CI=1 npm test'],
+    [`git log *; ${OWN}`, 'git log *'], // a file named --output=x
+    [`git log {-1,HEAD}; ${OWN}`, 'git log {-1,HEAD}'],
+    [`GIT_DIR=/tmp/x/.git; ${OWN}`, 'GIT_DIR=/tmp/x/.git'],
+    [`export GIT_DIR=/tmp/x/.git; ${OWN}`, 'export GIT_DIR=/tmp/x/.git'],
+    [`alias git=x; ${OWN}`, 'alias git=x'],
+    [`# note\n${OWN}; npm test # x`, ''],
+    [`${OWN}; npm test\nX=1 git push origin main`, 'X=1 git push origin main'],
+  ]) {
+    const { queued } = await outcome(s, c);
+    assert.ok(queued, c);
+    assert.match(pushAsksLine(queued), /^the joined line asks: .+; $/, c);
+    assert.ok(queued.pushAsks.startsWith(`"${part}`), `${c}: ${queued.pushAsks}`);
+  }
+  assert.deepEqual(proofs(s), []);
+});
+
+test('#1255: another branch, main, a second ref, force, tags or a substitution in the push part never joins', async () => {
+  const s = setup();
+  git(s.wt, 'branch', 'feat/a');
+  for (const p of ['git push origin main', 'git push origin fix/demo:main', 'git push origin feat/a', 'git push origin fix/demo main', 'git push --force origin fix/demo', 'git push -f', 'git push origin +fix/demo', 'git push --tags', 'git push --all', 'git push origin', 'git push origin v1.2.3', 'git push origin refs/tags/v1.2.3', 'git push origin :fix/demo', 'git push origin $(echo main)', 'git push origin "$B"', 'git push --no-verify', 'git push other fix/demo']) {
+    for (const c of [p, `git status; ${p}`, `${p}; npm test`, `git add a.mjs && git commit -m "x" && ${p}; echo $?`]) assert.ok((await outcome(s, c)).queued, c);
+  }
+  assert.deepEqual(proofs(s), []);
+});
+
+test('#1255: a bare push waits where git would send anything but the own branch to its own name on origin', async () => {
+  for (const [key, value] of [['push.default', 'matching'], ['push.default', 'nothing'], ['branch.fix/demo.merge', 'refs/heads/main'], ['branch.fix/demo.remote', 'other'], ['branch.fix/demo.pushRemote', 'other'], ['remote.pushDefault', 'other'], ['remote.origin.push', 'refs/heads/*:refs/heads/x/*'], ['remote.origin.mirror', 'true'], ['push.followTags', 'true']]) {
+    const s = setup();
+    git(s.wt, 'config', key, value);
+    for (const c of ['git push', 'git push; npm test']) assert.ok((await outcome(s, c)).queued, `${key}=${value}: ${c}`);
+  }
+  const s = setup();
+  git(s.wt, 'switch', '-q', 'main');
+  assert.ok((await outcome(s, 'git push')).queued, 'on main');
+});
+
+test('#1255: a part the owner\'s ask rules or declared deploys name waits', async () => {
+  const s = setup({ settings: { permissions: { ask: ['Bash(npm test:*)', 'Bash(git push *)'] } } });
+  assert.match((await outcome(s, `${OWN}; npm test`)).queued.pushAsks, /^"npm test"/);
+  assert.deepEqual(await outcome(s, `${OWN}; echo $?`), { allow: true });
+  mkdirSync(join(s.wt, '.claude'));
+  writeFileSync(join(s.wt, '.claude', 'settings.json'), JSON.stringify({ permissions: { ask: ['Bash'] } }));
+  assert.ok((await outcome(s, `${OWN}; echo $?`)).queued);
+  const d = setup();
+  const deploy = { repo: d.wt, command: 'npm run build', rollback: 'npm run undo', health: 'npm run health', sha256: '0'.repeat(64) };
+  writeFileSync(join(d.data, 'broker.json'), JSON.stringify({ timeoutSeconds: 30, pollMs: 50, judge: { deploys: [deploy] } }));
+  assert.match((await outcome(d, `${OWN}; npm run build`)).queued.pushAsks, /declared/);
+  writeFileSync(join(d.data, 'broker.json'), JSON.stringify({ timeoutSeconds: 30, pollMs: 50, judge: { deploys: 3 } }));
+  assert.ok((await outcome(d, `${OWN}; npm test`)).queued, 'a judge config that cannot be read');
+});
+
+test('#1255: a request no onscope rule raised says so, a zsh flag by name, in its line and its deny', async () => {
+  const s = setup();
+  const zsh = 'I=$(find x | sort); echo $(for i in ${(f)I}; do echo -n "-i $i "; done | tr -d \'\\n\')';
+  const { queued } = await outcome(s, zsh);
+  assert.equal(queued.pushAsks, undefined);
+  assert.match(pushAsksLine(queued), /^Claude Code itself asks about zsh's \$\{\(…\)…\} flags, no onscope rule: /);
+  assert.match(pushAsksLine((await outcome(s, 'node tmp/x.mjs')).queued), /^no onscope rule asks about this line/);
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ timeoutSeconds: 1, pollMs: 50 }));
+  assert.match((await outcome(s, zsh, { wait: true })).deny, /^Claude Code itself asks about zsh.*No answer from the owner within 1 s/);
+});
+
+// #1264
+const TAG = 'git push origin refs/tags/v1.2.3';
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+const question = (commit, o = {}) => ({ at: ago(60_000), worker: 'worker-1', id: 'a-12345678', kind: 'question', what: `[อนุมัติ] push tag v1.2.3 at ${commit.slice(0, 12)} and publish the release? [push and publish | not yet]`, decision: 'allow', choice: 'push and publish', by: 'owner', via: 'pane', promptAt: ago(60_000), ...o });
+const masterNo = (commit, o = {}) => ({ ...question(commit), decision: 'deny', choice: undefined, by: 'master', via: 'master', promptAt: undefined, at: ago(30_000), ...o });
+const tagGo = (commit, o = {}) => ({ at: ago(60_000), worker: 'worker-1', id: 'tag-1', kind: 'tag-go', tag: 'v1.2.3', commit, by: 'master', via: 'master', ...o });
+
+test('#1264: one yes, by question or tag go, carries the tag\'s push until origin has it', async () => {
+  for (const row of [question, tagGo]) {
+    const s = setup({ approvals: (c) => [row(c)] });
+    for (const c of [TAG, `${TAG}:refs/tags/v1.2.3 2>&1 | tail -3`, `cd ${s.wt} && git push -q origin refs/tags/v1.2.3`]) assert.deepEqual(await outcome(s, c), { allow: true }, c); // a refused push spends nothing
+    assert.deepEqual(new Set(proofs(s).map((p) => p.join())), new Set([`owner,tag-yes,${row('x').id}`]));
+    git(s.wt, 'push', '-q', 'origin', 'refs/tags/v1.2.3');
+    const { queued } = await outcome(s, TAG);
+    assert.match(pushAsksLine(queued), /^the tag push waits for its yes: origin has tag v1\.2\.3 already/);
+  }
+});
+
+test('#1264: the near misses of a tag yes wait', async () => {
+  const s = setup({ approvals: (c) => [question(c)] });
+  git(s.wt, 'tag', 'v1.2.4', 'main');
+  for (const c of ['git push origin refs/tags/v1.2.4', `${TAG} refs/tags/v1.2.4`, `${TAG} main`, 'git push origin main', `git push --force origin refs/tags/v1.2.3`, 'git push -f origin refs/tags/v1.2.3', 'git push origin +refs/tags/v1.2.3', 'git push --tags origin', 'git push --follow-tags origin refs/tags/v1.2.3', 'git push origin :refs/tags/v1.2.3', 'git push --delete origin refs/tags/v1.2.3', 'git push origin refs/tags/v1.2.3:refs/heads/main', 'git push origin refs/tags/v1.2.3:refs/tags/v1.2.4', 'git push origin refs/tags/*', 'git push origin refs/tags/$(echo v1.2.3)', 'git push other refs/tags/v1.2.3', `git push --no-verify origin refs/tags/v1.2.3`, `git tag -f v1.2.3; ${TAG}`, `${TAG}; git push origin main`, `${TAG} | head -3`]) assert.ok((await outcome(s, c)).queued, c);
+  for (const [k, v] of [['push.followTags', 'true'], ['remote.origin.push', 'refs/tags/*:refs/heads/*']]) {
+    git(s.wt, 'config', k, v);
+    assert.equal((await outcome(s, TAG)).queued?.asksBy, 'tag', k);
+    git(s.wt, 'config', '--unset', k);
+  }
+  // Moved to a commit that is not the yes's, then the yes for that commit, which is not on main.
+  git(s.wt, 'commit', '-q', '--allow-empty', '-m', 'next');
+  git(s.wt, 'tag', '-f', 'v1.2.3');
+  assert.match((await outcome(s, TAG)).queued.pushAsks, /not .*the commit the yes names/);
+  // A ref named as the approved commit's short id: git resolves that name first.
+  git(s.wt, 'switch', '-q', 'main');
+  git(s.wt, 'merge', '-q', '--ff-only', 'fix/demo');
+  git(s.wt, 'update-ref', 'refs/remotes/origin/main', 'main');
+  const first = git(s.wt, 'rev-parse', 'main~1');
+  yes(s, question(first));
+  git(s.wt, 'tag', first.slice(0, 12), 'main');
+  assert.match((await outcome(s, TAG)).queued.pushAsks, /not .*the commit the yes names/);
+  git(s.wt, 'update-ref', 'refs/remotes/origin/main', first);
+  yes(s, question(git(s.wt, 'rev-parse', 'HEAD')));
+  assert.match((await outcome(s, TAG)).queued.pushAsks, /is not on origin\/main/);
+  assert.deepEqual(proofs(s), []);
+});
+
+test('#1264: a yes that is old, denied, asked again, another worker\'s, from before the start or names no commit is none', async () => {
+  const c = (s) => git(s.wt, 'rev-parse', 'main');
+  const s = setup();
+  assert.match((await outcome(s, TAG)).queued.pushAsks, /^no yes names tag v1\.2\.3: ask `\[อนุมัติ\] push tag v1\.2\.3 at [0-9a-f]{12} and publish/);
+  const old = 61 * 60_000;
+  const rows = [
+    [question(c(s), { at: ago(old), promptAt: ago(old) })], [tagGo(c(s), { at: ago(old) })],
+    [question(c(s)), question(c(s), { decision: 'deny', choice: 'not yet' })], [tagGo(c(s)), question(c(s), { decision: 'deny', choice: 'not yet' })],
+    [question(c(s), { choice: 'not yet' })], [question(c(s), { by: 'master' })], [question(c(s), { worker: 'worker-2' })], [tagGo(c(s), { worker: 'worker-2' })],
+    [question(c(s), { at: ago(4 * 3_600_000), promptAt: ago(4 * 3_600_000) })], [question(c(s), { kind: 'request' })],
+    [question(c(s), { what: '[อนุมัติ] push tag v1.2.3 and publish [push and publish | not yet]' })],
+    [question(c(s), { what: `[อนุมัติ] publish the release? [push tag v1.2.3 at ${c(s)} | not yet]`, choice: undefined })],
+    [question(c(s), { what: `[อนุมัติ] push tag v1.2.3 at ${c(s)}, then push tag v1.2.4 at ${c(s)} [push and publish | not yet]` })],
+    // A yes to another step that names the push, and a first choice that is no push.
+    [question(c(s), { what: `[อนุมัติ] run golden before I push tag v1.2.3 at ${c(s)}? [run golden | skip golden]`, choice: 'run golden' })],
+    [question(c(s), { what: `[อนุมัติ] push tag v1.2.3 at ${c(s)}? [keep it local | push]`, choice: 'keep it local' })],
+    [question(c(s), { what: `[อนุมัติ] push tag v1.2.3 at ${c(s)}? [push later | push]`, choice: 'push later' })],
+    [question('0'.repeat(40))], [tagGo(c(s), { tag: 'v1.2.30' })], [tagGo(c(s), { commit: undefined })],
+    [question(c(s), { what: `[อนุมัติ] push tag v1.2.3 at ${c(s)} to my fork only, not origin? [push | not yet]`, choice: 'push' })],
+    // A later no ends the yes: the master's --approve deny (by master, no choice), whatever the order of the lines, and a no
+    // to the push asked in other words.
+    [question(c(s)), masterNo(c(s))], [tagGo(c(s)), masterNo(c(s))], [masterNo(c(s)), question(c(s))],
+    [question(c(s)), question(c(s), { id: 'a-87654321', what: '[อนุมัติ] really push v1.2.3 now? [push | not yet]', decision: 'deny', choice: 'not yet', at: ago(1000), promptAt: ago(1000) })],
+    ...['publish release v1.2.3 now? [yes | no]', 'push `v1.2.3` to origin? [push | not yet]', 'push refs/tags/v1.2.3? [push | not yet]', 'ready to push v1.2.3. Go? [go | no]'].map((q) => [question(c(s)), masterNo(c(s), { id: 'a-87654321', what: `[อนุมัติ] ${q}` })]),
+    [question(c(s)), question(c(s), { id: 'a-87654321', what: '[อนุมัติ] hold the push of tag v1.2.3? [hold | push anyway]', choice: 'hold', at: ago(1000), promptAt: ago(1000) })],
+    [question(c(s)), { ...masterNo(c(s)), id: '1-2', kind: 'request', what: `Bash: git fetch origin && ${TAG}` }],
+    // The owner's order, then a no, then the go recorded on that order.
+    [masterNo(c(s)), tagGo(c(s), { at: ago(1000), promptAt: ago(60_000) })],
+  ];
+  for (const r of rows) {
+    yes(s, ...r);
+    assert.ok((await outcome(s, TAG)).queued, JSON.stringify(r));
+  }
+  yes(s, question(c(s)));
+  writeFileSync(join(s.data, 'asks.jsonl'), `${JSON.stringify({ at: ago(1000), worker: 'worker-1', id: 'a-12345678' })}\n`);
+  assert.match((await outcome(s, TAG)).queued.pushAsks, /was asked again/);
+  assert.deepEqual(proofs(s), []);
+});
+
+test('#1264: a yes given after a no counts, and a window never carries one from before the worker\'s start', async () => {
+  const s = setup();
+  const c = git(s.wt, 'rev-parse', 'main');
+  yes(s, question(c), masterNo(c, { what: '[อนุมัติ] push tag v1.2.30 or v1.2.3-rc.1? [push | not yet]' }), { ...masterNo(c), id: '1-2', kind: 'request', by: 'judge', via: 'broker', what: `Bash: ${TAG}; ls` }); // other tags; the judge leaving a call to the pane
+  assert.deepEqual(await outcome(s, TAG), { allow: true });
+  yes(s, masterNo(c, { at: ago(120_000) }), question(c));
+  assert.deepEqual(await outcome(s, TAG), { allow: true });
+  // Both inside the window the question names; the worker started 3 hours ago.
+  const end = new Date(Date.now() + 5 * 3_600_000);
+  const until = `${String(end.getHours()).padStart(2, '0')}:${String(end.getMinutes()).padStart(2, '0')}`;
+  const windowed = (h) => question(c, { what: `[อนุมัติ] push tag v1.2.3 at ${c} until ${until}? [push | not yet]`, choice: 'push', at: ago(h * 3_600_000), promptAt: ago(h * 3_600_000) });
+  yes(s, windowed(2));
+  assert.deepEqual(await outcome(s, TAG), { allow: true });
+  yes(s, windowed(4));
+  assert.match((await outcome(s, TAG)).queued.pushAsks, /^no yes names tag v1\.2\.3/);
+});
+});

@@ -636,6 +636,11 @@ export function gateOf(input) {
   return '';
 }
 
+// #1255: whether a line only reads, by these same rules (scripts/broker.mjs joinedPush asks it for each part beside a push),
+// and whether a path from folder cwd is inside the worktree and none of its controls.
+export const readsOnly = (command, { cwd, root }) => bashGate(command, 0, { cwd, root, readsOnly: true }) === '';
+export const insideTree = (p, cwd, root) => insidePath(pathOf({ t: p }, cwd), { root });
+
 // docs/judge.md: a path that names one of onscope's, Claude Code's or git's own controls, by its real path (links
 // walked, `..` from the real folder): the config folder; a guarded name; any .git or .claude folder, but the ones the
 // path of the worker's worktree (root) itself runs through.

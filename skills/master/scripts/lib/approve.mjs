@@ -70,8 +70,10 @@ export const requestLine = (r) => {
 
 // #679: why push auto asks about a worker's own push (the broker's pushAsks), as a lead-in for the chat line, or ''.
 // #724: a reason from the go rule or a push grant (the request's asksBy) is not the push switch's, so it has its own lead-in.
-export const asksLead = (by) => (by === 'go' ? 'the merge push waits for a go' : by === 'grant' ? 'the granted push asks' : 'push auto asks');
-export const pushAsksLine = (r) => (typeof r?.pushAsks === 'string' && r.pushAsks ? `${asksLead(r.asksBy)}: ${oneLine(r.pushAsks).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 200)}; ` : '');
+export const asksLead = (by) => (by === 'go' ? 'the merge push waits for a go' : by === 'grant' ? 'the granted push asks' : by === 'tag' ? 'the tag push waits for its yes' : by === 'line' ? 'the joined line asks' : 'push auto asks');
+// #1255: `asks`, a reason that is no push's, leads itself.
+const reasonOf = (s) => oneLine(s).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 200);
+export const pushAsksLine = (r) => (typeof r?.pushAsks === 'string' && r.pushAsks ? `${asksLead(r.asksBy)}: ${reasonOf(r.pushAsks)}; ` : typeof r?.asks === 'string' && r.asks ? `${reasonOf(r.asks)}; ` : '');
 
 // A prompt the session got: a user entry that is no tool result. Claude Code's own meta lines with no origin (hook
 // context, reminders) are not prompts; a peer's message is (isMeta with origin peer), so it counts as the latest.
@@ -439,6 +441,44 @@ export function mergeUntil(question, at) {
   const end = Math.max(...ends.filter((t) => t > at));
   return Number.isFinite(end) ? Math.min(end, at + DAY_MS) : null;
 }
+// #1264: the one tag push an [อนุมัติ] question asks for, { tag, commit } (the commit as written, 7 to 40 hex), when its own
+// words (never a choice's) are, whole, one of these shapes: anything else in them ("to my fork only", "once CI is green", a
+// second tag) can change what a yes means, so it is no match. The first is the wording worker-rules.md gives; the signed one
+// and the Thai one are as release workers wrote them and the owner answered yes to.
+export const TAG = /^(?![-.\/])(?!.*(?:\.\.|\/\/|\/\.|\.lock$|[.\/]$))[\w.\/-]{1,100}$/;
+const TAG_NAMED = String.raw`tag (?<tag>[\w./-]+)`;
+const TAG_COMMIT = '(?<commit>[0-9a-f]{7,40})';
+const TAG_WINDOW = String.raw`(?: (?:until|till|by|before|ถึง|ก่อน|ภายใน) (?<until>(?:\d{4}-\d\d-\d\d[ T])?(?:[01]?\d|2[0-3]):[0-5]\d))?`;
+const TAG_ASKS = [
+  String.raw`push (?:the )?${TAG_NAMED} at ${TAG_COMMIT}(?: to origin)?(?: and publish (?:the )?(?:GitHub )?release(?: \k<tag>)?)?`,
+  String.raw`push signed ${TAG_NAMED} \(at ${TAG_COMMIT}(?:, already created locally)?\) to origin(?:; the broker's push line asked and got no answer in \d+ s)?`,
+  String.raw`(?:หลังแก้ให้ [\w-]{1,40} ผ่าน: )?push ${TAG_NAMED} \(ชี้ (?:main )?${TAG_COMMIT}\)(?: อีกครั้ง)?(?: แล้ว publish (?:GitHub )?release(?: \k<tag>)?)?`,
+].map((x) => new RegExp(`^${x}${TAG_WINDOW} ?\\??$`, 'i'));
+export function tagPushOf(question) {
+  // Only choices that end the question come off: words after them ("[push | not yet] to my fork only") are the question's too.
+  const text = oneLine(unTagged(String(question ?? '')).replace(/\[[^\][]*\|[^\][]*\]\s*$/, ''));
+  const m = TAG_ASKS.map((re) => re.exec(text)).find(Boolean)?.groups;
+  return m && TAG.test(m.tag) ? { tag: m.tag, commit: m.commit.toLowerCase(), ...(m.until && { until: m.until }) } : undefined;
+}
+// A plain push of the tag: a yes to a step before the push, or to another push, is no yes to it.
+const TAG_CHOICE = /^(?:push(?: (?:it|the tag|tag (?<tag>[\w.\/-]+)))?(?: (?:and|และ) publish(?: (?:it|the release))?)?|publish(?: (?:it|the release))?)$/i;
+// The tag push a recorded answer is the owner's yes to, as tagPushOf gives it: the first choice was chosen, and it is that push.
+export function tagYes(r) {
+  if (r?.kind !== 'question' || r.by !== 'owner' || r.decision !== 'allow' || typeof r.what !== 'string') return undefined;
+  const push = tagPushOf(r.what);
+  // A window that was over before the yes is no hour of its own.
+  if (push?.until && mergeUntil(r.what, Date.parse(r.via === 'pane' ? r.promptAt : r.at)) === null) return undefined;
+  const first = choicesOf(r.what)[0] ?? '';
+  const m = TAG_CHOICE.exec(first);
+  return push && m && (m.groups.tag ?? push.tag) === push.tag && (r.choice === undefined || choiceLabel(r.choice) === first) ? push : undefined;
+}
+// #1261: when a recorded decision stops counting, as ms: an hour after it (after the press, for a pane one), or for the
+// owner's yes to a merge or tag push question that names a window, that window's end (mergeUntil).
+export function yesEnds(r) {
+  const at = Date.parse(r.via === 'pane' ? r.promptAt : r.at);
+  const windowed = r.kind === 'question' && r.decision === 'allow' && typeof r.what === 'string' && (mergeYes(r.what, r.choice ?? choicesOf(r.what)[0]) || tagYes(r));
+  return (windowed ? mergeUntil(r.what, at) : null) ?? at + RELAY_MS;
+}
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // What an order points at: PR numbers ("#3", "PR 3") and, apart from them, numbers on the master's list.
 const PR_REF = /(?:\bPR\s*#?|#)(\d{1,5})(?![\w-])/gi;
@@ -506,6 +546,24 @@ export function orderProof(all, name, now = Date.now(), { pr, since } = {}) {
   return { ok: false, why: `no merge order of the owner's own for ${name} in the master chat within the last hour` };
 }
 
+// #1264: the owner's own order to release `tag`, for the master's tag go: the owner's newest prompt, typed within
+// the last hour, must be the order and nothing more, a release verb and this version ("release 1.2.3 now", "ปล่อย v1.2.3
+// เลยครับ"). Whatever the owner said after it ("พักไว้ก่อน", a question, another task) may put it off, so there is no order then;
+// the worker's question is the way for that and for any other wording. A tag that holds no version ("now") is a word of the
+// order, not its name.
+export function releaseOrder(all, tag, now = Date.now()) {
+  if (!/\d+\.\d+/.test(tag)) return { ok: false, why: `${tag} holds no version, so no release order can name it` };
+  const version = `v?${escape(tag.replace(/^v(?=\d)/, ''))}`;
+  const order = new RegExp(`^(?:(?:ok|okay|yes|please|go ahead and|โอเค|ช่วย),? *)?(?:release|publish|ship|ปล่อย|ออก|รีลีส) *(?:(?:version|tag|release|เวอร์ชัน|เวอร์ชั่น) *)?${version}(?:[ ,]*(?:now|please|เลย|ได้เลย|ครับ|ค่ะ|คะ|นะ))*[.!]?$`, 'i');
+  // A person's prompt that was not typed (an accepted suggestion) is no order, but it does come after one.
+  const at = all.findLastIndex((x) => { const q = promptOf(x); return q && (ownerTyped(q.e) || q.e.origin?.kind === 'human'); });
+  const p = at < 0 ? undefined : promptOf(all[at]);
+  // So does an answer pressed on a question of the master's own ("CI is red, release anyway?").
+  if (p && all.slice(at + 1).some((e) => e?.type === 'user' && isResult(e) && e.toolUseResult?.answers)) return { ok: false, why: `the owner answered a question after the prompt "${p.text.slice(0, 80)}", which may put a release off` };
+  if (!p || !(now - Date.parse(p.at) < RELAY_MS)) return { ok: false, why: `no release order of the owner's own that names ${tag} in the master chat within the last hour` };
+  if (!ownerTyped(p.e) || !order.test(p.text)) return { ok: false, why: `the owner's latest prompt ("${p.text.slice(0, 80)}") is no plain order to release ${tag}` };
+  return { ok: true, entry: { ...p.e, timestamp: p.at }, text: p.text };
+}
 // The pushes a merge makes, and no other: one plain `git push` to origin of a branch or `<branch>:<branch>`, with at
 // most one --force-with-lease (the broker's form, scripts/lib/lease.mjs, #962) and -u; no other flag (--force,
 // --mirror, --delete), no `+` refspec, no shell operator. A ref never starts with "-" (an option after the remote), a
@@ -615,6 +673,8 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
 // passes that worker's next fast-forward push of its branch to main (`git push origin <branch>:main`) once
 // (scripts/broker.mjs, goPush).
 export const GO = 'go';
+// #1264: the master's tag go (worker.mjs --go <worker> <commit> --tag <t>), read by scripts/broker.mjs tagPush alone.
+export const TAG_GO = 'tag-go';
 
 export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
@@ -623,4 +683,4 @@ export function record(D, rec) {
 // A failed wake's line (kind wake), the master's merge go (kind go, #573) and the push switch's own allow (by switch,
 // #625) are no decision.
 // #756: an allow the broker gives itself (via broker: a switch's, a go's or a grant's) is no decision on a request or question.
-export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.by !== 'switch' && r.via !== 'broker' && (id === undefined || r.id === id)).at(-1);
+export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.kind !== TAG_GO && r.by !== 'switch' && r.via !== 'broker' && (id === undefined || r.id === id)).at(-1);

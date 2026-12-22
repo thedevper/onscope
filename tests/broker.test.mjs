@@ -470,7 +470,7 @@ test('#782: a worker\'s own push followed only by read-only steps runs, recorded
   const recs = readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(recs.map((r) => [r.by, r.proof]), lines.map((c, i) => ['switch', i === 4 ? 'own-lease' : 'push-auto']));
 });
-test('#782: a chained own push with any step that is not a plain read, or a read before the push, still goes to the owner', async () => {
+test('#782: a chained own push with any step that passes no rule of its own still goes to the owner', async () => {
   const s = chainSetup();
   const own = 'git push origin fix/demo';
   for (const c of [
@@ -479,7 +479,6 @@ test('#782: a chained own push with any step that is not a plain read, or a read
     `${own}; git push origin main`,
     `${own}; git rev-parse HEAD && git push origin main`,
     `${own} && node scripts/x.mjs`,
-    `${own}; echo done`,
     `${own}; git log -1 > tmp/x`,
     `${own}; git log $(rm -rf tmp)`,
     `${own}; git log -1 \`rm -rf tmp\``,
@@ -491,11 +490,9 @@ test('#782: a chained own push with any step that is not a plain read, or a read
     `${own}; git log -1 | sh`,
     `${own}; git status &`,
     `${own} || git status`,
-    `${own}\ngit status`,
     `${own}; git log {-1,HEAD}`,
     `${own}; git log *`,
     `${own}; git branch -D main`,
-    `${own}; git status -uno`, // a short cluster holding o: no plain read, as STEP reads diff and log
     // a quoted -C folder whose name holds a space and a read's name: the joined words read as `-C ./a status`, while
     // git takes the folder whole and runs the next word as its command
     `${own}; git -C "./a status" -c "alias.z=!rm -rf tmp" z`,
@@ -640,8 +637,10 @@ test('#1011: an own push chained with other steps waits, the push alone runs, an
   for (const c of ['npm publish', 'git push origin main; git status --short', 'git push origin fix/demo; git -c a.b=c push origin main', 'cd sub && git push origin fix/demo; npm test', 'pushd sub && git push origin fix/demo; npm test', `GIT_DIR=${s.wt}/.git git push origin fix/demo; npm test`]) {
     assert.doesNotMatch(decisionOf(await start(s.env, chainInput(s, c)).done).message, /joins your own push/, c);
   }
-  // A line the push switch already gives a reason for (all git steps, so pushRunsBySwitch reads it) keeps that reason.
+  // A line the push switch reads whole (all git steps, pushRunsBySwitch) names the step that waits (#1255), and never sends
+  // the worker to the master for it.
   const d = decisionOf(await start(s.env, chainInput(s, 'git push origin fix/demo; git rebase main')).done);
-  assert.match(d.message, /^push auto asks: push auto here is the default/);
+  assert.match(d.message, /^the joined line asks: "git rebase main" is no part a push line takes unasked .*: send the push as its own call\. No answer/);
+  assert.doesNotMatch(d.message, /Once the master has done/);
   assert.doesNotMatch(d.message, /joins your own push/);
 });
