@@ -321,14 +321,19 @@ const isRollback = (f, dir) => /\.sql$/i.test(f) && (dirname(f) === dir || (ROLL
 const segments = (d) => (d === '.' ? [] : d.split('/'));
 // The names of the reverse scripts that serve a migration: all of the --rollback folder's, and those of the named
 // folders around it. A named folder serves the parent of the folder holding it (svc2/ for svc2/docs/rollback/, the root
-// for docs/rollback/ and docs/team/rollback/: what is under a docs folder is cut off), so another service's never counts; of those, only the nearest (svc1/db/rollback/ over a
+// for docs/rollback/ and docs/team/rollback/: what is under a docs folder is cut off, but for the folders that hold a
+// migration beside it: docs/svc1/rollback/ serves svc1/), so another service's never counts; of those, only the nearest (svc1/db/rollback/ over a
 // top-level docs/rollback/).
-function reverseNames(rollbacks, migration, dir) {
+function reverseNames(rollbacks, migration, dir, all) {
   const own = segments(dirname(migration));
   const near = (f) => {
     let holding = segments(dirname(dirname(f)));
     const docs = holding.findIndex((d) => /^docs?$/i.test(d)); // docs/team/rollback serves what holds docs/ (#1210)
-    if (docs >= 0) holding = holding.slice(0, docs + 1);
+    if (docs >= 0) {
+      const served = [...holding.slice(0, docs), ...holding.slice(docs + 1)];
+      while (served.length > docs && !all.some((m) => m.startsWith(`${served.join('/')}/`))) served.pop();
+      holding = [...served, 'docs'];
+    }
     if (!holding.slice(0, -1).every((d, i) => own[i] === d)) return -1;
     let n = 0;
     while (n < holding.length && holding[n] === own[n]) n++;
@@ -470,11 +475,13 @@ export function migrations(root, base, all, rollback) {
   const files = found.filter((f) => !isRollback(f, rollback));
   // git's list keeps a file deleted but not staged: a missing or empty script (read gives '') is no way back.
   const rollbacks = found.some((f) => f.endsWith('.sql')) ? repoFiles(root).filter((f) => isRollback(f, rollback) && read(join(root, f)).trim()) : [];
+  // Every migration of the repo, not only the changed ones: a folder that holds one is what a docs/<name>/rollback/ serves.
+  const every = rollbacks.length ? repoFiles(root).filter((f) => isMigration(f) && !isRollback(f, rollback)) : [];
   const problems = [];
   for (const f of files) {
     const p = join(root, f);
     if (!existsSync(p)) continue;
-    const why = migrationProblem(p, read(p), undefined, reverseNames(rollbacks, f, rollback));
+    const why = migrationProblem(p, read(p), undefined, reverseNames(rollbacks, f, rollback, every));
     if (why) problems.push({ file: f, problem: why });
   }
   return { against, files, problems, ...(note ? { note } : {}) };

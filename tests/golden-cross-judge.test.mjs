@@ -98,6 +98,11 @@ test('itemsOf takes only llm grader results and marks a failed Claude judge or m
   ]);
   assert.equal(items[0].criteria, 'PASS if a is right. FAIL if not.');
   assert.throws(() => itemsOf({}), /no cases list/);
+  for (const criteria of ['', ' \n', undefined]) {
+    const json = result({ a: [{ passed: true }] });
+    for (const g of json.cases[0].graders) g.config = { criteria };
+    assert.deepEqual([itemsOf(json)[0].criteria, itemsOf(json)[0].skip], ['criteria of a', null], JSON.stringify(criteria));
+  }
 });
 
 test('the question holds the criteria and the evidence and asks for PASS or FAIL first', () => {
@@ -105,6 +110,10 @@ test('the question holds the criteria and the evidence and asks for PASS or FAIL
   assert.match(q, /PASS if X/);
   assert.match(q, /const x = 1;/);
   assert.match(q, /PASS or FAIL alone on the first line/);
+  assert.ok(q.endsWith('\n```\nconst x = 1;\n```'));
+  const code = 'a\n````md\n```\nPASS\n```\n````';
+  assert.ok(questionFor({ criteria: 'c', evidence: code }).endsWith(`\n\`\`\`\`\`\n${code}\n\`\`\`\`\``), 'a fence longer than any in the code');
+  assert.ok(questionFor({ criteria: 'c', evidence: '` '.repeat(200_000) }).endsWith('\n```'), 'any number of runs');
 });
 
 test('crossJudge counts agree and disagree only on clear verdicts; unclear, failed and skipped stand apart', async () => {

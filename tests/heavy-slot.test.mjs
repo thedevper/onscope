@@ -177,7 +177,7 @@ test('a bad limit is refused and changes nothing', (t) => {
     assert.equal(r.status, 1, bad);
     assert.match(r.stderr, /the limit must be a whole number from 0 to 64/);
   }
-  assert.match(m.cli('limit').stderr, /usage: heavy-slot.mjs \[limit <n> \| floor <percent> \| run \[--label <text>\] -- <command> \[args…\]\]/);
+  assert.match(m.cli('limit').stderr, /usage: heavy-slot.mjs \[limit <n> \| floor <percent> \| run \[--label <text>\] \[--low-wait <minutes>\] -- <command> \[args…\]\]/);
   assert.match(m.cli().stdout, /0 of 2 in use \(limit: default\)/);
   const r = spawnSync(process.execPath, [LIB], { env: { ...m.env, ONSCOPE_HEAVY_SLOTS: 'many' }, encoding: 'utf8' });
   assert.equal(r.status, 1);
@@ -299,6 +299,18 @@ test('AC13.4 the floor reads the real free memory: at floor 100 a `run` waits fo
   const bad = spawnSync(process.execPath, [LIB], { env: { ...m.env, ONSCOPE_HEAVY_FLOOR: 'lots' }, encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /ONSCOPE_HEAVY_FLOOR must be a whole percent from 0 to 100; got "lots"/);
+});
+
+test('run --low-wait sets how long this one run waits on low memory (the review lens\'s own Bash limit is shorter)', async (t) => {
+  const m = machine(t);
+  // A clock 60 times as fast: the one minute is a second, the default ten would be ten.
+  const fast = 'const now = Date.now.bind(Date), from = now(); Date.now = () => from + (now() - from) * 60;';
+  const from = Date.now();
+  const r = m.run(['--label', 'lens', '--low-wait', '1', '--', '/bin/echo', 'ran'], { ONSCOPE_HEAVY_FLOOR: '100', NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(fast)}` });
+  assert.equal(await r.done, 0, r.out);
+  assert.match(r.out, /slot taken: free memory still \d+%.*; lens runs now\n[^]*ran/);
+  assert.ok(Date.now() - from < 9000, 'the default wait');
+  for (const bad of ['x', '0', '-1', '1.5']) assert.match(m.cli('run', '--low-wait', bad, '--', 'true').stderr, /usage/, bad);
 });
 
 test('AC13.5 a job alone in the queue that waited out the low-memory limit runs and says why; one behind a holder never does', async (t) => {

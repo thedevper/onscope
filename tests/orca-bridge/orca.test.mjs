@@ -252,6 +252,19 @@ test('restart opens nothing while the input box holds a draft, and with one it c
   assert.match(late.open(asMaster(late), ['restart']).stderr, /holds an unsent draft/);
   assert.ok(existsSync(join(late.home, 'shim-cwd')) && !late.calls().some((c) => c.a[1] === 'create'));
   assert.equal(readFileSync(settings, 'utf8'), before);
+  // A settings file that cannot be written, or a folder that cannot: the draft is still what is said.
+  if (process.getuid() !== 0) {
+    const again = (path, mode) => {
+      writeFileSync(join(late.home, 'answers.json'), JSON.stringify({ ...READY, 'repo list': { repos: [{ path: late.desk }] }, ...TERMINAL, ...tabs(late.desk) }));
+      writeFileSync(shim, `${readFileSync(shim, 'utf8')}process.getBuiltinModule('node:fs').chmodSync(${JSON.stringify(path)}, ${mode});\n`);
+      const r = late.open(asMaster(late), ['restart']);
+      chmodSync(path, 0o700);
+      return r.stderr;
+    };
+    assert.match(again(settings, 0o400), /holds an unsent draft/);
+    assert.equal(readFileSync(settings, 'utf8'), before);
+    assert.match(again(join(late.cfg, 'onscope'), 0o500), /holds an unsent draft.*master-settings\.json could not be put back as it was: EACCES/s);
+  }
   assert.ok(at({}).opened, 'an empty box');
   assert.ok(at({ tail: BOX('❯ Try "mock hint"') }).opened, 'a hint, which Orca leaves in the screen, holds nothing back');
 });

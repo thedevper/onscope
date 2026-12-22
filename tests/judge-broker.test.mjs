@@ -88,17 +88,16 @@ async function outcome(s, command, tool = { tool_name: 'Bash', tool_input: { com
   child.stdin.end(JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd: s.wt, permission_mode: 'bypassPermissions', ...tool }));
   const mine = () => existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith(`-${child.pid}.json`));
   for (const until = Date.now() + 120_000; !ended && !mine() && Date.now() < until; ) await new Promise((r) => setTimeout(r, 25));
-  const file = !wait && mine();
-  if (wait) await done;
-  if (file) {
-    const request = JSON.parse(readFileSync(join(s.queue, file), 'utf8'));
+  const file = mine();
+  const request = file && JSON.parse(readFileSync(join(s.queue, file), 'utf8'));
+  if (request && !wait) {
     child.kill('SIGTERM');
     await done;
     return { queued: request };
   }
   await done;
   const { behavior, message } = JSON.parse(stdout).hookSpecificOutput.decision;
-  return wait ? { behavior, message } : behavior;
+  return wait ? { behavior, message, request } : behavior;
 }
 
 const allow = (row, evidence = {}) => ({ result: { decision: 'allow', row, reason: `fine as ${row}`, evidence } });
@@ -541,14 +540,13 @@ test('judge: the time the evidence takes to read comes out of the judge\'s time'
 test('judge: an unanswered request says the wait the pane really had, less the judge\'s time', async () => {
   const s = setup('judge', { config: { timeoutSeconds: 12, judge: { timeoutSeconds: 5 } } });
   s.answers({ [OPUS]: { sleep: 20_000 } });
-  const from = Date.now();
   const out = await outcome(s, ...PUSH, true);
   assert.equal(out.behavior, 'deny');
   // The judge had its 5 s and the time its evidence took to read, which a busy machine makes longer: at most 7 s are
-  // left, and no fewer than what the clock says was left when the judge's own failure was recorded.
+  // left. The wait the pane had is the request's own (its two times are whole seconds, so one apart is the same wait).
   const said = Number(/No answer from the owner within (\d+) s/.exec(out.message)?.[1]);
-  const least = 12 - Math.ceil((Date.parse(s.records()[0].at) - from) / 1000);
-  assert.ok(said <= 7 && said >= least, `${out.message} (at least ${least})`);
+  const had = (Date.parse(out.request.expires) - Date.parse(out.request.created)) / 1000;
+  assert.ok(said <= 7 && (said === had || said === had + 1), `${out.message} (the pane had ${had} s)`);
 });
 
 test('judge: no model is asked without the owner\'s confirmed judge switch', async () => {

@@ -110,7 +110,7 @@ try {
     throw e;
   }
   console.log(dest);
-  console.error(`run each test or probe as: node ${quote(fileURLToPath(new URL('../../../scripts/lib/heavy-slot.mjs', import.meta.url)))} run --label 'review lens' -- <command>`);
+  console.error(`run each test or probe as: node ${quote(fileURLToPath(new URL('../../../scripts/lib/heavy-slot.mjs', import.meta.url)))} run --label 'review lens' --low-wait 5 -- <command>`);
 } catch (e) {
   console.error(`lens-copy: ${String(e.stderr || e.message).trim()}`);
   process.exit(1);

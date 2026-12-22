@@ -45,7 +45,7 @@
 import { homedir } from 'node:os';
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { configDir, under } from './lib/paths.mjs';
+import { configDir, dataDir, under } from './lib/paths.mjs';
 import { shellWords } from './shell-words.mjs';
 
 const DELETE = 'a permanent delete';
@@ -110,14 +110,16 @@ function pathOf(x, cwd) {
   if (isAbsolute(t)) return t;
   return cwd ? `${resolve(cwd)}/${t}` : null;
 }
-// Inside the worktree (ctx.root), and not in its .git or .claude folder, a guarded name or the Claude config folder.
+// Whether a real path is in the Claude config folder or onscope's data folder, which may be a link out of it.
+const inOwn = (r) => [CONFIG, dataDir()].some((d) => under(r.toLowerCase(), realPath(d).toLowerCase()));
+// Inside the worktree (ctx.root), and not in its .git or .claude folder, a guarded name, the Claude config folder or onscope's data folder.
 function insidePath(p, ctx) {
   if (!p || !ctx.root) return false;
   const r = realPath(p);
   const root = realPath(ctx.root);
   if (!under(r, root)) return false;
   if (/(^|\/)\.(git|claude)(\/|$)/i.test(r.slice(root.length))) return false;
-  return !GUARDED.test(r) && !under(r.toLowerCase(), realPath(CONFIG).toLowerCase());
+  return !GUARDED.test(r) && !inOwn(r);
 }
 const inside = (x, ctx) => insidePath(pathOf(x, ctx.cwd), ctx);
 const isFile = (p) => {
@@ -642,13 +644,13 @@ export const readsOnly = (command, { cwd, root }) => bashGate(command, 0, { cwd,
 export const insideTree = (p, cwd, root) => insidePath(pathOf({ t: p }, cwd), { root });
 
 // docs/judge.md: a path that names one of onscope's, Claude Code's or git's own controls, by its real path (links
-// walked, `..` from the real folder): the config folder; a guarded name; any .git or .claude folder, but the ones the
+// walked, `..` from the real folder): the config or data folder; a guarded name; any .git or .claude folder, but the ones the
 // path of the worker's worktree (root) itself runs through.
 export function controlAt(p, root) {
   const r = realPath(p);
   const base = root ? realPath(root) : '';
   const tail = base && under(r, base) ? r.slice(base.length) : r;
-  return /(^|\/)\.(git|claude)(\/|$)/i.test(tail) || GUARDED.test(r) || under(r.toLowerCase(), realPath(CONFIG).toLowerCase());
+  return /(^|\/)\.(git|claude)(\/|$)/i.test(tail) || GUARDED.test(r) || inOwn(r);
 }
 
 // docs/judge.md: a request as the approvals judge may be shown it: only one this reader reads whole. { stop } with the

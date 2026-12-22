@@ -9,8 +9,9 @@
 // the file's "limit", else 2; 0 turns the queue off. Run as a script: `heavy-slot.mjs` shows the slots,
 // `heavy-slot.mjs limit <n>` sets the machine's limit.
 // Memory (#1133): a worker ran two speech-recognition jobs of 6-7 GB at once on a 16 GB Mac and swap froze the desktop.
-// So any heavy command queues too, with `heavy-slot.mjs run [--label <text>] -- <command> [args…]`, and a free slot is
-// taken only while free memory is at or above the floor (ONSCOPE_HEAVY_FLOOR, else the file's "floor", else 15 percent;
+// So any heavy command queues too, with `heavy-slot.mjs run [--label <text>] [--low-wait <minutes>] -- <command> [args…]`,
+// and a free slot is taken only while free memory is at or above the floor (ONSCOPE_HEAVY_FLOOR, else the file's
+// "floor", else 15 percent;
 // 0 turns it off; `heavy-slot.mjs floor <n>` sets it), and not within SETTLE_MS of the newest holder's start, whose
 // memory is not in yet (two jobs started together would both pass the check). A job with no holder ahead to wait for
 // runs after LOW_WAIT_MS of low memory and says so, so another app's memory never holds the queue shut for good.
@@ -221,17 +222,20 @@ export function setFloor(n) {
   locked(file, (st) => writeJsonAtomic(file, { ...st, floor: Number(n) }));
 }
 
-const USAGE = 'usage: heavy-slot.mjs [limit <n> | floor <percent> | run [--label <text>] -- <command> [args…]]';
+const USAGE = 'usage: heavy-slot.mjs [limit <n> | floor <percent> | run [--label <text>] [--low-wait <minutes>] -- <command> [args…]]';
 
-// `run [--label <text>] -- <command> [args…]`: waits for a slot, runs the command (no shell) with this process's
+// `run [--label <text>] [--low-wait <minutes>] -- <command> [args…]`: waits for a slot (--low-wait: LOW_WAIT_MS for this
+// run, for a caller whose own time limit is shorter), runs the command (no shell) with this process's
 // input and output, and exits with its code (128 + the signal's number when a signal ended it). A signal sent to this
 // process goes on to the command. The slot frees when the command ends, or when this process dies.
 async function run(args) {
   let label;
+  let low;
   if (args[0] === '--label') [, label, ...args] = args;
-  if (args[0] !== '--' || args.length < 2 || (label !== undefined && !label)) throw new Error(USAGE);
+  if (args[0] === '--low-wait') [, low, ...args] = args;
+  if (args[0] !== '--' || args.length < 2 || (label !== undefined && !label) || (low !== undefined && !/^[1-9]\d*$/.test(low))) throw new Error(USAGE);
   const cmd = args.slice(1);
-  const release = await takeSlot({ label: label ?? cmd.join(' ').slice(0, 80) });
+  const release = await takeSlot({ label: label ?? cmd.join(' ').slice(0, 80), ...(low && { lowWaitMs: Number(low) * 60_000 }) });
   const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit' });
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => child.kill(sig));
   const code = await new Promise((res) => {

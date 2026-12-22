@@ -784,4 +784,7 @@ test("zsh's =pkill and a line after a <<$'EOF' document are read", () => {
   assert.deepEqual(killCommands("grep '=pkill -f x' notes.md"), []);
   for (const line of ['=kill -9 1', '=env kill 1', '=sudo kill 1', 'sudo =env kill 1', '=sudo =kill 1']) assert.deepEqual(killPids(line), [1], line);
   for (const line of ['=sudo pkill -f x', '=sudo =pkill -f x']) assert.deepEqual(killCommands(line), [x], line);
+  // The word env as an argument is no program, and zsh expands the =word after it: never read as its bare name.
+  for (const line of ['pkill -f env =x', 'pkill -f -- env =x', 'pkill -u env =x', 'killall env =node', 'pkill -f -x env =node']) assert.deepEqual(killCommands(line), [{ unreadable: line }], line);
+  for (const line of ['kill env =1', 'kill -s env =1']) assert.deepEqual([killPids(line), killCommands(line)], [[], []], line);
 });

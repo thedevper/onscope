@@ -117,7 +117,7 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
    option before its subcommand, `git config`, `git remote`, `git filter-branch`; every push but the one above
    (another branch, `--delete`, `--force`, `--all`, `--mirror`, a refspec to another name); a path outside the
    worktree where the reader finds a path: a word of its own or a listed option's value (`/tmp/x`, `~/x`, `..`, a
-   link that leads out, `-d @/etc/hosts`, `--data=@/etc/hosts`). A path the reader would not find, stuck to an option
+   link that leads out, `-d @/etc/hosts`). A path the reader would not find, stuck to an option
    letter (`-sd@/etc/hosts`, `-sT/etc/hosts`, `-vf/tmp/k.yaml`), stops as an option off the list.
 4. **Hard stops on the text, a second layer** (`hardStop()`), also with no model call:
    - a held merge call, or text that names a merge or an approval (`pr … merge`, `pulls/<n>/merge` or `/approve`,
@@ -130,7 +130,7 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
      `pay.`, `billing.` or `checkout.` host in a URL). The text is read as written and with each `%xx` decoded, as
      `curl` and a server read it (`api.str%69pe.com`, `pass%77ord=x`); the merge names above are read both ways too;
    - text or a path that names onscope's or Claude Code's own controls: the config and data folders (in any spelling:
-     another case, `//`, `..`), `safety.json`, `safety.confirmed.json`, `settings.json`, `approvals.jsonl`,
+     another case, `//`, `..`, a link; a relative path after a `cd` is left to step 3's reader), `safety.json`, `safety.confirmed.json`, `settings.json`, `approvals.jsonl`,
      `broker.json`, `workers.json`, the queue, anything inside `.git`, a `git` word followed by `config` or `remote`,
      and any `.claude` folder. Each word with a slash is read by its real path (links walked, `..` from the real
      folder): the worker's own worktree path is no control only where it leads a path, so `<worktree>/../../hooks/x`,
@@ -260,7 +260,7 @@ records the allow, with the folder as `backup` (`scripts/lib/judge-backup.mjs`).
 For a send by `curl`, `wget` or `gh`, the code reads what is sent and to whom before a model is asked
 (`scripts/lib/judge-sends.mjs`). What it cannot read is a deny that names it.
 
-- **The text.** Each file the line publishes (`curl -d @file`, `--data=@file`, `--json @file`, `gh --body-file file`) is read
+- **The text.** Each file the line publishes (`curl -d @file`, `--json @file`, `gh --body-file file`) is read
   whole, by its real path inside the worktree, and both models get its text in the part `published`, with its length and
   sha256 in `checked`. `curl -d` sends a file with its line
   breaks taken out, so that is the text checked and shown. All files of one send together hold at most 8000 characters. A file that is longer, is no text, holds

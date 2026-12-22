@@ -80,6 +80,9 @@ test('digest: a log that is missing, short or unreadable is said, never a silent
   const p = digest(noPane, NOW);
   assert.equal(p.failed, true);
   assert.match(top(p.text), /Denied: 1 \(how many you then allowed is not known\)\.[\s\S]*pane-events\.jsonl could not be read \(EISDIR\)/);
+  assert.match(top(p.text), /Note: The pane's log could not be read/);
+  assert.match(top(digest(data({ log: [deny(T, 1)], pane: [OLD, '{"torn'] }), NOW).text), /1 line\(s\) of the pane's log do not parse/);
+  assert.match(top(digest(data({ log: [allow(T, 1, { row: 'send', at: 'x' })] }), NOW).text), /1 judge line\(s\) have no readable time/);
   const noLog = data();
   mkdirSync(join(noLog, 'approvals.jsonl'));
   const l = digest(noLog, NOW);
@@ -98,6 +101,7 @@ test('digest: a pane log with no readable time, and a backup folder it may not r
   const head = top(digest(data({ log: [deny(T, 1)], pane: [{ kind: 'poll.alive', at: 'x' }] }), NOW).text);
   assert.match(head, /The pane's log has no readable time/);
   assert.doesNotMatch(head, /Invalid Date/);
+  if (process.getuid() === 0) return; // root reads any folder
   const D = data({ log: [allow(T, 1, { row: 'delete', backup: '/x/b-1' })], backups: [['b-1', true]] });
   chmodSync(join(D, 'backups', 'b-1'), 0o000);
   try {

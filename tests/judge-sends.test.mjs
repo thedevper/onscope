@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { admit, evidence, prove, secure } from '../scripts/judge.mjs';
@@ -29,6 +30,7 @@ function repo(files = { 'body.md': 'tests pass\n' }) {
 
 test('sends: a file curl or gh publishes is shown whole, with its hash and the recipient', () => {
   const r = repo();
+  // curl itself takes no --data=@file (exit 2, nothing sent): here and below only the gate reads that form.
   for (const c of [HOOK, `curl -s --data=@body.md ${URL_}`, `curl --json @body.md ${URL_}`]) {
     const p = r.check(c);
     const sent = c.includes('--json') ? 11 : 10; // -d takes the file's last line break out
@@ -68,9 +70,31 @@ test('sends: a file that is no plain short text of the worktree is refused', () 
   assert.match(r.check('gh pr comment 7 -F bot.md').missing ?? '', /bot to merge/);
   assert.match(r.check(`curl -d @half.md -d '@half.md' ${URL_}`).missing ?? '', /longer than/, 'the files count together');
   assert.match(r.check(`curl ${'-d @body.md '.repeat(60)}${URL_}`).missing ?? '', /too many files/, 'the list of files would be cut');
+  writeFileSync(join(r.wt, 'big.bin'), Buffer.alloc(MAX_TEXT * 4 + 1, 0xff));
+  assert.match(r.check(`curl -d @big.bin ${URL_}`).missing ?? '', /longer than/, 'its size stops it before it is read');
   symlinkSync(join(out, 'secret.md'), join(r.wt, 'link.md'));
   assert.match(r.see(`curl -d @link.md ${URL_}`).stop ?? '', /outside the worktree/);
   assert.throws(() => sendFacts({ prog: 'curl', files: [join(r.wt, 'link.md')], urls: [URL_], cwd: r.wt }, r.wt, Date.now() + 9000, { env: ENV }), /not inside the worktree/);
+});
+
+test('sends: a file that turns into a link after its path was checked is not followed', () => {
+  const r = repo();
+  const out = join(temp(), 'secret.md');
+  writeFileSync(out, 'secret');
+  const { sends } = r.see(HOOK);
+  const { openSync } = fs;
+  fs.openSync = (p, ...a) => {
+    rmSync(p);
+    symlinkSync(out, p);
+    return openSync(p, ...a);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => sendFacts(sends, r.wt, Date.now() + 9000, { env: ENV }), /cannot be read \(ELOOP\)/);
+  } finally {
+    fs.openSync = openSync;
+    syncBuiltinESMExports();
+  }
 });
 
 test('sends: gh is given a number alone, since it reads https:/other/repo/pull/7 as another repo', () => {
@@ -93,6 +117,13 @@ test('sends: the text checked and shown is the one curl sends: -d takes a file\'
   assert.match(r.check('gh pr comment 7 -F two.md').body, /:\none\ntwo\n$/, 'and so does gh');
   for (const c of [`curl --json @two.md --json @two.md ${URL_}`, `curl -d a --json b ${URL_}`, `curl --json a --data-raw=b ${URL_}`]) assert.match(r.see(c).stop ?? '', /--json/, c);
   for (const c of [`curl -d '@~/two.md' ${URL_}`, 'gh pr comment 7 --body-file "~/two.md"']) assert.ok(r.see(c).stop, `${c}: a ~ the program itself does not read as the home folder`);
+  // With the home folder inside the worktree the path alone is no stop: the ~ is.
+  process.env.HOME = r.wt;
+  try {
+    for (const c of [`curl -d '@~/two.md' ${URL_}`, 'gh pr comment 7 --body-file "~/two.md"']) assert.match(r.see(c).stop ?? '', /starts with ~/, c);
+  } finally {
+    process.env.HOME = HOME;
+  }
 });
 
 test('sends: a gh recipient is one GitHub repo, or the send waits', () => {

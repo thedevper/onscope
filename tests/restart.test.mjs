@@ -187,6 +187,7 @@ const BOXES = [
   ['empty', 'a dim hint', [RULE, '\x1b[39m❯ \x1b[2mTry "fix lint errors"\x1b[0m', RULE, FOOT]],
   ['empty', 'a dim hint in a colour', [RULE, '\x1b[39m❯ \x1b[2m\x1b[38;5;248mmock hint\x1b[0m', RULE, FOOT]],
   ['draft', 'a draft', [NAMED, '\x1b[39m❯ mock draft one', RULE, FOOT]],
+  ['draft', 'a draft in one character, after a dim prompt sign', [NAMED, '\x1b[2m❯\x1b[22mx', RULE, FOOT]],
   ['draft', 'a draft in colour 2 of 256 (no dim)', [NAMED, '\x1b[39m❯ \x1b[38;5;2mmock', RULE, FOOT]],
   ['draft', 'a draft whose first line is empty', [NAMED, '\x1b[39m❯\xa0', '  second line', RULE, FOOT]],
   ['draft', 'a long draft, scrolled', [`\x1b[38;5;244m───\x1b[39m \x1b[38;5;248m↑ 31 more \x1b[38;5;244m${'─'.repeat(12)} mock-master ─`, '\x1b[38;5;248m  \x1b[39mline 32', '  line 33', RULE, FOOT]],

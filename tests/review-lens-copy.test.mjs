@@ -152,7 +152,7 @@ test('the lens copy names the heavy-slot command its runs go through, and that c
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^\/[^\n]*onscope-lens\.[^\n]*\n$/, 'one line, the folder');
   after(() => rmSync(r.stdout.trim(), { recursive: true, force: true }));
-  const prefix = /^run each test or probe as: (node '.*' run --label 'review lens' --) <command>$/m.exec(r.stderr)?.[1];
+  const prefix = /^run each test or probe as: (node '.*' run --label 'review lens' --low-wait 5 --) <command>$/m.exec(r.stderr)?.[1];
   assert.ok(prefix, r.stderr);
   const home = realpathSync(tempDir());
   const slots = join(home, '.claude', 'onscope', 'heavy-slots.json');

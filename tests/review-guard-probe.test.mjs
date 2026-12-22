@@ -122,7 +122,7 @@ test('a guard run that hangs or floods its output is crashed in its class, and t
   // On TERM it exits 0, which is no pass: the run was cut short.
   writeFileSync(g, `let s = ''; for await (const c of process.stdin) s += c;
 const cmd = JSON.parse(s).tool_input.command;
-if (cmd === 'hang') { process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1e6); }
+if (cmd === 'hang') { process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 300_000); }
 else if (cmd === 'flood') process.stdout.write('y'.repeat(3e6));
 else process.exit(2);
 `);

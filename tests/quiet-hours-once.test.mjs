@@ -2,12 +2,15 @@
 // listed the call once per ask. quietSince keeps one row per call (worker and what), the newest.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { callKey } from '../scripts/missed.mjs';
 import { callRef, QUIET_FILE, quietSince, recordQuiet } from '../scripts/lib/quiet-hours.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
+
+// Far from most hosts' zone: quiet hours are local time, so the broker must run in the zone this test counts in.
+process.env.TZ = 'Pacific/Kiritimati';
 
 test('#1122: a call queued twice inside quiet hours is one row, its newest; another call or worker keeps its own', () => {
   const D = tempDir();
@@ -47,12 +50,13 @@ function reaskWorld() {
   const key = callKey('Bash', { command: CMD }, WT);
   const what = `[อนุมัติ] run the read-only check (call ${callRef(key)}) [yes | not yet]`;
   return {
+    quiet: join(D, QUIET_FILE),
     held: (at) => writeFileSync(join(D, QUIET_FILE), `${JSON.stringify({ at: iso(at), kind: 'queued-quiet', worker: 'worker-1', id: `${at}-1`, what: `Bash: ${CMD}`, tool: 'Bash', cwd: WT, key, ref: callRef(key) })}\n`),
     yes: (at, promptAt) => writeFileSync(join(D, 'approvals.jsonl'), `${JSON.stringify({ at: iso(at), worker: 'worker-1', id: 'a-0000cafe', kind: 'question', what, decision: 'allow', choice: 'yes', by: 'owner', via: 'pane', promptAt: iso(promptAt) })}\n`),
     ask: (at) => writeFileSync(join(D, 'asks.jsonl'), `${JSON.stringify({ at: iso(at), worker: 'worker-1', id: 'a-0000cafe', what })}\n`),
     run: () => {
       const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'session-worker-1', cwd: WT, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command: CMD } });
-      const r = spawnSync(process.execPath, [BROKER], { env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg }, input, encoding: 'utf8', timeout: 20_000 });
+      const r = spawnSync(process.execPath, [BROKER], { env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, TZ: process.env.TZ }, input, encoding: 'utf8', timeout: 20_000 });
       return JSON.parse(r.stdout).hookSpecificOutput.decision.behavior;
     },
   };
@@ -75,6 +79,7 @@ test('#1122: a pane yes is dated by its press: a master ask after the press and 
   w.yes(now - 10_000, now - 50_000);
   w.ask(now - 30_000);
   assert.equal(w.run(), 'deny', 'asked again after the press');
+  assert.equal(readFileSync(w.quiet, 'utf8').trim().split('\n').length, 2, 'inside quiet hours: queued again, not timed out');
   // The control: the same record with the ask before the press runs the call.
   const c = reaskWorld();
   c.held(now - 90_000);

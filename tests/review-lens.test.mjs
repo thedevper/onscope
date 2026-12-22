@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ROOT } from './helpers.mjs';
+import { ROOT, tempDir } from './helpers.mjs';
 
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const frontmatter = (text) => /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? '';
@@ -139,13 +140,23 @@ test('the self-tune window starts at the commit that added the newest note', () 
 // with none, or one quoting an older end), so the gate takes the last line's first `--until` and its date.
 test('the self-tune gate reads the newest note from the last line, and its steps from self-tune.md', () => {
   const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
-  assert.match(step7, /grep -v '\(owner change\)' <tune-notes\.md> \| tail -n 1 \| cut -c3-12; grep -v '\(owner change\)' <tune-notes\.md> \| tail -n 1 \| grep -o -- '--until \[\^ \)`\]\*' \| head -n 1/);
+  assert.match(step7, /grep -v '\^- \[0-9-\]\* \(owner change\)' <tune-notes\.md> \| tail -n 1 \| cut -c3-12; grep -v '\^- \[0-9-\]\* \(owner change\)' <tune-notes\.md> \| tail -n 1 \| grep -o -- '--until \[\^ \)`\]\*' \| head -n 1/);
   assert.match(step7, /references\/self-tune\.md/);
   assert.match(read('skills/review/references/self-tune.md'), /^2\. Retire a check only when/m);
-  const last = read('skills/review/references/tune-notes.md').replace(/\n$/, '').split('\n').filter((l) => !l.includes('(owner change)')).pop(); // what the gate prints
+  const last = read('skills/review/references/tune-notes.md').replace(/\n$/, '').split('\n').filter((l) => !/^- [0-9-]* \(owner change\)/.test(l)).pop(); // what the gate prints
   assert.match(last, /^- \d{4}-\d{2}-\d{2}[:,]/, 'the last line is a dated note');
   const until = /--until ([^ )`]*)/.exec(last)?.[1];
   assert.ok(until && !Number.isNaN(Date.parse(until)), `the newest note's first --until is a date: ${until}`);
+});
+
+// #1202 review: a tune note that quotes the words "(owner change)" in its text is still a tune note.
+test('the self-tune gate skips a line only when (owner change) follows its date', () => {
+  const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
+  const gate = /`` (grep -v .*? head -n 1) ``/.exec(step7)[1];
+  const notes = join(tempDir(), 'tune-notes.md');
+  writeFileSync(notes, '- 2026-12-01: old, `--until 2026-12-01T10:00:00+07:00`\n- 2026-12-20: retired after the 12-19 (owner change), `--until 2026-12-20T10:00:00+07:00`\n- 2026-12-21 (owner change), `--until 2026-12-21T10:00:00+07:00`\n');
+  const r = spawnSync('/bin/sh', ['-c', gate.replaceAll('<tune-notes.md>', `'${notes}'`)], { encoding: 'utf8' });
+  assert.equal(r.stdout, '2026-12-20\n--until 2026-12-20T10:00:00+07:00\n', r.stderr);
 });
 
 // 2026-12-19: reviews report one finding per pattern with file:line evidence, nits capped at five and sent only to the
@@ -155,7 +166,7 @@ test('reviews group findings by pattern, need file:line, cap nits, and the self-
   assert.match(step4, /one line listing every location \(`file:line`, comma-separated, cut at 10 with `and N more like it`\); the instances inside the destination are fixed and the rest of the same pattern is carded/);
   assert.match(step4, /one without it is dropped, not logged/);
   assert.match(step4, /At most five nits per review/);
-  assert.match(step4, /never sent back to the worker[^.]*weekly follow-up issue/);
+  assert.match(step4, /never sent back to the worker[^.]*weekly follow-up issue, outcome `nit`/);
   const lens = read('agents/review-lens.md').split('## Report')[1];
   assert.match(lens, /One line per pattern, never per instance[^\n]*every `<file>:<line>`[^\n]*`and N more like it`/);
   assert.match(lens, /no finding \(the `\(nit\)` lines above are the one exception\)/);

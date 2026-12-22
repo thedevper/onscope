@@ -135,6 +135,11 @@ test('backup: staged versions count toward the limits on bytes and files', () =>
   const input = Array.from({ length: 2600 }, (_, i) => `100644 ${id} 0\tm/${i}\n`).join('');
   assert.equal(spawnSync('git', ['-C', s.wt, 'update-index', '--index-info'], { input }).status, 0);
   assert.throws(plan, /more than 5000 files/);
+  // The same versions staged with their files gone, and 2600 untracked files: found after the staged ones are counted.
+  rmSync(join(s.wt, 'm'), { recursive: true });
+  mkdirSync(join(s.wt, 'u'));
+  for (let i = 0; i < 2600; i++) writeFileSync(join(s.wt, 'u', String(i)), '');
+  assert.throws(() => planBackup(s.read('git clean -fd u'), s.wt, Date.now() + 60_000), /more than 5000 files/);
 });
 
 test('backup: a deleted branch and every stash entry are in the bundle', () => {

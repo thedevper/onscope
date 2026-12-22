@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { GUARDED, controlAt, judgeGate } from './gate.mjs';
+import { GUARDED, controlAt, judgeGate, realPath } from './gate.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { makeBackup, planBackup, planText, sweepBackups } from './lib/judge-backup.mjs';
 import { checkDeploys, deployFacts, deployOf, namesDeclared } from './lib/judge-deploys.mjs';
@@ -79,6 +79,7 @@ const strings = (v, out = []) => {
   else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) (out.push(k), strings(x, out));
   return out;
 };
+const escaped = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // `worktree`: the worker's own worktree, whose path is no control even under a repo's .claude folder.
 export function hardStop(input, held, worktree) {
   const merge = 'a merge call runs only on the master\'s go';
@@ -89,27 +90,31 @@ export function hardStop(input, held, worktree) {
   if (parts.some((s) => /[^\P{C}\n\t]/u.test(s))) return 'the request is not printable text';
   const floor = floorOf(input);
   if (floor) return floor;
+  // What the judge reads must be what runs: evidence() drops what clean() drops and cuts the request at a fixed size.
+  const shown = JSON.stringify({ tool: input?.tool_name, input: input?.tool_input, folder: input?.cwd }, null, 1) ?? '';
+  const cut = 'the request would not be shown whole to the judge';
+  if (shown.length > REQUEST_MAX) return cut; // before the paths are walked, which takes seconds on a very long one
   const whole = parts.join('\n');
   // The worktree's own path is taken out only where it leads a path (<worktree>/…, or the whole of a part): the rest
   // of that path is still read, and <worktree>2/… or a path that climbs out of it (<worktree>/../..) is not the worktree.
   const SEP = '\\s"\'`=:;&|()<>';
-  const lead = worktree && new RegExp(`(^|[${SEP}])${worktree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:/|(?=[${SEP}]|$))`, 'g');
+  const lead = worktree && new RegExp(`(^|[${SEP}])${escaped(worktree)}(?:/|(?=[${SEP}]|$))`, 'g');
   const text = lead ? whole.replace(lead, '$1') : whole;
   // Each word that holds a slash, read against the request's folder: by its folded text (//, /./ and .. name the same
   // folder; the config and data folders in any case, as macOS finds .CLAUDE as .claude) and by its real path, as the
   // kernel walks it (controlAt: a link, and .. from where the link leads).
   const slashed = whole.split(new RegExp(`[${SEP}]+`)).filter((w) => w.includes('/'));
   const words = slashed.map((w) => resolve(cwd || '/', w));
-  const own = [configDir(), dataDir()].some((d) => [whole, ...words].some((s) => s.toLowerCase().includes(d.toLowerCase())));
+  // By name too, for a folder whose path holds a space; <config>-old is another folder.
+  const named = [configDir(), dataDir()].flatMap((d) => [d, realPath(d)]).map((d) => new RegExp(`${escaped(d)}(?![\\w-]|\\.\\w)`, 'i'));
+  const own = named.some((re) => [whole, ...words].some((s) => re.test(s)));
   const at = slashed.some((w) => controlAt(w.startsWith('/') ? w : `${cwd || ''}/${w}`, worktree));
   if (own || at || GUARDED.test(text) || CONTROLS.test(text)) return 'the request names onscope\'s or Claude Code\'s own controls';
   if (MERGE.test(whole) || MERGE.test(decoded(whole))) return merge;
   if (hasCredential(whole)) return 'the request holds a credential shape';
-  // What the judge reads must be what runs: evidence() drops what clean() drops and cuts the request at a fixed size.
-  const shown = JSON.stringify({ tool: input?.tool_name, input: input?.tool_input, folder: input?.cwd }, null, 1) ?? '';
   // The exact text evidence() builds is compared too: a shape a line break or a tab splits in a raw field joins in
   // the JSON text, where that break is two letters.
-  if (shown.length > REQUEST_MAX || clean(shown) !== shown || parts.some((s) => clean(s) !== s)) return 'the request would not be shown whole to the judge';
+  if (clean(shown) !== shown || parts.some((s) => clean(s) !== s)) return cut;
   return '';
 }
 

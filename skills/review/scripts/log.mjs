@@ -18,7 +18,7 @@ import { atOrAboveHome, dataDir } from '../../../scripts/lib/paths.mjs';
 import { isModel, MODEL_HINT } from '../../../scripts/lib/model.mjs';
 import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
 
-const OUTCOMES = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
+const OUTCOMES = ['fixed', 'reported', 'carded', 'nit', 'dismissed', 'missed'];
 const REAL = ['fixed', 'reported', 'carded'];
 const DEPTHS = [0, 1, 2];
 // The fixed check names: the lens's 11 lenses (role: a role plugin's own review questions), the bundled reviewers,
@@ -154,7 +154,7 @@ function add() {
   const rows = [];
   let dropped = 0;
   const unknown = new Set();
-  const checkOf = []; // each finding's named check, so a later dup_of can point at it
+  const checkOf = []; // each written finding's check, so a later dup_of can point at it
   for (const [i, f] of findings.entries()) {
     if (!f || typeof f.check !== 'string' || !f.check.trim()) fail(`finding ${i + 1}: check is missing`);
     if (f.kind != null && typeof f.kind !== 'string') fail(`finding ${i + 1}: kind must be a string`);
@@ -162,7 +162,6 @@ function add() {
     if (!OUTCOMES.includes(f.outcome)) fail(`finding ${i + 1}: outcome must be one of ${OUTCOMES.join(', ')}`);
     const cause = f.cause == null ? undefined : asCause(f.cause, f.outcome, i + 1);
     const named = asCheck(oneLine(f.check), oneLine(f.kind ?? ''));
-    checkOf[i] = named.check;
     if (f.dup_of != null && (!Number.isSafeInteger(f.dup_of) || f.dup_of < 1)) fail(`finding ${i + 1}: dup_of must be a positive whole number (the 1-based index of an earlier finding)`);
     if (f.dup_of != null && f.dup_of >= i + 1) fail(`finding ${i + 1}: dup_of ${f.dup_of} must point at an earlier finding, not ${f.dup_of === i + 1 ? 'itself' : f.dup_of > findings.length ? 'past the last' : 'a later one'}`);
     // Checked on the raw text (a cut could leave half a key) and on the final row (removing a
@@ -171,6 +170,9 @@ function add() {
     if ([repo, f.check, f.kind ?? '', f.finding, f.cause?.repo ?? '', JSON.stringify(row)].some(hasCredential)) dropped++;
     else {
       rows.push(row);
+      checkOf[i] = named.check;
+      // The finding it repeats was dropped: this one is the first of the defect, and a later repeat points here.
+      if (f.dup_of != null) checkOf[f.dup_of - 1] ??= named.check;
       if (!named.known && oneLine(f.check)) unknown.add(oneLine(f.check));
     }
   }

@@ -20,7 +20,7 @@
 // beside onscope's broker (README, "Who decides a permission request"). So the master's tab drops what Orca adds to its
 // own login environment before claude starts, and keeps the rest: the owner's exports stay as in any terminal.
 import { spawnSync } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -297,7 +297,7 @@ export function boxState(lines, screen) {
   const all = raw.slice(top + 1, bottom).filter((r) => r.trim());
   if (all[0].startsWith('!') || /Press up to edit queued messages|\[(?:Pasted text|Image)\b/.test(all.join(' '))) return 'draft';
   const typed = lines.slice(top + 1, bottom).map((l) => row(l, screen !== 'colours')).filter((r) => r.trim());
-  const text = typed.join('\n').slice(1).trim();
+  const text = typed.join('\n').replace(/^[❯!]/, '').trim(); // a dim prompt sign is gone already
   if (!text) return 'empty';
   if (screen === 'colours' || typed.length > 1) return 'draft';
   if (screen === 'cut') return 'empty';
@@ -366,7 +366,16 @@ export function restart({ dryRun = false, ownerAsked = false } = {}) {
     look();
   } catch (e) {
     // The running master keeps the settings file it started with, unless someone else wrote it since.
-    if (wrote !== before && readFileSync(settings, 'utf8') === wrote) writeFileSync(settings, before);
+    // A put-back that fails is said after why nothing was opened, never instead of it.
+    try {
+      if (wrote !== before && readFileSync(settings, 'utf8') === wrote) {
+        const tmp = `${settings}.${process.pid}.tmp`;
+        writeFileSync(tmp, before, { mode: statSync(settings).mode & 0o777 });
+        renameSync(tmp, settings);
+      }
+    } catch (back) {
+      throw new Error(`${e.message}. ${settings} could not be put back as it was: ${back.message}`);
+    }
     throw e;
   }
   return `restarting the master in Orca: ${openTab(folder, line)}. In about 2 s it ends this master (pid ${own.pid}) and starts it there again with --resume ${sid}; this turn ends here. The old tab stays at its shell: close it once the new one is up.`;

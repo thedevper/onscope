@@ -121,22 +121,22 @@ test('summary counts reviews and outcomes per check, optionally since a date', (
   assert.equal(res.code, 0, res.stderr);
   const s = JSON.parse(res.stdout);
   assert.equal(s.reviews, 2);
-  const naming = { fixed: 0, reported: 0, carded: 0, dismissed: 2, missed: 0, real: 0 };
+  const naming = { fixed: 0, reported: 0, carded: 0, nit: 0, dismissed: 2, missed: 0, real: 0 };
   assert.deepEqual(s.checks.simplify, { ...naming, dups: 0, unique_real: 0, kinds: { naming } });
-  assert.deepEqual(s.checks['code-review'], { fixed: 1, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 1, dups: 0, unique_real: 1, kinds: {} });
+  assert.deepEqual(s.checks['code-review'], { fixed: 1, reported: 0, carded: 0, nit: 0, dismissed: 0, missed: 0, real: 1, dups: 0, unique_real: 1, kinds: {} });
   const later = JSON.parse(run(LOG, { args: ['summary', '--since', '2999-01-01'], env }).stdout);
   assert.equal(later.reviews, 0);
 });
 
-test('add accepts all five outcomes; summary counts each and real = fixed + reported + carded', () => {
+test('add accepts all six outcomes; summary counts each and real = fixed + reported + carded', () => {
   const { env, file } = setup();
-  const outcomes = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
+  const outcomes = ['fixed', 'reported', 'carded', 'nit', 'dismissed', 'missed'];
   const res = add(env, ['--repo', 'r', '--depth', '1'], outcomes.map((outcome) => ({ check: 'guards', finding: outcome, outcome })));
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(lines(file).map((r) => r.outcome), outcomes);
   add(env, ['--repo', 'r', '--depth', '2'], [{ check: 'guards', finding: 'again', outcome: 'reported' }]);
   const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
-  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 2, carded: 1, dismissed: 1, missed: 1, real: 4, dups: 0, unique_real: 4, kinds: {} });
+  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 2, carded: 1, nit: 1, dismissed: 1, missed: 1, real: 4, dups: 0, unique_real: 4, kinds: {} });
 });
 
 test('dup_of keeps the earlier finding\'s check on the row; summary counts dups and unique_real per check', () => {
@@ -155,6 +155,27 @@ test('dup_of keeps the earlier finding\'s check on the row; summary counts dups 
   assert.deepEqual([c.destination.dups, c.destination.unique_real], [0, 1]);
   assert.deepEqual([c['second-reviewer'].dups, c['second-reviewer'].unique_real, c['second-reviewer'].real], [1, 1, 2]);
   assert.deepEqual([c.other.dups, c.other.unique_real], [1, 1], 'a dismissed dup is a dup, not a unique real');
+});
+
+test('a repeat of a finding dropped for a credential shape is no repeat: it stands in for it', () => {
+  const { env, file } = setup();
+  const key = ['gh', 'p_', 'a1B2'.repeat(9)].join('');
+  const res = add(env, ['--repo', 'r', '--depth', '2'], [
+    { check: 'destination', finding: `token ${key}`, outcome: 'fixed' },
+    { check: 'second-reviewer', finding: 'a again', outcome: 'fixed', dup_of: 1 },
+    { check: 'guards', finding: 'a thrice', outcome: 'fixed', dup_of: 1 },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(lines(file).map((r) => [r.check, r.dup_of]), [['second-reviewer', undefined], ['guards', 'second-reviewer']]);
+  const c = summarize(env).checks;
+  assert.deepEqual([c['second-reviewer'].unique_real, c.guards.dups, c.guards.unique_real], [1, 1, 0]);
+});
+
+test('a nit is counted as a nit, never as real, so a check that finds only nits can be retired', () => {
+  const { env } = setup();
+  assert.equal(add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'least-code', kind: 'naming', finding: 'a', outcome: 'nit' }]).code, 0);
+  const c = summarize(env).checks['least-code'];
+  assert.deepEqual([c.nit, c.real, c.unique_real, c.kinds.naming.nit, c.kinds.naming.real], [1, 0, 0, 1, 0]);
 });
 
 test('dup_of pointing at itself, forward, out of range or not a whole number refuses the add and writes nothing', () => {
@@ -180,7 +201,7 @@ test('old log lines (fixed / dismissed / missed only) still read, new outcomes a
   writeFileSync(file, ['fixed', 'dismissed', 'missed', 'ignored'].map(row).join('\n') + '\n');
   const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
   assert.equal(s.reviews, 1);
-  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 0, carded: 0, dismissed: 1, missed: 1, real: 1, dups: 0, unique_real: 1, kinds: {} });
+  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 0, carded: 0, nit: 0, dismissed: 1, missed: 1, real: 1, dups: 0, unique_real: 1, kinds: {} });
 });
 
 test('a kind named like an Object member (constructor, __proto__) is still counted', () => {
@@ -418,7 +439,7 @@ test('summary --log counts several machines\' logs together, a line found in two
     assert.equal(res.code, 0, res.stderr);
     return JSON.parse(res.stdout);
   };
-  const zero = { fixed: 0, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 0, dups: 0, unique_real: 0, kinds: {} };
+  const zero = { fixed: 0, reported: 0, carded: 0, nit: 0, dismissed: 0, missed: 0, real: 0, dups: 0, unique_real: 0, kinds: {} };
   const guardsEsc = { missed: 0, withCause: 0, real: 1, rate: 0 };
   const both = { reviews: 2, checks: { guards: { ...zero, fixed: 1, real: 1, unique_real: 1, dismissed: 2 }, 'code-review': { ...zero, missed: 1 } },
     escapes: { missed: 1, withCause: 0, checks: { guards: guardsEsc, 'code-review': { missed: 1, withCause: 0, real: 0, rate: 1 } }, depths: { 1: { missed: 1, withCause: 0 } } } };

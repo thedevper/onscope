@@ -356,7 +356,11 @@ for (const mode of ['busy', 'idle']) {
       assert.ok(await until(() => !pids().some(alive), 30e3), `fake sessions still running: ${pids().filter(alive)}`);
     } finally {
       await endChild(check);
-      for (const pid of pids().filter(alive)) process.kill(pid, 'SIGKILL');
+      for (const pid of pids().filter(alive)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {} // it ended between the look and the kill
+      }
     }
   });
 }

@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, sy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { admit as admitWhole, ask, configOf, evidence, floorOf, hardStop, judge, settle, verdictOf } from '../scripts/judge.mjs';
-import { judgeGate as judgeGateWhole } from '../scripts/gate.mjs';
+import { insideTree, judgeGate as judgeGateWhole } from '../scripts/gate.mjs';
 import { storedSwitch } from '../scripts/safety-lines.mjs';
 
 const allow = (row, evidence = {}, reason = 'it serves the destination') => ({ decision: 'allow', row, reason, evidence });
@@ -177,6 +177,31 @@ test('judge: a control folder is found in any spelling of its path, and git\'s c
   assert.match(hardStop(bash(`cat ${wt}/.claude/settings.json`, wt), '', wt), /own controls/);
   assert.match(hardStop(bash('cat /w/.claude/worktrees/y/README.md', wt), '', wt), /own controls/, 'another worker\'s worktree');
   for (const c of ['git status --short', 'git log --oneline -3', 'git diff --stat origin/main...HEAD', 'cat docs/claude.md']) assert.equal(hardStop(bash(c)), '', c);
+});
+
+test('judge: the data folder is a control where a link leads to it, a folder named like the config folder is none', () => {
+  const at = join(top, 'linked');
+  const data = join(at, 'my data', 'onscope');
+  for (const d of [data, join(at, 'cfg'), join(at, 'w')]) mkdirSync(d, { recursive: true });
+  symlinkSync(data, join(at, 'cfg', 'onscope'));
+  symlinkSync(data, join(at, 'w', 'l'));
+  const { CLAUDE_CONFIG_DIR } = process.env;
+  process.env.CLAUDE_CONFIG_DIR = join(at, 'cfg');
+  try {
+    const stop = (command) => hardStop({ tool_name: 'Bash', cwd: join(at, 'w'), tool_input: { command } }, '', join(at, 'w'));
+    for (const c of ['cp a l/x.json', `cp a "${data}/x.json"`, `cp a ${at}/cfg/onscope/x.json`, `ls ${at}/cfg`, `ls ${at}/CFG/x`, `echo "in ${at}/cfg."`]) assert.match(stop(c), /own controls/, c);
+    for (const c of [`cat ${at}/cfg-old/x`, `cat ${at}/cfg.bak/x`, `cat ${at}/cfgs/x`]) assert.equal(stop(c), '', c);
+    assert.equal(insideTree('l/x.json', join(at, 'w'), at), false, 'nor is it a part of a worktree that holds it');
+  } finally {
+    if (CLAUDE_CONFIG_DIR === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = CLAUDE_CONFIG_DIR;
+  }
+});
+
+test('judge: a request too long to be shown is stopped before its paths are walked', () => {
+  const from = performance.now();
+  assert.match(hardStop({ tool_name: 'Bash', cwd: '/w', tool_input: { command: `cat /${'a/'.repeat(30_000)}` } }), /would not be shown whole/);
+  assert.ok(performance.now() - from < 1000, 'the walk took 7 s');
 });
 
 test('judge: each part of the evidence sits in a tag with the call\'s random id, which the system prompt names', () => {
@@ -475,7 +500,7 @@ test('judge: a delete of the worktree itself, or of a folder that holds one of i
   mkdirSync(join(wt, 'locked', 'in'), { recursive: true });
   chmodSync(join(wt, 'locked', 'in'), 0o000);
   try {
-    stops('rm -rf locked');
+    if (process.getuid() !== 0) stops('rm -rf locked'); // root lists any folder
   } finally {
     chmodSync(join(wt, 'locked', 'in'), 0o755);
   }

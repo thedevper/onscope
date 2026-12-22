@@ -44,7 +44,7 @@ export function boxState(lines, screen) {
   const all = raw.slice(top + 1, bottom).filter((r) => r.trim());
   if (all[0].startsWith('!') || /Press up to edit queued messages|\[(?:Pasted text|Image)\b/.test(all.join(' '))) return 'draft';
   const typed = lines.slice(top + 1, bottom).map((l) => row(l, screen !== 'colours')).filter((r) => r.trim());
-  const text = typed.join('\n').slice(1).trim();
+  const text = typed.join('\n').replace(/^[❯!]/, '').trim(); // a dim prompt sign is gone already
   if (!text) return 'empty';
   if (screen === 'colours' || typed.length > 1) return 'draft';
   if (screen === 'cut') return 'empty';

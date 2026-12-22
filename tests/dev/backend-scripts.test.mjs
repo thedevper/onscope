@@ -317,6 +317,19 @@ test('migrations: a reverse script in the repo\'s own rollback folder counts; th
   assert.equal(backend(repo(nested), ['migrations', '--all']).code, 0, 'docs/team/rollback serves the root');
   assert.equal(backend(repo({ ...mono, 'svc2/docs/team/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).json.problems.map((p) => p.file).join(), 'svc1/migrations/0001_a.up.sql', 'svc2/docs/team/rollback serves svc2 only');
   assert.equal(backend(repo({ 'svc1/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'svc2/docs/team/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).code, 1, 'another service\'s nested folder never counts');
+  // Under docs/, a folder named like one that holds migrations serves that one only (#1201).
+  for (const [at, want] of [['docs/svc1/rollback', 'svc2'], ['docs/svc1/db/rollback', 'svc2'], ['docs/team/rollback', '']]) {
+    const two = { 'svc1/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'svc2/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', [`${at}/0001_a.rollback.sql`]: 'DROP TABLE a;\n' };
+    assert.equal(backend(repo(two), ['migrations', '--all']).json.problems.map((p) => p.file.split('/')[0]).join(), want, at);
+  }
+  // The same against a base that already holds svc1's migration and its reverse script.
+  const added = repo({ 'svc1/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'docs/svc1/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' });
+  const g = gitIn(added);
+  for (const a of [['init', '-q', '-b', 'main'], ['add', '.'], ['commit', '-q', '-m', 'one'], ['switch', '-q', '-c', 'feat/svc2']]) assert.equal(g(...a).status, 0, a.join(' '));
+  write(added, { 'svc2/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n' });
+  assert.deepEqual(backend(added, ['migrations']).json.problems.map((p) => p.file), ['svc2/migrations/0001_a.up.sql'], 'svc1\'s script does not serve the new svc2');
+  const under = { 'services/db/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'services/web/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'services/docs/db/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' };
+  assert.equal(backend(repo(under), ['migrations', '--all']).json.problems.map((p) => p.file).join(), 'services/web/migrations/0001_a.up.sql', 'services/docs/db/rollback serves services/db only');
   // --rollback names a folder inside the root: the root itself or a folder outside it is refused, not ignored.
   for (const dir of ['.', '..', '../elsewhere']) {
     const r = backend(other, ['migrations', '--all', '--rollback', dir]);

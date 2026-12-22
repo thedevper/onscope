@@ -33,6 +33,13 @@ test('a quiet row and a miss of the same call are one row, the newest, with the 
   assert.deepEqual(openMissed([miss], [], live, AFTER).map((r) => r.id), ['m-1']);
 });
 
+test('a quiet row that is not offered leaves the misses in the ledger\'s own order', () => {
+  // The clock was set back between the two: the ledger's last line is the newest.
+  const miss = (id, at) => ({ at, id, worker: 'worker-3', what: 'Bash: ls', tool: 'Bash' });
+  const ledger = [miss('m-1', '2026-12-17T12:05:00.000Z'), miss('m-2', '2026-12-17T12:00:00.000Z')];
+  for (const stale of [[], [quiet({ worker: 'worker-4' })], [quiet({ at: '2026-12-17T09:00:00.000Z' })]]) assert.deepEqual(openMissed(ledger, [], live, AFTER, stale).map((r) => [r.id, r.older]), [['m-2', ['m-1']]]);
+});
+
 test('a quiet row is offered from the very moment its window ends (until === now)', () => {
   const until = '2026-12-18T01:00:00.000Z';
   assert.deepEqual(openMissed([], [], live, Date.parse(until), [quiet({ until })]).map((r) => r.id), ['1797000000000-42']);

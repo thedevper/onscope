@@ -58,11 +58,12 @@ const settled = (a) => a?.used === true || ANSWERED.has(a?.decision);
 export function openMissed(missed, answers, live, now, quiet = []) {
   const by = answersById(answers);
   const rows = new Map();
-  const held = quiet.filter((r) => r?.kind === 'queued-quiet' && Date.parse(r.until) <= now).map((r) => ({ ...r, quiet: true }));
   // Filtered first, so only lines with a readable `at` are sorted (a NaN in the comparator leaves the order undefined).
   const offered = (r) => live.has(r.worker) && Date.parse(r.at) >= live.get(r.worker) && !settled(by.get(r.id));
-  // Merged in time order only when quiet rows are there: the ledger's own order (append order) is kept otherwise.
-  for (const r of held.length ? [...missed, ...held].filter(offered).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : missed.filter(offered)) {
+  const held = quiet.filter((r) => r?.kind === 'queued-quiet' && Date.parse(r.until) <= now && offered(r)).map((r) => ({ ...r, quiet: true }));
+  const open = missed.filter(offered);
+  // Merged in time order only when offered quiet rows are there: the ledger's own order (append order) is kept otherwise.
+  for (const r of held.length ? [...open, ...held].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : open) {
     const call = `${r.worker}\n${typeof r.key === 'string' ? r.key : `line ${r.what}`}`;
     const was = rows.get(call);
     rows.set(call, { ...r, older: was ? [...was.older, was.id] : [] });
