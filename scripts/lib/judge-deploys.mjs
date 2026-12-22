@@ -6,7 +6,7 @@
 //     Prints the declaration with its sha256, read from the HEAD of its "repo", for the owner's broker.json.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gitDirs } from '../gate.mjs';
@@ -28,7 +28,7 @@ export function gitOut(dir, args, { deadline = Infinity, input } = {}) {
 const PLAIN = /^[\w.][\w./:@+,-]*(?: [\w./:@+,=-]+)*$/;
 const URL = /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?(\/[\w./~+-]*)?$/;
 const KEYS = ['repo', 'command', 'tests', 'rollback', 'health', 'files', 'sha256'];
-function formOf(command) {
+export function formOf(command) {
   if (typeof command !== 'string' || command.length > 200 || !PLAIN.test(command)) return null;
   const w = command.split(' ');
   if (/^(npm|pnpm)$/.test(w[0])) return w.length === 3 && w[1] === 'run' && /^\w[\w:.-]*$/.test(w[2]) ? { script: w[2], words: [] } : null;
@@ -39,7 +39,7 @@ function formOf(command) {
   return { words: w.slice(1) };
 }
 // A path of the repo as git names it, or '' for the repo itself or a path out of it.
-const repoPath = (p) => {
+export const repoPath = (p) => {
   const n = posix.normalize(p).replace(/\/$/, '');
   return isAbsolute(p) || n === '.' || n === '..' || n.startsWith('../') ? '' : n;
 };
@@ -89,6 +89,33 @@ export function deployOf(input, worktree, deploys) {
   return here ? deploys.find((d) => d.command === call.command && common(d.repo) === here) : undefined;
 }
 
+// Whether a call that runs a command (Bash or Monitor) is one of the owner's declared deploys or spends (`list`), or names
+// a script of one. Such a call is allowed only as the declared one, with its checks: never by the switch, whatever the
+// gate reads, and never as anything else. Read wide, in any repo and any letter case, so a `cat` of a script waits too:
+// the command itself; the name of its npm script beside npm, pnpm or yarn; a listed file's name (beside node, which adds the
+// extension, also without it); beside node a listed folder's name, also as a folder of the call's cwd.
+export function namesDeclared(input, list) {
+  if (!list.length || !['Bash', 'Monitor'].includes(input?.tool_name)) return false;
+  const command = String(input.tool_input?.command ?? '');
+  const text = command.replace(/['"\\]/g, '').toLowerCase();
+  const names = new Set(text.split(/[^\p{L}\p{N}_.@+-]+/u));
+  const words = new Set(text.split(/[\s;&|()<>]+/));
+  const cwd = new Set(String(input.cwd ?? '').toLowerCase().split('/'));
+  const node = names.has('node');
+  const pm = ['npm', 'pnpm', 'yarn'].some((w) => names.has(w));
+  return list.some((d) => {
+    if (d.command === command) return true;
+    const { script } = formOf(d.command) ?? {};
+    if (script && pm && words.has(script.toLowerCase())) return true;
+    return d.files.some((f) => {
+      const name = posix.basename(f).toLowerCase();
+      if (isFolder(join(d.repo, f))) return node && (names.has(name) || cwd.has(name));
+      return names.has(name) || (node && names.has(posix.basename(name, posix.extname(name))));
+    });
+  });
+}
+export const isFolder = (path) => Boolean(statSync(path, { throwIfNoEntry: false })?.isDirectory());
+
 // Files npm and pnpm read by themselves, which can change what a script runs.
 const PM_FILES = ['.npmrc', 'pnpm-workspace.yaml', '.pnpmfile.cjs', '.pnpmfile.mjs', '.pnpmfile.js'];
 // The pin of a declaration at dir's HEAD, and what keeps it from being one. The pin covers package.json's scripts,
@@ -120,8 +147,8 @@ export function pinOf(dir, d, deadline) {
   const named = (word) => {
     const p = repoPath(word);
     for (const x of p ? [p, `${p}.js`] : []) {
-      if (!ids.has(x) && onDisk(x)) problems.push(`${x} is named by the deploy, its rollback or its health check and is not in the commit`);
-      else if (ids.has(x) && !listed(x)) problems.push(`${x} is run or read by the deploy, its rollback or its health check and is not in files`);
+      if (!ids.has(x) && onDisk(x)) problems.push(`${x} is named by a declared command and is not in the commit`);
+      else if (ids.has(x) && !listed(x)) problems.push(`${x} is run or read by a declared command and is not in files`);
     }
   };
   const run = new Set();
@@ -135,7 +162,7 @@ export function pinOf(dir, d, deadline) {
       words(scripts[s].replace(/\b(npm|pnpm|yarn)\s+run\s+[\w:.-]+/g, ' ')).forEach(named);
     }
   };
-  for (const c of [d.command, d.rollback, ...(URL.test(d.health) ? [] : [d.health])]) {
+  for (const c of [d.command, d.rollback, d.health].filter((x) => x !== undefined && !URL.test(x))) { // a spend has a command alone
     const form = formOf(c);
     if (form.script && typeof scripts[form.script] !== 'string') problems.push(`package.json has no script ${form.script} (${c})`);
     if (form.script) reach(form.script);
@@ -147,6 +174,10 @@ export function pinOf(dir, d, deadline) {
   return { sha256: createHash('sha256').update(JSON.stringify(held)).digest('hex'), problems: [...new Set(problems)], scripts: Object.fromEntries([...run].map((s) => [s, scripts[s]])) };
 }
 
+// Whether a worktree is clean, as tested-trees.mjs isClean but with a time limit (`git`: a read of it that ends by the
+// deadline): no change, no untracked file, no file git is told to skip.
+export const cleanTree = (git) => git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none') === '' && !git('ls-files', '-v', '-z').split('\0').some((l) => /^([a-z]|S) /.test(l));
+
 // What the code checked of a declared deploy, in the worktree it runs from: { missing } naming each fact that does not
 // hold, or { text }, the facts as both models are shown them. The same state always gives the same text (the broker
 // compares two readings).
@@ -156,8 +187,7 @@ export function deployFacts(d, worktree, deadline) {
   const missing = [];
   const head = git('rev-parse', '--verify', 'HEAD').trim();
   const tree = git('rev-parse', '--verify', 'HEAD^{tree}').trim();
-  // As tested-trees.mjs isClean, with a time limit: no change, no untracked file, no file git is told to skip.
-  const clean = git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none') === '' && !git('ls-files', '-v', '-z').split('\0').some((l) => /^([a-z]|S) /.test(l));
+  const clean = cleanTree(git);
   const ran = latest(worktree, tree, d.tests);
   if (!clean) missing.push('tests (the worktree has changes that are not committed, so no test run covers what would be deployed)');
   else if (!ran) missing.push(`tests (no run of "${d.tests}" is recorded for commit ${head.slice(0, 12)}: run it through done-check.mjs)`);

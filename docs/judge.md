@@ -17,7 +17,7 @@ preview, confirm line and yes as any loosening. Nothing changes until then.
 | `production` | a production deploy | the judge and a second check | a deploy the owner declared, whose tests, rollback and health check the code checked ("A production deploy" below) |
 | `delete` | a permanent delete | the judge and a second check | a backup the broker itself makes and checks just before ("A permanent delete" below) |
 | `send` | sending to other people: posts, email, public comments | the judge and a second check | all its text and its recipient, read by the code, fit one pattern the owner approved in advance, named by its number ("A send" below) |
-| `money` | new real money (for example paying an extra $3) | the owner, in the pane | never allowed by the judge |
+| `money` | new real money (for example paying an extra $3) | the owner, in the pane; or the judge and a second check, for a spend the owner declared | room in the monthly line the owner set, counted by the code ("A spend" below); any other money is never allowed by the judge |
 | `never` | typing passwords, cards or tokens, financial trades, CAPTCHAs | nobody: not movable | never allowed by the judge |
 
 A merge call keeps its own path in this first step: it runs only on the master's go (`goPush`, `goMerge`), which is
@@ -36,8 +36,8 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
    Otherwise nothing here runs.
 2. **Routine shapes.** A request `scripts/gate.mjs` reads as one of its listed routine shapes is allowed at once, as
    under `approvals auto` (by switch, proof `approvals-auto`). No model is called.
-3. **A declared deploy**, the owner's exact command ("A production deploy" below), is shown as row `production`, though
-   the reader below cannot read its script. **Any other request: only one the code reads whole is shown to the judge** (`admit()` in `scripts/judge.mjs`, `judgeGate()` in
+3. **A declared deploy or spend**, the owner's exact command ("A production deploy" and "A spend" below), is shown as row `production` or `money`, though
+   the reader below cannot read its script (a command declared as both is not shown). **Any other request: only one the code reads whole is shown to the judge** (`admit()` in `scripts/judge.mjs`, `judgeGate()` in
    `scripts/gate.mjs`). Everything else waits in the pane and no model is called. A request is shown when it is one of:
    - a `WebSearch`, or a `WebFetch` of another machine (row `send`);
    - a Bash or Monitor line that `gate.mjs` reads to its end, with exactly one gated step, alone on the line (after at
@@ -167,20 +167,20 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
    - the rows in play are the model's row and the row step 3 read from the request (every shown request has one: a
      `production`, `delete` or `send` label from `gate.mjs` cannot be talked down to `routine`, and only the own push
      starts at `routine`); every row in play must be satisfied, and the decision is logged under the strictest;
-   - no row in play is `money` or `never` (the code of step 4 holds what it can read of those two; a model that names
+   - no row in play is `never`, or `money` for anything but a declared spend whose facts the code checked (the code of step 4 holds what it can read of those two; a model that names
      either is a deny too);
    - `production` and `delete` were checked by the code for this very request: what a model writes about tests or a
      backup never counts, so a row only a model named is a deny; `send` carries a `pattern` number that is on the owner's list.
-8. **Second check.** For `production`, `delete` and `send`, a second call on another model gets the same evidence
+8. **Second check.** For `production`, `delete`, `send` and `money`, a second call on another model gets the same evidence
    (never the first answer) and must reach an allow that passes step 7 too, with the first model's row still in play:
    a second answer that calls the request `routine` still owes what the first row needs. A second answer that names
-   a `production`, `delete` or `send` row the first did not name, and the code did not put in play, is a deny: one
+   a `production`, `delete`, `send` or `money` row the first did not name, and the code did not put in play, is a deny: one
    model alone would have checked that row. Since every shown request
    but the own push carries one of those rows from the code, one model alone allows only that push.
 9. **The facts once more.** After both models allow, a deploy's facts are read again, by `broker.json` as it is then, and
    must be the ones the models saw, and so must a send's recipient and the hash of each file it publishes; for a delete the backup is made and checked now. A failure is a deny with its reason.
 10. **Record, then answer.** Before an allow is written, the switch is read again under the lock of `approvals.jsonl`:
-   the allow counts only when it is still `judge` at the same scope, with the same end and send patterns as when the
+   the allow counts only when it is still `judge` at the same scope, with the same end, monthly line and send patterns as when the
    request arrived (the calls can take minutes; a switch the owner set back meanwhile leaves the request in the pane,
    recorded as a deny with `error`). The allow is written to `approvals.jsonl` first; when it cannot be written, the
    request waits in the pane. Anything else (a deny, a row the judge may not allow, a timeout, a bad answer, `claude`
@@ -212,7 +212,8 @@ declared one (`kubectl apply`, `npm publish`) is a deny; an undeclared `npm run 
 - To declare one the owner asks Claude, who runs `node scripts/lib/judge-deploys.mjs --pin '<the object without
   sha256>'` (it prints the object with its pin, and the scripts it runs) and shows it for the owner's `broker.json`.
 - A request is the declared deploy only when its command is the same text, with no other option of the call, from the
-  root of a worktree of that repo.
+  root of a worktree of that repo. Any other call that names its command, its npm script or one of `files` (`node scripts/deploy.mjs | tail -5`, a
+  `cat` of it, by Bash or Monitor) waits in the pane, also when the gate reads it as routine; a listed folder counts beside `node`.
 
 An allow needs all of these, read by code (`scripts/lib/judge-deploys.mjs`):
 
@@ -272,20 +273,54 @@ For a send by `curl`, `wget` or `gh`, the code reads what is sent and to whom be
   can change the recipient or the body: when there is one, the send waits in the pane.
 - A `WebSearch` or `WebFetch` has no file: its whole text is in the request.
 
+## A spend
+
+New real money is spent without the owner only when both hold: the owner declared that very command, and the month's line has
+room for the most it can cost. A model that calls any other request money is still a deny.
+
+- **The line.** `approvals judge --money <USD>` sets how much a calendar month may cost, all scopes and workers together. It
+  is part of the confirmed change (`judge; money: 20; send: …`), so the owner's yes names it. With none, every spend waits in the pane.
+  Raising it takes a new yes; lowering it, with nothing else changed, takes none.
+- **The declaration**, in `broker.json` `judge.spends` (none by default):
+  `{"repo": "/Users/me/work/shop", "command": "npm run render", "maxUsd": 2.50, "files": ["scripts/render.sh"], "sha256": "<the pin>"}`.
+  `maxUsd` is the most one run can cost: the owner's word, since the code cannot see the bill. The other keys are a
+  deploy's, and so is the pin. To declare one the owner asks Claude, who runs `node scripts/lib/judge-spends.mjs --pin '<the object
+  without sha256>'` and shows it for the owner's `broker.json`. A command the gate reads as routine work is refused there: in
+  another spelling it would run by the switch, uncounted.
+- **An allow needs** the exact command from the root of a worktree of that repo, a clean worktree, the pinned scripts, room in the line, and
+  both models. The same is read again after they allow.
+- **Its scripts, any other way.** A command that names a file of a declared spend and is not the declared command (`node scripts/render.mjs`,
+  even a `cat` of it, by Bash or Monitor) waits in the pane: the switch does not allow it and no model is asked. `files` holds files, never a
+  folder: give them names of their own, since a common one (`index.mjs`) makes every line that names it wait.
+- **The count** is `approvals.jsonl` itself. An allowed spend's line carries `spend`: `cents` (always the full `maxUsd`), `n` (its number in
+  the month) and `total` (the month so far). It is counted and written in one step under the file's lock, so two spends at
+  once cannot both take the last room. The month is the local one of the line's own `at`.
+- **A month that cannot be counted is a deny,** never a low sum: the file cannot be read, does not start before the month (it was
+  turned over or trimmed, or onscope is new on this Mac: spends then start with the next month), holds a line of the month
+  that does not parse, or its numbers and totals do not follow. A changed time zone can move a line over the month's edge, so
+  the numbers no longer follow: that month is a deny too. The request's card in the pane and the weekly digest say which.
+
+## What reaches the judge from a background worker
+
+A background worker raises a request for a gate call only through an ask rule in its settings: under `judge` these are,
+beyond pushes and merges, the repo's declared deploys and spends, `curl` and `wget` to a listed host when the switch has a send
+pattern, and `git clean`. The list is made at the worker's start from `broker.json` `judge` by
+`skills/master/scripts/lib/judge-asks.mjs`, so a changed switch or config reaches a worker by a new start (`--fresh`).
+
 ## The switch
 
-- `approvals judge [--scope …] [--until YYYY-MM-DDTHH:MM] [--send "<pattern>"]…` through `scripts/safety.mjs`, by the
+- `approvals judge [--scope …] [--until YYYY-MM-DDTHH:MM] [--money <USD>] [--send "<pattern>"]…` through `scripts/safety.mjs`, by the
   safety skill's steps. It is a loosening: it counts only with the owner's yes mark.
 - It is stored as its own value, `"approvals": "judge"`, in `safety.json`. `judge` is a value of the approvals line
   only; on any other line it reads as `ask` with a warning. A broker or reader that does not know `judge` reads the
   switch as `ask` (fail closed): every request waits in the pane.
 - **Send patterns** are the owner's, in plain words (for example `a comment on a pull request of this repo that
   reports test results`). They are part of the confirmed change itself: the request, the confirm line and the log
-  entry's `to` read `judge[ until <time>][; send: <pattern>]…`, so the owner's yes names every pattern and no file a
+  entry's `to` read `judge[ until <time>][; money: <USD>][; send: <pattern>]…`, so the owner's yes names every pattern and no file a
   worker could write holds them. A pattern is one line of printable text, at most 200 characters, with no `;`, quote,
   `$`, backtick or backslash (it is shown inside a shell command), at most 20 of them. Changing the list is setting
   the switch again. With no pattern, every `send` request waits in the pane.
-- `safety show` prints `judge`, its end and its patterns.
+- `safety show` prints `judge`, its end, its monthly line and its patterns.
 
 ## The record: approvals.jsonl
 
@@ -296,7 +331,7 @@ One line per judge decision, next to today's lines:
 {"at":"…","worker":"refund","id":"…","kind":"request","what":"Bash: rm -rf data","decision":"deny","via":"broker","session":"…","by":"judge","row":"delete","reason":"delete needs a backup, and the check failed: data is not there","fallback":"pane"}
 ```
 
-A deny by the code's own check has no `model` when it came before any call. An allowed delete carries `backup`, the folder.
+A deny by the code's own check has no `model` when it came before any call. An allowed delete carries `backup`, the folder, and an allowed spend `spend` ("A spend" above).
 A failure carries `error` in place of the model's reason (`timed out`, `claude exited 1`, `the answer is not JSON`).
 `via: "broker"` keeps these lines out of the owner's decisions (`lastDecision`), as for the switch's own allows.
 The master pane shows why a waiting request was denied under its card, from that line's `second.reason` or
@@ -308,9 +343,10 @@ The master pane shows why a waiting request was denied under its card, from that
 first status of the week, or when the owner asks what the judge did, and tells the owner the first lines. It only reads.
 
 - **First lines:** how many requests were allowed and denied, how many of the denied the owner then allowed, and what looks
-  wrong: an allow in the `money` or `never` row or in no known row, one without the judge's own proof, a high-risk one no
-  second model agreed to, a delete with no backup or whose backup folder is gone, judge failures, and log lines that do not parse.
-- **Then:** counts by row; each allowed production, delete and send with both reasons and its backup; what was restored; each
+  wrong: a spend with no amount, a month's spending that cannot be counted, an allow in the `never` row or in no known row, one without the judge's own proof, a high-risk one no
+  second model agreed to, a delete with no backup or whose backup folder is gone, judge failures, and log lines that do not parse. In a month
+  with a spend, also how much new real money it came to at most.
+- **Then:** counts by row; each allowed money, production, delete and send with both reasons and its backup; what was restored; each
   denial the owner then allowed (a sign the judge is too strict); each failure.
 - **A denial the owner then allowed** is found by the worker, the broker's process id and the time (within 610 s), in the
   pane's event log or an allow from the master chat. The pane keeps that log for 7 days; when it starts later, or is not there, the
@@ -328,8 +364,8 @@ model. `tests/judge-golden.test.mjs` checks the runner with stub models.
 
 ## Config: broker.json
 
-`"judge": {"model": "claude-opus-5-6", "second": "claude-sonnet-5-6", "timeoutSeconds": 60, "hosts": [], "deploys": []}`,
-all optional; `deploys` is above. `timeoutSeconds` is 5 to 120. `hosts` is the owner's list of hosts a `curl` or `wget` may be shown for (step
+`"judge": {"model": "claude-opus-5-6", "second": "claude-sonnet-5-6", "timeoutSeconds": 60, "hosts": [], "deploys": [], "spends": []}`,
+all optional; `deploys` and `spends` are above. `timeoutSeconds` is 5 to 120. `hosts` is the owner's list of hosts a `curl` or `wget` may be shown for (step
 3): at most 50 names in lower case, each `host` or `host:port` (`"hooks.example.com"`, `"ci.example.com:8443"`), no
 pattern and no URL. The owner writes it: `broker.json` is one of the controls of step 4, so no request that names it
 reaches the judge. A value of the wrong kind stops the judge (the request waits in the pane) and says so on stderr.
@@ -337,15 +373,19 @@ reaches the judge. A value of the wrong kind stops the judge (the request waits 
 ## Threat model
 
 **What it stops.** A worker's request that breaks the gate table or leaves its destination from running unseen: the
-request is read by a model that did not write it, the high-risk rows by two, and the table's hard lines (money,
+request is read by a model that did not write it, the high-risk rows by two, and the table's hard lines (money outside a declared spend and the month's line,
 never-movable, a deploy whose tests, rollback or health check, or a delete whose backup, the code did not check, a missing pattern, a downgrade of the gate's own label) are held
-by code whatever the model says. A worker cannot turn the judge on, add a send pattern, declare a deploy or change its config: those
+by code whatever the model says. A worker cannot turn the judge on, add a send pattern, raise the monthly line, declare a deploy or a spend or change its config: those
 ride the owner's yes mark, and a request that names those files never reaches the judge.
 
 **What it does not stop.**
 - **A faked test record. This is the weakest link of a deploy's facts; know it before turning the switch on.** The
   tested-trees ledger is a plain file in the repo's git folder that the worker can write. A worker that adds a passing line
   by hand is believed: the ledger stops stale and forgotten test runs, not a worker that sets out to cheat.
+- **What a spend really costs.** `maxUsd` is the owner's word and one allow is one run of the command: a script that buys twice, or a
+  price that rose, is counted as one `maxUsd`. Only spends the judge allowed are counted, not what the owner allows in the pane.
+- **The end of the log cut off.** The count sees a missing first or middle line, not the last ones removed by hand; a worker's own
+  process can write the file as it can the rest of the owner's files.
 - **A steered remote.** Git's config is shared by the clone and its worktrees and a worker can write it, so `origin` (or a
   URL rewrite) can be pointed at another repo that answers with the worker's commit.
 - **A declared deploy that is itself bad,** or a rollback that fails when it is run: both are the owner's declaration.

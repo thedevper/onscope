@@ -8,7 +8,9 @@ import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ROWS, SECOND } from './judge.mjs';
 import { dataDir } from './lib/paths.mjs';
+import { isSpend, spentIn } from './lib/judge-spends.mjs';
 import { clean } from './lib/redact.mjs';
+import { usdText } from './lib/usd.mjs';
 
 const DAY = 24 * 3600_000;
 const WAIT_MS = 610_000; // the broker hook's limit: a request is answered in it or not at all
@@ -102,13 +104,24 @@ export function digest(D, now = Date.now()) {
   for (const r of allowed) {
     const bad = [];
     if (!ROWS.includes(r.row)) bad.push('no known row of the gate table');
-    if (r.row === 'money' || r.row === 'never') bad.push(`the ${r.row} row, which the judge may never allow`);
+    if (r.row === 'never') bad.push('the never row, which the judge may never allow');
+    if (r.row === 'money' && !Number.isInteger(r.spend?.cents)) bad.push('new real money with no amount on record');
     if (r.proof !== 'approvals-judge') bad.push('the mark of a real judge allow is missing');
     if (SECOND.has(r.row) && (!r.second || r.second.error)) bad.push('no second model agreed');
     if (r.row === 'delete' && !r.backup) bad.push('no backup is on record');
     if (backups.get(r) === 'gone') bad.push('its backup folder is gone');
     if (backups.get(r) === 'not read') bad.push('its backup folder could not be read');
     if (bad.length) wrong.push(`allowed, but ${bad.join('; ')}: ${what(r)}`);
+  }
+  // The month's spending, counted as the judge counts it: a count that fails is said, never shown as low.
+  let spent = '';
+  if (log?.rows.some(isSpend)) {
+    try {
+      const { n, cents } = spentIn(join(D, 'approvals.jsonl'), now);
+      spent = `New real money this month: at most $${usdText(cents)} in ${n} run(s).`;
+    } catch (err) {
+      wrong.push(`${plain(err.message)}. Until next month no spend is allowed`);
+    }
   }
   if (failures.length) wrong.push(`${failures.length} request(s) waited because the judge failed (listed under Failures)`);
 
@@ -134,6 +147,7 @@ export function digest(D, now = Date.now()) {
 
   const out = [title];
   out.push(`Allowed: ${allowed.length}. Denied: ${denied.length} (${pane.includes(null) ? 'how many you then allowed is not known' : `${overruled.length} of them you then allowed yourself, as far as the logs show`}).`);
+  if (spent) out.push(spent);
   out.push(wrong.length ? `Looks wrong: ${wrong.length}` : 'Looks wrong: nothing found.');
   for (const w of wrong) out.push(`  ! ${w}`);
   for (const n of notes) out.push(`Note: ${n}`);
@@ -148,8 +162,8 @@ export function digest(D, now = Date.now()) {
     }
   }
   // Every allow but the plain push of a worker's own branch and quota.
-  section('Allowed: production, delete, send', allowed.filter((r) => r.row !== 'routine' && r.row !== 'quota'), (r) => [
-    `  ${plain(r.row)} | ${what(r)}`,
+  section('Allowed: money, production, delete, send', allowed.filter((r) => r.row !== 'routine' && r.row !== 'quota'), (r) => [
+    `  ${plain(r.row)} | ${what(r)}${Number.isInteger(r.spend?.cents) ? ` | at most $${usdText(r.spend.cents)}` : ''}`,
     `    why: ${plain(r.reason)}`,
     ...(r.second ? [`    second model: ${plain(r.second.reason ?? r.second.error)}`] : []),
     ...(r.backup ? [`    backup: ${plain(basename(String(r.backup)))} (${backups.get(r)})`] : []),

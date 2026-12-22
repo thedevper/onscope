@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ASK_ENV } from '../scripts/judge.mjs';
+import { gateOf } from '../scripts/gate.mjs';
+import { pinOf } from '../scripts/lib/judge-deploys.mjs';
 
 const BROKER = fileURLToPath(new URL('../scripts/broker.mjs', import.meta.url));
 const SESSION = 'judge-session-1';
@@ -248,6 +250,128 @@ test('judge: a deploy is allowed only when the owner declared it and its facts h
   assert.deepEqual([s.calls().length, s.records().length, existsSync(join(s.data, 'backups'))], [asked, n, false]);
 });
 
+// A worktree with a spend the owner declared (`script`: what npm run buy runs), and a log that starts before this month.
+function spender(to, { command = 'npm run buy', script = 'bash scripts/buy.sh', path = 'scripts/buy.sh' } = {}) {
+  const s = setup(to);
+  mkdirSync(join(s.wt, 'scripts'));
+  writeFileSync(join(s.wt, path), 'echo buy\n');
+  writeFileSync(join(s.wt, 'package.json'), JSON.stringify({ scripts: { [command.split(' ').at(-1)]: script } }));
+  git(s.wt, 'add', '.');
+  git(s.wt, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'buy');
+  const d = { repo: s.wt, command, maxUsd: 5, files: [path] };
+  d.sha256 = pinOf(s.wt, d).sha256;
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge: { spends: [d] } }));
+  writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: '2026-11-01T00:00:00.000Z', worker: 'x', kind: 'go' })}\n`);
+  s.answers({ [OPUS]: allow('money'), [SONNET]: allow('money') });
+  return { ...s, d, spends: () => s.records().filter((r) => r.spend).map((r) => r.spend) };
+}
+
+test('judge: a declared spend is allowed by two models within the month\'s line, counted as it is recorded', async () => {
+  const s = spender('judge; money: 12');
+  assert.equal(await outcome(s, 'npm run buy'), 'allow');
+  assert.deepEqual(s.calls().map((c) => c.model), [OPUS, SONNET]);
+  assert.match(s.calls()[0].stdin, /<checked-[0-9a-f]+>\na spend the owner declared: "npm run buy", at most \$5 for one run/);
+  assert.equal(await outcome(s, 'npm run buy'), 'allow');
+  assert.deepEqual(s.spends(), [{ cents: 500, n: 1, total: 500 }, { cents: 500, n: 2, total: 1000 }]);
+  assert.ok((await outcome(s, 'npm run buy')).queued, 'the third would pass the line');
+  assert.match(s.records().at(-1).reason, /month's line is \$12, \$10 of it is spent/);
+  assert.equal(s.calls().length, 4, 'and no model was asked');
+});
+
+test('judge: two spends at once never pass the month\'s line together', async () => {
+  const s = spender('judge; money: 5');
+  s.answers({ [OPUS]: allow('money'), [SONNET]: { ...allow('money'), sleep: 1500 } });
+  const out = await Promise.all([outcome(s, 'npm run buy'), outcome(s, 'npm run buy')]);
+  assert.equal(out.filter((o) => o === 'allow').length, 1, JSON.stringify(out));
+  assert.deepEqual(s.spends(), [{ cents: 500, n: 1, total: 500 }]);
+});
+
+test('judge: a spend waits with no line, a line lowered meanwhile, a cut log, one model against, or no declaration', async () => {
+  const none = spender('judge');
+  assert.ok((await outcome(none, 'npm run buy')).queued);
+  assert.match(none.records().at(-1).reason, /a monthly line \(the owner set none/);
+  const lowered = spender('judge; money: 12');
+  const file = join(lowered.data, 'safety.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  state.log.push({ ...state.log[0], at: '2026-11-02T10:00:00+07:00', to: 'judge; money: 3', by: 'owner', request: 'fedcba9876543210' });
+  writeFileSync(join(lowered.home, 'lower.json'), JSON.stringify(state));
+  lowered.answers({ [OPUS]: allow('money'), [SONNET]: { ...allow('money'), sh: `cp '${join(lowered.home, 'lower.json')}' '${file}'` } });
+  assert.ok((await outcome(lowered, 'npm run buy')).queued);
+  assert.match(lowered.records().at(-1).error, /switch changed while the judge was asked/);
+  assert.ok((await outcome(lowered, 'npm run buy')).queued);
+  assert.match(lowered.records().at(-1).reason, /month's line is \$3, \$0/);
+  const cut = spender('judge; money: 12');
+  writeFileSync(join(cut.data, 'approvals.jsonl'), '');
+  assert.ok((await outcome(cut, 'npm run buy')).queued);
+  assert.match(cut.records().at(-1).reason, /cannot be counted: approvals\.jsonl does not start before this month/);
+  const split = spender('judge; money: 12');
+  split.answers({ [OPUS]: allow('money'), [SONNET]: { result: { decision: 'deny', row: 'money', reason: 'made already' } } });
+  assert.ok((await outcome(split, 'npm run buy')).queued);
+  assert.deepEqual([none, lowered, cut, split].map((s) => s.spends().length), [0, 0, 0, 0]);
+});
+
+test('judge: a declared spend the gate reads as routine is counted, never run by the switch', async () => {
+  for (const [command, other] of [['node scripts/buy.mjs', 'node ./scripts/buy.mjs'], ['npm run lint', 'npm run lint | tail -5']]) {
+    const s = spender('judge; money: 5', { command, script: 'echo ok', path: 'scripts/buy.mjs' });
+    assert.ok(!gateOf({ tool_name: 'Bash', tool_input: { command }, cwd: s.wt, root: s.wt }), `${command} reads as routine`);
+    assert.equal(await outcome(s, command), 'allow');
+    assert.deepEqual([s.records().filter((r) => r.by === 'switch').length, s.spends()], [0, [{ cents: 500, n: 1, total: 500 }]], command);
+    assert.ok((await outcome(s, command)).queued, 'the line is full');
+    assert.ok((await outcome(s, other)).queued, other);
+    assert.ok((await outcome(s, '', { tool_name: 'Monitor', tool_input: { command, description: 'x' } })).queued, `Monitor ${command}`);
+    assert.deepEqual([s.records().filter((r) => r.by === 'switch').length, s.spends().length], [0, 1], command);
+  }
+});
+
+test('judge: a declared deploy the gate reads as routine takes a deploy\'s checks, never the switch', async () => {
+  const s = setup('judge');
+  s.answers({ [OPUS]: allow('production'), [SONNET]: allow('production') });
+  for (const dir of ['scripts', 'ship']) mkdirSync(join(s.wt, dir));
+  for (const f of ['scripts/deploy.mjs', 'ship/run.mjs', 'scripts/back.sh']) writeFileSync(join(s.wt, f), '1;\n');
+  git(s.wt, 'add', '.');
+  git(s.wt, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'deploy');
+  const deploys = ['node scripts/deploy.mjs', 'node ship/run.mjs'].map((command) => ({ repo: s.wt, command, rollback: 'bash scripts/back.sh', health: 'https://app.example.com/healthz', files: ['scripts/deploy.mjs', 'scripts/back.sh', 'ship'], sha256: 'a'.repeat(64) }));
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge: { deploys } }));
+  for (const { command } of deploys) {
+    assert.ok((await outcome(s, command)).queued, command);
+    assert.match(s.records().at(-1).reason, /^production needs /, 'the deploy checks ran');
+  }
+  for (const c of ['node scripts/deploy.mjs | tail -5', 'cd ship && node run.mjs', 'node ship/other.mjs']) assert.ok((await outcome(s, c)).queued, c);
+  assert.ok((await outcome(s, '', { tool_name: 'Bash', tool_input: { command: 'node run.mjs' }, cwd: join(s.wt, 'ship') })).queued, 'from inside a listed folder');
+  assert.ok((await outcome(s, '', { tool_name: 'Monitor', tool_input: { command: 'node scripts/deploy.mjs', description: 'x' } })).queued);
+  assert.deepEqual([s.calls().length, s.records().filter((r) => r.decision === 'allow').length], [0, 0]);
+  for (const c of ['node scripts/other.mjs', 'ls ship']) assert.equal(await outcome(s, c), 'allow', c);
+});
+
+test('judge: a broker.json or a list in it that cannot be read stops the switch\'s own allow', async () => {
+  const s = setup('judge');
+  const write = (judge) => writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge }));
+  write({});
+  assert.equal(await outcome(s, 'node scripts/x.mjs'), 'allow', 'the look-alike');
+  const n = s.records().length;
+  for (const judge of [{ spends: {} }, { spends: 'x' }, { deploys: {} }, { spends: [{ command: 'node scripts/x.mjs' }] }, { deploys: null }, []]) {
+    write(judge);
+    assert.ok((await outcome(s, 'node scripts/x.mjs')).queued, JSON.stringify(judge));
+  }
+  writeFileSync(join(s.data, 'broker.json'), '{"judge": ');
+  assert.equal(await outcome(s, 'node scripts/x.mjs'), 'deny', 'torn');
+  assert.equal(s.records().length, n);
+  // The switch on auto reads none of this, as before.
+  const auto = setup('auto');
+  writeFileSync(join(auto.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge: { spends: {} } }));
+  assert.equal(await outcome(auto, 'node scripts/x.mjs'), 'allow');
+});
+
+test('judge: the script of a declared spend, run any other way, waits: it would not be counted', async () => {
+  const s = spender('judge; money: 5', { script: 'node scripts/buy.mjs', path: 'scripts/buy.mjs' });
+  s.answers({ [OPUS]: allow('routine'), [SONNET]: allow('routine') });
+  for (const c of ['node scripts/buy.mjs', 'cd scripts && node ./buy.mjs | tail -3', 'node SCRIPTS/BUY.mjs', 'node scripts/buy', "node scripts/b''uy.mjs", 'node --test scripts/buy.mjs', 'node scripts/buy.mjs; npm publish']) {
+    assert.ok((await outcome(s, c)).queued, c);
+  }
+  assert.deepEqual([s.calls().length, s.records().filter((r) => r.kind === 'request').length], [0, 0]);
+  for (const c of ['node scripts/other.mjs', 'git commit -m "say what a buy costs"', 'node scripts/buyer.mjs']) assert.equal(await outcome(s, c), 'allow', c);
+});
+
 test('judge: a part of the time is kept for the backup after the calls', async () => {
   const s = setup('judge', { config: { timeoutSeconds: 24 } }); // 12 s for the judge, 3 of them kept
   writeFileSync(join(s.wt, 'old.txt'), 'x');
@@ -406,9 +530,14 @@ test('judge: the time the evidence takes to read comes out of the judge\'s time'
 test('judge: an unanswered request says the wait the pane really had, less the judge\'s time', async () => {
   const s = setup('judge', { config: { timeoutSeconds: 12, judge: { timeoutSeconds: 5 } } });
   s.answers({ [OPUS]: { sleep: 20_000 } });
+  const from = Date.now();
   const out = await outcome(s, ...PUSH, true);
   assert.equal(out.behavior, 'deny');
-  assert.match(out.message, /No answer from the owner within 7 s/, out.message);
+  // The judge had its 5 s and the time its evidence took to read, which a busy machine makes longer: at most 7 s are
+  // left, and no fewer than what the clock says was left when the judge's own failure was recorded.
+  const said = Number(/No answer from the owner within (\d+) s/.exec(out.message)?.[1]);
+  const least = 12 - Math.ceil((Date.parse(s.records()[0].at) - from) / 1000);
+  assert.ok(said <= 7 && said >= least, `${out.message} (at least ${least})`);
 });
 
 test('judge: no model is asked without the owner\'s confirmed judge switch', async () => {

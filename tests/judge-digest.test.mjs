@@ -53,7 +53,7 @@ test('digest: an allow the table does not permit is among the first lines', () =
     ],
   });
   const head = top(digest(D, NOW).text);
-  for (const re of [/Looks wrong: 7\n/, /the money row, which the judge may never allow/, /no second model agreed/, /no backup is on record/, /mark of a real judge allow is missing/, /backup folder is gone/, /no known row/, /1 line\(s\) of approvals\.jsonl do not parse/]) assert.match(head, re);
+  for (const re of [/Looks wrong: 8\n/, /spending cannot be counted/, /new real money with no amount on record/, /no second model agreed/, /no backup is on record/, /mark of a real judge allow is missing/, /backup folder is gone/, /no known row/, /1 line\(s\) of approvals\.jsonl do not parse/]) assert.match(head, re);
 });
 
 test('digest: a denial the owner then allowed is paired by worker, broker process and time', () => {
@@ -106,6 +106,19 @@ test('digest: a pane log with no readable time, and a backup folder it may not r
     assert.match(top(r.text), /its backup folder could not be read/);
   } finally {
     chmodSync(join(D, 'backups', 'b-1'), 0o700);
+  }
+});
+
+test('digest: the month\'s new real money is a first line, and a broken count is said, not shown', () => {
+  const old = { ...deny(Date.parse('2026-11-30T00:00:00Z'), 9) };
+  const spend = (ms, pid, cents, n, total) => allow(ms, pid, { row: 'money', what: 'Bash: npm run buy', spend: { cents, n, total } });
+  const ok = digest(data({ log: [old, spend(T, 1, 500, 1, 500), spend(T + 1000, 2, 250, 2, 750)] }), NOW).text;
+  assert.match(top(ok), /New real money this month: at most \$7\.50 in 2 run\(s\)\.\nLooks wrong: nothing found/);
+  assert.match(ok, /money \| .*npm run buy \| at most \$2\.50/);
+  for (const log of [[old, spend(T + 1000, 2, 250, 2, 750)], [spend(T, 1, 500, 1, 500)]]) {
+    const { text } = digest(data({ log }), NOW);
+    assert.match(top(text), /spending cannot be counted/);
+    assert.doesNotMatch(top(text), /at most/);
   }
 });
 

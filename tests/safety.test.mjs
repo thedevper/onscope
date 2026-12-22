@@ -2037,6 +2037,61 @@ test('judge: approvals judge is confirmed with its end and send patterns, shown,
   writeFileSync(join(safetyFile, '..', 'safety.confirmed.json'), JSON.stringify(marks));
   assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask');
 });
+test('judge: a monthly line needs the owner\'s yes to set or raise, none to lower, and never revives an ended switch', () => {
+  const { repo, env, safetyFile, safetyCli, owner } = sandbox();
+  const now = () => {
+    const text = safetyCli('show', '--cwd', repo).stdout;
+    return [/approvals +(\w+)/.exec(text)[1], /new real money: at most \$([\d.]+) a calendar month/.exec(text)?.[1] ?? 'none', /send pattern 1: (.*)/.exec(text)?.[1] ?? 'none'];
+  };
+  const judge = (money, send = 'p1') => ['approvals', 'judge', '--scope', 'global', ...(money ? ['--money', money] : []), '--send', send];
+  const pre = arm(env, judge('20.5'), 'test-session-money-a');
+  assert.ok(pre.stdout.includes('confirm approvals judge; money: 20.50; send: p1 global (request'), pre.stdout + pre.stderr);
+  assert.ok(pre.stdout.includes("--scope 'global' --money 20.50 --send 'p1' --yes"), pre.stdout);
+  assert.equal(owner(...judge('20')).code, 0);
+  assert.deepEqual(now(), ['judge', '20', 'p1']);
+  // Raising it, or lowering it with another change, takes a yes.
+  for (const args of [judge('21'), judge('10', 'p2'), [...judge('10'), '--until', '2099-01-01T00:00']]) assert.equal(safetyCli('set', ...args, '--yes').code, 2, args.join(' '));
+  assert.deepEqual(now(), ['judge', '20', 'p1']);
+  // Lowering it alone does not, twice over; back up does.
+  for (const m of ['10', '5']) {
+    const res = safetyCli('set', ...judge(m), '--yes');
+    assert.equal(res.code, 0, res.stderr);
+    assert.deepEqual(now(), ['judge', m, 'p1']);
+  }
+  assert.equal(safetyCli('set', ...judge('10'), '--yes').code, 2);
+  assert.equal(safetyCli('set', ...judge(), '--yes').code, 0);
+  assert.deepEqual(now(), ['judge', 'none', 'p1']);
+  // Entries written by hand: a higher line, or a lower one after the owner went back to ask, count as nothing.
+  const kept = load(safetyFile);
+  const forge = (...tos) => {
+    const s = structuredClone(kept);
+    tos.forEach((to, k) => s.log.push({ ...s.log.at(-1), to, request: `00000000000000a${k}` }));
+    writeFileSync(safetyFile, JSON.stringify(s));
+    return now()[0];
+  };
+  assert.equal(forge('judge; money: 1; send: p1'), 'ask', 'higher than none');
+  assert.equal(forge('ask', 'judge; send: p1'), 'ask');
+  for (const odd of ['judge; money: 0; send: p1', 'judge; money: 05; send: p1', 'judge; money: 2.5; send: p1', 'auto; money: 1']) assert.equal(forge(odd), 'ask', odd);
+});
+test('judge: a lower monthly line does not take in folders added to the domain since the yes', () => {
+  const { home, repo, domainFile, safetyCli, owner } = sandbox();
+  const more = join(home, 'more');
+  mkdirSync(more);
+  const judge = (m) => ['approvals', 'judge', '--scope', 'domain:shop-demo', '--money', m];
+  const folders = (...list) => writeFileSync(domainFile, `---\nname: shop-demo\nkind: tech\nfolders:\n${list.map((f) => `  - ${f}\n`).join('')}---\n`);
+  folders(repo);
+  assert.equal(owner(...judge('20')).code, 0);
+  folders(repo, more);
+  assert.equal(safetyCli('set', ...judge('10'), '--yes').code, 2);
+  assert.match(safetyCli('show', '--cwd', more).stdout, /approvals +ask/);
+  folders(repo);
+  assert.equal(safetyCli('set', ...judge('10'), '--yes').code, 0, 'the same folders: no yes needed');
+});
+test('judge: --money goes only with approvals judge and is a plain amount', () => {
+  const { safetyCli } = sandbox();
+  assert.match(safetyCli('preview', 'approvals', 'auto', '--money', '5').stderr, /--money goes only with approvals judge/);
+  for (const m of ['-5', '5 USD', '1e3', '1.234', '$5', '']) assert.match(safetyCli('preview', 'approvals', 'judge', '--money', m).stderr, /must be US dollars a month/, m);
+});
 test('judge: the value goes only with approvals, --send only with judge, and a pattern is one plain line', () => {
   const { safetyCli } = sandbox();
   for (const [args, re] of [

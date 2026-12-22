@@ -5,7 +5,7 @@
 //   node scripts/safety.mjs preview <line> <ask|auto|off> [--scope global|repo[:<folder>]|domain:<name>] [--cwd <dir>]
 //   node scripts/safety.mjs set <line> <ask|auto|off> [--scope ...] [--cwd <dir>] --yes
 //   approvals takes ask, auto or judge; auto and judge take --until <YYYY-MM-DDTHH:MM>, judge takes --send "<pattern>"
-//   once per send pattern (docs/judge.md)
+//   once per send pattern and --money <USD> for its monthly line of new real money (docs/judge.md)
 //   (the value unset removes this scope's switch, so the line follows the next scope again)
 //
 // Only the owner changes a switch. Loosening a line (auto, off) needs the owner's own yes, typed
@@ -22,6 +22,7 @@ import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
+import { centsOf, usdText } from './lib/usd.mjs';
 import { argsKey, bindMark, confirmText, marked, marksPath, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, storedSwitch, VALUES } from './safety-lines.mjs';
 import { withLock } from './lib/lock.mjs';
@@ -152,24 +153,34 @@ export const loosening = (line, value) => value === 'off' || value === 'auto' ||
 // in the request, the confirm line and the log entry, so the owner's yes names the end and set cannot drop it.
 export const UNTIL = /^\d{4}-\d\d-\d\dT\d\d:\d\d$/;
 // docs/judge.md: approvals judge carries its end the same way, and the owner's send patterns after it, so `to` reads
-// "judge[ until <local time>][; send: <pattern>]…" and the owner's yes names every pattern. A pattern is one line of
+// "judge[ until <local time>][; money: <USD a month>][; send: <pattern>]…" and the owner's yes names all of it. A pattern is one line of
 // printable text, at most 200 characters, with no ; (the separator) and no quote, $, backtick or backslash (it is
 // shown in a shell command the owner's yes is bound to).
 export const SEND_PATTERN = /^(?! )[^\p{C}\u2028\u2029;$`"'\\]{1,200}(?<! )$/u;
 export const SEND_MAX = 20;
-const TO = new RegExp(`^(auto|judge)(?: until (${UNTIL.source.slice(1, -1)}))?((?:; send: [^;\\r\\n]+)*)$`);
-// What an approvals log entry's `to` sets: { value, until, send }, or undefined for any other text (ask among them).
+const TO = new RegExp(`^(auto|judge)(?: until (${UNTIL.source.slice(1, -1)}))?(?:; money: ([\\d.]+))?((?:; send: [^;\\r\\n]+)*)$`);
+// What an approvals log entry's `to` sets: { value, until, money (cents), send }, or undefined for any other text (ask among them).
 function toOf(to) {
   const m = typeof to === 'string' ? TO.exec(to) : null;
-  if (!m || (m[1] === 'auto' && m[3])) return undefined;
-  return { value: m[1], until: m[2], send: m[3] ? m[3].split('; send: ').slice(1) : [] };
+  if (!m || (m[1] === 'auto' && (m[3] || m[4]))) return undefined;
+  const money = m[3] === undefined ? 0 : centsOf(m[3]);
+  if (m[3] !== undefined && (!money || usdText(money) !== m[3])) return undefined; // one spelling: 20, 2.50
+  return { value: m[1], until: m[2], money, send: m[4] ? m[4].split('; send: ').slice(1) : [] };
 }
-const toText = (value, until, send = []) => `${value}${until ? ` until ${until}` : ''}${send.map((p) => `; send: ${p}`).join('')}`;
+const toText = (value, until, { money = 0, send = [] } = {}) => `${value}${until ? ` until ${until}` : ''}${money ? `; money: ${usdText(money)}` : ''}${send.map((p) => `; send: ${p}`).join('')}`;
+// Whether `to` is the judge switch `was` with a lower monthly line and nothing else changed.
+const lowers = (to, was) => {
+  const [a, b] = [toOf(to), toOf(was)];
+  return Boolean(a && b && a.value === 'judge' && a.money < b.money && toText('judge', a.until, { send: a.send }) === toText(b.value, b.until, { send: b.send }));
+};
 const lastEntry = (state, scope, line) => (state.log ?? []).findLast((e) => e?.scope === scope && e?.line === line);
 export function confirmed(state, scope, line, value, marks) {
   if (!loosening(line, value)) return true;
-  const last = lastEntry(state, scope, line);
+  let last = lastEntry(state, scope, line);
   const to = line === 'approvals' ? toOf(last?.to)?.value === value : last?.to === value;
+  // A lower monthly line needs no yes: entries that only lower the one before them stand on that one's mark.
+  const all = line === 'approvals' ? (state.log ?? []).filter((e) => e?.scope === scope && e?.line === line) : [];
+  while (all.length > 1 && !marked(last, state.log, marks) && lowers(last.to, all.at(-2).to)) (all.pop(), (last = all.at(-1)));
   return Boolean(last && to && marked(last, state.log, marks));
 }
 // The end of a scope's switch for a line (ms since the epoch, a local time as written), or undefined for none.
@@ -178,11 +189,11 @@ export function endOf(state, scope, line) {
   const until = toOf(lastEntry(state, scope, line)?.to)?.until;
   return until ? Date.parse(until) : undefined;
 }
-// The owner's send patterns of a scope's approvals judge switch, as its confirmed log entry names them (the caller has
+// The owner's send patterns and monthly line (cents, 0 for none) of a scope's approvals judge switch, as its confirmed log entry names them (the caller has
 // already read the switch as judge in force there, through effective()).
 export function judgeOf(state, scope) {
   const to = toOf(lastEntry(state, scope, 'approvals')?.to);
-  return { send: to?.value === 'judge' ? to.send : [] };
+  return to?.value === 'judge' ? { money: to.money, send: to.send } : { money: 0, send: [] };
 }
 
 // The yes marks and why they cannot be used, in one read. readMarks() takes a marks file that cannot be read,
@@ -406,7 +417,7 @@ function parseArgs(argv) {
     const a = argv[k];
     if (a === '--yes') args.yes = true;
     else if (a === '--json') args.json = true;
-    else if (['--scope', '--source', '--cwd', '--until'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
+    else if (['--scope', '--source', '--cwd', '--until', '--money'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
     else if (a === '--send') (args.send ??= []).push(argv[++k] ?? '');
     else if (a.startsWith('--')) throw new Error(`unknown option "${a}"`);
     else args._.push(a);
@@ -446,7 +457,8 @@ function show(args, tidy) {
     const what = line === 'push' && scope === 'default' ? 'default: own branch only; set push auto to cover other branches' : scope;
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${what}${until ? `, until ${until.slice(0, 16)}` : ''})`);
     if (line === 'approvals' && value === 'judge') {
-      const { send } = judgeOf(state, scope);
+      const { money, send } = judgeOf(state, scope);
+      console.log(money ? `    new real money: at most $${usdText(money)} a calendar month, on the spends declared in broker.json` : '    no monthly line: every request that spends new real money waits in the pane');
       send.forEach((p, k) => console.log(`    send pattern ${k + 1}: ${p}`));
       if (!send.length) console.log('    no send pattern: every request that sends to other people waits in the pane');
     }
@@ -476,7 +488,7 @@ function show(args, tidy) {
 
 // A shell word in single quotes, so a printed command line never runs a value as code.
 const sq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
-const cli = (line, value, scope, until, send = []) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)}${until ? ` --until ${sq(until)}` : ''}${send.map((p) => ` --send ${sq(p)}`).join('')} --yes`;
+const cli = (line, value, scope, until, { money = 0, send = [] } = {}) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)}${until ? ` --until ${sq(until)}` : ''}${money ? ` --money ${usdText(money)}` : ''}${send.map((p) => ` --send ${sq(p)}`).join('')} --yes`;
 
 // The scope key for --scope: global, repo (the repo at --cwd), repo:<absolute folder in it>
 // (a stored key repo:<common dir> names itself; to remove a switch, the key as show prints it is taken
@@ -539,7 +551,10 @@ function setUnlocked(args, write, key) {
   if (send.length > SEND_MAX) throw new Error(`at most ${SEND_MAX} send patterns`);
   for (const p of send) if (!SEND_PATTERN.test(p)) throw new Error(`--send ${JSON.stringify(p)} must be one line of printable text, at most 200 characters, with no ; quote, $, backtick or backslash`);
   if (new Set(send).size !== send.length) throw new Error('a send pattern is given twice');
-  const to = toText(value, until, send);
+  if (args.money !== undefined && value !== 'judge') throw new Error('--money goes only with approvals judge');
+  const money = args.money === undefined ? 0 : centsOf(args.money);
+  if (money === undefined) throw new Error(`--money ${JSON.stringify(args.money)} must be US dollars a month, such as 20 or 2.50 (0 for none)`);
+  const to = toText(value, until, { money, send });
   let state;
   try {
     state = readSafetyStrict();
@@ -589,9 +604,9 @@ function setUnlocked(args, write, key) {
   const back = !unset && fromScope !== scope && (from === value || fromUntil || !fallback) ? UNSET : from;
   // A timed auto goes back with its end, never as a plain auto that would not end.
   const backUntil = back === from ? fromUntil?.slice(0, 16) : undefined;
-  // A judge goes back with its send patterns: they are part of what the owner confirmed.
-  const backSend = back === from && from === 'judge' ? judgeOf(state, fromScope).send : [];
-  const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${toText(back, backUntil, backSend)} for ${scope}"`;
+  // A judge goes back with its monthly line and send patterns: they are part of what the owner confirmed.
+  const backJudge = back === from && from === 'judge' ? judgeOf(state, fromScope) : {};
+  const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${toText(back, backUntil, backJudge)} for ${scope}"`;
   // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
   if (state.switches[scope]?.[line] === value && lastEntry(state, scope, line)?.to === to && confirmed(state, scope, line, value, marks) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
@@ -608,7 +623,10 @@ function setUnlocked(args, write, key) {
   let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
   // Removing a switch always counts as loosening: what the line falls back to depends on the folder (a
   // project switch can cover a repo), so removing even an "ask" can let a looser value through.
-  const loosens = unset || loosening(line, value);
+  // A lower monthly line on a confirmed judge switch, with nothing else changed (a domain's folders are read again
+  // above), only tightens it.
+  const lowered = line === 'approvals' && state.switches[scope]?.[line] === value && confirmed(state, scope, line, value, marks) && lowers(to, lastEntry(state, scope, line)?.to) && (!domain || JSON.stringify(next.domains[domain]) === JSON.stringify(state.domains?.[domain]));
+  const loosens = unset || (loosening(line, value) && !lowered);
   if (write && loosens) {
     const why = {};
     const mark = takeMark({ scope, line, to }, key, why);
@@ -684,7 +702,7 @@ function setUnlocked(args, write, key) {
         }
         console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  ${confirmText({ line, to, scope })} (request ${request})`);
       }
-      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope, until, send)}\nUndo after applying: ${undo} (${cli(line, back, scope, backUntil, backSend)}).`);
+      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope, until, { money, send })}\nUndo after applying: ${undo} (${cli(line, back, scope, backUntil, backJudge)}).`);
       return;
     }
     before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
@@ -693,7 +711,7 @@ function setUnlocked(args, write, key) {
     writeJsonAtomic(file, next);
     if (settingsChange && !seen) mkdirSync(dirname(path), { recursive: true });
     if (settingsChange) withLock(settingsPath(), () => writeJsonAtomic(path, after, { unchangedSince: seen ?? null })); // the lock setup and compose take too
-    console.log(`\nWritten. Undo: ${undo} (${cli(line, back, scope, backUntil, backSend)}).`);
+    console.log(`\nWritten. Undo: ${undo} (${cli(line, back, scope, backUntil, backJudge)}).`);
   } catch (err) {
     if (wrote) {
       try {

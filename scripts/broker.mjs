@@ -764,12 +764,20 @@ async function approvalsAuto(input, worker, D) {
   try {
     const a = await approvalsHere(input, worker);
     if (!a || a.gate || (a.value !== 'auto' && a.value !== 'judge')) return false;
+    if (a.value === 'judge' && (await ofDeclared(input, D))) return false; // judged() checks it or leaves it waiting
     await recordAllow(input, worker, D, { by: 'switch', proof: 'approvals-auto' });
     return true;
   } catch (err) {
     process.stderr.write(`onscope broker: approvals auto did not apply (${String(err?.message ?? err).split('\n')[0]})\n`);
     return false;
   }
+}
+// Whether the call is a deploy or a spend the owner declared (broker.json judge), or names a script of one (namesDeclared). A
+// broker.json that is there and does not parse, or whose judge part is not valid, throws: what it declares is not known.
+async function ofDeclared(input, D) {
+  const { configOf, namesDeclared } = await import('./judge.mjs');
+  const { deploys, spends } = configOf(readJson(join(D, 'broker.json')));
+  return namesDeclared(input, [...deploys, ...spends]);
 }
 // The approvals switch in force at the worker's worktree and the gate the request hits there, or undefined when no
 // scope holds an auto or judge switch or the worker has no worktree.
@@ -796,14 +804,16 @@ async function judged(input, worker, D, cfg, { held, asks, deadline }) {
   try {
     if (held) return false; // a merge call runs only on the master's go: the judge never sees it
     const a = await approvalsHere(input, worker);
-    if (!a || a.value !== 'judge' || !a.gate) return false;
+    if (!a || a.value !== 'judge') return false;
+    a.gate ||= (await ofDeclared(input, D)) && 'a deploy or a spend the owner declared';
+    if (!a.gate) return false;
     const lib = await import('./judge.mjs');
     // The one push the judge is shown, as a routine request: the plain push of the worker's own branch that passes
     // every check ownPush makes of one (ownLease), in a session whose permission mode left it waiting. Any other push
     // (another branch, a delete, a force, a refused config) is a stop.
     const ownPush = () => Boolean(ownLease({ ...input, permission_mode: 'bypassPermissions' }, worker, PUSH));
     const config = lib.configOf(cfg);
-    const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: config.deploys });
+    const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: config.deploys, spends: config.spends });
     if (seen.stop) {
       process.stderr.write(`onscope broker: the judge was not asked (${seen.stop})\n`);
       return false;
@@ -811,14 +821,15 @@ async function judged(input, worker, D, cfg, { held, asks, deadline }) {
     const approve = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
     const { defaults, effective, judgeOf, readSafety, scopesFor } = await import('./safety.mjs');
-    const { send } = judgeOf(a.state, a.scope);
-    // The switch as the owner confirmed it: its value, scope, end and send patterns.
+    const { send, money: limit } = judgeOf(a.state, a.scope);
+    // The switch as the owner confirmed it: its value, scope, end, monthly line and send patterns.
     const switchOf = (state) => {
       const e = effective(state, 'approvals', scopesFor(worker.worktree, {}, state), defaults());
-      return JSON.stringify([e.value, e.scope, e.until ?? null, judgeOf(state, e.scope).send]);
+      return JSON.stringify([e.value, e.scope, e.until ?? null, judgeOf(state, e.scope)]);
     };
     const before = switchOf(a.state);
     const file = join(D, approve.APPROVALS_FILE);
+    const money = { file, limit };
     const line = (fields) => approve.record(D, allowLine(approve, input, worker, { by: 'judge', ...fields }));
     const denied = (fields) => {
       try {
@@ -829,23 +840,33 @@ async function judged(input, worker, D, cfg, { held, asks, deadline }) {
       return false;
     };
     // What production and a delete need is checked by code: one missing is a deny that names it, and no model is asked.
-    const proof = lib.prove(seen, worker.worktree, deadline);
+    const proof = lib.prove(seen, worker.worktree, deadline, money);
     if (proof?.missing) return denied({ row: proof.row, reason: proof.missing });
     const ev = lib.evidence({ input, worker, gate: a.gate, asks, send, history: lib.historyOf(file, worker.name), proof, deadline });
     // With a proof, a part of the time is kept for secure() after the calls.
     const left = deadline - Date.now();
     const { decision, ...said } = lib.judge({ ev, rows: seen.rows, send, verified: proof?.row, config, deadline: proof ? deadline - Math.min(15_000, Math.ceil(left / 4)) : deadline });
     if (decision === 'allow') {
-      // The deploy's facts again, by broker.json as it is now, or the delete's backup.
-      const now = proof && lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: lib.configOf(readJson(join(D, 'broker.json'))).deploys });
-      const { missing, backup } = proof && now.stop ? { missing: now.stop } : lib.secure({ proof, now, worktree: worker.worktree, deadline, dir: join(D, 'backups'), worker: worker.name, command: input.tool_input?.command });
+      // The deploy's or the spend's facts again, by broker.json as it is now, or the delete's backup.
+      const { deploys, spends } = proof ? lib.configOf(readJson(join(D, 'broker.json'))) : {};
+      const now = proof && lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys, spends });
+      const { missing, backup } = proof && now.stop ? { missing: now.stop } : lib.secure({ proof, now, worktree: worker.worktree, deadline, dir: join(D, 'backups'), worker: worker.name, command: input.tool_input?.command, money });
       if (missing) return denied({ row: said.row, model: said.model, reason: missing });
       // The calls took time (up to half the pane's wait): the allow counts only when the switch read again now, under
-      // the approvals lock, is still the judge switch the request arrived under (same scope, end and send patterns).
+      // the approvals lock, is still the judge switch the request arrived under (same scope, end, monthly line and send patterns).
+      // A spend is counted in the same step: its line holds its cents, and no other spend is recorded in between.
       // A throw here leaves the request waiting.
       const still = withLock(file, () => {
         const same = switchOf(readSafety()) === before;
-        line(same ? { proof: 'approvals-judge', ...said, ...(backup && { backup }) } : { decision: 'deny', row: said.row, model: said.model, error: 'the approvals switch changed while the judge was asked', fallback: 'pane' });
+        const at = Date.now();
+        let spend;
+        try {
+          spend = same && now?.spend && lib.recordSpend(now, money, at);
+        } catch (err) {
+          line({ decision: 'deny', row: said.row, model: said.model, reason: String(err.message), fallback: 'pane' });
+          return false;
+        }
+        line(same ? { proof: 'approvals-judge', ...said, ...(backup && { backup }), ...(spend && { at: new Date(at).toISOString(), spend }) } : { decision: 'deny', row: said.row, model: said.model, error: 'the approvals switch changed while the judge was asked', fallback: 'pane' });
         return same;
       });
       if (backup) lib.tidyBackups(join(D, 'backups'), deadline); // a backup whose allow was not recorded stays, as any other

@@ -200,7 +200,7 @@ test('judge: a merge in any wrapping is not judged: it runs only on the master\'
 });
 
 test('judge: broker.json judge is checked, and a wrong kind throws', () => {
-  assert.deepEqual(configOf({ judge: { timeoutSeconds: 5 } }), { model: 'claude-opus-5-6', second: 'claude-sonnet-5-6', timeoutSeconds: 5, hosts: [], deploys: [] });
+  assert.deepEqual(configOf({ judge: { timeoutSeconds: 5 } }), { model: 'claude-opus-5-6', second: 'claude-sonnet-5-6', timeoutSeconds: 5, hosts: [], deploys: [], spends: [] });
   assert.deepEqual(configOf({ judge: { hosts: ['hooks.example.com', 'ci.example.com:8443'] } }).hosts, ['hooks.example.com', 'ci.example.com:8443']);
   for (const j of ['on', [], { model: 5 }, { second: '--tools' }, { timeoutSeconds: 4 }, { timeoutSeconds: 121 }, { timeoutSeconds: '60' }]) assert.throws(() => configOf({ judge: j }), /broker\.json judge/, JSON.stringify(j));
   // A host is a plain name as the owner wrote it: no pattern, no URL, no upper case, no braces.
