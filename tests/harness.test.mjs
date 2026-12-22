@@ -530,7 +530,8 @@ test('runAgy kills agy at its deadline and when its own process is stopped', asy
   const parentRun = async (tail, pidFile) => {
     const parent = spawn(process.execPath, ['--input-type=module', '-e', `import { runAgy } from ${AGY}; runAgy(['-p', ${JSON.stringify(`sleep ${pidFile}`)}], ${JSON.stringify(dir)}, process.env); ${tail}`], { env: STUB_ENV, stdio: 'ignore' });
     const closed = new Promise((res) => parent.on('close', (code, signal) => res({ code, signal })));
-    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((res) => setTimeout(res, 50));
+    // The stub's write is not atomic: wait for the pid itself, since an empty file would read as pid 0.
+    for (let i = 0; i < 200 && !(existsSync(pidFile) && readFileSync(pidFile, 'utf8')); i++) await new Promise((res) => setTimeout(res, 50));
     return { parent, closed, agyPid: Number(readFileSync(pidFile, 'utf8')) };
   };
   for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
@@ -545,6 +546,58 @@ test('runAgy kills agy at its deadline and when its own process is stopped', asy
   assert.equal((await closed).code, 7);
   await new Promise((res) => setTimeout(res, 200));
   assert.throws(() => process.kill(agyPid, 0), /ESRCH/, 'process.exit(): agy is gone with its adapter');
+});
+
+// #1251: a stop that lands after agy starts and before spawn() has returned to runAgy. The parent's spawn is wrapped to
+// hold that gap open until the test has sent the signal (10 s at most), so no timing decides the result.
+test('a signal between the start of agy and the return of spawn still takes agy with it', async (t) => {
+  const dir = tempDir();
+  const AGY = JSON.stringify(join(ROOT, 'scripts/harness/agy.mjs'));
+  for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
+    const pidFile = join(dir, `${sig}.pid`);
+    const sent = join(dir, `${sig}.sent`);
+    const parent = spawn(process.execPath, ['--input-type=module', '-e', `
+      import cp from 'node:child_process';
+      import { existsSync, renameSync, writeFileSync } from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const real = cp.spawn;
+      cp.spawn = (...a) => {
+        const child = real(...a);
+        writeFileSync(${JSON.stringify(`${pidFile}.tmp`)}, String(child.pid));
+        renameSync(${JSON.stringify(`${pidFile}.tmp`)}, ${JSON.stringify(pidFile)});
+        for (let i = 0; i < 500 && !existsSync(${JSON.stringify(sent)}); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        return child;
+      };
+      syncBuiltinESMExports();
+      const { runAgy } = await import(${AGY});
+      runAgy(['-p', ${JSON.stringify(`sleep ${join(dir, `${sig}.agy`)}`)}], ${JSON.stringify(dir)}, process.env);
+    `], { env: STUB_ENV, stdio: 'ignore' });
+    const closed = new Promise((res) => parent.on('close', (code, signal) => res({ code, signal })));
+    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((res) => setTimeout(res, 50));
+    const agyPid = Number(readFileSync(pidFile, 'utf8'));
+    t.after(() => {
+      try {
+        process.kill(-agyPid, 'SIGKILL');
+      } catch {}
+    });
+    parent.kill(sig);
+    writeFileSync(sent, '');
+    assert.deepEqual(await closed, { code, signal: null }, sig);
+    await new Promise((res) => setTimeout(res, 200));
+    assert.throws(() => process.kill(agyPid, 0), /ESRCH/, `${sig}: agy is gone with its adapter`);
+  }
+});
+
+test('runAgy leaves no handler behind when agy cannot start, by an error event or by a throw', async () => {
+  const dir = tempDir();
+  const count = () => ['exit', 'SIGINT', 'SIGTERM', 'SIGHUP'].map((e) => process.listenerCount(e));
+  const before = count();
+  const missing = await runAgy(['-p', 'x'], dir, STUB_ENV, { bin: join(dir, 'no-agy') });
+  assert.equal(missing.status, null);
+  assert.deepEqual(count(), before, 'error event');
+  // A NUL in an argument makes spawn() throw at once, as an over-long prompt (E2BIG) does.
+  await assert.rejects(runAgy(['-p', 'a\0b'], dir, STUB_ENV), /null bytes/);
+  assert.deepEqual(count(), before, 'throw');
 });
 
 test('the CLI exits 1 on a denied run and 0 on a clean one', () => {

@@ -107,11 +107,12 @@ const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 export function runAgy(args, cwd, env = process.env, { deadlineMs = 1260000, bin = 'agy' } = {}) {
   return new Promise((done) => {
     const t0 = Date.now();
-    const child = spawn(bin, args, { cwd, env: agyEnv(env), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    let child;
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     const kill = () => {
+      if (!child?.pid) return;
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch {}
@@ -120,16 +121,27 @@ export function runAgy(args, cwd, env = process.env, { deadlineMs = 1260000, bin
       kill();
       process.exit(128 + (constants.signals[sig] ?? 1));
     };
+    const unhook = () => {
+      process.off('exit', kill);
+      for (const s of SIGNALS) process.off(s, onSignal);
+    };
+    // Before the spawn (#1251): a signal that lands while spawn() runs is handled once it has returned, with the child
+    // known. Installed after it, that signal would end this process and leave agy running.
+    process.once('exit', kill);
+    for (const s of SIGNALS) process.once(s, onSignal);
+    try {
+      child = spawn(bin, args, { cwd, env: agyEnv(env), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    } catch (err) {
+      unhook();
+      throw err;
+    }
     const timer = setTimeout(() => {
       timedOut = true;
       kill();
     }, deadlineMs);
-    process.once('exit', kill);
-    for (const s of SIGNALS) process.once(s, onSignal);
     const finish = (r) => {
       clearTimeout(timer);
-      process.off('exit', kill);
-      for (const s of SIGNALS) process.off(s, onSignal);
+      unhook();
       done({ ...r, stdout, stderr, ms: Date.now() - t0, timedOut });
     };
     child.stdout.setEncoding('utf8');
