@@ -14,6 +14,7 @@ import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
 import { inboxFile, MASTER_BOX, messages, send, unread } from '../../../../scripts/lib/inbox.mjs';
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
 import { ended, listAgents, stalled } from '../../../../scripts/lib/wake.mjs';
+import { adapterRuns, supervisorRuns } from './harness-start.mjs';
 import { git } from './worktrees.mjs';
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 
@@ -233,6 +234,12 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000,
       all = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && typeof w.name === 'string');
     } catch {} // a registry being rewritten: the next pass reads it
     out.push(...reportLines(D, box, { t, graceMs, since }));
+    // #1240: a headless worker's supervisor reports whatever way its run ends, but not when it is killed outright.
+    for (const w of all) {
+      if (w.kind !== 'headless' || w.state !== 'running' || !w.supervisor || !boxRead || box.some((m) => m.session === w.run) || supervisorRuns(w) !== false) continue;
+      if (messages(D, MASTER_BOX).some((m) => m.session === w.run)) continue; // it reported since the first read
+      out.push([`headless:${w.name}:${w.run}`, `${w.name}'s ${w.harness} ${adapterRuns(w) === false ? `run ended with no report (its supervisor is gone): look at its worktree ${w.worktree}, then --end ${w.name} (it names a process that still works there)` : `supervisor is gone, so no report will come, but its run goes on in ${w.worktree}: --end ${w.name} stops it; look at that worktree`} and start it again`]);
+    }
     const workers = all.filter((w) => w.kind === 'bg');
     const cands = [];
     for (const w of workers) {

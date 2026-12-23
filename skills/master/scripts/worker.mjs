@@ -1,7 +1,7 @@
 // Start one onscope worker from a master session, and end it:
 //   node worker.mjs --repo <folder> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type feat|fix|hotfix|release|chore] [--owns <files>] [--shares <files>]
-//                   [--check <command>] [--out-of-scope <text>] [--role <role>] [--model <alias>] [--master <session id>] [--dry-run]
+//                   [--check <command>] [--out-of-scope <text>] [--role <role>] [--model <alias>] [--harness agy] [--master <session id>] [--dry-run]
 //                                       --shares: files other workers add their own entries to as well
 //                                       --role: a role plugin's skills, rules, done-check and review questions
 //                                       (its onscope-role.json, lib/role.mjs) go into the brief
@@ -93,7 +93,7 @@
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -110,7 +110,7 @@ import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaAr
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { adoptedFresh, asksFresh, githubRepo, isCarryOn, KINDS, watchRuns } from './lib/inbox-watch.mjs';
-import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
+import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, foreignRepo, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { missingTool, STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
@@ -119,6 +119,7 @@ import { installedRoot, writeShims } from './shim.mjs';
 import { intoMasterFailure, masterProcess } from './restart.mjs';
 import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
+import { bgArgs, claudeCode } from '../../../scripts/harness/claude-code.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
@@ -126,6 +127,7 @@ import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, TAG, TAG_GO, WAKE_FAILE
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
+import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES, stripPrivate } from '../../../scripts/lib/redact.mjs';
 import { defaults, effective, judgeOf, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
@@ -453,7 +455,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'why'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -662,6 +664,7 @@ const peersLine = (p) => {
 const sharesLine = (shares) => (shares ? `**Files you share:** ${shares}. Other workers add to these too: add only your own entries (keys, lines), never edit or remove another's, and on a rebase conflict keep both sides' entries.` : '');
 // The line the master sends each earlier worker in the repo, as --rebrief prints its own.
 async function tellPeers(peers, name) {
+  peers = peers.filter((w) => w.kind !== 'headless'); // it hears nothing once started
   if (!peers.length) return '';
   const { of, blind, running } = await liveOf(readRegistry().workers ?? []);
   return peers.map((w) => {
@@ -993,7 +996,7 @@ function holderOf(thread, except, workers = readRegistry().workers ?? [], self =
   const theirs = owner && !(mine && sessionSlug(mine) === owner); // a map owner that is not worker `except` itself
   const h = threadHolder(thread, { workers, except: (x) => x.name === except, isOwner: theirs ? (x) => sessionSlug(x.sessionId) === owner : undefined, live: sessions, jobs: unboundJob });
   const w = h?.worker;
-  if (w) return { worker: w, who: `worker ${w.name} (${w.session ? `session ${w.session}, ${w.kind === 'bg' ? 'a background worker, running or stopped between answers until it is closed' : w.kind === 'adopted' ? 'an open session the master adopted, held until --end even when its session id changed' : 'running'}` : 'its session not bound yet, its start or its job still running: --bind or --end it'})` };
+  if (w) return { worker: w, who: `worker ${w.name} (${w.session ? `session ${w.session}, ${w.kind === 'bg' ? 'a background worker, running or stopped between answers until it is closed' : w.kind === 'adopted' ? 'an open session the master adopted, held until --end even when its session id changed' : 'running'}` : w.kind === 'headless' ? `a headless ${w.harness} worker, held until --end` : 'its session not bound yet, its start or its job still running: --bind or --end it'})` };
   if (!theirs) return undefined;
   const s = h?.session;
   // The master: the --master session (it runs this start), or a live one a worker records as its master or named as
@@ -1085,12 +1088,15 @@ function latestGo(w) {
   if (!go || typeof go.id !== 'string') return { why: 'no go is recorded for it since it started' };
   return { go, spent: recs.some((r) => r.carried === go.id && r.proof === 'go-merge') };
 }
+// #1240: what a headless worker (lib/harness-start.mjs) is, for the commands that only a session can follow.
+const headlessLine = (w) => `a headless ${w.harness} worker (${w.state === 'running' && supervisorRuns(w) === false ? 'its supervisor ended with no result' : w.state})`;
 async function wakeWorker(name, words, { record = true } = {}) {
   const said = words.join(' ').trim();
   if (record && (!said || words.length > 1)) throw new Error('--wake takes the worker\'s name and one quoted message: --wake <name> "<message>"');
   const reg = readRegistry().workers ?? [];
   const w = reg.find((x) => x.name === name);
   if (!w) throw new Error(`no worker named ${name}`);
+  if (w.kind === 'headless') throw new Error(`${name} is ${headlessLine(w)}: it reads no inbox and takes no message, so nothing was sent. To give it other words, --end ${name} and start it again`);
   if (record && /^\s*go:/i.test(said)) {
     const why = goLineRefused(w);
     if (why) throw new Error(`no go line sent to ${name}: ${why}. Run --go ${name} <reviewed head> --deploys … first, on its own line (never piped), and send the go line only once it prints "go recorded" (#969)`);
@@ -1270,7 +1276,7 @@ async function readInbox(name) {
       const w = reg.find((y) => y.name === x.from);
       if (!w) x.note = 'no registered worker has this name now';
       else if (!x.session) x.note = `unverified: written outside any Claude session, so not shown to be ${w.name}'s`;
-      else if (![w.session, lastLive(moved, w)].includes(x.session)) x.note = `unverified: written by session ${x.session}, not one onscope knows for ${w.name}`;
+      else if (![w.session, lastLive(moved, w), w.run].includes(x.session)) x.note = `unverified: written by session ${x.session}, not one onscope knows for ${w.name}`;
     }
     // A verified report that asks for a fresh restart (brief.md) names the command that does it.
     // Only the request form (asksFresh), and for an adopted worker what to do instead (#1130, #1136).
@@ -1279,7 +1285,7 @@ async function readInbox(name) {
     // #1048: each report of a registered worker, logged once the batch is marked read (outside the inbox lock).
     if (moved) for (const x of batch) {
       const w = reg.find((y) => y.name === x.from);
-      if (w) read.push({ w, event: 'report', session: x.note ? null : x.session, why: x.note });
+      if (w) read.push({ w, event: 'report', session: x.note || w.run ? null : x.session, why: x.note });
     }
   };
   const read = [];
@@ -1724,6 +1730,7 @@ async function go(name, [rev, ...more]) {
   if (!rev || more.length) fail('--go takes the worker and the reviewed head: --go <worker> <commit>');
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   if (!w) fail(`no worker named ${name}`);
+  if (w.kind === 'headless') fail(`no go: ${name} is ${headlessLine(w)}, which cannot merge or be sent a go line. Its branch ${w.branch} is pushed after a clean run: open the PR and merge it from another worker`);
   if (!w.worktree || !existsSync(w.worktree)) fail(`${name} has no worktree to read ${rev} in`);
   const r = spawnSync('git', ['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { encoding: 'utf8', timeout: 10_000 });
   const head = r.status === 0 ? r.stdout.trim() : '';
@@ -1795,6 +1802,8 @@ async function prBlock(name) {
     process.stdout.write(`PR of ${name}: #${Number(pr.number)} ${plain(pr.state)}${pr.isDraft ? ' DRAFT' : ''} ${plain(pr.url)}\nhead: ${head}\nchecks: ${checks.join(', ') || 'none on this head'}\nsize: ${Number(pr.changedFiles)} files, +${Number(pr.additions)} -${Number(pr.deletions)}, ${pr.commits.length} commits\ncloses: ${pr.closingIssuesReferences.map((i) => `#${Number(i.number)}`).join(', ') || 'no issue'}\n`);
     say('worktree', () => {
       const at = git(['-C', w.worktree, 'rev-parse', 'HEAD']);
+      const planted = foreignRepo(w.worktree);
+      if (planted !== undefined) return `not read: it holds a git repo of its own at ${JSON.stringify(planted)}, which git status would run programs from`;
       const n = uncommitted(w.worktree).length;
       return `${at === head ? 'on the PR head' : `HEAD ${at.slice(0, 12)} is not the PR head`}, ${n ? `${n} uncommitted files` : 'clean'}`;
     });
@@ -2615,6 +2624,12 @@ try {
   }
   if (o.replace && (!o.scope || (o.owns === undefined && o.shares === undefined))) fail('--replace goes with --scope <name> --owns "<globs>" or --shares "<globs>": it sets each list given in place of the one the worker has');
   if (o['keep-tools'] !== undefined && o.fresh === undefined && (o.name === undefined || o.adopt !== undefined || o.trust !== undefined || o.rebrief || o.rethread || o.bind || o.end || o.who || o.scope)) fail('--keep-tools is read when a worker starts and by --fresh (#1278)');
+  // --harness (#1240): what the worker runs on; agy takes one docs-only task (lib/harness-start.mjs).
+  if (o.harness !== undefined) {
+    if (o.repo === undefined || o.name === undefined) fail('--harness is read only when a worker starts (--repo … --name …)');
+    if (!['agy', 'claude-code'].includes(o.harness)) fail('--harness takes agy or claude-code (the default)');
+    if (o.harness === 'claude-code') delete o.harness;
+  }
   if (o['keep-tools'] !== undefined && !o['keep-tools'].trim()) fail('--keep-tools needs the why: --keep-tools "<why>"');
   if (o.shares !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who)) fail('--shares is read when a worker starts or is adopted, and by --scope; --rebrief reads the shares its entry already has');
   if (o.end) {
@@ -2626,8 +2641,13 @@ try {
     // only with --remove-worktree, #288, so finished worktrees filled the disk). Checked before anything stops and again
     // once stopped. One that must stay is named after the end, which still happens; --remove-worktree instead refuses
     // to end anything then, and --keep-worktree leaves it unchecked.
-    const first = w && !o['keep-worktree'] && (o['remove-worktree'] || (w.kind === 'bg' && typeof w.worktree === 'string')) ? treeCheck(w) : undefined;
-    if (first?.keep && o['remove-worktree']) fail(`${o.end}'s worktree must stay: ${first.keep}. Nothing ended, ${o.end} and its worktree stay. Tell the owner in one line; plain --end ${o.end} ends it and keeps the worktree`);
+    // A headless run stops before the first check, not between the two: it could change the tree after it was read (#1240).
+    if (w?.kind === 'headless') {
+      const left = await stopSupervisor(w);
+      if (left) fail(`${left}; ${o.end} stays in the registry`);
+    }
+    const first = w && !o['keep-worktree'] && (o['remove-worktree'] || ((w.kind === 'bg' || w.kind === 'headless') && typeof w.worktree === 'string')) ? treeCheck(w) : undefined;
+    if (first?.keep && o['remove-worktree']) fail(`${o.end}'s worktree must stay: ${first.keep}. ${w.kind === 'headless' ? 'Its run is stopped, but' : 'Nothing ended,'} ${o.end} and its worktree stay. Tell the owner in one line; plain --end ${o.end} ends it and keeps the worktree`);
     const stays = !first || first.keep ? '; its worktree stays' : '';
     // One whose start was cut off before it bound a session (killed outright, 2026-11-08): its claude --bg outlives it and
     // may still be starting, to start a job once the entry is gone, or has started one. Both are stopped first.
@@ -2700,7 +2720,7 @@ try {
     const unsure = live && !live.read ? { keep: 'its session could not be shown as stopped (claude agents --json unreadable)' } : undefined;
     const late = first?.gone && existsSync(ended?.worktree ?? '') ? { keep: 'it appeared after the first check' } : undefined;
     const tree = ended && first ? (first.keep ? first : (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first)))) : undefined;
-    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}${boxNote}\n` : `no worker named ${o.end}\n`);
+    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' || ended.kind === 'headless' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}${boxNote}\n` : `no worker named ${o.end}\n`);
     // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
     // #792: a worktree that stays for its own work alone loses its build output once its session is stopped; never while
     // any session (its own resumed in a terminal included) works in it, or when that cannot be read.
@@ -2710,7 +2730,7 @@ try {
     // Only a background worker whose session is gone leaves leftovers; an adopted or terminal one, or a bg one open in the
     // owner's terminal, still runs and its processes are its own.
     // One whose listing could not be read and that no stop ended may still run: nothing is looked for either.
-    const open = ended && (ended.kind !== 'bg' || (live?.read && live.of(ended)));
+    const open = ended && ended.kind !== 'headless' && (ended.kind !== 'bg' || (live?.read && live.of(ended)));
     const unknown = ended && !open && live && !live.read && !run;
     if (ended?.worktree && unknown) process.stdout.write(`${o.end}'s session could not be shown as gone (claude agents --json could not be read), so no leftover was looked for: none is to be stopped until it is\n`);
     else if (ended?.worktree && !open) process.stdout.write(leftoverLine(o.end, ended.worktree));
@@ -2813,6 +2833,7 @@ try {
     const reg = readRegistry().workers ?? [];
     const w = reg.find((x) => x.name === o.who);
     if (!w) fail(`no worker named ${o.who}`);
+    if (w.kind === 'headless') fail(`${o.who} is ${headlessLine(w)}: it has no session to send to`);
     const live = await listAgents(runFor, need('claude'));
     if (!live) fail('claude agents --json failed; nothing was looked up');
     const s = liveAgents(reg, live).get(w.name);
@@ -2849,7 +2870,9 @@ try {
     // (owner 2026-11-03). Rewrite each brief from the current template, keeping what the old one said
     // (destination, domain, where, branch); the master then tells the worker to read it again.
     const all = readRegistry().workers ?? [];
-    const ws = o.rebrief === 'all' ? all : all.filter((w) => w.name === o.rebrief);
+    // A headless worker read its brief once, at its start, and it is no brief.md.
+    const ws = all.filter((w) => w.kind !== 'headless' && (o.rebrief === 'all' || w.name === o.rebrief));
+    if (!ws.length && all.some((w) => w.name === o.rebrief)) fail(`${o.rebrief} is a headless worker: its brief is read once, at its start. --end it and start it again`);
     if (!ws.length) fail(`no worker named ${o.rebrief}`);
     const template = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
     const { of, blind, running } = await liveOf(all);
@@ -3027,8 +3050,8 @@ try {
     // #1281: the tier this start's own facts propose.
     if (o.adopt === undefined) {
       o.tier = proposeTier({ owns: o.owns, shares: o.shares, type: o.type ?? 'feat', destination: o.destination, role: renamedRole(o.role?.split(',')[0].trim() ?? '').role });
-      if (!o.model) fail(`--model is required: ${proposalLine(o.tier)}. ${MODEL_TIERS}`);
-      const refused = tierRefusal({ model: o.model, proposal: o.tier, why: o.why });
+      if (!o.model && !o.harness) fail(`--model is required: ${proposalLine(o.tier)}. ${MODEL_TIERS}`);
+      const refused = o.harness ? null : tierRefusal({ model: o.model, proposal: o.tier, why: o.why });
       if (refused) fail(refused);
     }
     // No --thread: the worker's own thread, named after it (owner 2026-11-06: each worker on its own thread).
@@ -3054,6 +3077,12 @@ try {
 }
 // Workers start only in a folder the owner mapped (a map domain binds it) or registered in broker.json.
 if (!registeredRepos().includes(repo) && !boundDomains(repo).length) fail(`${repo} is neither bound to a map domain nor registered for workers. Bind it with the map skill, or the owner adds it to "repos" in ${join(D, 'broker.json')}.`);
+// #1240: a docs-only task on another harness; agy edits no tests, so none are added to what it owns.
+if (o.harness !== undefined && o.trust === undefined) {
+  const push = quiet(() => { const state = readSafety(); return effective(state, 'push', scopesFor(repo, {}, state), defaults()).value; }, undefined);
+  const why = agyRefusal(o, { repo, pushAuto: push === 'auto' });
+  if (why) fail(`${why}. Nothing was started`);
+}
 // --role: the role plugin's connection points (lib/role.mjs), read before anything is written, so a role that cannot
 // be read starts nothing.
 let role = null;
@@ -3069,7 +3098,7 @@ if (o.role !== undefined) {
 function helperBrief(hs) {
   return (hs.length ? `\n**Helper role${hs.length > 1 ? 's' : ''}:** ${hs.map((r) => `${r.role} (from the ${r.plugin} plugin${surfacesOf(r)})`).join(', ')}; the rules, done-check and review questions are the lead role's.${hs.some((r) => r.brief?.skills.length) ? ` ${invokeLine(hs.flatMap((r) => r.brief?.skills ?? []))}` : ''}` : '');
 }
-const addedTests = o.trust === undefined ? widenTests(repo) : [];
+const addedTests = o.trust === undefined && !o.harness ? widenTests(repo) : [];
 if (o.adopted) await adopt(o.adopted);
 
 // A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
@@ -3201,6 +3230,8 @@ const reopened = reopen ? reopenAt(repo, tree) : undefined;
 o.onBranch = reopened?.branch ?? o.branch;
 const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner in the pane (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_SH} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
 let { fill, peers, brief, briefFile, fitted, keepWhy } = briefFor(startIn);
+const agyText = o.harness && agyBrief({ tree, branch: o.branch, destination: o.destination, owns: o.owns, outOfScope: o['out-of-scope'] });
+if (agyText && o.onBranch !== o.branch) fail(`${tree} is on ${o.onBranch}, not ${o.branch}: agy works only on its own branch. Nothing was started`);
 const startRoles = role ? [role, ...helpers] : fitted;
 const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
@@ -3243,11 +3274,12 @@ const pluginsLine = offPlugins.length ? ` Plugins off for it: ${offPlugins.join(
 const askedFor = keepWhy ? [] : [...new Set([...(o.destination.match(/(?<![\w-])(?:chrome|browser|connector)s?(?![\w-])/gi) ?? []), ...(WORKER_SETTINGS.deniedMcpServers ?? []).map((d) => d.serverName).filter((n) => new RegExp(`(?<![\\w-])${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'i').test(o.destination))])];
 const toolsNote = keepWhy ? '' : ` Off for it (#1278): claude.ai connectors, user MCP servers, synced claude.ai skills and Chrome; --keep-tools "<why>" keeps them.${askedFor.length ? ` Its destination names ${askedFor.join(', ')}.` : ''}`;
 // --model (#659) is a saved option of the job: a wake by `claude --resume <id> --bg` keeps it (spike 1e).
-const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', ...(keepWhy ? [] : ['--no-chrome']), '--settings', workerSettings, '--name', o.name, ...(o.model ? ['--model', o.model] : []), prompt];
+const startOpts = { settings: workerSettings, name: o.name, model: o.model, prompt, noChrome: !keepWhy };
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
-const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
+const line = claudeLine(need('claude'), bgArgs(startOpts), { suggestionsOff: false });
 const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), proposed: o.tier.tier, ...(o.why ? { why: o.why } : {}), ...(startForms().length ? { judgeForms: startForms() } : {}), ...(keepWhy ? (o['keep-tools']?.trim() ? { keepTools: keepWhy } : {}) : { toolsOff: true }) };
+if (o.harness) Object.assign(entry, { kind: 'headless', harness: o.harness, run: randomUUID(), state: 'running' });
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -3272,6 +3304,10 @@ try {
   fail(`${err.message.split('\n')[0]}: nothing started`);
 }
 
+if (o['dry-run'] && o.harness) {
+  process.stdout.write(JSON.stringify({ dryRun: true, harness: o.harness, open: { cwd: tree, command: [process.execPath, ...superviseArgs(o.name, entry.run)].join(' ') }, worktree: { path: tree, branch: o.branch, base: base.ref }, brief: agyText, entry, peers: peers.map((w) => w.name) }, null, 2) + '\n');
+  process.exit(0);
+}
 if (o['dry-run']) {
   process.stdout.write(JSON.stringify({ dryRun: true, tier: { ...o.tier, chosen: o.model }, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o), globsOf(o.owns)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
   process.exit(0);
@@ -3335,14 +3371,11 @@ function startBackground() {
       }
     }
   });
-  const r = spawnSync(which('claude'), bgArgs, { cwd: tree, env: workerEnv(), encoding: 'utf8', timeout: 60000 });
-  const job = /backgrounded\s+\S+\s+([0-9a-f]{8,})\b/.exec(r.stdout ?? '')?.[1];
-  if (r.status === 0 && job) return { where: `a background session (job ${job})`, job };
+  const { job, timedOut } = claudeCode({ listAgents, stopAndWake }).spawn({ claude: which('claude'), cwd: tree, env: workerEnv(), ...startOpts });
+  if (job && !timedOut) return { where: `a background session (job ${job})`, job };
   // Started, but its job line not read (other words) or the run cut off by the timeout: it may run, so it is looked up
   // by name among background sessions started since, never left unregistered.
-  if (r.status === 0 || r.error?.code === 'ETIMEDOUT') return { where: 'a background session', job: '' };
-  const why = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n').find((l) => l && !/^Starting background service/.test(l)) ?? `exit ${r.status}`;
-  throw new Error(`claude --bg did not start ${o.name}: ${why.slice(0, 300)}`);
+  return { where: 'a background session', job: '' };
 }
 
 // The ids of background jobs named `name` started since `since` and not done, from claude agents --json (it reads Claude
@@ -3572,7 +3605,7 @@ function excludeWorktrees(repo) {
   });
 }
 function treeCheck(w) {
-  if (w.kind !== 'bg') return { keep: `${w.name} is ${w.kind === 'adopted' ? 'an adopted session, which stays open and may be working in it' : 'a terminal worker, whose session stays open'}, so its worktree is not removed` };
+  if (w.kind !== 'bg' && w.kind !== 'headless') return { keep: `${w.name} is ${w.kind === 'adopted' ? 'an adopted session, which stays open and may be working in it' : 'a terminal worker, whose session stays open'}, so its worktree is not removed` };
   const tree = typeof w.worktree === 'string' ? w.worktree : '';
   if (!tree || typeof w.repoPath !== 'string') return { keep: `${w.name} has no worktree recorded` };
   if (!existsSync(tree)) return { gone: true };
@@ -3834,6 +3867,7 @@ try {
   reserved = true;
   // Peers read again under the reservation: of two starts in one repo at once, the later one names the earlier.
   ({ peers, brief, fitted } = briefFor(startIn, undefined, (m) => { drop(); fail(`${m}; nothing started`); }));
+  if (agyText) brief = agyText;
   // Written only once the name is reserved, so a clashing start never overwrites a running worker's brief.
   mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
   writeFileSync(briefFile, brief, { mode: 0o600 });
@@ -3857,7 +3891,8 @@ try {
   // As claude --worktree did: the gitignored files the repo's .worktreeinclude names are copied from the main clone,
   // each one missing from the worktree (a reopen fills what an earlier start did not copy); one that cannot be copied
   // (not a plain file, unreadable) is named, never stops the start.
-  if (existsSync(join(repo, '.worktreeinclude'))) {
+  // Never for agy (#1240): what is in its worktree (an .env) can go to its provider.
+  if (!o.harness && existsSync(join(repo, '.worktreeinclude'))) {
     const named = quiet(() => git(['-C', repo, 'ls-files', '-z', '--others', '--ignored', `--exclude-from=${join(repo, '.worktreeinclude')}`], true).split('\0').filter(Boolean), null);
     const ignored = named?.length ? quiet(() => git(['-C', repo, 'check-ignore', '-z', '--stdin'], true, undefined, undefined, named.join('\0')).split('\0').filter(Boolean), []) : [];
     const missed = named ? [] : ['.worktreeinclude (git could not list its files)'];
@@ -3874,6 +3909,18 @@ try {
       }
     }
     if (missed.length) branchNote += ` Not copied from .worktreeinclude: ${missed.join(', ')}.`;
+  }
+  if (o.harness) {
+    const why = treeRefusal(tree);
+    if (why) throw new Error(`${tree} is not safe for ${o.harness}: ${why}. Nothing was started`);
+    const from = git(['-C', tree, 'merge-base', 'HEAD', base.ref]).trim();
+    const set = (more) => updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.run === entry.run ? { ...w, ...more } : w)));
+    set({ base: from, worktree: real(tree) }); // before the supervisor reads its entry
+    const supervisor = await startSupervisor({ name: o.name, run: entry.run, cwd: tree, env: workerEnv() });
+    bound = true;
+    set({ supervisor });
+    process.stdout.write(`started ${o.name} on ${o.harness} (supervisor pid ${supervisor.pid}), one headless run of at most 20 min in its own worktree ${tree}. It takes no message; its report comes to the master's inbox when it ends, and a clean run's branch ${o.branch} is pushed. --end ${o.name} stops it.${await tellPeers(peers, o.name)}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
+    process.exit(0);
   }
   const runStart = Date.now();
   const { where, job } = startBackground();

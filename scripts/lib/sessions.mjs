@@ -77,7 +77,7 @@ export function threadHolder(thread, { workers = [], except = () => false, isOwn
   };
   // A bg worker and an adopted one hold it until --end: a stopped bg session is woken again, and an adopted session
   // runs on under a new id after /clear until the master binds it again (--bind --adopt).
-  const worker = on.find((w) => (w.session ? w.kind === 'bg' || w.kind === 'adopted' || sessions().some((s) => s.sessionId === w.session) : unbound(w)));
+  const worker = on.find((w) => w.kind === 'headless' || (w.session ? w.kind === 'bg' || w.kind === 'adopted' || sessions().some((s) => s.sessionId === w.session) : unbound(w)));
   if (worker) return { worker };
   const session = isOwner && sessions().find(isOwner);
   return session ? { session } : undefined;

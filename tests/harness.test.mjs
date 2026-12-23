@@ -84,12 +84,14 @@ test('both adapters carry the five operations; a partial one is refused', () => 
 
 test('the Claude Code adapter builds claude --bg arguments and reports a timeout as one', () => {
   assert.deepEqual(bgArgs({ settings: 's.json', name: 'w', model: 'haiku', prompt: 'p' }), ['--bg', '--permission-mode', 'bypassPermissions', '--settings', 's.json', '--name', 'w', '--model', 'haiku', 'p']);
+  assert.deepEqual(bgArgs({ settings: 's.json', name: 'w', prompt: 'p', noChrome: true }), ['--bg', '--permission-mode', 'bypassPermissions', '--no-chrome', '--settings', 's.json', '--name', 'w', 'p']);
   const seen = [];
   const r = claudeCode.spawn({ claude: '/bin/claude', cwd: '/w', env: {}, settings: 's', name: 'w', prompt: 'p' }, (...a) => (seen.push(a), { status: 0, stdout: 'backgrounded · 0123abcd · w' }));
   assert.deepEqual(r, { job: '0123abcd' });
   assert.deepEqual(seen[0][1], bgArgs({ settings: 's', name: 'w', prompt: 'p' }));
   assert.deepEqual(claudeCode.spawn({ claude: 'c', name: 'w', settings: 's', prompt: 'p' }, () => ({ status: null, error: { code: 'ETIMEDOUT' } })), { job: '', timedOut: true });
   assert.throws(() => claudeCode.spawn({ claude: 'c', name: 'w', settings: 's', prompt: 'p' }, () => ({ status: 1, stderr: 'Workspace not trusted' })), /did not start w: Workspace not trusted/);
+  assert.throws(() => claudeCode.spawn({ claude: 'c', name: 'w', settings: 's', prompt: 'p' }, () => ({ status: 1, stderr: 'Starting background service…\nWorkspace not trusted\nmore' })), /did not start w: Workspace not trusted$/);
   assert.equal(claudeCode.respond('deny', 'no'), '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no"}}}');
 });
 

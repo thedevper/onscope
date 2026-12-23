@@ -1,14 +1,15 @@
-// The Claude Code adapter (#1240): today's calls, wrapped behind the five operations, with no behaviour change. The
-// core (skills/master/scripts/worker.mjs, scripts/broker.mjs, scripts/lib/wake.mjs) still makes these calls itself in
-// this first PR; the adapter names them in one place so a later PR can switch the core over call by call.
+// The Claude Code adapter (#1240): today's calls, wrapped behind the five operations. worker.mjs starts a worker through
+// spawn; the core (scripts/broker.mjs, scripts/lib/wake.mjs) still makes the other calls itself, and a later PR moves
+// them over one by one.
 // The core never imports a master file (tests/core-imports.test.mjs), so the master's own wake.mjs functions come in
 // as arguments: claudeCode({ listAgents, stopAndWake }) from scripts/lib/wake.mjs.
 import { spawnSync } from 'node:child_process';
 import { checkAdapter, inboxSendTo } from './adapter.mjs';
 
-// worker.mjs's bgArgs (worker.mjs, "const bgArgs"): a background session in bypassPermissions with the worker settings
-// (push asks, the Stop ask guard), its name, an optional model, and the brief as the prompt.
-export const bgArgs = ({ settings, name, model, prompt }) => ['--bg', '--permission-mode', 'bypassPermissions', '--settings', settings, '--name', name, ...(model ? ['--model', model] : []), prompt];
+// The one place the start line is built (worker.mjs's dry run prints it too): a background session in bypassPermissions
+// with the worker settings (push asks, the Stop ask guard), its name, an optional model, and the brief as the prompt;
+// noChrome (#1278) starts it without the Chrome tools.
+export const bgArgs = ({ settings, name, model, prompt, noChrome }) => ['--bg', '--permission-mode', 'bypassPermissions', ...(noChrome ? ['--no-chrome'] : []), '--settings', settings, '--name', name, ...(model ? ['--model', model] : []), prompt];
 
 export const claudeCode = ({ listAgents, stopAndWake }) => checkAdapter({
   harness: 'claude-code',
@@ -20,7 +21,8 @@ export const claudeCode = ({ listAgents, stopAndWake }) => checkAdapter({
     if (r.status === 0) return { job };
     // claude --bg ran past 60 s: it may still start the worker, so the caller checks claude agents before a retry.
     if (r.error?.code === 'ETIMEDOUT') return { job, timedOut: true };
-    throw new Error(`claude --bg did not start ${o.name}: ${String(r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim().slice(0, 300)}`);
+    const why = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n').find((l) => l && !/^Starting background service/.test(l)) ?? `exit ${r.status}`;
+    throw new Error(`claude --bg did not start ${o.name}: ${why.slice(0, 300)}`);
   },
   send: inboxSendTo,
   // events: `claude agents --json` (wake.mjs listAgents); a session's permission requests reach scripts/broker.mjs as a

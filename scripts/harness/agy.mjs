@@ -168,8 +168,9 @@ export function events(run) {
 // line goes through the same policy and guards as a push agy would ask for. The repo's pre-push hook runs first, in the
 // run's sandbox (box): it may read or run files the worker wrote (package.json, .pre-commit-config.yaml), so it never
 // gets the owner's logins; a hook that fails there stops the push. The push itself then runs no hook a second time.
+// mayPush(sha), when given, returns why that commit must not go out, or ''; asked before the hook and the push.
 // { pushed, why }; why is empty when it was pushed.
-export function pushBranch(worktree, branch, env, box, extraEnv = {}) {
+export function pushBranch(worktree, branch, env, box, extraEnv = {}, mayPush = () => '') {
   const git = (...args) => spawnSync('git', ['-C', worktree, ...args], { encoding: 'utf8', env: { ...env, GIT_TERMINAL_PROMPT: '0' }, timeout: 180000 });
   const ahead = git('rev-list', '--count', `refs/heads/${branch}`, '--not', '--remotes=origin');
   if (ahead.status !== 0) return { pushed: false, why: git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).status === 1 ? 'no commit on the branch' : `git rev-list failed: ${String(ahead.stderr || ahead.error?.message).trim().slice(0, 300)}` };
@@ -178,6 +179,8 @@ export function pushBranch(worktree, branch, env, box, extraEnv = {}) {
   if (why) return { pushed: false, why };
   const [hook, url, sha] = [git('rev-parse', '--git-path', 'hooks/pre-push'), git('remote', 'get-url', '--push', 'origin'), git('rev-parse', '--verify', `refs/heads/${branch}`)];
   if ([hook, url, sha].some((r) => r.status !== 0)) return { pushed: false, why: 'git could not name the hook, the remote or the commit' };
+  const no = mayPush(sha.stdout.trim());
+  if (no) return { pushed: false, why: no };
   const file = resolve(worktree, hook.stdout.trim());
   if (existsSync(file) && statSync(file).mode & 0o111) {
     const old = git('rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`).stdout.trim() || '0'.repeat(sha.stdout.trim().length);
@@ -191,7 +194,7 @@ export function pushBranch(worktree, branch, env, box, extraEnv = {}) {
 const onPath = (bin, env) => (isAbsolute(bin) ? bin : (env.PATH ?? '').split(':').map((d) => join(d, bin)).find((f) => isAbsolute(f) && existsSync(f)));
 
 // One headless run in the sandbox with the hook installed and a fresh deny log, then the push when the run was clean.
-// o: { worktree, branch, prompt, model, env, conversation, logDir, deadlineMs, bin, timeout }. Resolves the raw run with
+// o: { worktree, branch, prompt, model, env, conversation, logDir, deadlineMs, bin, timeout, mayPush }. Resolves the raw run with
 // its denyLog (pass it to events) and push.
 async function start(o) {
   if (!existsSync(SANDBOX_EXEC)) throw new Error(`${SANDBOX_EXEC} is missing: agy runs only in the macOS sandbox`);
@@ -215,7 +218,7 @@ async function start(o) {
     const args = agyArgs({ prompt: o.prompt, model: o.model, conversation: o.conversation, hookDir, timeout });
     const run = { ...(await runAgy(['-p', box, bin, ...args], o.worktree, env, { deadlineMs: o.deadlineMs ?? (timeout + 60) * 1000, bin: SANDBOX_EXEC, extraEnv })), denyLog };
     const [e] = events(run);
-    return { ...run, push: e.ok && !e.denied.length ? pushBranch(o.worktree, o.branch, env, box, extraEnv) : { pushed: false, why: 'the run was not clean' } };
+    return { ...run, push: e.ok && !e.denied.length ? pushBranch(o.worktree, o.branch, env, box, extraEnv, o.mayPush) : { pushed: false, why: 'the run was not clean' } };
   } finally {
     rmSync(`${denyLog}.tmp`, { recursive: true, force: true });
     rmSync(hookDir, { recursive: true, force: true });

@@ -15,15 +15,15 @@ an operation a harness cannot do returns `{ supported: false, why }`, never goes
 
 | Operation | What it does | Claude Code (`claude-code.mjs`) | agy (`agy.mjs`) |
 | --- | --- | --- | --- |
-| `spawn` | start a worker in its worktree with its brief | `claude --bg --permission-mode bypassPermissions --settings <worker settings> --name <n> [--model] <brief>` (worker.mjs `bgArgs`) | writes the guard hook outside the worktree, then `sandbox-exec -p <profile> agy -p <brief> --output-format json --dangerously-skip-permissions --no-server --add-dir <hook folder> --settings <deny rules>` under `env -i`, then pushes the branch itself after a clean run |
+| `spawn` | start a worker in its worktree with its brief | `claude --bg --permission-mode bypassPermissions [--no-chrome] --settings <worker settings> --name <n> [--model] <brief>` (`bgArgs`; worker.mjs starts through it) | writes the guard hook outside the worktree, then `sandbox-exec -p <profile> agy -p <brief> --output-format json --dangerously-skip-permissions --no-server --add-dir <hook folder> --settings <deny rules>` under `env -i`, then pushes the branch itself after a clean run |
 | `send` | deliver a message | onscope's inbox (`scripts/lib/inbox.mjs`), the same for both | same |
 | `events` | progress, permission requests, done | `claude agents --json` (wake.mjs `listAgents`); permission requests reach `broker.mjs` as a `PermissionRequest` hook | the run's JSON: `status`, `conversation_id`, `usage`, `duration_seconds`, plus the run's deny log, which the guard wrapper writes (below) |
 | `respond` | answer a permission request | the broker's hook answer (`broker.mjs answer()`) | not supported: a headless run raises no request; the hook and deny rules decide |
 | `resume` | continue a worker with a new message | stop, then `claude --resume <id> --bg` (wake.mjs `stopAndWake`) | `agy -p <text> --conversation <id>` in the same worktree |
 
-In this PR the core still makes its own calls; the Claude Code adapter only names them in one place, so a later PR
-can move the core onto the interface one call at a time. Its test pins `bgArgs`'s arguments; worker.mjs keeps its
-own copy until spawn moves over (a test reading worker.mjs's source was dropped in review). A `claude --bg` that
+worker.mjs starts a Claude Code worker through `spawn`: `bgArgs` is the one place that builds the line, for the start and
+its dry run. The settings file, the ask guard and the lookup of the new session stay in worker.mjs. The core still makes
+its other calls itself; they move over one at a time. A `claude --bg` that
 runs past 60 s comes back as `{ timedOut: true }`, not a start. The core never
 imports a master file (`tests/core-imports.test.mjs`), so the master passes its own `wake.mjs` functions in:
 `claudeCode({ listAgents, stopAndWake })`.
@@ -55,7 +55,8 @@ One worker type: a docs-only change in a worktree, committed and pushed to its o
   commit signing off, and points TMPDIR at the run's temp folder.
 - **Push:** by the adapter (`pushBranch`), after a run that was ok with no denial, outside the sandbox: agy has no login
   at all. The push line first goes through the same policy and Bash guards; only the own branch's commit to
-  `refs/heads/<own branch>` is pushed, no submodules. The repo's `pre-push` hook runs first, in the run's sandbox: it may
+  `refs/heads/<own branch>` is pushed, no submodules. A caller's `mayPush(sha)` is asked next and can stop it (the master's
+  start does, below). Only then, and before the push, the repo's `pre-push` hook runs, in the run's sandbox: it may
   run what the worker wrote (`package.json`, `.pre-commit-config.yaml`), so it never has the owner's logins. A hook that
   fails there, one that needs a login (git-lfs) too, stops the push; the push itself then runs no hook a second time. A push agy tries itself passes the hook and fails in the sandbox.
 - **Deny rules** (`SETTINGS`, session only): `command(rm)`, `command(git push --force)`, `command(git push -f)`,
@@ -172,7 +173,7 @@ those tests kill (listed in the PR).
   `.git/`, git config and the `core.hooksPath` folder are off limits for that reason.
 - A hook that lives where the worker cannot write but reads its steps from a file in the tree still runs what the
   worker wrote there: a `pre-commit` framework hook reads `.pre-commit-config.yaml`, a husky or lint-staged hook reads
-  `package.json`. Run the agy worker only on a repo with no such hook until those files are on the refused list.
+  `package.json`. `worker.mjs --harness agy` refuses a repo with any active hook; a direct `agy.mjs run` does not.
 - Everything here was measured on macOS (APFS, case-insensitive) with agy 1.6.1 only. Linux, a case-sensitive disk
   and other agy versions (a new tool name, a changed hook payload or error handling) were not measured.
 - A refusal by agy's own deny rules is not in the deny log. With both on, the hook answered first (measured: `rm -rf
@@ -181,6 +182,39 @@ those tests kill (listed in the PR).
 - SIGKILL to the wrapper alone cannot be caught: agy would then read an empty answer, which it treats as allow. The
   wrapper's watchdog ends the policy at 50 s, inside agy's 60 s hook timeout; what agy sends at that timeout was not
   measured.
+
+## Starting it from the master
+
+`worker.mjs --harness agy --repo … --name … --domain … --destination … --owns "<docs globs>" --master …` starts one docs-only
+worker on agy (`skills/master/scripts/lib/harness-start.mjs`); `--harness claude-code` is the default.
+
+- **Refused, with nothing started:** an `--owns` that is not docs only (a `.txt`, a `.mdx`, `GEMINI.md`, `CLAUDE.md`, `AGENTS.md`,
+  `SKILL.md` and anything under a dot folder are no docs here), or a start whose proposed tier (`lib/model-tier.mjs`) is not
+  haiku (`notMechanical`, the one place that decides it);
+  `--role`, `--keep-tools`, `--parent`, `--model`, `--why`, `--check`, `--shares`, `--adopt`; no `sandbox-exec`, no agy on PATH, or no
+  sign-in file (only its presence is looked at); a push switch that is not `auto` (the adapter pushes with nobody to ask);
+  no `origin`. Then, once the worktree is made: any active git hook a commit or push runs; a git
+  config (`scripts/harness/git-config.mjs`) that holds a login (a URL with one, a proxy with an `@`, scheme or not, an `extraheader`, a token or password key, also in a
+  file an `includeIf` names whose condition does not hold: agy may read them all, and only the key is printed), that includes a file in the repo, or that names a program which may be a file
+  the worker writes (a filter but git-lfs, a textconv, an external diff, a merge driver, an fsmonitor; for the push, any `core.sshCommand`,
+  `core.askPass` or credential helper but a plain one from PATH or a full path outside the repo); a submodule, whose git
+  folder the worker could write; and ignored files in the worktree, which agy could send to its provider. `.worktreeinclude`
+  files are never copied for agy.
+- **Brief:** short and whole, in the prompt: agy can read no file of onscope's data folder and run no node.
+- **Supervisor:** agy has no detached session, so a detached node process runs the adapter in a child (`harness-start.mjs run`) and, however that
+  ends, puts a report in the master's inbox and the state in the registry entry (`docs/formats.md`, kind `headless`). A run
+  is done only when the adapter's was and a commit was pushed. Before the push, every file that any new commit touched must be one
+  the worker owns and be docs: else nothing is pushed, and the report names the files and which of the two they fail.
+- **After the start** it takes no message: `--wake`, `--go`, `--who`, `--fresh` and `--rebrief` say so. It opens no PR and
+  cannot merge. `--end` sends the supervisor TERM, which stops agy through the adapter; one that does not stop in 15 s
+  stays registered, and is never killed outright, since agy runs in a process group of its own and would outlive it.
+- **A supervisor killed outright** (SIGKILL, a power cut) cannot report: the broker's watch names the run, and says when it
+  goes on. The adapter then pushes nothing, and `--end` stops it (`adapter` in the entry). With the adapter killed outright
+  too, agy may go on alone: `--end` then refuses while any process has its folder in that worktree, and names its pid.
+
+Measured once, 2026-12-23, agy 1.6.2, a sample repo with a local origin and a data folder of its own: two spelling
+mistakes fixed, committed and pushed to `feat/typo` in 0.94 min, 26,134 tokens in and 1,329 out; the report read as
+verified and `--end` left no process. The guard matrix above was not run again on 1.6.2.
 
 ## Spike run
 
@@ -250,7 +284,7 @@ where each deny but the two named above has a case that fails when its rule is t
 
 ## Next steps
 
-- Move the core's calls onto the interface one at a time (spawn first), with the Claude Code adapter's tests as the
+- Move the core's other calls (events, respond, resume) onto the interface one at a time, with the Claude Code adapter's tests as the
   guard against a behaviour change.
 - Use `--output-format stream-json` for live `events`.
-- Run the same docs worker on agy from the master (`worker.mjs --harness agy`), then Codex CLI.
+- Codex CLI.

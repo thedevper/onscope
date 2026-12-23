@@ -127,6 +127,8 @@ export function ledgerLine({ w, D, config, at = new Date().toISOString(), sessio
   if (w.proposed) line.tier_proposed = w.proposed;
   if (tierOf(line.model)) line.tier_chosen = tierOf(line.model);
   if (w.why) line.why = w.why;
+  if (w.harness) line.harness = w.harness;
+  if (w.usage && typeof w.usage === 'object') line.usage = w.usage; // agy's own count (#1240)
   if (known) {
     line.started = w.started;
     line.ended = at;

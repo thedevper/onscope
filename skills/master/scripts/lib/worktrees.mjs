@@ -15,7 +15,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson } from '../../../../scripts/lib/io.mjs';
@@ -163,6 +163,7 @@ const BUILD_MARKERS = [
   [(d) => d === 'build' || d === '.gradle', ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts']],
 ];
 export function pruneBuilt(top, { dryRun = false } = {}) {
+  if (foreignRepo(top) !== undefined) return { kib: 0, folders: [] }; // its git status would go into that repo
   const parts = git(['-C', top, 'status', '--porcelain', '-z', '--ignored=matching', '--untracked-files=normal'], true).split('\0');
   const folders = [];
   for (let i = 0; i < parts.length; i++) {
@@ -196,10 +197,28 @@ export const scratchFree = (at) => {
   const r = spawnSync('find', [join(at, 'tmp'), '-name', '.git', '-print', '-quit'], { encoding: 'utf8', timeout: 30e3 });
   return r.status === 0 && r.stdout.trim() === '';
 };
+// A gitlink whose folder holds a repo git status would go into, to run the programs its config names (a clean filter): a
+// worker that made one would run code here (#1240). Known, so not foreign, is only a submodule that origin's default branch
+// or the main clone's HEAD has at that path, with its git dir inside the clone's own: a sandboxed worker can write a git
+// dir there, but neither of those refs. (An untracked repo is no such case: git status only names it, measured.)
+export function foreignRepo(at) {
+  const common = real(git(['-C', at, 'rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
+  const known = (p) => ['refs/remotes/origin/HEAD', 'HEAD'].some((ref) => quiet(() => git(['-C', common, 'ls-tree', '-z', '--full-tree', ref, '--', p], true), '').startsWith('160000 '));
+  return git(['-C', at, 'ls-files', '-s', '-z'], true).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)).find((p) => {
+    const dot = join(at, p, '.git');
+    const st = quiet(() => lstatSync(dot), null);
+    if (!st) return false; // not checked out: git status does not go in
+    if (!known(p)) return true;
+    const to = st.isFile() && /^gitdir: (.+)$/m.exec(readFileSync(dot, 'utf8'))?.[1];
+    return !to || !under(quiet(() => real(resolve(at, p, to)), '/'), common);
+  });
+}
 export function dirtyLine(at, { scratch = false } = {}) {
   let dirty;
   let lost;
   try {
+    const repo = foreignRepo(at);
+    if (repo !== undefined) return `it holds a git repo of its own at ${JSON.stringify(repo)}, which git status would run programs from: look at it by hand, and run no git status there`;
     dirty = uncommitted(at, { all: true });
     lost = ignoredLost(at);
     if (scratch && (dirty.some((e) => e.startsWith('?? tmp/')) || lost.some((p) => p.startsWith('tmp/'))) && scratchFree(at)) {
@@ -256,12 +275,13 @@ export function defaultBase(dir) {
       // The owner's own environment, as their own git fetch runs: the cut-down one leaves out the system config and the
       // PATH that a keychain or gh credential helper needs (master review 5). A network that hangs ends at 60 s, and a
       // credential prompt fails at once. A repo location set in the environment would point -C elsewhere: left out.
+      // Never into a submodule, whose own config names programs (#1240).
       env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
       for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[k];
       // A host-key, passphrase or hardware-key prompt fails at once instead of waiting out the 60 s (master review 6);
       // an ssh command the owner set (in the environment or core.sshCommand) is theirs, left as it is.
       if (!env.GIT_SSH_COMMAND && !env.GIT_SSH && !quiet(() => git(['-C', dir, 'config', 'core.sshCommand'], false, undefined, env), '')) env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
-      git(['-C', dir, 'fetch', '-q', 'origin'], false, 60_000, env);
+      git(['-C', dir, 'fetch', '-q', '--no-recurse-submodules', 'origin'], false, 60_000, env);
     } catch (err) {
       note = first(err);
     }
