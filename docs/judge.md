@@ -250,7 +250,8 @@ The declaration, in `broker.json` `judge.merges` (none by default, one per repo)
 - `health`: a command in the same forms, or a plain http or https URL that answers 2xx with no redirect. `waitSeconds` (120):
   how long a deploy takes. `watchSeconds` (300, at least 30): how long the health check is read after it. Both at most 3600.
 - `checks`: names of CI checks that must be green besides the ones GitHub requires. `tests`: the command `done-check.mjs`
-  runs, for a repo with no CI. `owner`: globs whose change stays with the owner. `files`: what the pin covers besides
+  runs, for a repo with no CI, in plain words with no quote or shell sign (`cd <folder> && ` may stand first), since no
+  recorded run could match any other. `additive`: "An additive migration" below. `owner`: globs whose change stays with the owner. `files`: what the pin covers besides
   `package.json`'s scripts and npm's own files.
 - To declare one the owner asks Claude, who runs `node scripts/lib/judge-merges.mjs --pin '<the object without sha256>'` and
   shows it for the owner's `broker.json`. The pin is a deploy's: after a change of the scripts the owner declares it again.
@@ -265,9 +266,15 @@ that fails is no go, with every reason named, and no model is asked:
    skipped, neutral or cancelled one is not green. Of several runs of one check the newest per workflow and event counts. A
    commit status set by a user account proves nothing, since any account that may push can set one: a red one counts, and the
    models are not shown its name among the facts. Where none is required or
-   declared, the newest `tests` record of the head's files in the tested-trees ledger must have passed.
+   declared, the newest `tests` record of the head's files in the tested-trees ledger must have passed; with no record the refusal
+   gives the exact command that makes one, to run in the clean worktree at the head. The brief of a worker in a repo with `tests`
+   names that command from its start, and a `--rebrief` names the one declared by then.
 4. No changed file is on the owner's list: `owner`, the files the pin covers, and the built-in list (migrations, SQL and
    schema files, infrastructure folders, CI, container and hosting config, deploy scripts, `.env` files but `.env.example`, `.sample` and `.template`), in any letter case, and no submodule moved. The refusal names them.
+   Not data by its path alone: the code of an edge function (`supabase/functions/**`, never its config), and a test (code in a tests
+   folder or named `*.test.*` or `*.spec.*`). Inside a migrations folder, where a migration tool may run it, only a file named a test
+   under a tests folder that holds the migrations folder is code (`tests/migrations/a.test.ts`, not `db/migrations/a.test.ts`). An additive
+   migration the declaration allows is not on the list either (below).
 5. The pin holds, and the patch can be read whole: at most 120,000 characters without lock files (those are named, not
    shown), no credential shape, no text file that git is told to show as binary.
 6. The health check answers healthy now, so a red one after the merge means the merge.
@@ -301,10 +308,50 @@ It prints one line for the owner: healthy (exit 0), `ROLLED BACK` (exit 2) or `F
 all, the healthy line says that the service answers, not that the new version does. A health URL with no answer is red only while
 `origin` can be reached; when it cannot, this machine is offline, nothing is rolled back and it is a `FAILED`.
 
-- **`revert`** makes one new commit on top of the default branch with the files from before the merge, and pushes it as a plain
+- **`revert`** makes one new commit on top of the default branch with the files from before the merge, the merge's new migration
+  files kept (below), and pushes it as a plain
   fast-forward, on a go of its own in the log; never a force push. It fails,
   loudly, where the default branch takes no direct push: declare a command there.
 - **A command** runs in the worker's worktree, only while that still holds the merged files alone and the pin holds.
+
+### An additive migration
+
+A migration that only adds is judged like other files where the owner says so (#1288); without the key every migration stays with the
+owner. PostgreSQL only.
+
+```json
+"additive": {"how": "the host runs each new file of db/migrations once, before the new code starts",
+ "up": ["db/migrations/*.sql"], "down": ["db/rollbacks/*.sql"]}
+```
+
+- `how`: what runs the migrations and when, in one line; the models read it. It must name a runner that stops at the first error (`psql` does
+  so only with `-v ON_ERROR_STOP=1`): after a failed `CREATE TABLE` the rest of the file would reach an older table of that name. `up`: globs of the `.sql` files it runs. `down`: globs of
+  the ones it **never** runs, kept for a run by hand. A file in both or in neither stays with the owner, so a tool that runs every
+  file of a folder must not have its `down` globs there.
+- **Which file:** a new, plain, not executable file, read whole from the reviewed head by `scripts/lib/additive-sql.mjs`, never from the patch.
+- **What it may hold,** and nothing else: `BEGIN` and `COMMIT`; `SET [LOCAL]` `lock_timeout` or `statement_timeout` to a time; `CREATE TABLE`
+  with its own columns and constraints, a foreign key only to a table the file made; `CREATE INDEX CONCURRENTLY` outside a
+  transaction; any index on a table the file made; `ALTER TABLE … ADD COLUMN` of a built-in type, nullable or with a constant default;
+  `COMMENT ON` a table or a column the file made (elsewhere it replaces the old comment, which may hold an access rule). Functions only from a short list of built-in ones.
+- **Stays with the owner though it looks like adding:** a unique index on a table that may hold rows (a new rule for old rows and for
+  the old code), an index or a foreign key on a table made with `IF NOT EXISTS` (it may be there already, and busy), a new type, view,
+  function, trigger, policy or extension, and `ENABLE ROW LEVEL SECURITY`.
+- **What the reader does not fully know is the owner's:** a prefixed string (`E''`, `U&''`), an invisible character, a template mark
+  (`${…}`), a file with a down section in it. A comment must be a whole-line mark of Drizzle, goose, sql-migrate or dbmate between two
+  statements, or plain words: letters, digits and common punctuation, with no `;`, `--`, `>`, `<`, `{`, `$`, `+`, `|`, `@` or backslash, since a runner may
+  split, cut or fill in the file at one before PostgreSQL reads it. The refusal names the line and the statement's SQL
+  words, never a name or a value of the file.
+- **The `down` file** passes when it is new, in a `down` glob and shares its name with an additive migration of the same change (`1_x.sql` and
+  `1_x.down.sql`, or `1_x/up.sql` and `1_x/down.sql`). Its SQL is not judged by code, since no deploy runs it; the models see it.
+- **What the models are told:** the files and what they add, `how`, that no rollback undoes a migration so the old code runs on the
+  new schema, and which file says `IF NOT EXISTS` (what it adds may be there with another shape), alters a table with no `lock_timeout`
+  (a `SET LOCAL` outside the file's own `BEGIN` is none), adds only under a runner that stops at the first error, builds an index `CONCURRENTLY` beside
+  other statements or with `IF NOT EXISTS`, or
+  makes tables with no row-level security.
+- **Still the owner's today:** a Prisma merge, and a Drizzle one in its default layout, as their schema, journal and snapshot files are data
+  files too; and, in any file, a foreign key to an existing table, a plain `CREATE INDEX` on one, and a new column on one with `DEFAULT now()`.
+- **After a `revert`** the new migration files stay on the default branch: the database has them on record, and migration tools stop when
+  the file of one that ran is gone. A rollback command of yours must leave them too.
 
 ## A permanent delete
 
@@ -496,6 +543,10 @@ ride the owner's yes mark, and a request that names those files never reaches th
   the tests nor the health check show, a test the change itself weakened where both models miss it, or data the new version
   wrote before the rollback. A health URL says the service answers, not that the new version is the one answering. While a slow check
   of the merged commit still runs, the health check is not read, so a service that is down is reported only when that check ends.
+- **An additive migration that is wrong in meaning.** The code finds that a file only adds, not that the addition is right: a table
+  that hides another one on the search path, a column old code trips over (`SELECT *`, an `INSERT` with no column list), a table open to
+  clients. The two models and the owner's globs are that layer. Nor does it stop a declaration that is wrong: a `down` glob
+  whose files the tool runs, or a database that is not PostgreSQL 11 or newer (an older one rewrites the table for a default).
 - **A check run faked by another app.** A check with no app named by the repo (a `checks` name, an old protection rule) is believed
   from any app or bot that may write checks on the repo.
 - **What a spend really costs.** `maxUsd` is the owner's word and one allow is one run of the command: a script that buys twice, or a

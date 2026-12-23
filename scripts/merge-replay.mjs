@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 // #1277: how many of this machine's recorded merge questions the judge's code checks would have let through to the models,
-// had the owner declared every repo. It prints counts only: no repo, person, PR or question text. It reads approvals.jsonl,
+// had the owner declared every repo, its additive migrations too (#1288). It prints counts only: no repo, person, PR or question text. It reads approvals.jsonl,
 // the workers' briefs (for the repo) and, by gh, each PR as it is now; it writes nothing and asks no model.
 //   node scripts/merge-replay.mjs
-// Not replayed, since no record holds them: whether the head held the default branch then, the health check, the pin, and
+// Not replayed, since no record holds them: whether the head held the default branch then, the health check, the pin, a file's mode, and
 // what the two models would have said. "Would be judged" is so the most the judge could have allowed.
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ghRead, ownerFiles, readChecks, repoName, requiredChecks } from './lib/judge-merges.mjs';
+import { additiveFiles, ghRead, ownerFiles, readChecks, repoName, requiredChecks } from './lib/judge-merges.mjs';
 import { dataDir } from './lib/paths.mjs';
 
 const ANY = { owner: [], files: [] };
+// Where a repo keeps what undoes a migration, by its name or folder: there the owner would declare `down`.
+const UNDO = /(^|[/._-])(down|undo|rollbacks?|revert)([/._-])/i;
 const DEPLOYS = /deploys to live|deploys? to prod/i;
 const ASKS_MERGE = /^\s*(?:\[อนุมัติ\]\s*)?(?:approve\s+|อนุมัติ\s*)?merge\b/i;
 
@@ -45,13 +47,24 @@ export function outcomeOf(what, folder, { read = ghRead, name = repoName } = {})
     const pr = read(`repos/${repo}/pulls/${n}`);
     const files = read(`repos/${repo}/pulls/${n}/files?per_page=100`, { pages: true }).flat();
     if (files.length < pr.changed_files) return 'not read: GitHub lists only a part of the changed files';
-    if (ownerFiles(files.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean), ANY).length) return 'owner: data, schema, infrastructure or deploy config';
+    const sql = files.map((f) => f.filename).filter((f) => /\.sql$/i.test(f));
+    // Whole paths as globs: a glob sign in one only matches wider, among this change's own files.
+    const additive = { up: sql.filter((f) => !UNDO.test(f)), down: sql.filter((f) => UNDO.test(f)) };
+    const { up, down, left } = additiveFiles(files.map((f) => ({ path: f.filename, added: f.status === 'added', blob: f.sha })), additive, (e) => {
+      const { content, encoding } = read(`repos/${repo}/git/blobs/${e.blob}`);
+      if (encoding !== 'base64') throw new Error('no blob');
+      return Buffer.from(content, 'base64').toString('utf8');
+    });
+    const owner = ownerFiles(files.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean), ANY, [...up.map((u) => u.path), ...down]);
+    // The reader's reason holds no name of the repo; the line number would only split the counts.
+    if (owner.length) return owner.every((f) => left.has(f)) ? `owner: a migration that does not only add (${left.get(owner[0]).replace(/^line \d+, /, '')})` : 'owner: data, schema, infrastructure or deploy config';
+    const judged = up.length ? 'judged, once additive migrations are declared' : 'judged';
     const expected = requiredChecks(repo, pr.base.ref, Infinity, read);
     const { problems, text } = readChecks(repo, pr.head.sha, expected, Infinity, read);
     if (problems.length) return 'owner: a check red, missing, skipped or cancelled';
     // With nothing required the owner would declare check names or a test command: some check ran green, or none did.
-    if (!expected.length) return /: success(,|$)/.test(text) ? 'judged, once its green checks are declared' : 'owner: no CI check on the head (judged only on a recorded run of the declared tests)';
-    return 'judged';
+    if (!expected.length) return /: success(,|$)/.test(text) ? `${judged}${up.length ? ' and' : ', once'} its green checks${up.length ? '' : ' are declared'}` : 'owner: no CI check on the head (judged only on a recorded run of the declared tests)';
+    return judged;
   } catch {
     return 'not read: GitHub or the repo folder could not be read';
   }

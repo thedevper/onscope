@@ -6,18 +6,22 @@
 //     Prints the declaration with its sha256, read from the HEAD of its "repo", for the owner's broker.json.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, posix } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitDirs } from '../gate.mjs';
-import { PLAIN_URL, PM_FILES, cleanTree, formOf, gitOut, pinOf, repoPath } from './judge-deploys.mjs';
+import { readAdditive } from './additive-sql.mjs';
+import { GIT_TRUE, PLAIN_URL, PM_FILES, cleanTree, formOf, gitOut, pinOf, repoPath } from './judge-deploys.mjs';
 import { clean } from './redact.mjs';
 import { cleanEnv, latest } from './tested-trees.mjs';
 
 export const JUDGED = 'judged'; // the `deploys` of a go the judge gave
 export const GO_MS = 15 * 60_000; // a judged go's facts are of one moment: it is no go after this
 const REVERT = 'revert';
-const KEYS = ['repo', 'deploys', 'checks', 'tests', 'rollback', 'health', 'waitSeconds', 'watchSeconds', 'owner', 'files', 'sha256'];
+const KEYS = ['repo', 'deploys', 'checks', 'tests', 'rollback', 'health', 'waitSeconds', 'watchSeconds', 'owner', 'files', 'additive', 'sha256'];
+// A list of globs from the root of the repo. One glob an entry, as --owns splits them: one with a comma or a space would match no file the owner meant.
+const globs = (v, max) => Array.isArray(v) && v.length <= max && v.every((g) => typeof g === 'string' && /^[^\s,/][^\s,]*$/.test(g));
 const oneLine = (v, max) => typeof v === 'string' && v.trim() !== '' && v.length <= max && !/[^\P{C}]/u.test(v);
 
 // broker.json judge.merges, checked: a value of the wrong kind throws, which stops the judge. `pinned`: false for --pin.
@@ -31,23 +35,34 @@ export function checkMerges(list, pinned = true) {
     if (!d || typeof d !== 'object' || Array.isArray(d)) bad('must hold objects');
     const extra = Object.keys(d).find((k) => !KEYS.includes(k));
     if (extra) bad(`has a key it does not know (${extra})`);
-    const { repo, deploys, checks = [], tests, rollback, health, waitSeconds = 120, watchSeconds = 300, owner = [], files = [], sha256 } = d;
+    const { repo, deploys, checks = [], tests, rollback, health, waitSeconds = 120, watchSeconds = 300, owner = [], files = [], additive, sha256 } = d;
     if (typeof repo !== 'string' || !isAbsolute(repo)) bad('repo must be the absolute path of the main clone');
     if (!oneLine(deploys, 300)) bad('deploys must say in one line how a merge deploys');
     if (!Array.isArray(checks) || checks.length > 50 || !checks.every((c) => oneLine(c, 200))) bad('checks must be a list of CI check names');
-    if (tests !== undefined && (typeof tests !== 'string' || !/^[\x20-\x7e]{1,200}$/.test(tests))) bad('tests must be the command the done-check runs, one line');
+    if (tests !== undefined && !recordRun(tests)) bad('tests must be the command the done-check runs, in plain words with one space between them and no quote or shell sign ("cd <folder> && " may stand first): no recorded run could match any other');
     if (rollback !== REVERT && !formOf(rollback)) bad(`rollback must be "${REVERT}", or npm run <name>, pnpm run <name>, a script file of the repo (./x, bash x, sh x, node x) or kubectl, in plain words`);
     if (!formOf(health) && !(typeof health === 'string' && PLAIN_URL.test(health))) bad('health must be a command in the same forms or a plain http or https URL');
     if (rollback === health) bad('health must not be the rollback itself');
     for (const [k, v, min] of [['waitSeconds', waitSeconds, 0], ['watchSeconds', watchSeconds, 30]]) if (!Number.isInteger(v) || v < min || v > 3600) bad(`${k} must be a whole number, ${min} to 3600`);
-    // One glob an entry, as --owns splits them: one with a comma or a space would match no file the owner meant.
-    if (!Array.isArray(owner) || owner.length > 100 || !owner.every((g) => typeof g === 'string' && /^[^\s,/][^\s,]*$/.test(g))) bad('owner must be a list of globs from the root of the repo, with no space or comma');
+    if (!globs(owner, 100)) bad('owner must be a list of globs from the root of the repo, with no space or comma');
     if (!Array.isArray(files) || files.length > 100 || files.some((f) => typeof f !== 'string' || !f || repoPath(f) !== f)) bad('files must be a list of paths from the root of the repo');
+    if (additive !== undefined) {
+      const { how, up, down = [], ...rest } = additive && typeof additive === 'object' && !Array.isArray(additive) ? additive : {};
+      if (Object.keys(rest).length || !oneLine(how, 300) || !globs(up, 20) || !up.length || !globs(down, 20) || ![...up, ...down].every((g) => g.endsWith('.sql'))) bad('additive must hold how (one line: what runs the migrations, and when), up (globs of the .sql files it runs) and, when the repo has them, down (globs of the .sql files it never runs)');
+    }
     if (pinned && !/^[0-9a-f]{64}$/.test(sha256 ?? '')) bad('sha256 must be the pin judge-merges.mjs --pin prints');
     if (seen.has(repo)) bad('declares one repo twice');
     seen.add(repo);
-    return { repo, deploys, checks, tests, rollback, health, waitSeconds, watchSeconds, owner, files, sha256 };
+    return { repo, deploys, checks, tests, rollback, health, waitSeconds, watchSeconds, owner, files, ...(additive && { additive: { how: additive.how, up: additive.up, down: additive.down ?? [] } }), sha256 };
   });
+}
+
+// The command line whose run done-check.mjs records as `tests`, or null for a value none can match: the ledger holds the
+// words done-check.mjs was started with, one space apart, after a shell took quotes and signs away ("cd <folder> && " is its own mark).
+const DONE_CHECK = fileURLToPath(new URL('../done-check.mjs', import.meta.url));
+export function recordRun(tests) {
+  const m = typeof tests === 'string' && tests.length <= 200 && /^(?:cd ([\w.@+][\w./@+-]*) && )?([\w./][\w./:@+,-]*(?: [\w./:@+,=-]+)*)$/.exec(tests);
+  return m && (!m[1] || repoPath(m[1]) === m[1]) ? `node "${DONE_CHECK}"${m[1] ? ` -C ${m[1]}` : ''} -- ${m[2]}` : null;
 }
 
 const real = (p) => {
@@ -72,13 +87,16 @@ const pinProblem = (dir, d, deadline) => {
   return pin.sha256 === d.sha256 ? '' : 'the declared scripts changed since the owner declared this repo (package.json scripts, npm\'s own files or a file in files), or the pin is of another version: the owner declares it again';
 };
 
-// Files whose change is the owner's in any repo: data (migrations, SQL, schema files) and what builds, hosts or deploys.
-const OWNER_FILES = [
-  /(^|\/)(migrations?|migrate|alembic|flyway|liquibase|drizzle|prisma|supabase)\//i,
+// Files whose change is the owner's in any repo. Data by its folder, data by its name, and what builds, hosts or deploys.
+const DATA_DIR = /(^|\/)(migrations?|migrate|alembic|flyway|liquibase|drizzle|prisma|supabase)\//i;
+const DATA_NAMES = [
   /(^|\/)[^/]*migration[^/]*$/i,
-  /\.(sql|prisma|dbml|tf|tfvars|hcl|bicep)$/i,
+  /\.(sql|prisma|dbml)$/i,
   /(^|\/)(db|database)\/(.*\/)?(schema|structure)\.[^/]+$/i,
   /(^|\/)schema\.(rb|ts|js|py)$/i,
+];
+const OWNER_FILES = [
+  /\.(tf|tfvars|hcl|bicep)$/i,
   /(^|\/)(infra|infrastructure|terraform|pulumi|ansible|k8s|kubernetes|kustomize|helm|argocd|deploy|deployment|deployments|\.github|\.gitlab|\.circleci|\.buildkite|\.husky|\.vercel|\.platform|\.ebextensions)\//i,
   /(^|\/)[^/]*(dockerfile|containerfile)[^/]*$/i,
   /(^|\/)(docker-)?compose[^/]*\.ya?ml$/i,
@@ -88,17 +106,90 @@ const OWNER_FILES = [
   /(^|\/)\.env(?!\.(example|sample|template)$)[^/]*$/i, // those three hold names, no values
   /(^|\/)\.git(modules|attributes)$/i,
 ];
+// Code that reads as data by its path alone (#1288). An edge function: its folder is no data folder, the rest of its path is
+// read as any other. A test, by its folder or its name: its own name says nothing of data, and a data folder says nothing
+// when a tests folder stands above it and the file is named a test; under a data folder, a migration tool may run it.
+const CODE = '\\.(?:[cm]?[jt]sx?|py|rb|go|java|kt|php|rs|exs?|cs|swift|dart)$';
+const EDGE = new RegExp(`(^|/)supabase/functions/(?=.*${CODE})`, 'i');
+const TEST_DIR = '(?:^|/)(?:tests?|__tests__|specs?|e2e)/';
+const TEST_NAME = `[^/]*\\.(?:test|spec)${CODE}`;
+const TEST = new RegExp(`${TEST_DIR}.*${CODE}|(?:^|/)${TEST_NAME}`, 'i');
+const TEST_ABOVE = new RegExp(`^(?:(?!${DATA_DIR.source}).)*${TEST_DIR}(?:.*/)?${TEST_NAME}`, 'i');
+function isData(path) {
+  const f = path.replace(EDGE, '$1');
+  return (DATA_DIR.test(f) && !TEST_ABOVE.test(f)) || (DATA_NAMES.some((re) => re.test(f)) && !TEST.test(f));
+}
 // The owner's globs, as a worker's --owns reads them (**/ any folders or none, ** anything, * a name part, ? one character), in any
 // letter case. A core file imports nothing of the master, so this is a second reader of that rule.
 const GLOB = { '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' };
 const globRe = (g) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/|\*\*|\*|\?/g, (m) => GLOB[m])}$`, 'is');
+const matches = (list) => {
+  const res = list.map(globRe);
+  return (f) => res.some((re) => re.test(f));
+};
 // The changed files that keep the merge with the owner: the built-in list, the owner's globs, the files the pin covers.
-export function ownerFiles(changed, d) {
-  const globs = d.owner.map(globRe);
+// `added`: the additive migrations (additiveFiles()), which are data the owner need not see.
+export function ownerFiles(changed, d, added = []) {
+  const owners = matches(d.owner);
   // In any letter case: macOS opens .NPMRC as .npmrc and Package.json as package.json.
   const pin = [...d.files, ...PM_FILES].map((p) => p.toLowerCase());
   const pinned = (f) => pin.some((p) => f === p || f.startsWith(`${p}/`));
-  return changed.filter((f) => OWNER_FILES.some((re) => re.test(f)) || globs.some((re) => re.test(f)) || pinned(f.toLowerCase()) || (f !== 'package.json' && f.toLowerCase() === 'package.json'));
+  return changed.filter((f) => (isData(f) && !added.includes(f)) || OWNER_FILES.some((re) => re.test(f)) || owners(f) || pinned(f.toLowerCase()) || (f !== 'package.json' && f.toLowerCase() === 'package.json'));
+}
+
+// The name a migration and the file that undoes it share: the file's own without its up or down mark, or its folder's (0001_x/up.sql).
+const MARK = 'up|down|undo|rollback|revert';
+function pairName(path) {
+  const base = posix.basename(path).replace(/\.sql$/i, '').toLowerCase();
+  if (new RegExp(`^(${MARK})$`).test(base)) return posix.dirname(path).toLowerCase();
+  return base.replace(new RegExp(`^(${MARK})[._-]|[._-](${MARK})$`), '');
+}
+// Which changed files are additive migrations by the owner's declaration (judge.merges `additive`): { up: [{ path, ...what
+// readAdditive found }], down: [path], left: Map(path => why it stays with the owner) }. `entries`: [{ path, added, blob }], where `added` is a
+// plain file the default branch does not have; `textOf(entry)`: its whole text. A down file is never run by the merge (the
+// owner's word), so its SQL is not read; it needs an additive migration of its name in the same change.
+export function additiveFiles(entries, additive, textOf) {
+  const out = { up: [], down: [], left: new Map() };
+  if (!additive) return out;
+  const [runs, never] = [matches(additive.up), matches(additive.down)];
+  const downs = [];
+  for (const e of entries.filter((x) => /\.sql$/i.test(x.path))) {
+    const { path } = e;
+    const [up, down] = [runs(path), never(path)];
+    if (up === down) out.left.set(path, up ? 'both up and down in the declaration' : 'in no glob of the declaration');
+    else if (!e.added) out.left.set(path, 'not a new plain file');
+    else if (!/^[\w./@+-]{1,200}$/.test(path)) out.left.set(path, 'a name that is not plain');
+    else if (down) downs.push(path);
+    else {
+      const r = readAdditive(textOf(e));
+      if (r.why) out.left.set(path, `line ${r.line}, ${r.what}: ${r.why}`);
+      else out.up.push({ path, ...r });
+    }
+  }
+  const names = new Set(out.up.map((u) => pairName(u.path)));
+  for (const path of downs) {
+    if (names.has(pairName(path))) out.down.push(path);
+    else out.left.set(path, 'no additive migration of its name in this change');
+  }
+  return out;
+}
+// What the models are told of them, one fact a line.
+function additiveText({ up, down }, how) {
+  if (!up.length) return [];
+  const names = (l) => l.map((x) => x.path).join(', ');
+  const [maybe, tables, waits, stops, apart, skips] = ['maybe', 'tables', 'waits', 'stops', 'apart', 'skips'].map((k) => up.filter((u) => u[k]));
+  return [
+    `additive migrations, new files read whole by onscope's code, which found nothing but additions, and allowed by the owner for this repo: ${up.map((u) => `${u.path} (${u.adds.join(', ')})`).join('; ')}`,
+    `how migrations run, declared by the owner: ${how}`,
+    'no rollback undoes a migration: after one the old code runs on the new schema, which still holds every table and column that code knew',
+    ...(maybe.length ? [`says IF NOT EXISTS, so what it adds may be there already with another shape, and nothing would say so: ${names(maybe)}`] : []),
+    ...(waits.length ? [`adds a column with no lock_timeout set, so behind a long query it waits, and the table's other queries wait behind it: ${names(waits)}`] : []),
+    ...(stops.length ? [`adds only when what runs it stops at the first error (psql does so only with ON_ERROR_STOP=1): it goes on with a table or column it made, and after a failed CREATE that would be an older one of the same name: ${names(stops)}`] : []),
+    ...(apart.length ? [`holds CREATE INDEX CONCURRENTLY beside other statements, which cannot run in one transaction: a failure midway keeps the statements before it, not those after, and leaves an INVALID index: ${names(apart)}`] : []),
+    ...(skips.length ? [`says IF NOT EXISTS on an index built CONCURRENTLY, so a second run passes over an INVALID one that a failed build left: ${names(skips)}`] : []),
+    ...(tables.length ? [`turns on no row-level security for its new tables, so where the database is open to clients they are open too: ${names(tables)}`] : []),
+    ...(down.length ? [`undoes one of them by hand; the owner declared that no deploy runs it: ${down.join(', ')}`] : []),
+  ];
 }
 
 const seconds = (deadline, max) => {
@@ -240,6 +331,17 @@ function patchOf(dir, base, head, changed, deadline) {
   return `${patch}${locks.length ? `\n[lock files that changed too, not shown: ${locks.join(', ')}]` : ''}`;
 }
 
+// Every changed path between two commits: { path, modes: [old, new], blob (the new one), added (a plain file the old commit lacks) }.
+function changedFiles(git, base, head) {
+  const raw = git('diff-tree', '-r', '--raw', '--no-abbrev', '--no-renames', '-z', base, head).split('\0').slice(0, -1);
+  return raw.flatMap((meta, k) => {
+    if (k % 2) return [];
+    const [from, to, , blob, status] = meta.slice(1).split(' ');
+    return [{ path: raw[k + 1], modes: [from, to], blob, added: status === 'A' && to === '100644' }];
+  });
+}
+const FACTS_MAX = 4000; // evidence() in judge.mjs cuts its part "checked" there
+
 // What the code checked of one merge: { missing: [reason…], pr? } or { text, body, patch, go }, where `text` is the facts
 // as both models are shown them (the same state gives the same text), `body` the PR's own words, `patch` the change, and
 // `go` what the go is recorded with. Every read that fails is a reason. `read`: ghRead, swapped in tests.
@@ -282,16 +384,19 @@ export function mergeFacts(d, { worktree, head, deadline, read = ghRead }) {
     if (expected.length) return `CI on commit ${head}: ${got.text}. Required or declared, all of them green: ${[...new Set(expected.map((e) => e.name))].join(', ')}`;
     if (!d.tests) throw new Error('the repo requires no check and the owner declared none (checks), nor a test command (tests)');
     const ran = latest(worktree, treeOf(worktree, head, deadline), d.tests);
-    if (!ran) throw new Error(`no run of "${d.tests}" is recorded for this head: run it through done-check.mjs`);
+    if (!ran) throw new Error(`no run of "${d.tests}" is recorded for this head; in the clean worktree at the head run exactly: ${recordRun(d.tests)}`);
     if (ran.exit !== 0) throw new Error(`the newest "${d.tests}" on this head failed`);
     return `"${d.tests}" passed on exactly these files (commit ${head}, at ${ran.time}); no CI check is required or declared${got.text ? `, and none on the commit is red (${got.text})` : ''}`;
   });
+  let added;
   const changed = main && step('the changed files', () => {
-    const files = git('diff-tree', '-r', '--name-only', '--no-renames', '-z', main.sha, head).split('\0').filter(Boolean);
+    const entries = changedFiles(git, main.sha, head);
+    const files = entries.map((e) => e.path);
     if (!files.length) throw new Error('there are none');
-    if (/^:\d+ 160000 |^:160000 /m.test(git('diff-tree', '-r', '--no-renames', main.sha, head))) throw new Error('the owner decides a change of a submodule, whose content is in another repo');
-    const owner = ownerFiles(files, d);
-    if (owner.length) throw new Error(`the owner decides a change of ${owner.slice(0, 10).join(', ')}${owner.length > 10 ? ` and ${owner.length - 10} more` : ''}`);
+    if (entries.some((e) => e.modes.includes('160000'))) throw new Error('the owner decides a change of a submodule, whose content is in another repo');
+    added = additiveFiles(entries, d.additive, (e) => git('cat-file', 'blob', e.blob));
+    const owner = ownerFiles(files, d, [...added.up.map((u) => u.path), ...added.down]);
+    if (owner.length) throw new Error(`the owner decides a change of ${owner.slice(0, 10).map((f) => (added.left.has(f) ? `${f} (${added.left.get(f)})` : f)).join(', ')}${owner.length > 10 ? ` and ${owner.length - 10} more` : ''}`);
     return files;
   });
   step('the declaration', () => {
@@ -306,17 +411,20 @@ export function mergeFacts(d, { worktree, head, deadline, read = ghRead }) {
       if (why) throw new Error(`${why}, so a red one after the merge would say nothing`);
     });
   }
+  const text = missing.length ? '' : [
+    `the merge: pull request #${pr.number} of ${repo} into ${main.branch}; the head ${head} contains ${main.branch} as origin has it now (${main.sha})`,
+    `how it deploys, declared by the owner: ${d.deploys}`,
+    `tests: ${tests}`,
+    `rollback, declared by the owner: ${d.rollback === REVERT ? `a new commit that puts back the files of ${main.sha}${added.up.length ? ' and keeps the new migration files' : ''}` : d.rollback}. It runs once when the health check is red after the merge`,
+    `health check, declared by the owner: ${d.health}. It answered healthy just now; it is read again for ${d.watchSeconds} s after the deploy`,
+    ...additiveText(added, d.additive?.how),
+    `changed files, none on the owner's list (migrations${added.up.length ? ' but the additive ones above' : ''}, SQL and schema files, infrastructure and deploy config, the owner's own globs): ${changed.length}`,
+  ].join('\n');
+  if (text.length > FACTS_MAX) missing.push('the facts are too long to be shown whole');
   // One printable line each: check and file names are the worker's text.
   if (missing.length) return { missing: [...new Set(missing.map((m) => m.replace(/[\s\p{C}]+/gu, ' ')))], pr: pr?.number };
   return {
-    text: [
-      `the merge: pull request #${pr.number} of ${repo} into ${main.branch}; the head ${head} contains ${main.branch} as origin has it now (${main.sha})`,
-      `how it deploys, declared by the owner: ${d.deploys}`,
-      `tests: ${tests}`,
-      `rollback, declared by the owner: ${d.rollback === REVERT ? `a new commit that puts back the files of ${main.sha}` : d.rollback}. It runs once when the health check is red after the merge`,
-      `health check, declared by the owner: ${d.health}. It answered healthy just now; it is read again for ${d.watchSeconds} s after the deploy`,
-      `changed files, none on the owner's list (migrations, SQL and schema files, infrastructure and deploy config, the owner's own globs): ${changed.length}`,
-    ].join('\n'),
+    text,
     body: `#${pr.number}: ${pr.title}\n\n${String(pr.body ?? '').slice(0, 6000)}`,
     patch,
     go: { base: main.sha, into: main.branch, pr: pr.number, github: repo },
@@ -430,11 +538,33 @@ function deployEnd(go, commit, { every, deployMs, limitMs, read }) {
   }
 }
 
-// Puts back the files the default branch had before the merge, as one new commit on top of it, pushed as a plain
+// The files from before the merge with its new migration files kept: a migration that ran is on record in the database, and
+// migration tools stop when its file is gone. A judged go carries no data file but additive ones, so every new data file is
+// kept, whatever the declaration says by now; one that had not run yet only adds when it does.
+function treeBefore(go, worktree) {
+  const git = (...args) => gitOut(worktree, args, { deadline: Date.now() + 60_000 });
+  const kept = changedFiles(git, go.base, go.head).filter((e) => e.added && isData(e.path));
+  if (!kept.length) return treeOf(worktree, go.base);
+  const dir = mkdtempSync(join(tmpdir(), 'onscope-revert-'));
+  try {
+    // An index of its own: the worktree's is the worker's.
+    const run = (args, input) => {
+      const r = spawnSync('git', [...GIT_TRUE, '-C', worktree, ...args], { encoding: 'utf8', env: { ...cleanEnv(), GIT_INDEX_FILE: join(dir, 'index') }, input, timeout: 60_000 });
+      if (r.status !== 0) throw new Error(`git ${args[0]} ${r.error?.code ?? `exited ${r.status}`}`);
+      return r.stdout.trim();
+    };
+    run(['read-tree', go.base]);
+    run(['update-index', '-z', '--index-info'], kept.map((e) => `100644 ${e.blob}\t${e.path}\0`).join(''));
+    return run(['write-tree']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+// Puts back the files the default branch had before the merge (treeBefore), as one new commit on top of it, pushed as a plain
 // fast-forward: refused, with a throw, when another commit is on top of the merge. `spent(commit)` records its go first.
 function revert(go, worktree, spent) {
   const tip = onlyThis(go, worktree);
-  const commit = gitOut(worktree, ['commit-tree', treeOf(worktree, go.base), '-p', tip, '-m', `revert: put back the files before #${go.pr}`, '-m', `The health check was red after the merge of #${go.pr} (${tip}).`], { deadline: Date.now() + 60_000 }).trim();
+  const commit = gitOut(worktree, ['commit-tree', treeBefore(go, worktree), '-p', tip, '-m', `revert: put back the files before #${go.pr}`, '-m', `The health check was red after the merge of #${go.pr} (${tip}).`], { deadline: Date.now() + 60_000 }).trim();
   spent(commit);
   const r = spawnSync('git', ['-C', worktree, 'push', '--quiet', 'origin', `${commit}:refs/heads/${go.into}`], { env: cleanEnv(), stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', timeout: 10 * 60_000 });
   if (r.status !== 0) throw new Error(`the push of the revert was refused (${clean(String(r.stderr).trim().split('\n').at(-1)).slice(0, 200) || r.error?.code || `git exited ${r.status}`})`);

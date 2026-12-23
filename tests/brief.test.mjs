@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { DEFAULT_LIMIT } from '../scripts/lib/heavy-slot.mjs';
+import { latest, treeOf } from '../scripts/lib/tested-trees.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import * as fx from './lib/worker-fixture.mjs';
 
@@ -342,6 +343,33 @@ test('approvals ask, auto, an unconfirmed judge or a broken judge config keep to
   same('a config that stops the judge');
   startOne(s, 'refund');
   assert.deepEqual(asksIn(s, 'refund'), PUSH_RULES);
+});
+
+// #1288: half the refused merges of a repo with no CI only lacked this record. The line is there at a start and a rebrief, and
+// the command in it, run as printed in the worker's worktree, makes the record the judge reads.
+test('a worker of a repo declared with `tests` is given the exact command that records them, and any other repo no line', () => {
+  const s = fx.setup();
+  const line = /^- \*\*The recorded test run \(#1288\):\*\* .*run exactly this: `(.+?)`\./m;
+  const declare = (o) => judgeConfig(s, { merges: [{ repo: s.repo, deploys: 'the host builds main', rollback: 'revert', health: 'https://app.example.com/healthz', sha256: 'a'.repeat(64), ...o }] });
+  const none = fx.briefOf(s, 'refund');
+  assert.doesNotMatch(none, line);
+  declare({ checks: ['build'] });
+  assert.equal(fx.briefOf(s, 'refund'), none, 'declared with CI checks alone');
+  declare({ tests: 'node --version' });
+  const command = line.exec(fx.briefOf(s, 'refund'))?.[1];
+  assert.ok(command);
+  startOne(s, 'late');
+  declare({ tests: 'node -v' });
+  assert.equal(fx.run(s, ['--rebrief', 'late']).code, 0);
+  assert.match(line.exec(briefFile(s, 'late'))[1], / -- node -v$/, 'a rebrief reads the declaration of now');
+  const dir = realpathSync(tempDir());
+  const git = (...a) => spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...a], { encoding: 'utf8' });
+  git('init', '-q');
+  assert.equal(git('commit', '-q', '--allow-empty', '-m', 'one').status, 0);
+  const config = tempDir();
+  const r = spawnSync('/bin/sh', ['-c', command], { cwd: dir, encoding: 'utf8', timeout: 60_000, env: { PATH: process.env.PATH, HOME: config, CLAUDE_CONFIG_DIR: config, ONSCOPE_HEAVY_FLOOR: '0' } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(latest(dir, treeOf(dir, 'HEAD'), 'node --version')?.exit, 0, r.stdout);
 });
 
 test('approvals judge: a later start keeps each worker\'s own ask rules, and --rebrief never gives judge words to a session started without them', () => {

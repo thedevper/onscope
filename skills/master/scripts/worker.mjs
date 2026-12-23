@@ -130,7 +130,7 @@ import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 import { defaults, effective, judgeOf, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mjs';
 import { configOf, historyOf, judgeMerge } from '../../../scripts/judge.mjs';
-import { GO_MS, JUDGED, mergeOf, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
+import { GO_MS, JUDGED, mergeOf, recordRun, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
@@ -681,7 +681,7 @@ async function tellPeers(peers, name) {
 const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints, if it prints one.`;
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
-  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks|record)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
 
 // A worker whose files take in a plugin's mods/ or hooks/ folder is told to use Claude Code's plugin-authoring skill for
@@ -2845,7 +2845,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(w.repoPath), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -3388,10 +3388,21 @@ function brokerConfig() {
   const file = join(D, 'broker.json');
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
 }
+// #1288: brief.md's {{record}}, for a repo the owner declared with `tests` (judge.merges): the one command whose record the
+// judge reads there in place of CI, word for word. Most of its refusals were a run made some other way, which leaves none.
+function recordLine(dir) {
+  try {
+    const tests = mergeOf(dir, configOf(brokerConfig()).merges)?.tests;
+    return tests ? `- **The recorded test run (#1288):** a merge here gets its go only with a pass on record for the PR head. On the final head, committed and clean, after a rebase too, run exactly this: \`${HEAVY_LINE.replace('"<what>"', 'tests').replace('<command> <args…>', recordRun(tests))}\`. The tests run any other way leave no record.` : '';
+  } catch (err) {
+    process.stderr.write(`onscope worker: the owner's judged merges could not be read (${String(err?.message ?? err).split('\n')[0].slice(0, 200)}), so the brief names no recorded test run.\n`);
+    return '';
+  }
+}
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(repo), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
   fill.asks = kind === 'adopted' ? '' : judgeLine(startForms());
   const secret = briefSecret(fill);

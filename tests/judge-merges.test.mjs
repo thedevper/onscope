@@ -6,11 +6,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { replay } from '../scripts/merge-replay.mjs';
+import { outcomeOf, replay } from '../scripts/merge-replay.mjs';
 import { digest } from '../scripts/judge-digest.mjs';
 import { configOf, judgeMerge } from '../scripts/judge.mjs';
 import { withLock } from '../scripts/lib/lock.mjs';
-import { checkMerges, ghRead, goStop, mergeFacts, ownerFiles, readChecks, requiredChecks, watchGo } from '../scripts/lib/judge-merges.mjs';
+import { additiveFiles, checkMerges, ghRead, goStop, mergeFacts, ownerFiles, readChecks, requiredChecks, watchGo } from '../scripts/lib/judge-merges.mjs';
 import { pinOf } from '../scripts/lib/judge-deploys.mjs';
 import { record } from '../scripts/lib/tested-trees.mjs';
 import { entries, record as recordApproval } from '../skills/master/scripts/lib/approve.mjs';
@@ -111,7 +111,8 @@ test('merges: a declaration is checked, and one bad key or value stops the judge
   const ok = { repo: '/r', deploys: 'push to main', rollback: 'revert', health: 'https://a.example.com/', sha256: 'a'.repeat(64) };
   assert.deepEqual(checkMerges([ok]), [{ ...ok, checks: [], tests: undefined, waitSeconds: 120, watchSeconds: 300, owner: [], files: [] }]);
   assert.deepEqual(configOf({}).merges, []);
-  for (const bad of ['x', [null], [{ ...ok, extra: 1 }], [{ ...ok, repo: 'r' }], [ok, ok], ...[{ deploys: '' }, { deploys: 'a\nb' }, { rollback: undefined }, { rollback: 'vercel rollback' }, { rollback: 'npm run x; ls' }, { health: 'ftp://x' }, { rollback: 'npm run h', health: 'npm run h' }, { checks: 'build' }, { checks: [''] }, { tests: 'a\nb' }, { owner: ['src/a b'] }, { owner: ['a,b'] }, { owner: ['/abs/**'] }, { files: ['../x'] }, { waitSeconds: -1 }, { watchSeconds: 5 }, { watchSeconds: '60' }, { sha256: undefined }].map((o) => [{ ...ok, ...o }])]) assert.throws(() => configOf({ judge: { merges: bad } }), /judge\.merges/, JSON.stringify(bad));
+  assert.deepEqual(checkMerges([{ ...ok, additive: { how: 'x', up: ['db/*.sql'] } }])[0].additive, { how: 'x', up: ['db/*.sql'], down: [] });
+  for (const bad of ['x', [null], [{ ...ok, extra: 1 }], [{ ...ok, repo: 'r' }], [ok, ok], ...[{ deploys: '' }, { deploys: 'a\nb' }, { rollback: undefined }, { rollback: 'vercel rollback' }, { rollback: 'npm run x; ls' }, { health: 'ftp://x' }, { rollback: 'npm run h', health: 'npm run h' }, { checks: 'build' }, { checks: [''] }, { tests: 'a\nb' }, { tests: 'npm test && npm run lint' }, { tests: 'npm test -- "a b"' }, { tests: 'npm  test' }, { tests: 'cd /abs && npm test' }, { tests: 'cd ../x && npm test' }, { tests: 'cd src/ && npm test' }, { tests: 'CI=1 npm test' }, ...['yes', {}, { up: ['*.sql'] }, { how: 'x' }, { how: 'x', up: [] }, { how: 'a\nb', up: ['*.sql'] }, { how: 'x', up: ['db/**'] }, { how: 'x', up: ['a b.sql'] }, { how: 'x', up: ['*.sql'], down: ['old/*'] }, { how: 'x', up: ['*.sql'], also: 1 }, null].map((additive) => ({ additive })), { owner: ['src/a b'] }, { owner: ['a,b'] }, { owner: ['/abs/**'] }, { files: ['../x'] }, { waitSeconds: -1 }, { watchSeconds: 5 }, { watchSeconds: '60' }, { sha256: undefined }].map((o) => [{ ...ok, ...o }])]) assert.throws(() => configOf({ judge: { merges: bad } }), /judge\.merges/, JSON.stringify(bad));
 });
 
 test('merges: data, infrastructure, deploy config, the pinned files and the owner\'s globs are the owner\'s', () => {
@@ -119,6 +120,71 @@ test('merges: data, infrastructure, deploy config, the pinned files and the owne
   const own = ['db/migrations/001.js', 'prisma/schema.prisma', 'src/db/schema.ts', 'a/b.SQL', 'src/20240101-user-migration.ts', '.github/workflows/ci.yml', 'infra/main.tf', 'Dockerfile', 'api/Dockerfile.prod', 'docker-compose.dev.yml', 'vercel.json', 'fly.toml', 'app.yaml', 'k8s/x.yaml', '.env.production', 'scripts/deploy.sh', 'firestore.rules', '.gitattributes', 'src/billing/a/b.ts', 'src/billing/.hidden/x', 'SRC/Billing/c.ts', 'x.lock', 'keys1.(a)', 'deep/er/keys2.(a)', 'lib/a.ts', 'scripts/back.mjs', 'ops/a.txt', '.npmrc', '.NPMRC', 'Pnpm-Workspace.yaml', 'Scripts/back.mjs', 'OPS/a.txt', 'Package.json', '.env', '.env.example.local'];
   assert.deepEqual(ownerFiles(own, d), own);
   assert.deepEqual(ownerFiles(['src/app.ts', 'src/components/charts/bar.tsx', 'README.md', 'src/apple.json', 'package.json', '.env.example', 'api/.env.sample', '.env.template', 'tests/a.test.ts', 'src/billing.ts', 'sub/x.lock', 'lib/a/b.ts', 'keys12.(a)'], d), []);
+});
+
+test('merges: edge function code and tests are no data files by their path alone; any doubt stays the owner\'s', () => {
+  const none = { owner: [], files: [] };
+  const code = ['supabase/functions/pay/index.ts', 'apps/x/supabase/functions/_shared/db.js', 'tests/user-migration.test.ts', 'src/migration-banner.spec.tsx', 'tests/migrations/runs.test.ts', 'tests/db/schema.ts', '__tests__/migration.js'];
+  assert.deepEqual(ownerFiles(code, none), []);
+  const data = ['supabase/config.toml', 'supabase/functions/deno.json', 'supabase/functions/import_map.json', 'supabase/functions/pay/.env', 'supabase/functions/pay/seed.sql', 'supabase/functions/migrations/1.ts', 'supabase/functions/pay/user-migration.ts', 'supabase/seed.ts', 'prisma/supabase/functions/x.ts',
+    'tests/fixtures/a.sql', 'tests/migration.sql', 'a.test.sql', 'db/migrations/1.test.js', 'db/migrations/tests/1.js', 'db/migrations/tests/1.test.js', 'tests/migrations/1.js', 'src/user-migration.ts', 'latest/user-migration.ts', 'tests/migration.json', 'tests/deploy.test.ts'];
+  assert.deepEqual(ownerFiles(data, none), data);
+});
+
+const ADDITIVE = { how: 'the host runs each new file of db/migrations once, before the new code starts', up: ['db/migrations/*.sql'], down: ['db/rollbacks/*.sql'] };
+const TABLE = 'CREATE TABLE IF NOT EXISTS notes (id bigint PRIMARY KEY, body text);\nALTER TABLE users ADD COLUMN note text;\n';
+test('merges: a migration that only adds is judged where the owner allows it, and the models are told what it means', () => {
+  const change = { 'db/migrations/002_notes.sql': TABLE, 'db/rollbacks/002_notes.down.sql': 'DROP TABLE notes;\n', 'src/app.js': 'export const n = 2;\n' };
+  assert.match(why(setup({ change }).facts()), /the owner decides a change of db\/migrations\/002_notes\.sql, db\/rollbacks\/002_notes\.down\.sql/);
+  const s = setup({ change, declare: { additive: ADDITIVE, rollback: 'revert', files: [] } });
+  const f = s.facts();
+  assert.equal(why(f), '');
+  for (const re of [/read whole by onscope's code.*002_notes\.sql \(new tables, new columns\)/, /how migrations run, declared by the owner: the host runs/, /old code runs on the new schema/, /IF NOT EXISTS.*002_notes/, /no lock_timeout.*002_notes/, /row-level security.*002_notes/, /no deploy runs it: db\/rollbacks\/002_notes\.down\.sql/, /keeps the new migration files/, /migrations but the additive ones above/]) assert.match(f.text, re);
+  assert.ok(f.patch.includes('+DROP TABLE notes;') && f.patch.includes('+CREATE TABLE IF NOT EXISTS notes'));
+  assert.doesNotMatch(setup().facts().text, /migration files|additive/);
+  assert.doesNotMatch(f.text, /ON_ERROR_STOP|CONCURRENTLY/);
+  const yes = judgeIt(s);
+  assert.equal(yes.go?.pr, 7);
+  assert.match(s.calls()[0].args.join(' '), /lists as an additive migration/);
+});
+
+test('merges: a migration that is edited, unread, unpaired or in no glob of the declaration stays with the owner, with why', () => {
+  const s = setup({ change: { 'db/migrations/1.sql': 'CREATE TABLE a (n int);\n', 'db/rollbacks/1.sql': 'DROP TABLE a;\n' }, declare: { additive: ADDITIVE } });
+  assert.equal(why(s.facts()), '');
+  const now = (files) => (git(s.wt, 'reset', '-q', '--hard', s.head), s.commit(files), why(s.facts()));
+  assert.match(now({ 'db/migrations/2.sql': 'CREATE TABLE b (n int);\nDROP TABLE users;\n' }), /db\/migrations\/2\.sql \(line 2, DROP TABLE: not a statement that only adds\)/);
+  assert.match(now({ 'db/rollbacks/2.sql': 'SELECT 1;\n' }), /db\/rollbacks\/2\.sql \(no additive migration of its name/);
+  assert.match(now({ 'db/seed.sql': 'CREATE TABLE b (n int);\n' }), /db\/seed\.sql \(in no glob/);
+  assert.match(now({ 'db/migrations/2.js': '1\n' }), /a change of db\/migrations\/2\.js/);
+  assert.match(now({ 'db/migrations/a b.sql': 'CREATE TABLE b (n int);\n' }), /a name that is not plain/);
+  assert.match(why(s.facts({ ...s.decl, additive: { ...ADDITIVE, down: ['db/**/*.sql'] } })), /both up and down/);
+  assert.match(why(s.facts({ ...s.decl, owner: ['db/migrations/1.sql'] })), /a change of db\/migrations\/1\.sql/);
+  // An executable file, then a file main has already.
+  git(s.wt, 'reset', '-q', '--hard', s.head);
+  chmodSync(join(s.wt, 'db/migrations/1.sql'), 0o755);
+  git(s.wt, 'commit', '-q', '-a', '-m', 'mode');
+  assert.match(why(s.facts()), /db\/migrations\/1\.sql \(not a new plain file\)/);
+  git(s.wt, 'reset', '-q', '--hard', s.head);
+  git(s.main, 'merge', '-q', '--ff-only', s.head);
+  git(s.main, 'push', '-q', 'origin', 'main');
+  assert.match(now({ 'db/migrations/1.sql': 'CREATE TABLE a (n int, m int);\n' }), /1\.sql \(not a new plain file\)/);
+});
+
+test('merges: the models are told when a migration rests on a runner that stops at an error, or builds an index CONCURRENTLY', () => {
+  const s = setup({ change: { 'db/migrations/1.sql': 'CREATE TABLE a (n int);\nCREATE UNIQUE INDEX i ON a (n);\n', 'db/migrations/2.sql': 'CREATE TABLE b (n int);\nCREATE INDEX CONCURRENTLY IF NOT EXISTS j ON users (n);\n' }, declare: { additive: ADDITIVE } });
+  const f = s.facts();
+  assert.equal(why(f), '');
+  for (const re of [/ON_ERROR_STOP=1.*: db\/migrations\/1\.sql$/m, /cannot run in one transaction.*: db\/migrations\/2\.sql$/m, /passes over an INVALID one.*: db\/migrations\/2\.sql$/m]) assert.match(f.text, re);
+  // More of them than the evidence can show whole.
+  const names = Array.from({ length: 30 }, (_, i) => `db/migrations/${i}_${'long_name_'.repeat(15)}.sql`);
+  const many = setup({ change: Object.fromEntries(names.map((n) => [n, 'CREATE TABLE c (n int);\n'])), declare: { additive: ADDITIVE } });
+  assert.equal(why(many.facts()), 'the facts are too long to be shown whole');
+});
+
+test('merges: the pairs of a migration and the file that undoes it, by name or folder', () => {
+  const read = (up, down) => additiveFiles([up, down].map((path) => ({ path, added: true })), { up: [up], down: [down] }, () => 'CREATE TABLE a (n int);').down.length;
+  for (const [up, down] of [['m/1_x.up.sql', 'm/1_x.down.sql'], ['m/1_x.sql', 'r/1_x.rollback.sql'], ['m/1_x.sql', 'r/rollback_1_x.sql'], ['m/1_x/up.sql', 'm/1_x/down.sql']]) assert.equal(read(up, down), 1, down);
+  for (const [up, down] of [['m/1_x.sql', 'r/2_x.sql'], ['m/1_x/up.sql', 'm/2_x/down.sql'], ['m/1_x.sql', 'r/down.sql']]) assert.equal(read(up, down), 0, down);
 });
 
 test('merges: the required checks are read from protection and rulesets; a failed read is a throw, a plan with no rulesets is none', () => {
@@ -207,7 +273,17 @@ test('merges: with no check required or declared, only a passing recorded run of
   s.save();
   const d = { ...s.decl, tests: 'npm test' };
   assert.match(why(s.facts()), /declared none/);
+  // The refusal's own command makes the record the check then reads, and another command's run makes none.
+  const said = /run exactly: (.*)$/.exec(why(s.facts(d)))[1];
+  assert.match(said, /^node ".*\/scripts\/done-check\.mjs" -- npm test$/);
+  const run = (line) => spawnSync('/bin/sh', ['-c', line], { cwd: s.wt, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined } });
+  run(said.replace('npm test', 'npm run test'));
   assert.match(why(s.facts(d)), /no run of "npm test"/);
+  const out = run(said);
+  assert.equal(why(s.facts(d)), '', out.stdout + out.stderr);
+  const inSub = { ...s.decl, tests: 'cd src && node app.js' };
+  assert.equal(run(/run exactly: (.*)$/.exec(why(s.facts(inSub)))[1]).status, 0);
+  assert.equal(why(s.facts(inSub)), '');
   const ran = (exit) => record(s.wt, { command: 'npm test', exit, tree: git(s.wt, 'rev-parse', 'HEAD^{tree}'), head: s.head });
   ran(1);
   assert.match(why(s.facts(d)), /on this head failed/);
@@ -447,6 +523,18 @@ test('merges: revert puts the old files back as a new commit on top, never over 
   assert.equal(two.onMain(), tip);
 });
 
+test('merges: revert keeps the new migration files, which may have run, and puts everything else back', () => {
+  const s = setup({ change: { 'db/migrations/1.sql': 'CREATE TABLE a (n int);\n', 'db/rollbacks/1.sql': 'DROP TABLE a;\n', 'src/app.js': 'x\n', 'src/new.js': 'y\n' }, declare: { rollback: 'revert', files: [], additive: ADDITIVE } });
+  land(s);
+  s.health(500);
+  // The owner took the key away since: what ran, ran.
+  const { additive, ...decl } = s.decl;
+  assert.match(watch(s, { decl }).line, /the rollback ran \(reverted as/);
+  assert.equal(git(s.remote, 'rev-parse', 'main^'), s.head);
+  assert.equal(git(s.remote, 'diff', '--name-status', s.base, 'main'), 'A\tdb/migrations/1.sql\nA\tdb/rollbacks/1.sql');
+  assert.equal(git(s.wt, 'status', '--porcelain'), '', 'the worktree and its index are untouched');
+});
+
 test('merges: the brief of a worker in a declared repo asks no merge question; any other repo\'s is as before', () => {
   const s = setup();
   const config = configOf({ judge: { merges: [s.d] } });
@@ -476,6 +564,23 @@ test('replay: counts by reason only, with a failed read never counted as judged'
   assert.match(text, /judged, at most: 1\. Would stay with the owner: 3\. Could not be read: 2/);
   assert.equal(failed, true);
   assert.doesNotMatch(text, /secret-shop|refund|#\d/);
+});
+
+test('replay: an additive migration would be judged, and another names the reader\'s reason, never the repo\'s words', () => {
+  const D = tempDir();
+  const texts = { a: 'CREATE TABLE secret (n int);', b: 'ALTER TABLE secret DROP COLUMN hunter;', d: 'DROP TABLE secret;' };
+  const cases = { 1: [['m/1.sql', 'a'], ['m/1.down.sql', 'd']], 2: [['m/2.sql', 'b']], 3: [['m/3.sql', 'a', 'modified']], 4: [['m/4.sql', 'a'], ['Dockerfile', 'a']], 5: [['supabase/functions/x/index.ts', 'a']] };
+  const read = (path) => {
+    const n = /pulls\/(\d)/.exec(path)?.[1];
+    if (/\/files/.test(path)) return [cases[n].map(([filename, sha, status = 'added']) => ({ filename, sha, status }))];
+    if (/git\/blobs/.test(path)) return { encoding: 'base64', content: Buffer.from(texts[path.at(-1)]).toString('base64') };
+    if (n) return { changed_files: 1, base: { ref: 'main' }, head: { sha: 'h' } };
+    if (/\/branches\/main$/.test(path)) return { protected: false, protection: { required_status_checks: { contexts: ['build'] } } };
+    if (/\/check-runs/.test(path)) return [{ check_runs: [{ id: 1, name: 'build', status: 'completed', conclusion: 'success', app: { id: 1 } }] }];
+    return /actions\/runs/.test(path) ? [{ workflow_runs: [] }] : [[]];
+  };
+  const of = (n) => outcomeOf(`merge PR #${n}`, D, { read, name: () => 'acme/shop' });
+  assert.deepEqual([1, 2, 3, 4, 5].map(of), ['judged, once additive migrations are declared', 'owner: a migration that does not only add (ALTER TABLE: something else than ADD COLUMN)', 'owner: a migration that does not only add (not a new plain file)', 'owner: data, schema, infrastructure or deploy config', 'judged']);
 });
 
 // A commit of another's work on the remote's main, on top of `from`.
