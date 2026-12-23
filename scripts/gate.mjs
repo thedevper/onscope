@@ -727,6 +727,9 @@ export function judgeGate(input) {
   // git reads its words as pathspecs: one with magic (:/, :(top), :!x) or a letter git globs itself (a quoted *, ?
   // or [ ]) names other files than the path read here.
   if (prog === 'git' && [...read, ...values].some((t) => /^:|[*?[\]]/.test(t))) return stop('a git pathspec with magic or a glob');
+  // #1313: the shell, git and pathOf each read a ~ their own way (quoted, or after a = or a : as bash expands it), so
+  // the backup could be of another folder than the delete's: no such word is shown, whoever would be right.
+  if (why === DELETE && a.some((t) => /(^|[=:])~/.test(t))) return stop('a delete with a ~ the shell may expand: name the path from the step\'s folder');
   for (const t of [...read, ...values]) {
     // A URL word is read whole (its query holds = and commas). Of any other word: the word, each part around a = or
     // a comma, and what follows curl's @, a URL by its host and any other as a path.
@@ -833,8 +836,9 @@ const SHOWN = {
   kubectl: { flag: /^(--wait|--recursive|-R|--all-namespaces|-A)$/, value: /^(-f|--filename|-n|--namespace|-l|--selector|-o|--output|--timeout|--dry-run|--replicas|--image|-c|--container)$/ },
   npm: { value: /^(--tag|--access)$/ },
   pnpm: { value: /^(--tag|--access)$/ },
+  // No -X: git clean -X on a path inside an ignored folder removes the whole folder, more than the path names (#1313).
   git: {
-    flag: /^(-[fdxXn]+|-q|-r|-u|-D|--force|--dry-run|--quiet|--cached|--hard|--soft|--mixed|--staged|--worktree|--include-untracked|--delete|--)$/,
+    flag: /^(-[fdxn]+|-q|-r|-u|-D|--force|--dry-run|--quiet|--cached|--hard|--soft|--mixed|--staged|--worktree|--include-untracked|--delete|--)$/,
     value: /^(-m|--message|-b|-B|-s|--source)$/,
   },
   gh: { flag: /^(--draft|-d|--fill|--exit-status|--log|--log-failed|--failed|--comments)$/, value: /^(--body|-b|--body-file|-F|--title|-t|--base|-B|--head|-H|--json|--jq|-q|--state|-s|--limit|-L|--branch)$/ },

@@ -83,6 +83,9 @@ owner's recorded yes on a held call), `judged()` runs these steps; the code of s
      - a `git` word that is a pathspec with magic (`:/`, `:(top)`, `:!x`) or that holds a letter `git` globs itself
        (a quoted `*`, `?`, `[ ]`) stops: it names other files than the path read here (`git clean -fdx :/` is the
        whole worktree from any folder);
+     - a delete with a word that starts with `~`, or holds one after a `=` or a `:`, stops, quoted or not (`rm -rf ~/x`,
+       `rm -rf '~/x'`): the shell, `git` and this reader can each take it for another folder (#1313). `HEAD~1` is shown;
+     - a `git clean` with `-X` stops, whatever its paths: on a path inside an ignored folder `git` removes the whole folder;
      - a delete by `rm`, `rmdir`, `unlink`, `git clean` or `git rm` stops when a target (the step's folder for a
        `git clean` that names none) is the worktree itself (`rm -rf .`, `rm -rf ../<worktree>`, `git clean -fdx` in
        its root) or a folder that holds, anywhere beneath it, a `.git` or `.claude` folder or a guarded name
@@ -360,14 +363,15 @@ After both models allow, the broker copies what the command could lose to a new 
 records the allow, with the folder as `backup` (`scripts/lib/judge-backup.mjs`).
 
 - **What.** For `rm`, `rmdir` and `unlink`, the exact targets (a link as a link). For `git clean`, the untracked files under
-  its paths (with `-x` or `-X` the ignored ones too). For every `git` delete, whatever its words: each changed tracked file,
+  its paths (with `-x` the ignored ones too; an empty folder is not kept). For every `git` delete, whatever its words: each changed tracked file,
   each staged version, HEAD, every local branch and every stash entry; and, but for `git clean`, an untracked file that
   stands where the index, a revision it names or (for `git stash`) a stash entry has one.
 - **Where.** `files/` holds files by their path from the worktree's root, `staged/` the staged versions, `commits.bundle` the
   commits no remote-tracking branch has, `manifest.json` the list.
 - **Refused** (a deny): a target that is not there, more than 200 MB or 5000 files, a pipe or socket, a file that cannot be
   read or that changes meanwhile, a submodule, a grafts file, an unfinished merge, two staged names that differ only by case, a file git is told to skip, a file behind a link, a `<tree>:<path>` word, a
-  remote-tracking branch, a redirect to a file, no time left.
+  remote-tracking branch, a redirect to a file, a name that is not UTF-8, a path of `git clean` that is there but under which
+  git lists nothing to delete, no time left.
 - **It can hold secrets** (an `.env`). Its folders are 0700 and its files no wider than their source; it is refused when
   a git repo around its folder would commit any file of it; the models and the log get names, counts and bytes, never contents.
 - **Restoring.** The owner says "restore what the worker deleted". Claude finds `backup` on the allow's line in
@@ -556,7 +560,8 @@ ride the owner's yes mark, and a request that names those files never reaches th
 - **A steered remote.** Git's config is shared by the clone and its worktrees and a worker can write it, so `origin` (or a
   URL rewrite) can be pointed at another repo that answers with the worker's commit.
 - **A declared deploy that is itself bad,** or a rollback that fails when it is run: both are the owner's declaration.
-- **What the pin and the tests do not see.** Ignored files that no command names (`node_modules`, `.env`) are in neither. A file a script imports,
+- **What the pin and the tests do not see.** Ignored files that no command names (`node_modules`, `.env`) are in neither: a program a script
+  runs by name from `node_modules/.bin` (`wrangler deploy`) can have been altered with every check passing. A file a script imports,
   names by a computed path, from another folder, as `.` or stuck to an option (`-fx.yaml`), or a tool reads by default (`fly.toml`, the current `kubectl` context) is
   covered only when the owner lists it in `files` or names it in the command.
 - **The moment after the allow.** A process the worker left running can change files between the last check and the run.

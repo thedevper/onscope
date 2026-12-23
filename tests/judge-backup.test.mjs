@@ -81,7 +81,7 @@ test('backup: git clean keeps the untracked files under its paths, ignored ones 
   const files = (command, cwd) => readdirSync(join(s.backup(command, cwd), 'files'), { recursive: true }).filter((p) => /\.\w+$/.test(p)).sort();
   assert.deepEqual(files('git clean -fd n src'), ['n/1.txt', 'src/2.txt']);
   assert.deepEqual(files('git clean -fdx src'), ['src/2.txt', 'src/3.log']);
-  assert.deepEqual(files('git clean -fdX', join(s.wt, 'src')), ['src/2.txt', 'src/3.log']);
+  assert.deepEqual(files('git clean -fdx', join(s.wt, 'src')), ['src/2.txt', 'src/3.log']);
 });
 
 test('backup: a hard reset gives back its working files, staged versions and commits', () => {
@@ -255,6 +255,52 @@ test('backup: old ones go to the Trash, newer ones and other files stay', () => 
   assert.ok(existsSync(join(TRASHED, names[0])));
 });
 
+// #1313: the shell, git and pathOf each read a ~ their own way, so the backup could be of another folder than the delete's.
+test('backup: a delete with a ~ the shell may expand waits, quoted or not', () => {
+  const s = setup();
+  const home = process.env.HOME;
+  process.env.HOME = join(s.wt, '..');
+  try {
+    const at = `~/${s.wt.split('/').at(-1)}`;
+    write(s.wt, { 'data/f.log': 'mine', [`${at}/data/f.log`]: 'another' });
+    const seen = (command) => judgeGate({ tool_name: 'Bash', tool_input: { command }, cwd: s.wt, root: s.wt });
+    for (const command of [
+      `git clean -fdx ${at}/data`, `git clean -fdx '${at}/data'`, `git clean -fdx -- "${at}/data"`, `git clean -fdx src ${at}/data`,
+      `rm -rf ${at}/data`, `rm -rf '${at}/data'`, `rm -rf "${at}/data"`, `rm -rf x=${at}/data`, `rm -rf x:${at}/data`, `rmdir '${at}/data'`, `unlink "${at}/data/f.log"`,
+      `cd src && rm -rf '${at}/data'`, `git rm -r ${at}/src`, `git checkout -- ${at}/a.txt`, `git restore '${at}/a.txt'`,
+    ]) assert.match(seen(command).stop ?? 'shown', /a delete with a ~/, command);
+    // A ~ inside a word is no home folder, and a cd is read by its source text.
+    for (const command of ['git reset --hard HEAD~1', 'rm a.txt~', `cd ${at} && git clean -fdx data`]) assert.ok(seen(command).del, command);
+  } finally {
+    process.env.HOME = home;
+  }
+});
+
+test('backup: git clean of a path that is there, but under which git lists nothing, is refused', () => {
+  const s = setup();
+  const plan = (command) => planBackup(s.read(command), s.wt, Date.now() + 9000);
+  write(s.wt, { 'n/1.txt': '1', 'n/2.log': '2' });
+  assert.throws(() => plan('git clean -fd n src'), /src is there, but git lists nothing/);
+  assert.throws(() => plan('git clean -fd n/2.log'), /n\/2\.log is there, but git lists nothing/);
+  // The path is taken from the step's folder: the root has no logs.
+  write(s.wt, { 'src/logs/3.log': '3' });
+  assert.throws(() => plan('cd src && git clean -fd logs'), /logs is there, but git lists nothing/);
+  assert.deepEqual(plan('git clean -fd n gone').files.map((e) => e.rel), ['n/1.txt']);
+  assert.deepEqual(plan('git clean -fdx n').files.map((e) => e.rel), ['n/1.txt', 'n/2.log']);
+});
+
+test('backup: git clean -X waits in every spelling: it removes a whole ignored folder for a path inside it', () => {
+  const s = setup();
+  write(s.wt, { '.git/info/exclude': 'ign/\n', 'ign/i1.txt': '1', 'ign/deep/i2.txt': '2' });
+  const seen = (command, cwd = s.wt) => judgeGate({ tool_name: 'Bash', tool_input: { command }, cwd, root: s.wt });
+  // The reason, from git itself; a dry run.
+  assert.match(git(s.wt, 'clean', '-ndX', 'ign/deep/'), /^Would remove ign\/$/);
+  for (const command of ['git clean -fdX ign/deep/', 'git clean -Xfd ign/i1.txt', 'git clean -f -X ign/gone', 'git clean -X -f -d ign/deep', 'git clean -f ign/deep -X', 'git clean ign/deep -fdX', 'git clean -fX -- ign/deep', 'git clean -fdxX ign/deep']) assert.match(seen(command).stop ?? 'shown', /-\w*X\w* is not an option/, command);
+  assert.match(seen('git clean -fdX', join(s.wt, 'ign/deep')).stop ?? 'shown', /-\w*X\w* is not an option/);
+  assert.deepEqual(planBackup(s.read('git clean -fdx ign/deep'), s.wt, Date.now() + 9000).files.map((e) => e.rel), ['ign/deep/i2.txt']);
+  assert.match(git(s.wt, 'clean', '-ndx', 'ign/deep'), /^Would remove ign\/deep\/$/);
+});
+
 // git with one step of its own: `script` runs (sh, with git's arguments) in place of a call whose arguments hold `word`.
 const REAL = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
 function withGit(word, script, fn) {
@@ -292,6 +338,18 @@ test('backup: a staged version or a bundle that is not whole is refused', () => 
   // The bundle's last byte is part of its checksum.
   withGit('create', `"${REAL}" "$@" && for f in "${s.dir}"/*/commits.bundle; do n=$(wc -c < "$f"); head -c $((n - 1)) "$f" > "$f.x"; printf '\\001' >> "$f.x"; mv "$f.x" "$f"; done`, () => assert.throws(() => s.backup('git reset --hard'), /git .*exited/));
   assert.ok(s.backup('git reset --hard'));
+});
+
+test('backup: a name that is not UTF-8 is refused, never taken as a deleted file', () => {
+  // macOS makes no such file, so git's answer is the fake: caf\\351 is Latin-1.
+  const s = busy();
+  withGit('--others', "printf 'n/1.txt\\0n/caf\\351.txt\\0'", () => assert.throws(() => s.backup('git clean -fd n'), /not UTF-8/));
+  withGit('--name-only', "printf 'caf\\351.txt\\0'", () => assert.throws(() => s.backup('git reset --hard'), /not UTF-8/));
+  // In a folder rm takes: the wrongly decoded name can also be another file's.
+  write(s.wt, { 'n/caf\uFFFD.txt': 'x' });
+  assert.throws(() => s.backup('rm -rf n'), /not UTF-8/);
+  symlinkSync(Buffer.from('caf\xe9', 'latin1'), join(s.wt, 'way'));
+  assert.throws(() => s.backup('rm way'), /not UTF-8/);
 });
 
 test('backup: an unfinished merge, a grafts file, too many files and names that differ only by case are refused', () => {

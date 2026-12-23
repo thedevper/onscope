@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { gitDirs, realPath } from '../gate.mjs';
 import { GIT_TRUE, gitOut } from './judge-deploys.mjs';
 import { under } from './paths.mjs';
@@ -17,11 +17,17 @@ export const MAX_BYTES = 200 * 1024 * 1024;
 export const MAX_FILES = 5000;
 export const KEEP_DAYS = 14;
 const sha = (data) => createHash('sha256').update(data).digest('hex');
-const nul = (s) => s.split('\0').filter(Boolean);
+// A name that is not UTF-8 is decoded with U+FFFD and then names no file, or another one: refused, never read as gone.
+const utf8 = (s) => {
+  if (s.includes('\uFFFD')) throw new Error('a file name that is not UTF-8');
+  return s;
+};
+const nul = (s) => utf8(s).split('\0').filter(Boolean);
 
 // Everything at a path, as entries { rel, from, type, mode, size | to }: links as links, never followed.
 function walk(from, rel, out, limits) {
   if (Date.now() > limits.deadline) throw new Error('no time left');
+  utf8(rel);
   let st;
   try {
     st = lstatSync(from);
@@ -30,7 +36,7 @@ function walk(from, rel, out, limits) {
   }
   if (out.has(rel)) return;
   const mode = st.mode & 0o777;
-  if (st.isSymbolicLink()) out.set(rel, { rel, from, type: 'link', to: readlinkSync(from) });
+  if (st.isSymbolicLink()) out.set(rel, { rel, from, type: 'link', to: utf8(readlinkSync(from)) });
   else if (st.isDirectory()) {
     out.set(rel, { rel, from, type: 'dir', mode });
     for (const name of readdirSync(from).sort()) walk(join(from, name), join(rel, name), out, limits);
@@ -94,9 +100,13 @@ export function planBackup(del, worktree, deadline) {
   if (limits.bytes > MAX_BYTES) throw new Error(`more than ${MAX_BYTES / 1024 / 1024} MB`);
   limits.files = MAX_FILES - staged.length;
   if (del.args[0] === 'clean') {
-    const all = del.args.some((t) => /^-[a-zA-Z]*[xX]/.test(t));
-    const paths = del.words.length ? del.words : ['.'];
-    nul(gitOut(del.cwd, ['ls-files', '--others', '--full-name', '-z', ...(all ? [] : ['--exclude-standard']), '--', ...paths], { deadline })).forEach(addIfThere);
+    const all = del.args.some((t) => /^-[a-zA-Z]*x/.test(t));
+    for (const p of del.words.length ? del.words : ['.']) {
+      const found = nul(gitOut(del.cwd, ['ls-files', '--others', '--full-name', '-z', ...(all ? [] : ['--exclude-standard']), '--', p], { deadline }));
+      // git may read the word another way than the disk does (letter case on macOS): an empty list proves nothing.
+      if (!found.length && lstatSync(resolve(del.cwd, p), { throwIfNoEntry: false })) throw new Error(`${p} is there, but git lists nothing to delete under it`);
+      found.forEach(addIfThere);
+    }
   } else {
     // A reset, checkout, restore or stash pop overwrites an untracked (or ignored) file that stands where the index, a
     // named revision or a stash entry (its third parent holds the untracked files) has one.
