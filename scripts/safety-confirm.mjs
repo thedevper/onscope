@@ -19,6 +19,7 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
+import { NT, foldQuotes } from './lib/not-words.mjs';
 import { dataDir } from './lib/paths.mjs';
 import { clean } from './lib/redact.mjs';
 import { withLock } from './lib/lock.mjs';
@@ -120,12 +121,13 @@ export function propose(request, args) {
 }
 
 const YES = new Set(['yes', 'y', 'yep', 'yeah', 'ok', 'okay', 'sure', 'confirm', 'confirmed', 'apply', 'apply it', 'do it', 'go ahead', 'yes please', 'ใช่', 'ยืนยัน', 'ตกลง', 'โอเค', 'ได้', 'ได้เลย', 'เอา', 'เอาเลย']);
-// A short answer as isYes compares it: lowercased, Thai polite endings and trailing punctuation taken off.
-export const plainAnswer = (prompt) => String(prompt ?? '').toLowerCase().replace(/(ครับ|ค่ะ|คะ|จ้า|นะ)+/g, '').replace(/[\s.!,]+$/u, '').trim();
+// A short answer as isYes compares it: every apostrophe as ' (#1310), lowercased, Thai polite endings and trailing punctuation taken off.
+export const plainAnswer = (prompt) => foldQuotes(prompt).toLowerCase().replace(/(ครับ|ค่ะ|คะ|จ้า|นะ)+/g, '').replace(/[\s.!,]+$/u, '').trim();
 export const isYes = (prompt) => YES.has(plainAnswer(prompt));
 // A plain no: set's refusal then does not tell Claude to ask again (#404).
-const NO = new Set(['no', 'n', 'nope', 'not now', 'cancel', 'stop', "don't", 'ไม่', 'ไม่เอา', 'ไม่ใช่', 'ยกเลิก', 'อย่า']);
-export const isNo = (prompt) => NO.has(plainAnswer(prompt));
+const NO = new Set(['no', 'n', 'nope', 'not now', 'cancel', 'stop', 'ไม่', 'ไม่เอา', 'ไม่ใช่', 'ยกเลิก', 'อย่า']);
+const NOT = new RegExp(`^(?:${NT})$`);
+export const isNo = (prompt) => NO.has(plainAnswer(prompt)) || NOT.test(plainAnswer(prompt));
 // Whether the owner's whole message (not its cut quote) holds this request's confirm line, `confirm <line> <to> <scope>`,
 // quoted or not (#890 4): set's refusal then says a typed-back line is no yes.
 export const confirmText = ({ line, to, scope }) => `confirm ${line} ${to} ${scope}`; // safety.mjs preview prints it, then the request id

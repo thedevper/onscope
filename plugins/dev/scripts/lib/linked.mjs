@@ -1,7 +1,7 @@
 // A check must not change an environment outside its own worktree (#1292). Git worktrees often link .venv or
 // node_modules to the main clone's: a runner that installs before it runs writes through the link.
 import { spawnSync } from 'node:child_process';
-import { lstatSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 
 // Where a path really lands, also when it, or what a link points to, does not exist yet.
@@ -28,9 +28,12 @@ export function outside(root, path) {
   return inside(worktree(root), real) ? null : real;
 }
 
+const isFile = (path) => { try { return statSync(path).isFile(); } catch { return false; } };
+
 // Whether a node_modules at dir or below it lands outside top: the root's own, a parent's, and every workspace member's.
-// Links are not followed, only asked where their node_modules lands (a member folder may be a link itself). A folder
-// that cannot be read counts as linked. Dot folders are left out: .git, and worktrees nested in this one.
+// Links are not followed, only asked where their node_modules lands (a member folder may be a link itself; a link to a
+// plain file holds none). A folder that cannot be read counts as linked. Dot folders are left out: .git, and worktrees
+// nested in this one.
 function linkedModules(top, dir) {
   if (!inside(top, lands(join(dir, 'node_modules')))) return true;
   let entries;
@@ -38,7 +41,7 @@ function linkedModules(top, dir) {
   return entries.some((e) => {
     if (e.name === 'node_modules' || e.name.startsWith('.')) return false;
     if (e.isDirectory()) return linkedModules(top, join(dir, e.name));
-    return e.isSymbolicLink() && !inside(top, lands(join(dir, e.name, 'node_modules')));
+    return e.isSymbolicLink() && !isFile(join(dir, e.name)) && !inside(top, lands(join(dir, e.name, 'node_modules')));
   });
 }
 

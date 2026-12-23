@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { readJson, readStdinText } from '../../../scripts/lib/io.mjs';
 import { liveSessions, quiet, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { dataDir, home, real, under } from '../../../scripts/lib/paths.mjs';
+import { choicesOf, mergeLabel } from '../../../scripts/lib/merge-ask.mjs';
 import * as S from './store.mjs';
 import { isGate, isReview, MARKS, oneMark, typedChoice } from '../../../mods/lib/marks.mjs';
 
@@ -329,6 +330,12 @@ const cmds = {
       // #1177: a press sends only the label, so a choice that tells the owner to type text never gets its text.
       const typed = qs.map(typedChoice).find(Boolean);
       if (typed) fail(`--waiting choice "${typed.slice(0, 60)}" asks the owner to type text: a press sends only the label, so make each choice a complete answer, or ask the master to collect the text in chat. Nothing was written.`);
+      // #1201: a merge question whose yes --go would refuse asks the owner twice; --ask refuses it by the same reading.
+      for (const q of qs.filter(isGate)) {
+        const [yes] = choicesOf(q);
+        const fix = yes === undefined ? undefined : mergeLabel(q, yes);
+        if (fix) fail(`--waiting: --go would not read "${yes}" as the owner's yes to this merge: ${fix.ask ? `ask it as "${fix.ask}" and ` : ''}give the yes first, such as "${fix.label}". Not asking to merge a PR? Reword it so it does not read as one. Nothing was written.`);
+      }
       // One question set at a time (owner 2026-11-05): the pane sends a set's answers together, once every
       // question of it is answered. A write keeps the open set's id while it still holds one of its questions
       // (one added, one reworded while another stays, the answered ones taken out after a partial send); a new set starts when

@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { GIT_SAFE } from '../safety-lines.mjs';
+import { configDir, home, real } from './paths.mjs';
 
 const LEDGER = 'onscope-tested-trees';
 const PROBE = 'onscope-mutation-probe';
@@ -123,6 +124,36 @@ export function mutantsOf(dir, tree) {
 // the PR head. It names no run it did not find.
 // The block's words for a head with no run, which the review's checks-head.mjs reads back.
 export const NO_RUN = 'No check recorded on this tree';
+// #1308: the block goes into a public PR body, so no home path is printed: ~ for the home folder (this account's, also as
+// Claude Code's folder names spell it, or another's), <plugin> for an installed plugin's folder.
+// Only what is printed changes; the ledger keeps the command as run, which --tested compares.
+// It would rather take out too much: `GET /users/list` prints as `GET ~`, an absolute /tmp/repo/src/home/x as
+// /tmp/repo/src/~, and in `/Users/<name> src/x` the words up to the next / may be the name's. A relative src/users/list
+// stays.
+const escaped = (s) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+// Where an absolute path starts: after no path or word character, or right after a flag (-I/Users/…).
+const START = String.raw`(?<![\w.~-]|<plugin>)`;
+const FLAG = String.raw`(?<=(?<![\w./~-])-{1,2}[A-Za-z][\w-]*)`;
+// An account's folder name: a quote or an escaped space inside it, and more words when a / or a quote ends them.
+const NAME = String.raw`(?:[^/\\\s'"${'`'}:;,)]|\\[ ']|'\\''|['"](?=\w))+(?:(?: +[^-/\\\s'"${'`'}:;,()&|<>=][^/\\\s'"${'`'}:;,()&|<>=]*){1,3}(?=[/\\'"]))?`;
+const HOMES = new RegExp(String.raw`(?:${START}|${FLAG})(/+(?:[^/\s'"${'`'}:;,()]+/+)*?)(?:Users|home)/+${NAME}`, 'gi');
+const WINDOWS_HOMES = new RegExp(String.raw`(?<![A-Za-z0-9])[A-Z]:[\\/]+Users[\\/]+${NAME}`, 'gi');
+// Another account's folder as Claude Code spells it, whole: where its name ends cannot be told. -home-… only as a folder.
+const DASHED_HOMES = /(?<![\w-])(?:[A-Za-z]-)?-Users-[A-Za-z0-9-]+|(?<=\/)-home-[A-Za-z0-9-]+/g;
+function homeless(text) {
+  const [mine, cache] = [home(), join(configDir(), 'plugins', 'cache')];
+  let out = text;
+  for (const p of [real(cache), cache]) out = out.replace(new RegExp(`${escaped(p)}(?:/[^/\\s]+){3}(?=/)`, 'g'), '<plugin>');
+  for (const h of [real(mine), mine].filter((p) => p !== '/')) {
+    const nested = h.lastIndexOf('/') > 0; // /app or /root is also a folder's name in src/app: only at a path's start, and "-root" alone reads as a flag
+    out = out.replace(new RegExp(`${nested ? '' : `(?:${START}|(?<=(?<![\\w./~-])-[A-Za-z]))`}${escaped(h)}(?![\\w-]|\\.\\w)`, 'g'), '~');
+    if (nested) out = out.replace(new RegExp(`${h.replace(/[^A-Za-z0-9]/g, '-')}(?![A-Za-z0-9])`, 'g'), '~');
+  }
+  return out.replace(WINDOWS_HOMES, '~')
+    .replace(HOMES, (_, before) => (/[^/]/.test(before) ? before : before.slice(1)) + '~')
+    .replace(DASHED_HOMES, '~')
+    .replace(/~\/\.claude\/plugins\/cache(?:\/[^/\s]+){3}(?=\/)/g, '<plugin>');
+}
 export function checksBlock(dir) {
   const head = git(dir, 'rev-parse', 'HEAD'), tree = treeOf(dir, 'HEAD'), short = (h) => String(h ?? '').slice(0, 7);
   const out = ['### Checks', `Head \`${short(head)}\` (tree \`${short(tree)}\`), printed by \`worker.mjs --checks\` from the saved run output; numbers outside this block were typed by hand.`, ''];
@@ -139,7 +170,7 @@ export function checksBlock(dir) {
     const survived = ms.filter((m) => m.exit === 0);
     out.push(`- Mutation probe: ${ms.length} mutants, ${ms.length - survived.length} killed, ${survived.length} survived${survived.length ? `: ${survived.map((m) => m.label).join('; ')}` : ''}.`);
   }
-  return out.join('\n');
+  return homeless(out.join('\n'));
 }
 
 // #759: the one version-bump rule, read by the ledger's release diff below and by the review's depth 0

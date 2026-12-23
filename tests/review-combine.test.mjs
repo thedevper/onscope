@@ -1,7 +1,7 @@
 // #1299: several PR heads are merged in a throwaway clone and checked once; a read that failed is never green.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
@@ -262,6 +262,38 @@ test('a batch that changes a lockfile says the copied dependencies are not its o
   assert.match(r.stdout, /package-lock\.json/);
 });
 
+test('a batch that changes only a Python requirement gets no note about copied dependencies: none is copied', () => {
+  const w = world();
+  w.pr(1, { 'requirements.txt': 'a\n', 'pyproject.toml': '\n', 'uv.lock': '\n', 'poetry.lock': '\n' });
+  w.pr(2, { 'two.txt': '2\n' });
+  const r = w.run('--check', 'true', '1', '2');
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.stdout, /note:/);
+});
+
+test('a source folder named venv is no virtual environment: a node_modules under it is copied', () => {
+  const w = world({ 'venv/a.txt': 'a\n', 'app/venv/a.txt': 'a\n', '.gitignore': 'node_modules/\nlib/\n*.pyc\n' });
+  w.pr(1, { 'one.txt': '1\n' });
+  w.pr(2, { 'two.txt': '2\n' });
+  put(w.dir, { 'venv/node_modules/dep/v.txt': 'v\n', 'venv/b.pyc': '', 'app/venv/pyvenv.cfg': '', 'app/venv/lib/x': '' });
+  git(w.dir, 'config', 'status.showUntrackedFiles', 'no');
+  const r = w.run('--check', 'grep -qx v venv/node_modules/dep/v.txt', '1', '2');
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.stdout, /note: venv/);
+  assert.match(r.stdout, /note: app\/venv is not copied: a venv/, 'one with a pyvenv.cfg still is');
+});
+
+test('a node_modules that is a file or a link to nothing is left out and named', () => {
+  const w = world({ 'a.txt': 'a\n', 'app/a.txt': 'a\n', '.gitignore': 'node_modules\n' });
+  w.pr(1, { 'one.txt': '1\n' });
+  w.pr(2, { 'two.txt': '2\n' });
+  put(w.dir, { node_modules: 'x\n' });
+  symlinkSync(join(w.root, 'gone'), join(w.dir, 'app/node_modules'));
+  const r = w.run('--check', 'test ! -e node_modules && test ! -L app/node_modules', '1', '2');
+  assert.equal(r.status, 0, r.out);
+  for (const rel of ['node_modules', 'app/node_modules']) assert.ok(r.stdout.includes(`note: ${rel} is not copied: it is no folder`), r.stdout);
+});
+
 test('a killed run stops its check and removes its folder', async () => {
   const w = world();
   w.pr(1, { 'one.txt': '1\n' });
@@ -465,6 +497,24 @@ test('the check\'s environment names nothing in the clone, however it is spelled
   assert.deepEqual(run({ PATH, PYTHONPATH: out, NODE_PATH: out, VIRTUAL_ENV: out, UV_PROJECT_ENVIRONMENT: '.venv' }), [PATH, out, out, out, '.venv']);
 });
 
+test('any other variable that holds a path in the clone is named on the verdict, without its value', () => {
+  const w = world();
+  w.pr(1, { 'one.txt': '1\n' });
+  w.pr(2, { 'two.txt': '2\n' });
+  put(w.dir, { 'x.js': '' });
+  symlinkSync(w.dir, join(w.root, 'alias'));
+  const real = realpathSync(w.dir);
+  const run = (vars) => {
+    const r = spawnSync(process.execPath, [SCRIPT, '--check', 'true', '1', '2'], { cwd: w.dir, env: { PATH: w.runEnv.PATH, HOME: w.root, TMPDIR: w.runEnv.TMPDIR, CLAUDE_CONFIG_DIR: w.runEnv.CLAUDE_CONFIG_DIR, ONSCOPE_HEAVY_FLOOR: '0', PWD: w.dir, OLDPWD: w.dir, ...vars }, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return r.stdout;
+  };
+  const out = run({ NODE_OPTIONS: `--no-warnings --require=${join(w.dir, 'x.js')}`, UV_PROJECT: join(w.root, 'alias'), CFLAGS: `-I${w.dir}/include`, LOADER: `file://${w.dir}/l.mjs`, MIXED: `rel/x|${real}/y`, FINE: join(w.root, 'outside'), SIBLING: `${real}-private/x`, SIBLING_DOT: `${real}.old/x` });
+  assert.match(out, /^note: these variables of the caller name the clone[^\n]*: CFLAGS, LOADER, MIXED, NODE_OPTIONS, UV_PROJECT$/m);
+  assert.ok(!out.includes(w.dir), out);
+  assert.doesNotMatch(run({}), /note:/, 'the shell sets PWD itself');
+});
+
 test('a dependency link through a tracked link follows the batch\'s version of it', () => {
   const w = world({ 'v1/v.txt': 'old\n', 'v2/v.txt': 'new\n', '.gitignore': 'node_modules\n' });
   symlinkSync('v1', join(w.dir, 'current'));
@@ -481,6 +531,18 @@ test('a dependency link through a tracked link follows the batch\'s version of i
   symlinkSync('../current', join(w.dir, 'node_modules/rel'));
   symlinkSync(join(w.dir, 'current'), join(w.dir, 'node_modules/abs'));
   const r = w.run('--check', 'cat node_modules/rel/v.txt node_modules/abs/v.txt; grep -qx new node_modules/rel/v.txt && grep -qx new node_modules/abs/v.txt', 'move', '2');
+  assert.equal(r.status, 0, r.out);
+});
+
+test('a dependency link with .. after a linked folder goes where the OS takes it, not where its text reads', () => {
+  const w = world({ 'pkg/v.txt': 'old\n', '.gitignore': 'node_modules\n' });
+  w.pr(1, { 'pkg/v.txt': 'new\n' });
+  w.pr(2, { 'two.txt': '2\n' });
+  mkdirSync(join(w.dir, 'node_modules'));
+  put(w.root, { 'store/pkg/v.txt': 'store\n', 'store/in/x': '' });
+  symlinkSync(join(w.root, 'store/in'), join(w.dir, 'node_modules/in'));
+  symlinkSync(`${join(w.dir, 'node_modules/in')}/../pkg`, join(w.dir, 'node_modules/dep')); // the store's pkg; as text, node_modules/pkg
+  const r = w.run('--check', 'grep -qx store node_modules/dep/v.txt', '1', '2');
   assert.equal(r.status, 0, r.out);
 });
 

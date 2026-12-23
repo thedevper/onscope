@@ -501,6 +501,7 @@ test('a question is a merge ask by what it asks, not by its first word; a yes --
     'how should #12 land? [squash | rebase]', '#12: squash or rebase? [squash | rebase]', 'merge main into #12? [yes | no]', 'run the migration before the merge of #12? [run it | wait]', 'deploy docs after merge #12? [deploy | wait]',
     'revert the merge of #12? [revert | keep]', 'turn on auto-merge for #12? [turn on | leave]', 'when do we merge #12? [tonight | tomorrow]', 'merge #12 แล้ว ลบ branch ไหม [ลบ | เก็บ]', 'ลบ branch หลัง merge #12 ไหม [ลบ | เก็บ]',
     '#12 changes the merge script: ok? [ok | drop it]', 'which goes first, #12 or #13? [merge #12 first | merge #13 first]', 'tag v1.2.0? [tag | wait]',
+    'merge refund? [yes | no]', 'don’t merge #9? [ok | wait]', 'อย่าเพิ่ง merge #9 นะ [ok | wait]', 'ยังไม่ต้อง merge #9 นะ [ok | wait]',
     'merge #12? [merge | wait]', 'merge #12? [merge #12 ขึ้น production | wait]', 'ขอ merge #12? [อนุมัติ merge | wait]',
   ]) assert.equal(mergeLabel(q, first(q)), undefined, q);
 });

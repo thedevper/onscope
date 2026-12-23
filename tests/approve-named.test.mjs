@@ -7,7 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { orderProof, ownerProof, paneProof, pressedProof, pushAsksLine, questionId, releaseOrder } from '../skills/master/scripts/lib/approve.mjs';
+import { isStop, mergeLabel, orderProof, ownerProof, paneProof, pressedProof, pushAsksLine, questionId, releaseOrder } from '../skills/master/scripts/lib/approve.mjs';
+import { isNo } from '../scripts/safety-confirm.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
@@ -186,6 +187,17 @@ test('a mid-turn yes is timed by its typing, not by when it was absorbed: the 15
   assert.match(one([shownA, ...toolTurn, late]).why ?? '', /older than 15 minutes/, 'typed 16 minutes ago, absorbed just now');
   const r = one([shownA, ...toolTurn, midTurn(`อนุมัติ ${A}`)]);
   assert.equal(r.entry.timestamp, ts(2000), 'the entry carries the typed time');
+});
+
+test('#1310: a no typed with any apostrophe is no order to merge, and holds a yes', () => {
+  const order = (text) => orderProof([{ ...reply('worker-a PR #3 is ready to merge'), timestamp: ts(5000) }, { ...typed(text), timestamp: ts(3000) }], 'worker-a', now, { pr: '3' }).ok;
+  assert.equal(order('merge worker-a'), true, 'the control: the same rows, a plain order');
+  const kept = [];
+  for (const q of ["'", '’', 'ʼ', '‘']) for (const w of ['don', 'can', 'won', 'shouldn']) if (order(`${w}${q}t merge worker-a`)) kept.push(`${w}${q}t`);
+  for (const t of ['อย่าเพิ่ง merge worker-a', 'ยังไม่ต้อง merge worker-a', 'ไม่ต้อง merge worker-a', 'ห้าม merge worker-a']) if (order(t)) kept.push(t);
+  assert.deepEqual(kept, [], 'read as an order to merge');
+  // The same for a yes that holds one.
+  for (const q of ["'", '’', 'ʼ', '‘']) assert.equal(one([{ ...reply(`worker-a asks ${A}`), timestamp: ts(5000) }, { ...typed(`worker-a yes. don${q}t start`), timestamp: ts(3000) }], A, 'worker-a').ok, false, q);
 });
 
 test('a stop typed mid-turn with a pasted image (an array prompt) still stops the order (orderProof)', () => {
@@ -387,6 +399,44 @@ test('#1276: the text of a compaction summary is never a yes, an order or a stop
   const q = '[อนุมัติ] run it? [run it | skip]';
   assert.equal(paneProof([own('run it')], q, 'worker-a', now).decision, undefined);
   assert.equal(paneProof([reply('run it?'), typed('yes'), summary('wait')], q, 'worker-a', now).decision, 'allow');
+  // #1310: a later no of the owner's, in any apostrophe or starting with ยังไม่ or ห้าม, takes the yes back.
+  for (const no of ["don't", 'don’t', 'donʼt', 'ยังไม่ต้อง', 'ห้าม']) assert.notEqual(paneProof([reply('run it?'), typed('yes'), typed(no)], q, 'worker-a', now).decision, 'allow', no);
+});
+
+// #1310: every n't word, in every apostrophe a keyboard types and without one, through each reader of the owner's text.
+const QUOTES = ["'", '’', '‘', 'ʼ', '´', '`', '′', '＇', 'ʻ', '‛', '‵', ''];
+const NOTS = ['do', 'ca', 'wo', 'should', 'is', 'does', 'did', 'could', 'would', 'are', 'was', 'has', 'have', 'had', 'must', 'need', 'ai'].flatMap((w) => QUOTES.map((q) => `${w}n${q}t`)).concat('cannot');
+test('#1310: an n\'t word in any spelling is a no, a stop and a hold for every reader', () => {
+  const q = '[อนุมัติ] run it? [run it | skip]';
+  const pane = (...said) => paneProof([reply('run it?'), ...said.map(typed)], q, 'worker-a', now).decision;
+  const order = (text) => orderProof([reply('worker-a PR #3 is ready to merge'), typed(text)], 'worker-a', now, { pr: '3' }).ok;
+  assert.equal(pane('run it'), 'allow', 'the control: a press');
+  assert.equal(order('merge worker-a'), true, 'the control: an order');
+  assert.equal(proof('worker-a yes. start', A, 'worker-a').ok, true, 'the control: a yes');
+  const missed = [];
+  for (const w of NOTS) {
+    if (!isNo(w)) missed.push(`isNo ${w}`);
+    if (!isStop(w)) missed.push(`isStop ${w}`);
+    if (pane('run it', w) !== 'deny') missed.push(`press ${w}`);
+    if (pane('yes', `${w} start it`) === 'allow') missed.push(`typed yes ${w}`);
+    if (proof(`worker-a yes. ${w} start`, A, 'worker-a').ok) missed.push(`yes ${w}`);
+    if (order(`${w} merge worker-a`)) missed.push(`order ${w}`);
+    if (mergeLabel(`${w} merge #9? [ok | wait]`, 'ok')) missed.push(`merge question ${w}`);
+  }
+  assert.deepEqual(missed, []);
+  for (const t of ['พักก่อน merge worker-a', 'พักไว้ merge worker-a']) assert.equal(order(t), false, t);
+  assert.notEqual(pane('yes', 'พักไว้'), 'allow');
+  assert.equal(proof('worker-a yes. พักไว้', A, 'worker-a').ok, false);
+  for (const t of ['important', 'plant', 'wonton', 'want', 'yes']) assert.equal(isNo(t) || isStop(t), false, t);
+  assert.equal(order('merge worker-a ก่อน'), true, 'first, not later');
+});
+
+test('#1310: a stop typed after a no leaves the no a deny; after a typed yes it voids the yes', () => {
+  const q = '[อนุมัติ] run it? [run it | skip]';
+  const pane = (...said) => paneProof([reply('run it?'), ...said.map(typed)], q, 'worker-a', now).decision;
+  const stops = ['พักก่อน', 'ห้าม', 'ยังไม่ต้อง', "can't now", 'wont do', 'พักไว้', 'wait'];
+  for (const no of ['no', 'ไม่', 'stop', 'don’t']) for (const stop of stops) assert.equal(pane('run it', no, stop), 'deny', `${no}, ${stop}`);
+  for (const stop of stops) assert.equal(pane('yes', stop), undefined, stop);
 });
 
 test('#1276: a later no, another command and a person\'s own text that looks like a /compact row still hide the yes', () => {

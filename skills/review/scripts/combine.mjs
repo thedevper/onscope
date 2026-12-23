@@ -11,7 +11,8 @@
 // parent the batch made a link, is not copied and is named.
 // A venv (.venv, venv) names the clone by absolute path, so it is never copied, only named: a check that needs one makes
 // its own there (uv run, or python3 -m venv and an install). What names the clone in PATH, PYTHONPATH, NODE_PATH,
-// VIRTUAL_ENV and UV_PROJECT_ENVIRONMENT is taken out of the check's environment. An editable install of the clone in an
+// VIRTUAL_ENV and UV_PROJECT_ENVIRONMENT is taken out of the check's environment; any other variable that holds a path
+// in it (NODE_OPTIONS, UV_PROJECT) is kept and named on the verdict. An editable install of the clone in an
 // environment outside it is not seen: it would run the clone's code.
 // Submodules are not filled.
 // A shallow or partial clone, or one with a filter that needs the remote, can end in exit 2: that is the clone, not a PR.
@@ -29,7 +30,7 @@ import { GIT_SAFE } from '../../../scripts/safety-lines.mjs';
 
 const USAGE = "usage: combine.mjs -C <clone> --check '<command>' [--find] [--allow-fork] <PR number|branch> <PR number|branch> [...]";
 const DEPS = new Set(['node_modules', '.venv', 'venv']);
-const MANIFEST = /(^|\/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock)$/;
+const MANIFEST = /(^|\/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$/; // no Python file: a venv is never copied
 const MERGE_CONFIG = ['-c', 'user.name=combine', '-c', 'user.email=combine@localhost', '-c', 'commit.gpgsign=false'];
 const TAIL = 40; // lines of a red check's output shown
 const NET_MS = 3 * 60_000; // a dead fetch must not hold a signal for ever: spawnSync blocks its handler
@@ -173,7 +174,7 @@ function repoint(roots, repo, from, copy) {
 
 // The caller's environment for the check, without what names the clone (an activated venv, a path to its packages): that
 // would run the clone's code. A relative entry is kept: the check reads it from the throwaway clone.
-function checkEnv(roots) {
+function checkEnv(roots, notes) {
   const env = cleanEnv();
   const ours = (p) => isAbsolute(p) && inClone(roots, p) !== null;
   for (const k of ['PATH', 'PYTHONPATH', 'NODE_PATH']) {
@@ -183,6 +184,10 @@ function checkEnv(roots) {
     else delete env[k];
   }
   for (const k of ['VIRTUAL_ENV', 'UV_PROJECT_ENVIRONMENT']) if (ours(env[k] ?? '')) delete env[k];
+  // PWD and OLDPWD are the shell's own. <clone>-private or <clone>.old is another folder. A path may follow a flag or a scheme: --require=<path>, -I<path>, file://<path>.
+  const names = (v) => roots.some((r) => v.split(r.path).slice(1).some((rest) => !/^(?:[\w-]|\.\w)/.test(rest))) || v.split(/[\s=:;,'"]+/).some((p) => p.includes('/') && ours(p.slice(p.indexOf('/'))));
+  const kept = Object.keys(env).filter((k) => !['PATH', 'PYTHONPATH', 'NODE_PATH', 'PWD', 'OLDPWD'].includes(k) && names(env[k])).sort();
+  if (kept.length) notes.add(`note: these variables of the caller name the clone and reach the check, which may then read the clone's code: ${kept.join(', ')}`);
   return env;
 }
 
@@ -205,16 +210,18 @@ function copyDeps(roots, repo, notes) {
   for (const d of git(src, 'ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory').split('\0')) {
     const rel = d.replace(/\/$/, '');
     const parts = rel.split('/');
-    const at = parts.findIndex((p) => DEPS.has(p));
+    // A venv is the ignored entry itself or holds a pyvenv.cfg; else it is a source folder of that name.
+    const at = parts.findIndex((p, i) => DEPS.has(p) && (p === 'node_modules' || i === parts.length - 1 || present(join(src, ...parts.slice(0, i + 1), 'pyvenv.cfg'))));
     if (at < 0) continue;
     const dep = parts.slice(0, at + 1).join('/');
     if (parts[at] !== 'node_modules') { left(dep, 'a venv names the clone by absolute path; a check that needs one makes its own (uv run, or python3 -m venv and an install)'); continue; }
     if (dep !== rel) { left(dep, 'it is partly tracked, so its untracked packages are missing'); continue; }
     if (!staysIn(repo, join(repo, dirname(rel)))) { left(rel, 'the batch made its parent folder a link'); continue; }
     if (present(join(repo, rel))) { left(rel, 'the batch commits files there'); continue; }
-    mkdirSync(join(repo, dirname(rel)), { recursive: true });
     // A folder that is itself a link (a shared install) is copied from what it points at.
     const from = real(join(src, rel));
+    if (!lstatSync(from).isDirectory()) { left(rel, 'it is no folder (a file, or a link to nothing)'); continue; }
+    mkdirSync(join(repo, dirname(rel)), { recursive: true });
     cpSync(from, join(repo, rel), { recursive: true, verbatimSymlinks: true, mode: fsConstants.COPYFILE_FICLONE });
     repoint(roots, repo, from, join(repo, rel));
   }
@@ -269,7 +276,7 @@ async function runCheck(roots, repo, at, check, notes) {
   const fd = openSync(log, 'w');
   try {
     // Its own process group, so a background process it leaves, or a killed run, takes the whole group with it.
-    child = spawn('sh', ['-c', check], { cwd: repo, env: checkEnv(roots), stdio: ['ignore', fd, fd], detached: true });
+    child = spawn('sh', ['-c', check], { cwd: repo, env: checkEnv(roots, notes), stdio: ['ignore', fd, fd], detached: true });
     const code = await new Promise((res) => {
       child.on('error', () => res(127));
       child.on('exit', (c, sig) => res(c ?? 128 + (constants.signals[sig] ?? 0)));

@@ -5,9 +5,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { alive } from '../scripts/lib/sessions.mjs';
+import { verdict } from '../skills/review/scripts/checks-head.mjs';
 import { ROOT, endChild, run, tempDir } from './helpers.mjs';
 
 const SCRIPT = 'scripts/done-check.mjs';
@@ -272,6 +273,91 @@ test('a multi-line check command prints as one bullet line in the Checks block',
   assert.equal(run(SCRIPT, { args: ['--', 'sh', '-c', 'true\n  true'], env: { HOME: s.home }, cwd: s.repo }).code, 0);
   const out = run('skills/master/scripts/worker.mjs', { args: ['--checks'], env: { HOME: s.home }, cwd: s.repo }).stdout;
   assert.match(out, /^- `sh -c true true` exit 0/m);
+});
+
+test('#1308: the Checks block holds no home path, and the ledger, --tested and checks-head.mjs read as before', () => {
+  const s = setup();
+  const config = join(tempDir('onscope-config-'), 'my config');
+  const slug = s.home.replace(/[^A-Za-z0-9]/g, '-');
+  const args = [
+    [join(s.home, '.claude/plugins/cache/m/onscope/0.4.38/scripts/lib/heavy-slot.mjs'), '<plugin>/scripts/lib/heavy-slot.mjs'],
+    [join(config, 'plugins/cache/m/dev/1.0.0/x.mjs'), '<plugin>/x.mjs'],
+    [`--out=${join(s.home, 'out.txt')}`, '--out=~/out.txt'],
+    [`file://${realpathSync(s.home)}/a.mjs`, 'file://~/a.mjs'],
+    [s.home, '~'],
+    [`${s.home}er/x`, `${s.home}er/x`], // another folder whose name starts the same
+    ['/Users/someone/x', '~/x'], // another account's, whatever HOME is
+    ['/home/someone/x', '~/x'],
+    [`/tmp/${slug}-repo/x`, '/tmp/~-repo/x'], // Claude Code's folder name for it
+    ['src/home/page.mjs', 'src/home/page.mjs'],
+    ['src/users/list.mjs', 'src/users/list.mjs'],
+  ];
+  const cmd = ['--', 'true', ...args.map(([a]) => a)];
+  const env = { HOME: s.home, CLAUDE_CONFIG_DIR: config };
+  assert.equal(run(SCRIPT, { args: cmd, env, cwd: s.repo }).code, 0);
+  write(s.repo, 'src.mjs', 'export const x = 2;\n');
+  assert.equal(run(SCRIPT, { args: ['--mutant', `reads ${s.home}/x`, ...cmd], env, cwd: s.repo }).code, 0);
+  git(s.repo, 'checkout', '--', 'src.mjs');
+  const out = run('skills/master/scripts/worker.mjs', { args: ['--checks'], env, cwd: s.repo }).stdout;
+  assert.ok(out.includes(`- \`true ${args.map(([, b]) => b).join(' ')}\` exit 0`), out);
+  assert.match(out, /1 survived: reads ~\/x\./);
+  assert.equal(JSON.parse(readFileSync(s.ledger(), 'utf8')).command, cmd.slice(1).join(' '), 'the ledger keeps the command as run');
+  assert.equal(run(SCRIPT, { args: ['--tested', 'HEAD', ...cmd], env, cwd: s.repo }).code, 0);
+  assert.match(verdict(out, git(s.repo, 'rev-parse', 'HEAD')), /names the PR head [0-9a-f]{7}$/);
+});
+
+test('#1308: a home path in any place or spelling is taken out, whatever HOME is', () => {
+  const s = setup();
+  const config = join(tempDir('onscope-config-'), 'config');
+  mkdirSync(join(s.home, 'real-config'));
+  symlinkSync(join(s.home, 'real-config'), config);
+  const cases = [
+    ['-I/Users/someone/inc', '-I~/inc'],
+    ['-L/home/someone/lib', '-L~/lib'],
+    ['-isystem/home/someone/inc', '-isystem~/inc'],
+    ['/mnt/c/Users/someone/x', '/mnt/c/~/x'],
+    ['/System/Volumes/Data/Users/someone/x', '/System/Volumes/Data/~/x'],
+    ['file://localhost/Users/someone/x', 'file://localhost/~/x'],
+    ['file:///Users/someone/x', 'file://~/x'],
+    ['/users/Someone/x', '~/x'], // macOS reads it in any case
+    ['/Users/demo user/x', '~/x'],
+    ['/Users/demo\\ user/x', '~/x'],
+    ['"/Users/demo user"', '"~"'],
+    ["/Users/demo'user/x", '~/x'],
+    ["'/Users/demo'\\''user/x'", "'~/x'"],
+    ['C:\\Users\\someone\\x', '~\\x'],
+    ['C:\\Users\\demo user\\x', '~\\x'],
+    ['C:/Users/someone/x', '~/x'],
+    ['/tmp/-Users-someone-work/x', '/tmp/~/x'],
+    ['/tmp/-home-someone-work/x', '/tmp/~/x'],
+    ['/tmp/C--Users-someone-work/x', '/tmp/~/x'],
+    ['/Users/someone && node a/b', '~ && node a/b'],
+    ['"/Users/someone" "a/b"', '"~" "a/b"'],
+    // No home folder: a repo's own.
+    ['src/users/list.mjs', 'src/users/list.mjs'],
+    ['./home/page.mjs', './home/page.mjs'],
+    ['--home-dir x/y', '--home-dir x/y'],
+    // A home that is one plain top folder: only at the start of a path.
+    ['src/app/page.test.mjs', 'src/app/page.test.mjs', '/app'],
+    ['/app/x', '~/x', '/app'],
+    ['-I/root/inc', '-I~/inc', '/root'],
+    ['src/root/x', 'src/root/x', '/root'],
+    ['/tmp/x', '/tmp/x', '/'],
+    ['/', '/', '/'], // the root itself is no home to take out
+    // An installed plugin, by the folder's real path too.
+    [join(realpathSync(config), 'plugins/cache/m/dev/1.0.0/scripts/home/x.mjs'), '<plugin>/scripts/home/x.mjs', '/nowhere/else'],
+  ].map(([arg, want, HOME = s.home]) => ({ arg, want, HOME }));
+  // One run holds every case, and the block is printed once per HOME.
+  const env = { CLAUDE_CONFIG_DIR: config };
+  assert.equal(run(SCRIPT, { args: ['--', 'true', ...cases.flatMap((c) => [c.arg, '@@'])], env: { ...env, HOME: s.home }, cwd: s.repo }).code, 0);
+  const wrong = [];
+  for (const HOME of new Set(cases.map((c) => c.HOME))) {
+    const out = run('skills/master/scripts/worker.mjs', { args: ['--checks'], env: { ...env, HOME }, cwd: s.repo }).stdout;
+    const got = /^- `true (.*) @@` exit 0/m.exec(out)?.[1].split(' @@ ') ?? [];
+    assert.equal(got.length, cases.length, out);
+    cases.forEach((c, i) => { if (c.HOME === HOME && got[i] !== c.want) wrong.push(`${c.arg} (HOME ${HOME}): ${got[i]}, want ${c.want}`); });
+  }
+  assert.deepEqual(wrong, []);
 });
 
 test('a skip-worktree file outside the subfolder a check runs in still makes the worktree dirty', () => {

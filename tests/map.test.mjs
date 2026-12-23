@@ -283,6 +283,20 @@ test('thread --waiting refuses a question with no trailing choices and writes no
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: which region should the new bucket use\? \[\]$/m);
 });
 
+test('thread --waiting refuses an [อนุมัติ] merge question whose yes --go would refuse, and writes nothing', () => {
+  const { map, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--session', 'sess-t']);
+  const ask = (q) => map(['thread', 'shop-demo', 'bots', '--waiting', q, '--session', 'sess-t']);
+  for (const [q, label] of [['[อนุมัติ] merge PR #12? [merge #12 ขึ้นจริง | not yet]', 'merge #12'], ['[อนุมัติ] ship PR #12? [merge | not yet]', 'merge #12'], ['[อนุมัติ] merge PR #12? [go ahead (แนะนำ) | not yet]', 'merge #12']]) {
+    const res = ask(q);
+    assert.notEqual(res.code, 0, q);
+    assert.ok(res.stderr.includes(`"${label}"`), res.stderr);
+    assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: null$/m);
+  }
+  for (const q of ['[อนุมัติ] merge PR #12 into main (deploys to live) [merge | not yet]', '[อนุมัติ] delete the bucket? [delete | keep]', 'merge conflict in #12: whose side? [ours | theirs]', '[อนุมัติ] merge PR #12? []', '[รีวิว] merge PR #12? [go ahead | not yet]']) assert.equal(ask(q).code, 0, q);
+});
+
 test('thread: create, update next/decision/park/check, and a destination change keeps the old one', () => {
   const { ok, dom } = setup();
   ok(['init', 'shop-demo']);

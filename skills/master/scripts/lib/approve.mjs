@@ -16,20 +16,14 @@ import { join } from 'node:path';
 import { entries, isNo, isResult, isYes, plainAnswer, textOf, typedByOwner } from '../../../../scripts/safety-confirm.mjs';
 
 import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from './approvals.mjs';
+import { NT, foldQuotes } from '../../../../scripts/lib/not-words.mjs';
 import { LEASE_FLAG, leaseNames } from '../../../../scripts/lib/lease.mjs';
+import { APPROVAL, askedWords, choiceLabel, choicesOf, isMerge, mergeLabel, mergeYes, unTagged } from '../../../../scripts/lib/merge-ask.mjs';
 
-export { entries, APPROVALS_FILE, RELAY_MS, WAKE_FAILED };
+export { entries, APPROVALS_FILE, RELAY_MS, WAKE_FAILED, choiceLabel, choicesOf, isMerge, mergeLabel, mergeYes, unTagged };
 const WINDOW_MS = 15 * 60 * 1000; // as long as a safety switch's yes stays good
 export const APPROVAL_FROM = 'Approval from the owner, given in the master chat and recorded by worker.mjs --approve';
 export const DENIAL_FROM = 'Not approved: a no from the master chat, recorded by worker.mjs --approve';
-const APPROVAL = /^\s*\[อนุมัติ\]\s*/;
-// The question as the owner reads it, without its [อนุมัติ] tag.
-export const unTagged = (q) => q.replace(APPROVAL, '');
-// The choices a question offers in its last `[a | b]`, first the one a plain yes picks; [] when it offers none.
-// A choice's label without its (แนะนำ) mark, so the label as the question shows it is the same choice (#295).
-// An AskUserQuestion label may carry "(Recommended)" instead, as Claude writes it in English (#352).
-export const choiceLabel = (c) => String(c).replace(/\((?:แนะนำ|recommended)\)/gi, '').trim();
-export const choicesOf = (q) => (/\[([^\]]*\|[^\]]*)\][^[]*$/.exec(unTagged(q))?.[1] ?? '').split('|').map(choiceLabel).filter(Boolean);
 
 // An [อนุมัติ] question's id: its text's hash, so it stays the same while the worker keeps the question word for word.
 export const questionId = (q) => `a-${createHash('sha256').update(String(q).trim()).digest('hex').slice(0, 8)}`;
@@ -115,7 +109,8 @@ export const ACCEPTED_FORM = (id, name) => `a plain yes, or a message naming ${i
 // "worker-a yes, never mind"), doubts it ("maybe"), a question ("worker-a อนุมัติไหม", "is it approved?") or an exception
 // ("approve all except worker-a") makes it no yes at all, as a no does. Thai has no spaces between words: รอ, แต่ and ยัง
 // are not read inside รอบ/รอง/รอด/รอย (a round, second, ...), แต่ง (to edit) or ยังไง.
-const HOLD = /\?|(?<![\w-])(?:later|wait|hold|not|don'?t|stop|but|except|unless|if|cancel|revoke|decline|abort|never|nevermind|undo|maybe|perhaps|scratch)(?![\w-])|ทีหลัง|รอ(?![บงดย])|ไม่|ยัง(?!ไง)|อย่า|หยุด|ไหม|มั้ย|หรือ|เหรอ|ยกเว้น|แต่(?!ง)|ยกเลิก|เดี๋ยว|ก่อน|มั้ง|อาจ/i;
+// #1310: the n't words are one list (not-words.mjs), and each reader folds the apostrophes of its text first.
+const HOLD = new RegExp(String.raw`\?|(?<![\w-])(?:later|wait|hold|not|${NT}|stop|but|except|unless|if|cancel|revoke|decline|abort|never|nevermind|undo|maybe|perhaps|scratch)(?![\w-])|ทีหลัง|รอ(?![บงดย])|ไม่|ยัง(?!ไง)|อย่า|หยุด|ไหม|มั้ย|หรือ|เหรอ|ยกเว้น|แต่(?!ง)|ยกเลิก|เดี๋ยว|ก่อน|พัก|มั้ง|อาจ`, 'i');
 // A name inside a path ("~/work/worker-a/log", "src/worker-a/x") names a folder, not the worker; "worker-a/worker-b" is
 // two names.
 const unpathed = (text) => text.replace(/(?<!\S)(?:[~./]\S*\/|\S*\/\S*\/)\S*/g, ' ');
@@ -127,7 +122,8 @@ const unpathed = (text) => text.replace(/(?<!\S)(?:[~./]\S*\/|\S*\/\S*\/)\S*/g, 
 // worker-b's) is no yes for either: which item it means is the owner's to say.
 // Returns true, or why not (null when it names no item beside the word).
 const CONNECTOR = /(?<![\w-])(?:and|&|และ|กับ|\+)(?![\w-])|[()[\]:/]/gi;
-const namedYes = (text, id, name, { siblings, workers, others, owners, byName = true }) => {
+const namedYes = (said, id, name, { siblings, workers, others, owners, byName = true }) => {
+  const text = foldQuotes(said);
   const no = text.match(NO);
   if (no) return `it holds a no ("${no[0]}")`;
   const hold = text.match(HOLD);
@@ -341,12 +337,11 @@ export function pressedProof(all, id, name, now = Date.now(), { choice, plain, o
 // after it that reads as a stop, or an order that does, refuses. It must name the worker: by name, by its PR number,
 // by a number on the list the master's reply showed, or "all" of a list that shows it; a bare "merge" only when that
 // reply showed it alone.
-const MERGE = /\bmerge\b|\bsquash\b|เมิร์จ|เมิร์ส/i;
 const WAIT = String.raw`รอ(?!บ(?:นี้|แรก|เดียว|(?:ที่)?\s*\d|\s*$))`;
 // An exception ("merge all except refund") reads as a stop too: the order names the worker only to leave it out; so do
 // a condition, a deferral, a question and a conflict: none is an order to merge now.
 // #1122: รอ waits, but not inside รอบ when the round is this one or a numbered one (WAIT, the one token mergeYes reads too).
-const STOP = new RegExp(String.raw`\b(?:stop|cancel|hold|wait|no|not|never|don'?t|can'?t|cannot|except|but|without|skip|later|next|after|until|unless|when|if|conflicts?)\b|\?|หยุด|ยกเลิก|อย่า(?!ง)|ห้าม|${WAIT}|ถ้า|หลัง|ไม่|ยกเว้น|เว้น`, 'i');
+const STOP = new RegExp(String.raw`\b(?:stop|cancel|hold|wait|no|not|never|${NT}|except|but|without|skip|later|next|after|until|unless|when|if|conflicts?)\b|\?|หยุด|ยกเลิก|พัก|อย่า(?!ง)|ห้าม|${WAIT}|ถ้า|หลัง|ไม่|ยกเว้น|เว้น`, 'i');
 // #1201: a typed order to merge nothing, or on a later day, is no order to merge now; in any other prompt these words say
 // nothing about a merge, so they are no STOP. The list is not whole: a delay in other words is still read as an order.
 const NOT_NOW = new RegExp([
@@ -359,85 +354,7 @@ const NOT_NOW = new RegExp([
 const ALL = /\ball\b|ทั้งหมด|ทุกตัว|ทุกอัน/i;
 // A numbered line of the master's reply ("1. refund PR #3"): the list an order's numbers pick from.
 const LIST = /^\s*(?:[-*]\s*)?(\d{1,3})[.)]\s+(.*)$/m;
-export const isMerge = (text) => MERGE.test(String(text));
-export const isStop = (text) => STOP.test(String(text));
-// #1138, #1137: the owner's yes to a worker's [อนุมัติ] merge question, the one check --go and --approved both read: the
-// question's words name a merge, in any language, and the choice pressed (undefined: a typed yes, no choice) is the merge
-// word, with at most one approve word right before it (#1223: "อนุมัติ merge ขึ้น production", "yes, merge"), and after it
-// nothing but a closed list, whole (TAIL). A window or an outside order the owner chose ("merge หลัง #11", "merge in
-// window") is still a yes: the master times the go; a typed earlier order is stricter (--approved adds isStop).
-// #1201: the choice with no approve word is read by the same list. It was read by a list of refused words, which let "merge
-// after you confirm", "merge หลังคุณยืนยัน", "merge none" and "merge tomorrow" through; a list of refused words leaked one
-// each review round of PR #1247 too. A choice in any other words asks the owner again, the safe side.
-const MERGE_HEAD = /^(?:(?<approved>(?:approve|yes)[\s,]+|(?:อนุมัติ|ใช่|ตกลง)[\s,]*))?(?:squash\s+and\s+merge|merge|squash|เมิร์จ|เมิร์ส)(?![A-Za-z])/i;
-// What may follow the merge word, in any order: a plain go, the question's own PR (group 1 its number), where it goes, this
-// or a numbered round, an outside order or a window.
-const HHMM = String.raw`(?:24:00|(?:[01]?\d|2[0-3]):[0-5]\d)(?![\d:])`;
-const TAIL_FORMS = [
-  String.raw`[\s,()]+|[.!]+$`,
-  String.raw`(?:(?:right\s+)?now|ok|today|it|please|this round|in window|(?:to|into)\s+(?:production|live|main|master|(?:the )?default branch)|(?:this\s+)?PR(?!\s*#))(?![A-Za-z])`,
-  String.raw`(?:PR\s*)?#(\d+)(?![\w-])|(?:after|หลัง(?:จาก)?)\s*(?:PR\s*)?#\d+(?![\w-])`,
-  // The windows mergeUntil reads from a question.
-  String.raw`${HHMM}\s*(?:-|–|—|~|to(?![A-Za-z])|ถึง)\s*${HHMM}`,
-  String.raw`(?:(?:at|until|before)\s+(?:(?:our|the)\s+)?|(?:ตอน|เวลา|ถึง|ก่อน|ภายใน)\s*)${HHMM}(?:\s+window ends(?![A-Za-z]))?`,
-  String.raw`(?:ขึ้น|เข้า)\s*(?:production|live|main|master|default branch)(?![A-Za-z])`,
-  String.raw`ได้เลย|ได้|เลย|ทันที|วันนี้|ในช่วงนั้น|นะ|ครับ|ค่ะ|รอบนี้|รอบแรก|รอบเดียว|อีกรอบ|รอบ(?:ที่)?\s*\d+(?!\d)`,
-].join('|');
-const TAIL = new RegExp(TAIL_FORMS, 'giy');
-// Three more a plain choice may say, as before #1201; after an approve word they ask again (#1223).
-const PLAIN_TAIL = new RegExp(String.raw`now, nothing else is open(?![A-Za-z])|ให้(?:ผม|ฉัน|ดิฉัน|เรา)(?:เลย|ด้วย)|เวอร์ชันใหม่|${TAIL_FORMS}`, 'giy');
-const ownPr = (asked) => {
-  const ids = new Set([...asked.replace(/(?:after|หลัง(?:จาก)?)\s*(?:PR\s*)?#\d+/gi, '').matchAll(/#(\d+)/g)].map((m) => m[1]));
-  return ids.size === 1 ? [...ids][0] : undefined;
-};
-const mergeChoice = (label, asked) => {
-  const head = MERGE_HEAD.exec(label);
-  if (!head) return false;
-  const tail = label.slice(head[0].length);
-  let end = 0;
-  for (const m of tail.matchAll(head.groups.approved ? TAIL : PLAIN_TAIL)) {
-    if (m[1] && m[1] !== ownPr(asked)) return false;
-    end = m.index + m[0].length;
-  }
-  return end === tail.length;
-};
-// The question's own words, without its tag and its trailing [a | b] choices: what it asks, not what it offers.
-const askedWords = (question) => unTagged(String(question ?? '')).replace(/\[[^\]]*\|[^\]]*\][^[]*$/, '');
-export const mergeYes = (question, choice) => isMerge(askedWords(question))
-  && (choice === undefined || mergeChoice(choiceLabel(choice), askedWords(question)));
-// #1294: for --ask, before the owner sees it: when the question asks to merge a PR and mergeYes refuses its yes choice, a
-// { label } that passes, with { ask }, the question's words to use, when it names no merge itself; else undefined. It
-// only refuses an ask, and gives no yes: mergeYes alone does. A question asks to merge a PR when a merge word in it is the
-// act asked for (not "before the merge", "merge conflict", "merge main into it", "merge #12 แล้ว", nor who, when or how)
-// and it names a PR or the default branch as the target; or when its yes choice is the merge word, alone or with the PR.
-const NAMES_PR = /#\d+|\bPR\b/i;
-const INTO = /\b(?:into|to)\s+(?:main|master|production|live|the default branch)\b|(?:ขึ้น|เข้า)\s*(?:main|master|production|live)/i;
-const NO_ACT_BEFORE = /(?:(?<!squash)[-./]|\b(?:before|after|until|once|on|at|auto|revert|undo|not|don'?t)\s+(?:(?:we|you|I|the|a)\s+)?|(?:ก่อน|หลัง(?:จาก)?|เมื่อ|ตอน|ไม่|อย่า)\s*)$/i;
-// "the merge of #7 broke staging" tells of one; "the merge of #7 into main" asks for it.
-const NO_ACT_AFTER = /^(?:[-/.]\w|\s+of\s+(?:PR\s*)?#\d+\s+(?!(?:to|into|now|today|at|in|on|until|before|after|and|or)\b)[a-z]|\s*(?:conflicts?|scripts?|guard|commit|base|queue|button|message|rules?|order|checks?|method|strategy)\b|\s+(?:origin\/)?(?:main|master|develop)\b|\s*(?:(?:PR\s*)?#\d+\s*)?แล้ว)/i;
-const WHICH = String.raw`\b(?:who|when|which|how|what|where|why)\b`;
-const WHICH_THAI = /ใคร|เมื่อไ(?:ร|หร่)|ยังไง|อย่างไร|(?:แบบ|อัน|ตัว)ไหน/;
-const asksMerge = (asked) => !WHICH_THAI.test(asked) && [...asked.matchAll(new RegExp(MERGE, 'gi'))].some((m) => {
-  const before = asked.slice(0, m.index);
-  const after = asked.slice(m.index + m[0].length);
-  if (/squash/i.test(m[0]) && (/\bor\s+$/i.test(before) || /^\s+or\b/i.test(after))) return false; // which way, not whether
-  return !NO_ACT_BEFORE.test(before) && !NO_ACT_AFTER.test(after) && !new RegExp(`${WHICH}[^,:;]*$`, 'i').test(before) && (NAMES_PR.test(asked) || INTO.test(after));
-});
-const choosesMerge = (asked, choice, others) => {
-  const head = MERGE_HEAD.exec(choice);
-  const rest = head && choice.slice(head[0].length);
-  if (!head || !/^\s*(?:$|(?:PR\s*)?#\d|PR\b)/i.test(rest) || !NAMES_PR.test(`${asked} ${choice}`)) return false;
-  // "squash or rebase?" picks a way, and so does a question of which or how.
-  return !WHICH_THAI.test(asked) && !new RegExp(WHICH, 'i').test(asked) && !(rest.trim() === '' && others.some((c) => /^rebase$/i.test(c)));
-};
-export const mergeLabel = (question, choice) => {
-  const asked = askedWords(question).trim();
-  const yes = choiceLabel(choice);
-  if (mergeYes(question, yes) || !(asksMerge(asked) || choosesMerge(asked, yes, choicesOf(question)))) return undefined;
-  const pr = ownPr(asked) ?? (NAMES_PR.test(asked) ? undefined : ownPr(yes));
-  const label = pr ? `merge #${pr}` : 'merge';
-  return isMerge(asked) ? { label } : { label, ask: pr ? `merge PR #${pr}?` : 'merge these PRs?' };
-};
+export const isStop = (text) => STOP.test(foldQuotes(text));
 // #1135: when a merge yes lapses, as ms, if its question names a window: a range ("05:00-12:00", "05:00 ถึง 12:00")
 // ends at its end, "until"/"ถึง"/"ก่อน" a time at that time, "at"/"ตอน"/"เวลา" a time an hour after it. Times are the
 // master's local time (as the owner reads the pane), HH:MM only; the day is a YYYY-MM-DD before the time, else a weekday
@@ -582,7 +499,7 @@ export function orderProof(all, name, now = Date.now(), { pr, since } = {}) {
     // Newest first: a stop (in an order or after it) refuses before any older order is read, unless its numbers pick
     // only other workers on the list the reply just before it showed ("don't merge 2" leaves item 1 merged); a stop
     // with no number, with a number not on that list ("wait 30 minutes") or with no list, stops every worker.
-    if (STOP.test(text)) {
+    if (isStop(text)) {
       const { prs, nums } = refsOf(text);
       const list = listOf(reply);
       const onList = nums.every((n) => list.has(n)) && prs.every((n) => [...list.values()].some((l) => hasPr(l, n)));
@@ -675,7 +592,7 @@ const lastAskIs = (reply, q) => {
 };
 // An owner prompt that is itself a stop or a no ("wait, hold off", "no"); one that merely holds an "if" or a "?" (or
 // the master's --wake text, typed as the owner's words are) is none.
-const OWNER_STOP = /^(?:n$|no\b|nope|wait|hold|stop|cancel|don'?t|not (?:now|yet)|หยุด|รอ|ยกเลิก|อย่า|ไม่)/;
+const OWNER_STOP = new RegExp(String.raw`^(?:n$|no\b|nope|wait|hold|stop|cancel|don'?t|(?:${NT})\b|not (?:now|yet)|หยุด|พัก|รอ|ยกเลิก|อย่า|ไม่|ยังไม่|ห้าม)`);
 const PANE_MS = 2 * 60 * 1000;
 // `within`: how old a press may be (the hour by default). Only worker.mjs --pending passes a wider one, to tell the
 // master that a press it can no longer take was made (#1098); it records nothing from it.
@@ -710,10 +627,10 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
     const choice = choiceLabel(answer);
     // #676: a plain yes or no the owner typed in the worker's own session, the one question open (with another open it
     // says not which): the yes picks the first choice, the no is a deny. Claude's text, a peer's or the pane's never.
-    // It answers what Claude's reply just before it asked last (lastAskIs), and no later stop of the owner's takes it back.
-    if (!others.length && !choices.includes(choice) && typedByOwner(p.e) && !later && lastAskIs(lastReplyBefore(all, at), q)) {
+    // It answers what Claude's reply just before it asked last (lastAskIs), and a later stop of the owner's takes back a yes, never a no.
+    if (!others.length && !choices.includes(choice) && typedByOwner(p.e) && lastAskIs(lastReplyBefore(all, at), q)) {
       const decision = isYes(p.text) || plainAnswer(p.text) === 'อนุมัติ' ? 'allow' : isNo(p.text) ? 'deny' : undefined;
-      if (decision) return { decision, ...(decision === 'allow' && choices.length ? { choice: choices[0] } : {}), entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text };
+      if (decision && !(later && decision === 'allow')) return { decision, ...(decision === 'allow' && choices.length ? { choice: choices[0] } : {}), entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text };
     }
     if (!choices.includes(choice) && !/^(?:ไม่ทำ|เก็บไว้ทำทีหลัง):/.test(choice)) continue; // a free-text reply is no press
     return { decision: choices.length && choice === choices[0] ? 'allow' : 'deny', choice, entry: { timestamp: p.at, promptSource: p.e.promptSource ?? (byPane(p.e) ? 'pane' : undefined) }, text: p.text };

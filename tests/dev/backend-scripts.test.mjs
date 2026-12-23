@@ -647,6 +647,11 @@ test('node: a workspace member\'s linked node_modules counts, below the root che
   const linkedMember = workspace();
   symlinkSync(join(other, 'pkgs', 'a'), join(linkedMember, 'pkgs', 'b'));
   assert.deepEqual(seen(linkedMember), ['false/false'], 'a linked member folder');
+  const linkedFile = workspace();
+  symlinkSync(join(other, 'pkgs', 'a', 'node_modules', '.modules.yaml'), join(linkedFile, 'notes.yaml'));
+  assert.deepEqual(seen(linkedFile), ['/'], 'a link to a plain file outside holds no node_modules');
+  symlinkSync(join(other, 'gone'), join(linkedFile, 'gone'));
+  assert.deepEqual(seen(linkedFile), ['false/false'], 'a link to nothing may become a folder there');
   assert.deepEqual(seen(workspace()), ['/']);
 });
 
