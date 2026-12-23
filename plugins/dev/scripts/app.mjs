@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 // A verbatim copy of qa-web's reader (a test keeps the two equal): dev must work without qa-web installed.
 import { parseBug } from './lib/formats.mjs';
+import { pmEnv } from './lib/linked.mjs';
 import { pickBase } from './lib/base.mjs';
 import { takeSlot } from './lib/slot.mjs';
 
@@ -168,7 +169,7 @@ function runStep(root, stack, { step, command, ranNone, noneCode, hint, dirs }, 
   }
   const t = Date.now();
   // CI=1 makes watch-by-default runners (jest under some configs) run once.
-  const r = spawnSync(command[0], command.slice(1), { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
+  const r = spawnSync(command[0], command.slice(1), { cwd: root, env: { ...process.env, CI: '1', ...pmEnv(root, command[0]) }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
   // Each stream's own tail: joined first, a long stderr would push the real error on stdout out of view.
   const tail = (s) => (s ?? '').trimEnd().split('\n').slice(-TAIL).join('\n');
   // A step that timed out, was killed or did not start never passed: a runner can exit 0 on the timeout's SIGTERM (#479).

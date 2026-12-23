@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 // A verbatim copy of qa-web's reader (a test keeps the two equal): dev must work without qa-web installed.
 import { parseBug } from './lib/formats.mjs';
+import { pmEnv } from './lib/linked.mjs';
 import { takeSlot } from './lib/slot.mjs';
 
 // The script names each step answers to, first found wins.
@@ -72,7 +73,7 @@ function check(root, minutes) {
     const args = ['run', script];
     const t = Date.now();
     // CI=1 makes watch-by-default runners (vitest, jest under some configs) run once.
-    const spawn = () => spawnSync(pm, args, { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
+    const spawn = () => spawnSync(pm, args, { cwd: root, env: { ...process.env, CI: '1', ...pmEnv(root, pm) }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
     let r = spawn();
     let retried, nudge;
     // Only a run that ended on its own with an error: a timeout or a kill is a failure as it stands.

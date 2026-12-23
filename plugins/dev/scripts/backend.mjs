@@ -4,7 +4,8 @@
 //       ecosystem it has (package.json, go.mod, pyproject.toml, composer.json, Cargo.toml), then the migrations step below.
 //       Each Go module below the root (a Go monorepo) runs in its own folder too. A failed
 //       step prints its tail, its failure lines (go test's --- FAIL, FAIL<tab>package and panic) and, when the output is
-//       longer than the tail, the path of a file with all of it
+//       longer than the tail, the path of a file with all of it. It changes no environment outside its worktree: a uv
+//       environment linked from elsewhere fails the check, and pnpm's install-before-run is off for a linked node_modules
 //   backend.mjs migrations [--base <ref> | --all] [--rollback <dir>]  each migration changed since the default branch (or
 //       every one with --all) has a down step (a heuristic: it does not prove the step reverses the change), a reverse
 //       script in the repo's rollback folder (rollback/, rollbacks/, down/ anywhere, and --rollback <dir>), or a comment
@@ -21,6 +22,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { pickBase } from './lib/base.mjs';
+import { outside, pmEnv } from './lib/linked.mjs';
 import { takeSlot } from './lib/slot.mjs';
 
 const TAIL = 30;
@@ -48,6 +50,17 @@ function pyRun(root, tool) {
   if (has(root, 'pdm.lock')) return ['pdm', 'run', tool];
   const venv = join(root, '.venv', 'bin', tool);
   return [existsSync(venv) ? venv : tool];
+}
+
+// `uv run` syncs its environment first, so one that lives outside the worktree would be rewritten to this tree (#1292).
+// Not --no-sync: the shared environment's editable install is the other clone's code, so the wrong tree would be tested.
+function sharedUvEnv(root, found) {
+  if (!found.some((e) => e.ecosystem === 'python' && e.steps?.some((s) => s.command?.[0] === 'uv'))) return null;
+  const set = process.env.UV_PROJECT_ENVIRONMENT;
+  const real = outside(root, set || '.venv');
+  if (!real) return null;
+  const [what, fix] = set ? ['UV_PROJECT_ENVIRONMENT points', 'unset it'] : ['.venv leads', 'remove the .venv link (only the link)'];
+  return `${what} to ${real}, outside this worktree, and \`uv run\` would sync that environment to this tree: nothing was run; ${fix}, run \`uv sync\` for a venv of this worktree's own, then check again`;
 }
 
 // Each ecosystem at the root, and the command for each of its steps (null: the repo has none for that step).
@@ -139,7 +152,7 @@ export function goFailures(out) {
 function runStep(root, ecosystem, { step, command, ranNone, noneCode, failures }, minutes, dir) {
   const t = Date.now();
   // CI=1 makes watch-by-default runners (vitest, jest under some configs) run once.
-  const r = spawnSync(command[0], command.slice(1), { cwd: join(root, dir ?? ''), env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
+  const r = spawnSync(command[0], command.slice(1), { cwd: join(root, dir ?? ''), env: { ...process.env, CI: '1', ...pmEnv(join(root, dir ?? ''), command[0]) }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
   // Each stream's own tail: joined first, a long stderr would push the real error on stdout out of view.
   const tail = (s) => (s ?? '').trimEnd().split('\n').slice(-TAIL).join('\n');
   const why = r.error?.code === 'ENOENT' ? `${command[0]} not found: install the repo's tools (its own setup step) and run again`
@@ -212,6 +225,8 @@ function check(root, minutes, base, rollback) {
   }
   const broken = found.filter((e) => e.error);
   if (broken.length) return done(1, { ok: false, ecosystems: found.map(label), failed: broken.length, steps: broken.map((e) => ({ ecosystem: e.ecosystem, step: 'read', status: 'failed', why: e.error })), message: `${broken.map((e) => e.error).join('; ')}: fix the file and run check again` });
+  const shared = sharedUvEnv(root, found);
+  if (shared) return done(1, { ok: false, ecosystems: found.map(label), failed: 1, steps: [{ ecosystem: 'python', step: 'env', status: 'failed', why: shared }], message: shared });
   const missing = found.flatMap((e) => e.steps.filter((s) => !s.command).map((s) => `${label(e)}:${s.step}`));
   if (!found.some((e) => e.steps.some((s) => s.step === 'test' && s.command))) {
     return done(3, { ok: false, ecosystems: found.map(label), failed: 0, missing, message: `no test step in any ecosystem: ${NO_TESTS}` });

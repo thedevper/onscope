@@ -408,14 +408,16 @@ async function raced(s, args, input, meanwhile) {
     child.stdin.end(input);
     // Two ways in, whichever sees the child's try first (#1183). A readdir sees a .new only for the microseconds it lives,
     // so it can miss every try on a busy CPU; fs.watch on macOS sees every create but first replays the dir's earlier
-    // events, here the one .new of the --ask run that just ended. A replay brings back that one old name, and each retry
-    // of the child (every 20-50 ms) makes a new one, so a second distinct name is the child's own try.
+    // events, here those of the --ask run that just ended. Of the lock's own temps (the guard's, made as a lock is
+    // removed, are left out: #1289) a replay brings back that one old name, and each retry of the child (every 20-50 ms)
+    // makes a new one, so a second distinct name is the child's own try.
+    const temp = /^kill-grants\.jsonl\.lock\.(?!guard\.).*\.new$/;
     const names = new Set();
     const tried = new Promise((res) => {
-      w.on('change', (_, f) => /^kill-grants\.jsonl\.lock\..*\.new$/.test(String(f)) && names.add(String(f)).size >= 2 && res());
+      w.on('change', (_, f) => temp.test(String(f)) && names.add(String(f)).size >= 2 && res());
       (async () => {
         while (!over) {
-          if (readdirSync(s.data).some((f) => /^kill-grants\.jsonl\.lock\..*\.new$/.test(f))) return res();
+          if (readdirSync(s.data).some((f) => temp.test(f))) return res();
           await new Promise((r) => setImmediate(r));
         }
       })();

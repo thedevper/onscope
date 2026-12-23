@@ -2,10 +2,11 @@
 // (migrations), against throwaway repos. Go, Python, PHP and Rust tools are fakes on PATH that log their arguments.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { findEcosystems, goFailures, isMigration, migrationProblem, nodeManager } from '../../plugins/dev/scripts/backend.mjs';
+import { outside, pmEnv } from '../../plugins/dev/scripts/lib/linked.mjs';
 import { run, tempDir } from '../helpers.mjs';
 
 const write = (dir, files) => {
@@ -557,4 +558,133 @@ test('migrations (#1160): a branch cut from develop is charged only on its own m
   assert.deepEqual(r.json.files, ['migrations/0003_mine.sql']);
   r = backend(dir, ['migrations', '--base', 'origin/main']);
   assert.deepEqual(r.json.files, ['migrations/0002_dev.sql', 'migrations/0003_mine.sql']);
+});
+
+// #1292: a check changes no environment outside its own worktree.
+const uvProject = () => ({ 'pyproject.toml': '[tool.pytest.ini_options]\n', 'uv.lock': '' });
+
+test('python: uv is not run when .venv or UV_PROJECT_ENVIRONMENT lands outside the worktree; inside it, uv runs', () => {
+  const other = repo({ 'venv/pyvenv.cfg': '' });
+  for (const [name, target] of [['a linked venv', join(other, 'venv')], ['a dangling link', join(other, 'gone')]]) {
+    const { bin } = fakes('uv');
+    const dir = repo(uvProject());
+    gitIn(dir)('init', '-q');
+    symlinkSync(target, join(dir, '.venv'));
+    const r = backend(dir, ['check'], {}, bin);
+    assert.equal(r.code, 1, name);
+    assert.match(r.json.message, /outside this worktree.*nothing was run.*uv sync/, name);
+    assert.ok(r.json.message.includes(realpathSync(other)), name);
+    assert.ok(!existsSync(join(bin, 'log.txt')), `${name}: uv must not run`);
+  }
+  const { bin, log } = fakes('uv');
+  const env = repo(uvProject());
+  const r = backend(env, ['check'], { UV_PROJECT_ENVIRONMENT: join(other, 'venv') }, bin);
+  assert.equal(r.code, 1);
+  assert.match(r.json.message, /UV_PROJECT_ENVIRONMENT points to .*unset it/);
+  assert.ok(!existsSync(join(bin, 'log.txt')));
+
+  // Inside: a real .venv, a relative UV_PROJECT_ENVIRONMENT, and a --root below the worktree top linking to the top's.
+  const real = repo({ ...uvProject(), '.venv/pyvenv.cfg': '' });
+  assert.equal(backend(real, ['check'], {}, bin).code, 0);
+  assert.equal(backend(real, ['check'], { UV_PROJECT_ENVIRONMENT: '.other-venv' }, bin).code, 0);
+  const mono = repo({ '.venv/pyvenv.cfg': '', 'api/pyproject.toml': '[tool.pytest.ini_options]\n', 'api/uv.lock': '' });
+  gitIn(mono)('init', '-q');
+  symlinkSync('../.venv', join(mono, 'api', '.venv'));
+  const sub = backend(mono, ['check', '--root', join(mono, 'api')], {}, bin);
+  assert.equal(sub.code, 0, JSON.stringify(sub.json));
+  assert.deepEqual(log(), ['uv run pytest', 'uv run pytest', 'uv run pytest']);
+});
+
+test('node: pnpm does not install before run through a node_modules linked from outside, in check, app check and build', () => {
+  const bin = tempDir('onscope-dev-pnpm-bin-');
+  writeFileSync(join(bin, 'pnpm'), `#!/bin/sh\necho "$pnpm_config_verify_deps_before_run/$npm_config_verify_deps_before_run" >> "${bin}/log.txt"\n`);
+  chmodSync(join(bin, 'pnpm'), 0o755);
+  const pkg = { 'package.json': JSON.stringify({ scripts: { test: 'x', build: 'x' }, dependencies: { expo: '1' } }), 'pnpm-lock.yaml': '' };
+  const other = repo({ 'node_modules/.modules.yaml': '' });
+  const linked = repo(pkg);
+  symlinkSync(join(other, 'node_modules'), join(linked, 'node_modules'));
+  const own = repo({ ...pkg, 'node_modules/.modules.yaml': '' });
+  const env = { PATH: `${bin}:${process.env.PATH}`, pnpm_config_verify_deps_before_run: undefined, npm_config_verify_deps_before_run: undefined };
+  for (const [dir, want] of [[linked, 'false/false'], [own, '/']]) {
+    for (const script of ['backend', 'app', 'build']) {
+      rmSync(join(bin, 'log.txt'), { force: true });
+      run(`plugins/dev/scripts/${script}.mjs`, { args: ['check'], cwd: dir, env: { HOME: tempDir(), ...env } });
+      const seen = readFileSync(join(bin, 'log.txt'), 'utf8').trim().split('\n');
+      assert.deepEqual([...new Set(seen)], [want], script);
+    }
+  }
+});
+
+// A fake pnpm that logs what the check set; `seen` runs one script's check and returns the values it logged.
+const fakePnpm = () => {
+  const bin = tempDir('onscope-dev-pnpm-bin-');
+  writeFileSync(join(bin, 'pnpm'), `#!/bin/sh\necho "$pnpm_config_verify_deps_before_run/$npm_config_verify_deps_before_run" >> "${bin}/log.txt"\n`);
+  chmodSync(join(bin, 'pnpm'), 0o755);
+  return (cwd, args = ['check'], script = 'backend') => {
+    rmSync(join(bin, 'log.txt'), { force: true });
+    run(`plugins/dev/scripts/${script}.mjs`, { args, cwd, env: { HOME: tempDir(), PATH: `${bin}:${process.env.PATH}`, pnpm_config_verify_deps_before_run: undefined, npm_config_verify_deps_before_run: undefined } });
+    return [...new Set(readFileSync(join(bin, 'log.txt'), 'utf8').trim().split('\n'))];
+  };
+};
+
+test('node: a workspace member\'s linked node_modules counts, below the root checked or above it', () => {
+  const seen = fakePnpm();
+  const pkg = JSON.stringify({ scripts: { test: 'x' } });
+  const other = repo({ 'pkgs/a/node_modules/.modules.yaml': '', 'node_modules/.modules.yaml': '' });
+  const workspace = () => {
+    const dir = repo({ 'package.json': pkg, 'pnpm-lock.yaml': '', 'node_modules/.modules.yaml': '', 'pkgs/a/package.json': pkg, 'pkgs/a/pnpm-lock.yaml': '' });
+    gitIn(dir)('init', '-q');
+    return dir;
+  };
+  const member = workspace();
+  symlinkSync(join(other, 'pkgs', 'a', 'node_modules'), join(member, 'pkgs', 'a', 'node_modules'));
+  for (const script of ['backend', 'build']) assert.deepEqual(seen(member, ['check'], script), ['false/false'], script);
+  const top = workspace();
+  rmSync(join(top, 'node_modules'), { recursive: true });
+  symlinkSync(join(other, 'node_modules'), join(top, 'node_modules'));
+  assert.deepEqual(seen(top, ['check', '--root', join(top, 'pkgs', 'a')]), ['false/false'], 'a parent\'s node_modules');
+  // A member folder that is itself a link to another clone's: its node_modules is that clone's.
+  const linkedMember = workspace();
+  symlinkSync(join(other, 'pkgs', 'a'), join(linkedMember, 'pkgs', 'b'));
+  assert.deepEqual(seen(linkedMember), ['false/false'], 'a linked member folder');
+  assert.deepEqual(seen(workspace()), ['/']);
+});
+
+test('node: only pnpm gets the setting, whatever is linked', () => {
+  const other = repo({ 'node_modules/.modules.yaml': '' });
+  const dir = repo({ 'package.json': JSON.stringify({ scripts: { test: 'x' } }) });
+  symlinkSync(join(other, 'node_modules'), join(dir, 'node_modules'));
+  assert.deepEqual(pmEnv(dir, 'npm'), {});
+  assert.notDeepEqual(pmEnv(dir, 'pnpm'), {});
+  // A folder that cannot be read may hide a linked node_modules: it counts as one.
+  const closed = repo({ 'sub/keep': '' });
+  assert.deepEqual(pmEnv(closed, 'pnpm'), {});
+  chmodSync(join(closed, 'sub'), 0);
+  try {
+    if (process.getuid?.() !== 0) assert.notDeepEqual(pmEnv(closed, 'pnpm'), {});
+  } finally {
+    chmodSync(join(closed, 'sub'), 0o755);
+  }
+});
+
+test('python: a linked .venv stops nothing when no step runs uv', () => {
+  const other = repo({ 'venv/pyvenv.cfg': '' });
+  for (const [runner, files] of [['poetry', { 'poetry.lock': '' }], ['pytest', {}]]) {
+    const { bin, log } = fakes(runner);
+    const dir = repo({ 'pyproject.toml': '[tool.pytest.ini_options]\n', ...files });
+    symlinkSync(join(other, 'venv'), join(dir, '.venv'));
+    const r = backend(dir, ['check'], {}, bin);
+    assert.equal(r.code, 0, `${runner}: ${JSON.stringify(r.json)}`);
+    assert.equal(log().length, 1, runner);
+  }
+});
+
+test('outside: a dangling link\'s .. counts from where its folder really is', () => {
+  const dir = repo({ 'deep/in/keep': '' });
+  gitIn(dir)('init', '-q');
+  const elsewhere = repo({ 'a/keep': '' });
+  // dir/deep/in/out -> elsewhere/a; a dangling link in there with ".." lands in elsewhere, not in dir/deep/in.
+  symlinkSync(join(elsewhere, 'a'), join(dir, 'deep', 'in', 'out'));
+  symlinkSync('../gone', join(elsewhere, 'a', '.venv'));
+  assert.equal(outside(dir, 'deep/in/out/.venv'), join(realpathSync(elsewhere), 'gone'));
 });
