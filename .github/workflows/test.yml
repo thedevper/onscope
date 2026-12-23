@@ -81,20 +81,31 @@ jobs:
       # A throwaway HOME, Claude config folder and TMPDIR for every later step (validate, gh, npm,
       # the tests' temp dirs), never the owner's; the job's claude never updates itself (an update
       # would install outside the job-local prefix); and npm's cache in the runner's work folder,
-      # kept between jobs. TMPDIR is this runner's own folder under /tmp,
-      # emptied here first, so a cancelled or timed-out run's leftovers go at the next run.
+      # kept between jobs. TMPDIR is this run's own folder under /tmp (#1285: a child left from an earlier run still
+      # writes under that run's TMPDIR, so no later run may use the same name). The runner's older folders are cleared
+      # here first, so a cancelled or timed-out run's leftovers go at the next run: one runner runs one job at a time.
+      # The folder's path stays short, as tests make unix sockets under it (104 bytes at most on macOS).
       # SLOT_CONFIG (#1208): the config folder whose onscope/heavy-slots.json the test step queues in. On the self-hosted
       # runner it is the runner user's own (read here, before HOME moves), so a CI suite takes turns with the workers'
       # local suites on the same Mac instead of running as a third; elsewhere a job-local one, where it never waits.
       - run: |
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then slots="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; else slots="$RUNNER_TEMP/slots"; fi
           mkdir -p "$RUNNER_TEMP/home/.claude"
-          tmp="/tmp/onscope-ci-${RUNNER_NAME// /-}" # a hosted runner's name has spaces
+          name="${RUNNER_NAME#GitHub Actions }" # a hosted runner's name is long and has spaces
+          base="/tmp/onscope-ci-${name// /-}"
+          tmp="$base-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "$base" > "$RUNNER_TEMP/ci-base" # the last step reads both, never TMPDIR
+          echo "$tmp" > "$RUNNER_TEMP/ci-tmp"
           # A child of a cancelled run may still write there (#1201: rm said "Directory not empty" and failed a green job): the
           # folder is moved aside first, so its name is free, then removed with a few retries, else left with a warning.
           cat > "$RUNNER_TEMP/clear.sh" <<'CLEAR'
-          if [ -e "$1" ] || [ -L "$1" ]; then mv "$1" "$1.old.$$"; fi
-          for d in "$1".old.*; do
+          # $1 is the runner's base name; each run's folder is $1-<run id>-<attempt>. No other name is touched.
+          for p in "$1" "$1"-*; do
+            [[ "$p" == "$1" || "${p#"$1"-}" =~ ^[0-9]+-[0-9]+$ ]] || continue
+            if [ -e "$p" ] || [ -L "$p" ]; then mv "$p" "$p.old.$$"; fi
+          done
+          for d in "$1".old.* "$1"-*.old.*; do
+            [[ "${d#"$1"}" =~ ^(-[0-9]+-[0-9]+)?\.old\. ]] || continue
             for i in 1 2 3 4 5; do
               rm -rf "$d" 2>/dev/null && continue 2
               sleep "${CLEAR_WAIT:-1}"
@@ -102,7 +113,35 @@ jobs:
             echo "::warning::$d is still in use, left for the next run to clear"
           done
           CLEAR
-          bash "$RUNNER_TEMP/clear.sh" "$tmp"
+          # For the last step: ends what this run left running, found by the run's own folder name in a process's command
+          # or environment (macOS ps -E), never by a program's name. Not this shell, what started it or what it started.
+          # A leftover has lost its parent: only a process whose every parent up to pid 1 carries the name too is ended,
+          # so a shell or a claude of the owner's that merely reads the folder is spared.
+          # Only pids are printed: an environment can hold a token, and the log is public.
+          cat > "$RUNNER_TEMP/end.sh" <<'END'
+          # Anything but a run's folder name (an empty one would match every process) ends nothing.
+          [[ "$1" =~ /onscope-ci-.+-[0-9]+-[0-9]+$ ]] || { echo "::warning::not a run's folder name, no process ended"; exit 0; }
+          list=$(ps -axEww -o pid=,ppid=,command=) || { echo "::warning::could not list processes"; exit 0; }
+          printf '%s\n' "$list" | awk -v self="$$" -v dir="$1" '
+            function carries(s,   i) {
+              for (; (i = index(s, dir)); s = substr(s, i + length(dir)))
+                if (substr(s, i + length(dir), 1) !~ /[0-9]/) return 1
+              return 0
+            }
+            { up[$1] = $2; line[$1] = $0 }
+            END {
+              for (p = self; p + 0 > 1 && !(p in above); p = up[p]) above[p] = 1
+              for (p in line) {
+                if (p + 0 <= 1 || p in above) continue
+                for (a = p; a + 0 > 1 && a != self && carries(line[a]); a = up[a]) ;
+                if (a + 0 <= 1) print p
+              }
+            }' | while read -r pid; do
+              echo "ending process $pid, left running by this run"
+              kill -9 "$pid" 2>/dev/null || true
+            done
+          END
+          bash "$RUNNER_TEMP/clear.sh" "$base"
           mkdir "$tmp"
           {
             echo "HOME=$RUNNER_TEMP/home"
@@ -199,4 +238,8 @@ jobs:
       # By its own name, never "$TMPDIR": if the first step failed, TMPDIR is still the owner's.
       - name: remove the job's TMPDIR
         if: always()
-        run: '[ ! -f "$RUNNER_TEMP/clear.sh" ] || bash "$RUNNER_TEMP/clear.sh" "/tmp/onscope-ci-${RUNNER_NAME// /-}"'
+        run: |
+          [ -f "$RUNNER_TEMP/clear.sh" ] || exit 0
+          # Only on the self-hosted Mac: a hosted runner is thrown away after the job.
+          if [ "$RUNNER_ENVIRONMENT/$RUNNER_OS" = self-hosted/macOS ]; then bash "$RUNNER_TEMP/end.sh" "$(cat "$RUNNER_TEMP/ci-tmp")" || true; fi
+          bash "$RUNNER_TEMP/clear.sh" "$(cat "$RUNNER_TEMP/ci-base")"
