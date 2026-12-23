@@ -9,16 +9,16 @@
 // export earlier in the line, -c alias./remote./push./branch.) is a hidden step: it runs, and the scan reads what a
 // plain commit -a and push from that repo would send (scanAny).
 // Any error exits 2, which blocks the call even if the hook entry lost its onFailure: block; a
-// scan that runs out of time asks.
+// scan that runs out of time asks. In bypassPermissions either one is scanned once more, then denied (scanAgain, #1280).
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardLog } from './lib/guard-log.mjs';
 import { readJson, readStdinText } from './lib/io.mjs';
 import { dataDir, home, real, settingsPath } from './lib/paths.mjs';
-import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
+import { clean, STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { approvableWorker, entries, note, scanApproved } from './safety-confirm.mjs';
 import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
@@ -75,6 +75,12 @@ const BUDGET = Number(process.env.ONSCOPE_SCAN_BUDGET_MS) || 20000;
 // caller of gitActions at each call. An import-time clock ran out under load in a process that reads many lines (#992).
 let deadline = Infinity;
 let inHook = false;
+// #1280: the second scan of a line whose first one ended unfinished in bypassPermissions must end before the hook's own
+// timeout (30 s in hooks/hooks.json), counted from the start of this process; mayDeny's git calls get GRACE_MS after it.
+const HOOK_MS = 26000;
+const GRACE_MS = 2000;
+// Set while that second scan runs: { err (how the first one ended), dry (mayDeny reads the line: git() runs nothing) }.
+let again;
 class OutOfTime extends Error {}
 
 // Credential hits of this run (secret-scan = ask), kept outside main so a later OutOfTime or error
@@ -563,7 +569,8 @@ function cleanEnv(extra = {}) {
 }
 
 // Runs git in a repo context; throws on any exit code not in `ok`, and OutOfTime past the budget.
-function git(ctx, args, ok = [0]) {
+const git = (ctx, args, ok = [0]) => (again?.dry ? { text: '', status: ok.at(-1) } : runGit(ctx, args, ok));
+function runGit(ctx, args, ok) {
   const left = deadline - Date.now();
   if (left <= 0) throw new OutOfTime();
   const fixed = [...GIT_SAFE, '-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.relative=false', '-c', 'core.attributesFile=/dev/null'];
@@ -574,8 +581,28 @@ function git(ctx, args, ok = [0]) {
   if (!ok.includes(res.status)) throw new Error(`git ${args.slice(0, 2).join(' ')} failed in ${ctx.dir}: ${res.stderr.trim().split('\n')[0]}`);
   return { text: res.stdout, status: res.status };
 }
+// Whether git cannot open a repository there (none, one it refuses, no folder, no git): the command itself fails there
+// too, or the line makes the repository first (git init && …), so an unfinished scan of it is let through (#1280).
+function unopened(ctx) {
+  try {
+    return runGit(ctx, ['rev-parse', '--git-dir'], [0, 128]).status !== 0;
+  } catch (err) {
+    return ['ENOENT', 'ENOTDIR', 'EACCES'].includes(err.code);
+  }
+}
 
-const repoKey = (ctx) => realpathSync.native(git(ctx, ['rev-parse', '--absolute-git-dir']).text.trim());
+// The alias a subcommand names, '' for none. The second scan (#1280) reads none in a folder git cannot start in, so that
+// step does not end the reading of the line's other steps; mayDeny reads it too, since an alias may be a commit or push.
+function aliasOf(ctx, sub) {
+  try {
+    return runGit(ctx, ['config', '--get', `alias.${sub}`], [0, 1]).text.trim();
+  } catch (err) {
+    if (!again || err instanceof OutOfTime || !unopened(ctx)) throw err;
+    return '';
+  }
+}
+
+const repoKey = (ctx) => again?.dry ? ctx.dir : realpathSync.native(git(ctx, ['rev-parse', '--absolute-git-dir']).text.trim());
 const RISKY_CONFIG = /^(alias|remote|push|branch|url|include|includeif)\./i;
 // Config and environment that make a READS step run a program, which may be a hidden push (-c gpg.program=… verify-commit,
 // GIT_PAGER=… git whatchanged, -c diff.external=… diff-tree; #794 review). A pager of cat or less runs nothing more.
@@ -602,6 +629,18 @@ const readRuns = (sub, t, runs = false) => READ_RUNS.test(t) && (runs || setsUp 
 function readsOnly(body) {
   const segs = shellWords(body.replace(/^\s*(function\s+)?[^\s(){}]+\s*(\(\s*\))?\s*[{(]/, ''));
   return segs.length > 0 && segs.every((c) => !c.out.length && !c.here && c.w[0]?.t === 'git' && BODY_READS.has(c.w[1]?.t) && c.w.every((x) => !x.dyn && !readRuns(c.w[1].t, x.t)));
+}
+
+// Whether a cd to this path works. The second scan (#1280) also knows a file and a closed folder: the cd fails there and
+// the shell stays where it was, so a step after a ; or || is read there. The first one ends in git's own error.
+function enters(dir) {
+  if (!again) return existsSync(dir);
+  try {
+    accessSync(dir, constants.X_OK);
+    return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 // The git steps in a shell line: commit, push, or "any" (a hidden step, see scanAny), with the repo
@@ -705,7 +744,7 @@ export function gitActions(command, cwd) {
   // A cwd that is not there is no step's doing: that stays a git error (exit 2).
   // In a worktree the line adds, a commit there holds only what git brought in: after another program
   // (it may write files there) or a git step the scan cannot follow, it cannot be read before the line runs.
-  const gone = (ctx) => (ctx.wt?.dirty || ctx.wt?.wide ? { blind: blind || `a step in this line (${ctx.wt.dirty || 'git'}) may change the new worktree before this runs` } : ctx.wt || ctx.dir === cwd || existsSync(ctx.dir) ? { blind } : { blind: 'the folder this git step runs in does not exist yet', gone: true });
+  const gone = (ctx) => (ctx.wt?.dirty || ctx.wt?.wide ? { blind: blind || `a step in this line (${ctx.wt.dirty || 'git'}) may change the new worktree before this runs` } : ctx.wt || ctx.dir === cwd || enters(ctx.dir) ? { blind } : { blind: 'the folder this git step runs in does not exist yet', gone: true });
   // The moves in the repo a step runs in (worktrees share it); a folder not there yet may be any.
   const mine = (c) => {
     if (!moves.length) return moves;
@@ -814,7 +853,7 @@ export function gitActions(command, cwd) {
         else {
           if (name === 'pushd') stack.push(dir);
           const to = resolve(dir, untilde(w[1]?.t ?? '~'));
-          if (!away && !existsSync(to)) away = { dir, line, from: seg.start };
+          if (!away && !enters(to)) away = { dir, line, from: seg.start };
           dir = to;
         }
         continue;
@@ -919,7 +958,7 @@ export function gitActions(command, cwd) {
         if (bad) break;
         args = args.slice(k + 1);
         if (!sub || BUILTIN.has(sub)) break;
-        const alias = hop < 5 ? git(ctx, ['config', '--get', `alias.${sub}`], [0, 1]).text.trim() : '';
+        const alias = hop < 5 ? aliasOf(ctx, sub) : '';
         if (!alias || alias.startsWith('!')) {
           bad = true;
           break;
@@ -1135,6 +1174,8 @@ export function gitActions(command, cwd) {
         let partial = index;
         let unread = false;
         let tree = false;
+        // Only add -u: it takes no untracked file.
+        const tracked = !index && args.some((a) => /^(-u|--update)$/.test(a.t)) && !args.some((a) => a.dyn || /^(-A|--all)$/.test(a.t));
         for (const a of index ? [] : args) {
           if (/^-[a-zA-Z]*[nNpie]/.test(a.t) || /^--(dry-run|intent-to-add|refresh|patch|interactive|edit|no-all|ignore-removal)$/.test(a.t)) partial = true;
           if (a.dyn || a.t.startsWith('--pathspec-from-file')) all = unread = true;
@@ -1150,8 +1191,8 @@ export function gitActions(command, cwd) {
         const whole = !index && !partial && !unread && ((tree && !specs.length) || one === ':/' || (one === '.' && resolve(ctx.dir)));
         try {
           const key = repoKey(ctx);
-          const prev = added.get(key) ?? { force: false, specs: [], partial: false, whole: false, at: [] };
-          added.set(key, { force: prev.force || force, partial: prev.partial || partial, whole: prev.whole === true || whole === true || whole || prev.whole, at: [...(prev.at ?? []), { line, from: seg.start, step, piped: seg.piped, neg: seg.w.slice(0, Math.max(0, seg.w.findIndex((x) => gitWord(x.t)))).some((x) => x.t === '!'), env: JSON.stringify(ctx.env) }], specs: all || !specs.length || prev.specs === null ? null : [...prev.specs, ...specs.map((s) => resolve(ctx.dir, s))] });
+          const prev = added.get(key) ?? { force: false, specs: [], partial: false, whole: false, tracked: true, at: [] };
+          added.set(key, { tracked: prev.tracked && tracked, force: prev.force || force, partial: prev.partial || partial, whole: prev.whole === true || whole === true || whole || prev.whole, at: [...(prev.at ?? []), { line, from: seg.start, step, piped: seg.piped, neg: seg.w.slice(0, Math.max(0, seg.w.findIndex((x) => gitWord(x.t)))).some((x) => x.t === '!'), env: JSON.stringify(ctx.env) }], specs: all || !specs.length || prev.specs === null ? null : [...prev.specs, ...specs.map((s) => resolve(ctx.dir, s))] });
         } catch (err) {
           if (err instanceof OutOfTime) throw err;
         }
@@ -1256,6 +1297,8 @@ export function gitActions(command, cwd) {
 }
 
 const DIFF = ['--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0'];
+// The second scan leaves out the text of deleted files too: only added lines are read.
+const diffArgs = () => (again ? [...DIFF, '--irreversible-delete'] : DIFF);
 
 // The file, line and text of each added line the last findInDiff call found (#426: an approval covers those values).
 let diffHits = [];
@@ -1484,7 +1527,7 @@ function scan(action) {
     // mirror, push.followTags, a glob, an expansion, a wide read), a refspec naming it, or a tag step whose name it did not read.
     files = files.filter((f) => everyTag || !f.name || sent.has(f.name.toLowerCase())).map((f) => f.path);
     target = targetHas(ctx, action.args);
-    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:%x00commit %H %P%n%B', ...revs, '--not', ...target]));
+    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...diffArgs(), '--diff-merges=first-parent', '--pretty=format:%x00commit %H %P%n%B', ...revs, '--not', ...target]));
   }
   // A commit in a worktree the line adds commits what its start and the steps there brought in (a
   // push from it scans those); files the line writes there blind it.
@@ -1504,15 +1547,16 @@ function scan(action) {
     const whole = linked && add.whole && !add.partial && head() && (typeof add.whole !== 'string' || real(add.whole) === top());
     const named = linked && !whole && add.specs && !add.partial && add.specs.every(inside) && head() ? add.specs : null;
     const rest = named ? ['--', ':/', ...named.map((p) => `:(exclude,literal)${p}`)] : [];
-    if (whole) diffs.push(git(ctx, ['diff', 'HEAD', ...DIFF]));
+    if (whole) diffs.push(git(ctx, ['diff', 'HEAD', ...diffArgs()]));
     else {
-      if (named) diffs.push(git(ctx, ['diff', 'HEAD', ...DIFF, '--', ...named.map((p) => `:(literal)${p}`)]));
-      diffs.push(git(ctx, ['diff', '--cached', ...DIFF, ...rest]));
+      if (named) diffs.push(git(ctx, ['diff', 'HEAD', ...diffArgs(), '--', ...named.map((p) => `:(literal)${p}`)]));
+      diffs.push(git(ctx, ['diff', '--cached', ...diffArgs(), ...rest]));
       if (add && !named && action.prior?.(add)) staged = diffs.at(-1);
-      if (action.all || add) diffs.push(git(ctx, ['diff', ...DIFF, ...rest]));
-      else if (action.paths.length) diffs.push(git(ctx, ['diff', ...DIFF, '--', ...action.paths]));
+      if (action.all || add) diffs.push(git(ctx, ['diff', ...diffArgs(), ...rest]));
+      else if (action.paths.length) diffs.push(git(ctx, ['diff', ...diffArgs(), '--', ...action.paths]));
     }
-    if (add) tooLarge ||= scanUntracked(ctx, { ignored: add.force, specs: add.specs?.every(inside) ? add.specs : null }, found, unscannable, hits);
+    // The second scan reads only what is sent (#1280): add -u sends no untracked file, which may be one it cannot read.
+    if (add && !(again && add.tracked)) tooLarge ||= scanUntracked(ctx, { ignored: add.force, specs: add.specs?.every(inside) ? add.specs : null }, found, unscannable, hits);
   }
   for (const file of files) {
     try {
@@ -1594,7 +1638,8 @@ function scanAny(a) {
   // sent: what a sure step sends as read (the only findings a bypassPermissions deny rests on); the wide push read
   // adds what an unread refspec might send, which asks (warns in bypassPermissions).
   const sent = a.sure ? scan(sureScope(a)) : { found: [], unscannable: [] };
-  const wide = a.sure === 'commit' ? [] : [scan({ ...sureScope({ ...a, sure: 'push', args: a.sure ? a.args : [] }), wide: true })];
+  // The second scan (#1280) leaves the wide reading out: it never denies. (main skips a step that is not sure there.)
+  const wide = again || a.sure === 'commit' ? [] : [scan({ ...sureScope({ ...a, sure: 'push', args: a.sure ? a.args : [] }), wide: true })];
   if (!a.sure) wide.push(scan(sureScope({ ...a, sure: 'commit', added: new Map([[repoKey(a.ctx), { force: !!a.force, specs: null }]]) })));
   const parts = [sent, ...wide];
   return { found: [...new Set(parts.flatMap((p) => p.found))], sent: sent.found, unscannable: [...new Set(parts.flatMap((p) => p.unscannable))], stale: parts.some((p) => p.stale), tooLarge: parts.some((p) => p.tooLarge) };
@@ -1635,14 +1680,31 @@ function main(input) {
   const log = (decision, rule) => guardLog('secret-scan', decision, rule, input.session_id);
   const warnings = [];
   const valued = []; // one per credential finding: its value key and whether a push sends it (#426)
+  let unread = false; // the second scan left something unread that is let through (#1280)
   const inLine = command.split('\n').flatMap((l) => (hit(l) ? ['the command itself'] : []));
   for (const action of actions) {
+    // A step the line only mentions, or hides, never denies: the second scan leaves it unread (#1280).
+    if (again && action.kind === 'any' && !action.sure) {
+      unread = true;
+      continue;
+    }
     const what = action.kind === 'any' ? `this git ${action.sure ?? 'command'}` : `git ${action.kind}`;
     const scopes = scopesFor(action.ctx.dir, action.ctx.env);
     const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
     const sw = effective(state, 'secret-scan', scopes, defs);
     if (sw.value !== 'off') {
-      const { found, keyOf, sent, unscannable, stale, tooLarge } = action.gone ? { found: [], unscannable: [] } : action.kind === 'any' ? scanAny(action) : scan(action);
+      let read = { found: [], unscannable: [] };
+      if (!action.gone) {
+        try {
+          read = action.kind === 'any' ? scanAny(action) : scan(action);
+          if (again && action.sure === 'push') unread = true; // its wide reading
+        } catch (err) {
+          // Where a finding would only warn (auto), or git cannot open the repository, the step passes unread and the next one is scanned.
+          if (!again || !(sw.value === 'auto' || (!(err instanceof OutOfTime) && unopened(action.ctx)))) throw err;
+          unread = true;
+        }
+      }
+      const { found, keyOf, sent, unscannable, stale, tooLarge } = read;
       found.unshift(...inLine);
       const say = (where, at) => `onscope secret scan: ${where} would include what looks like a credential at ${at.slice(0, 10).join(', ')}${at.length > 10 ? ` and ${at.length - 10} more` : ''}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
       if (found.length) {
@@ -1696,6 +1758,9 @@ function main(input) {
       log('deny', 'credential');
       denyCredentials(undefined, id, id && workerThread(input.session_id, name));
     }
+  } else if (unread) {
+    log('allow', again.err instanceof OutOfTime ? 'timeout' : 'error');
+    console.log(JSON.stringify({ systemMessage: [...warnings, ...asks, letThrough(again.err)].join('\n') }));
   } else if (asks.length && input.permission_mode === 'bypassPermissions') {
     log('allow', 'bypass-not-asked');
     console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` }));
@@ -1707,7 +1772,45 @@ function main(input) {
   } else if (warnings.length) {
     log('allow', 'auto-warned');
     console.log(JSON.stringify({ systemMessage: `${warnings.join('\n')} (secret-scan = auto: not asked)` }));
-  } else log('allow', 'clean');
+  } else log('allow', again ? 'clean-again' : 'clean');
+}
+
+const OUT_OF_TIME = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
+const letThrough = (err) => (err instanceof OutOfTime ? `${OUT_OF_TIME} (bypassPermissions: not asked)` : `onscope secret scan could not run (${err.code ?? err.name}); not blocked in bypassPermissions.`);
+
+// Whether a line the second scan could not finish holds a step a finding would deny: a commit or push, in a repository git
+// can open, where the scan asks. The line is read as gitActions reads it, with no git call but the alias lookup (dry), so
+// a word in a message or a branch name is no step. What cannot be told counts as one.
+function mayDeny(input) {
+  again.dry = true;
+  deadline = Date.now() + GRACE_MS;
+  try {
+    return gitActions(input.tool_input.command, input.cwd || process.cwd()).some((a) => (a.kind !== 'any' || a.sure) && !unopened(a.ctx) && effective(readSafety(), 'secret-scan', scopesFor(a.ctx.dir, a.ctx.env)).value === 'ask');
+  } catch {
+    return true;
+  }
+}
+
+// #1280: in bypassPermissions nobody sees a warning, so a scan that ended unfinished (err) runs once more, on only what
+// the commit or push sends, in the time the hook has left: it decides as any scan does, or the command is denied.
+function scanAgain(input, first, log) {
+  again = { err: first };
+  hitLines.clear();
+  deadline = Math.min(Date.now() + BUDGET, Math.floor(performance.timeOrigin) + HOOK_MS);
+  try {
+    main(input);
+  } catch (err) {
+    const late = err instanceof OutOfTime;
+    if (!mayDeny(input)) {
+      log('allow', late ? 'timeout' : 'error');
+      console.log(JSON.stringify({ systemMessage: letThrough(err) }));
+      return;
+    }
+    log('deny', late ? 'timeout' : 'error');
+    denyCredentials(late
+      ? 'onscope secret scan ran out of time twice, so what this command sends was not read and it did not run. Send less at a time: commit fewer files, or push fewer commits, oldest first (git push <remote> <commit>:refs/heads/<branch>). If the machine is busy, run it again later.'
+      : `onscope secret scan could not finish, twice (${err.code ?? err.name}: ${clean(String(err.message).split('\n')[0])}), so what this command sends was not read and it did not run. Fix that error, then run it again.`);
+  }
 }
 
 // The hook runs this file; a test imports gitActions and findInDiff without it reading stdin. Both
@@ -1717,6 +1820,7 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   deadline = Date.now() + BUDGET;
   let mode;
   let session;
+  let read; // the hook input, once it is whole
   const log = (decision, rule) => guardLog('secret-scan', decision, rule, session);
   try {
     // Hook input that is not one whole JSON object (cut short, not JSON) cannot say what runs: it is not scanned, so it
@@ -1740,22 +1844,22 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
     } catch {}
     mode = input.permission_mode;
     session = input.session_id;
+    read = input;
     main(input);
   } catch (err) {
-    if (err instanceof OutOfTime) {
+    if (read && mode === 'bypassPermissions' && !credentials.length) scanAgain(read, err, log);
+    else if (err instanceof OutOfTime) {
       // Asks rather than blocks: a huge repo should not lock git, but nothing unscanned goes out silently.
-      const reason = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
-      if (mode === 'bypassPermissions' && credentials.length) log('deny', 'timeout');
-      else log(mode === 'bypassPermissions' ? 'allow' : 'ask', 'timeout');
-      if (mode === 'bypassPermissions' && credentials.length) denyCredentials(reason);
-      else if (mode === 'bypassPermissions') console.log(JSON.stringify({ systemMessage: `${reason} (bypassPermissions: not asked)` }));
-      else console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
+      log(mode === 'bypassPermissions' ? 'deny' : 'ask', 'timeout');
+      if (mode === 'bypassPermissions') denyCredentials(OUT_OF_TIME);
+      else console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: OUT_OF_TIME } }));
     } else if (mode === 'bypassPermissions' && credentials.length) {
       log('deny', 'error');
       denyCredentials(`onscope secret scan could not finish (${err.code ?? err.name}).`);
     } else if (mode === 'bypassPermissions') {
+      // Hook input that is not whole names no command to read.
       log('allow', 'error');
-      console.log(JSON.stringify({ systemMessage: `onscope secret scan could not run (${err.code ?? err.name}); not blocked in bypassPermissions.` }));
+      console.log(JSON.stringify({ systemMessage: letThrough(err) }));
     } else {
       // Exit 2 blocks a PreToolUse call on its own, so an unscanned commit or push never slips through.
       log('deny', 'error');
