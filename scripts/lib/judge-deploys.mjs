@@ -26,7 +26,7 @@ export function gitOut(dir, args, { deadline = Infinity, input } = {}) {
 
 // The commands a declaration may hold: plain words, one space apart, in a form whose script this file finds.
 const PLAIN = /^[\w.][\w./:@+,-]*(?: [\w./:@+,=-]+)*$/;
-const URL = /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?(\/[\w./~+-]*)?$/;
+export const PLAIN_URL = /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?(\/[\w./~+-]*)?$/;
 const KEYS = ['repo', 'command', 'tests', 'rollback', 'health', 'files', 'sha256'];
 export function formOf(command) {
   if (typeof command !== 'string' || command.length > 200 || !PLAIN.test(command)) return null;
@@ -58,7 +58,7 @@ export function checkDeploys(list, pinned = true) {
     const { repo, command, tests = 'npm test', rollback, health, files = [], sha256 } = d;
     if (typeof repo !== 'string' || !isAbsolute(repo)) bad('repo must be the absolute path of the main clone');
     for (const [k, v] of Object.entries({ command, rollback })) if (!formOf(v)) bad(`${k} must be npm run <name>, pnpm run <name>, a script file of the repo (./x, bash x, sh x, node x) or kubectl, in plain words`);
-    if (!formOf(health) && !(typeof health === 'string' && URL.test(health))) bad('health must be a command in the same forms or a plain http or https URL');
+    if (!formOf(health) && !(typeof health === 'string' && PLAIN_URL.test(health))) bad('health must be a command in the same forms or a plain http or https URL');
     if (rollback === command || health === command) bad('rollback and health must not be the deploy itself');
     if (typeof tests !== 'string' || !/^[\x20-\x7e]{1,200}$/.test(tests)) bad('tests must be the command the done-check runs, one line');
     if (!Array.isArray(files) || files.length > 100 || files.some((f) => typeof f !== 'string' || !f || repoPath(f) !== f)) bad('files must be a list of paths from the root of the repo');
@@ -117,7 +117,7 @@ export function namesDeclared(input, list) {
 export const isFolder = (path) => Boolean(statSync(path, { throwIfNoEntry: false })?.isDirectory());
 
 // Files npm and pnpm read by themselves, which can change what a script runs.
-const PM_FILES = ['.npmrc', 'pnpm-workspace.yaml', '.pnpmfile.cjs', '.pnpmfile.mjs', '.pnpmfile.js'];
+export const PM_FILES = ['.npmrc', 'pnpm-workspace.yaml', '.pnpmfile.cjs', '.pnpmfile.mjs', '.pnpmfile.js'];
 // The pin of a declaration at dir's HEAD, and what keeps it from being one. The pin covers package.json's scripts,
 // config and packageManager, PM_FILES, and the declared files (a folder by its tree). `problems`: a script or file a command names that
 // is not there, a tracked file a command or a script it runs names that the declaration does not list, a path they name that is
@@ -162,7 +162,7 @@ export function pinOf(dir, d, deadline) {
       words(scripts[s].replace(/\b(npm|pnpm|yarn)\s+run\s+[\w:.-]+/g, ' ')).forEach(named);
     }
   };
-  for (const c of [d.command, d.rollback, d.health].filter((x) => x !== undefined && !URL.test(x))) { // a spend has a command alone
+  for (const c of [d.command, d.rollback, d.health].filter((x) => x !== undefined && !PLAIN_URL.test(x))) { // a spend has a command alone
     const form = formOf(c);
     if (form.script && typeof scripts[form.script] !== 'string') problems.push(`package.json has no script ${form.script} (${c})`);
     if (form.script) reach(form.script);

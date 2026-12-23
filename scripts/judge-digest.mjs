@@ -8,6 +8,7 @@ import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ROWS, SECOND } from './judge.mjs';
 import { dataDir } from './lib/paths.mjs';
+import { JUDGED, WATCH } from './lib/judge-merges.mjs';
 import { isSpend, spentIn } from './lib/judge-spends.mjs';
 import { clean } from './lib/redact.mjs';
 import { usdText } from './lib/usd.mjs';
@@ -74,7 +75,8 @@ export function digest(D, now = Date.now()) {
   const title = `Approvals judge, ${local(since)} to ${local(now)} (last 7 days)`;
   if (log === null) return { failed, text: `${title}\nNOT READ: ${wrong[0]}. This is a failed read, not a week with no decision.\n` };
   if (log?.bad) wrong.push(`${log.bad} line(s) of approvals.jsonl do not parse, so a decision may be missing here`);
-  const judged = (log?.rows ?? []).filter((r) => r.by === 'judge');
+  // A watch's line and the go of its revert are no decision of the judge: they are read with their merge below.
+  const judged = (log?.rows ?? []).filter((r) => r.by === 'judge' && r.kind !== WATCH && r.deploys !== 'revert');
   const undated = judged.filter((r) => !Number.isFinite(Date.parse(r.at))).length;
   if (undated) wrong.push(`${undated} judge line(s) have no readable time and are not counted`);
   const week = judged.filter((r) => Date.parse(r.at) >= since);
@@ -113,6 +115,16 @@ export function digest(D, now = Date.now()) {
     if (backups.get(r) === 'gone') bad.push('its backup folder is gone');
     if (backups.get(r) === 'not read') bad.push('its backup folder could not be read');
     if (bad.length) wrong.push(`allowed, but ${bad.join('; ')}: ${what(r)}`);
+  }
+  // Each merge the judge let deploy: whether it ran, and what the watch after it said last.
+  const merges = allowed.filter((r) => r.deploys === JUDGED).map((r) => {
+    const of = log.rows.filter((x) => x.carried === r.id);
+    return { r, ran: of.some((x) => x.proof === 'go-merge'), watch: of.filter((x) => x.kind === WATCH).at(-1) };
+  });
+  const FINE = ['healthy', 'rolled-back'];
+  for (const { r, ran, watch } of merges) {
+    if (ran && !watch) wrong.push(`merged, and no watch of the deploy is on record: ${what(r)}`);
+    else if (watch && !FINE.includes(watch.result)) wrong.push(`merged, and its watch ended as ${plain(watch.result)}: ${what(r)}`);
   }
   // The month's spending, counted as the judge counts it: a count that fails is said, never shown as low.
   let spent = '';
@@ -169,6 +181,7 @@ export function digest(D, now = Date.now()) {
     ...(r.second ? [`    second model: ${plain(r.second.reason ?? r.second.error)}`] : []),
     ...(r.backup ? [`    backup: ${plain(basename(String(r.backup)))} (${backups.get(r)})`] : []),
   ]);
+  section('Merges the judge let deploy', merges, ({ r, ran, watch }) => [`  ${what(r)}`, `    after it: ${!ran ? 'not merged on this go' : watch ? `${plain(watch.result)}${watch.reason ? ` (${plain(watch.reason)})` : ''}` : 'not watched'}`]);
   section('Restored from a backup', allowed.filter((r) => backups.get(r) === 'restored'), (r) => [`  ${what(r)}`]);
   section('Denied, then allowed by you', overruled, (r) => [`  ${what(r)}`, `    the judge said: ${plain(errorOf(r) ?? r.second?.reason ?? r.reason)}`]);
   section('Failures: the judge gave no decision', failures, (r) => [`  ${what(r)}`, `    ${plain(errorOf(r))}`]);

@@ -53,7 +53,8 @@
 //                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
 //   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
-//   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|full-control   the master's merge go (#573, #674): the broker passes that worker's next
+//   node worker.mjs --after-merge <worker>   after a merge on a judged go (#1277): waits for the deploy, reads the health check, rolls back once when red
+//   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|full-control|judged   the master's merge go (#573, #674): the broker passes that worker's next
 //                                       <branch>:main push that fast-forwards origin/main, once
 //   node worker.mjs --go <worker> <commit> --tag <tag>   the master's tag go (#1264), on the owner's own release order naming
 //                                       the tag: the broker passes that one tag's push, at that commit, for an hour
@@ -119,8 +120,10 @@ import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
-import { effective, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
+import { defaults, effective, judgeOf, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mjs';
+import { configOf, historyOf, judgeMerge } from '../../../scripts/judge.mjs';
+import { GO_MS, JUDGED, mergeOf, watchGo } from '../../../scripts/lib/judge-merges.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
@@ -442,7 +445,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'handoff', 'fresh', 'missed-done'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'handoff', 'fresh', 'missed-done', 'after-merge'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -537,6 +540,7 @@ if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
 if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185)', ['model']);
+if (o['after-merge'] !== undefined) alone('after-merge', '--after-merge takes only the worker name');
 if (o.tag !== undefined && o.go === undefined) fail('--tag goes only with --go <worker> <commit>: nothing was changed');
 if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
 // #864, the master's review of #903: --go with --scope was dropped (the --scope run exits before --go is read).
@@ -565,7 +569,7 @@ if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0]);
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = o.trust === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'];
+const master = o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -1659,7 +1663,7 @@ function goneWhy(name, id) {
   if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} is no longer in the queue: its wait ended at ${hhmm(asked + wait)} with no answer, so it was denied and did not run. ${name} asks the master in its thread for it; run --pending for the ids now`;
   return `${name} has no open request or [อนุมัติ] question ${id} (decided in the pane, or reworded): run --pending for the ids now`;
 }
-// #573: --go <worker> <reviewed head> --deploys no|<id>|full-control: the master's merge go, after its review, as the go line is sent. It records a
+// #573: --go <worker> <reviewed head> --deploys no|<id>|full-control|judged: the master's merge go, after its review, as the go line is sent. It records a
 // mark the broker spends on the worker's next `git push origin <its branch>:main` that fast-forwards origin/main, once
 // (owner 2026-11-27: no nonce, no hour, no tree match). The head is only recorded, as the commit the master reviewed.
 function go(name, [rev, ...more]) {
@@ -1671,7 +1675,7 @@ function go(name, [rev, ...more]) {
   const head = r.status === 0 ? r.stdout.trim() : '';
   if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
   if (o.tag !== undefined) return tagGo(w, head, o.tag);
-  const deploys = deployYes(name, w, o.deploys);
+  const deploys = o.deploys === JUDGED ? JUDGED : deployYes(name, w, o.deploys);
   const unproved = geminiUntried(w.worktree, head);
   if (unproved) fail(unproved);
   // #719: the go line names the branch the worker really works on, not one guessed from the PR's type.
@@ -1681,9 +1685,72 @@ function go(name, [rev, ...more]) {
   // lets the merge push of that branch (and of no other) through on it.
   const moved = branch && typeof w.branch === 'string' && w.branch !== branch;
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, ...(moved && { branch }), deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
-  recordApproval(D, rec);
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main, or one gh pr merge <n> --match-head-commit ${head}, passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\nGo line to send (#1128), fill in <RULE> first: "This is your go line: you may push to main now, and you run it yourself at once. Merge by <RULE> (the repo's own merge rule, or onscope's squash-and-fast-forward for onscope itself or a repo with no rule); its final push is ${branch ? `git push origin ${branch}:main` : 'git push origin <your branch>:main'}, or gh pr merge <n> --match-head-commit ${head} where the repo merges on GitHub${deploys === 'no' ? '' : `. It deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}."${geminiSaid}${skippedRoles(w)}\n`);
+  if (deploys === JUDGED) judgedGo(w, head, rec);
+  else recordApproval(D, rec);
+  const onWhat = deploys === FULL_CONTROL ? 'FULL CONTROL' : deploys === JUDGED ? `the approvals judge's go, within ${GO_MS / 60_000} minutes and with exactly these files` : `the owner's yes ${deploys}`;
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main, or one gh pr merge <n> --match-head-commit ${head}, passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${onWhat}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\nGo line to send (#1128), fill in <RULE> first: "This is your go line: you may push to main now, and you run it yourself at once. Merge by <RULE> (the repo's own merge rule, or onscope's squash-and-fast-forward for onscope itself or a repo with no rule); its final push is ${branch ? `git push origin ${branch}:main` : 'git push origin <your branch>:main'}, or gh pr merge <n> --match-head-commit ${head} where the repo merges on GitHub${deploys === 'no' ? '' : `. It deploys to live on ${onWhat}`}."${deploys === JUDGED ? ` Once it is merged run ${afterMerge(name)} in the background: it waits for the deploy, reads the health check and rolls back once when it is red.` : ''}${geminiSaid}${skippedRoles(w)}\n`);
   process.exit(0);
+}
+const afterMerge = (name) => `node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --after-merge ${name}`;
+// #1277 (docs/judge.md, "A merge that deploys"): fills `rec` with the judge's go for w's merge at `head` and records it, or
+// records the judge's deny and fails with the owner's question as the way on. The switch must be judge at the worktree
+// before the models are asked and, under the lock the go is written in, still the same one.
+function judgedGo(w, head, rec) {
+  const file = join(D, APPROVALS_FILE);
+  const judgeSwitch = () => {
+    const state = readSafety();
+    const e = effective(state, 'approvals', scopesFor(w.worktree, {}, state), defaults());
+    return e.value === 'judge' ? JSON.stringify([e.scope, e.until ?? null, judgeOf(state, e.scope)]) : null;
+  };
+  const no = (why, pr) => fail(`no go from the judge: ${why}. Way on: ${w.name} raises [อนุมัติ] merge PR #${pr ?? '<n>'} into <default> (deploys to live) [merge | not yet], and the owner's yes is given as --deploys <id>`);
+  let before;
+  let out;
+  try {
+    before = judgeSwitch();
+    if (before) out = judgeMerge({ worker: w, head, readConfig: brokerConfig, history: historyOf(file, w.name), deadline: Date.now() + 240_000 });
+  } catch (err) {
+    no(`it did not run (${String(err?.message ?? err).split('\n')[0].slice(0, 300)})`);
+  }
+  if (!before) no(`the approvals switch in ${w.worktree} is not judge`);
+  if (out.stop) no(out.stop);
+  const what = `merge PR ${out.pr ? `#${out.pr}` : `at ${head.slice(0, 12)}`} (deploys to live)`;
+  const denied = (fields) => recordApproval(D, { at: new Date().toISOString(), worker: w.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what, decision: 'deny', via: 'broker', by: 'judge', ...fields, fallback: 'pane' });
+  let why = '';
+  try {
+    withLock(file, () => {
+      const deny = out.deny ?? (judgeSwitch() === before ? undefined : { row: out.said.row, model: out.said.model, error: 'the approvals switch changed while the judge was asked' });
+      if (deny) {
+        why = out.missing?.join('; ') ?? deny.error ?? deny.second?.error ?? deny.second?.reason ?? deny.reason;
+        denied(deny);
+      } else recordApproval(D, Object.assign(rec, { at: new Date().toISOString(), what, decision: 'allow', by: 'judge', proof: 'approvals-judge', ...out.said, ...out.go }));
+    });
+  } catch (err) {
+    no(`its decision could not be recorded (${String(err?.message ?? err).split('\n')[0]})`, out.pr);
+  }
+  if (why) no(why, out.pr);
+}
+// #1277: --after-merge <worker>: the watch of the worker's newest judged go, once its merge was let through. Exit 0 healthy, 2
+// rolled back, 1 a failure for the owner. Each step is a merge-watch line in approvals.jsonl (via broker: no owner's decision).
+function afterMergeOf(name) {
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  if (!w) fail(`no worker named ${name}: --after-merge runs before --end`);
+  if (!w.worktree || !existsSync(w.worktree)) fail(`${name} has no worktree to watch its merge from`);
+  const file = join(D, APPROVALS_FILE);
+  const mine = () => transcriptEntries(file).filter((r) => r?.worker === name);
+  const recs = mine();
+  const go = recs.findLast((r) => r.kind === GO && r.deploys === JUDGED && Date.parse(r.at) >= Date.parse(w.started ?? ''));
+  if (!go) fail(`the judge gave ${name} no go since it started: nothing to watch`);
+  if (!recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) fail(`the go ${go.id} was not used: no merge ran on it, so there is nothing to watch yet`);
+  let d;
+  try {
+    d = mergeOf(w.worktree, configOf(brokerConfig()).merges);
+  } catch (err) {
+    fail(`the merge of #${go.pr} is NOT watched: ${err.message}`);
+  }
+  if (!d) fail(`the merge of #${go.pr} is NOT watched: the owner's declaration of this repo is gone from broker.json`);
+  const { code, line } = watchGo(d, go, { worktree: w.worktree, worker: name, rows: mine, record: (rec) => recordApproval(D, rec), lock: (fn) => withLock(file, fn) });
+  process.stdout.write(`${line}\n`);
+  process.exit(code);
 }
 // #1264: --go <worker> <commit> --tag <t>: the go for one tag push, on the owner's own typed release order that names the tag
 // (releaseOrder, in this master's transcript). The broker checks the tag, its commit and the default branch at the push
@@ -1726,7 +1793,7 @@ function skippedRoles(w) {
 // "unknown") is no go. The master's `no` is trusted: code cannot read every hosting platform (a limit, docs/formats.md).
 const FULL_CONTROL = 'full-control';
 function deployYes(name, w, said) {
-  const how = `--deploys no (read the repo's deploy triggers first: SKILL.md "Does a merge deploy"), --deploys <id> (the owner's yes to ${name}'s [อนุมัติ] merge question, from --pending) or --deploys ${FULL_CONTROL}`;
+  const how = `--deploys no (read the repo's deploy triggers first: SKILL.md "Does a merge deploy"), --deploys <id> (the owner's yes to ${name}'s [อนุมัติ] merge question, from --pending), --deploys ${JUDGED} (approvals judge, a repo the owner declared) or --deploys ${FULL_CONTROL}`;
   if (said === undefined || said === '' || said === 'unknown') fail(`no go: say whether merging ${name}'s PR deploys: ${how}. A deploy path nobody can tell is no go until a read settles it (#674)`);
   if (said === 'no') return 'no';
   if (said === FULL_CONTROL) {
@@ -2566,6 +2633,7 @@ try {
   if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);
   if (o.go !== undefined) go(o.go, positionals);
+  if (o['after-merge'] !== undefined) afterMergeOf(o['after-merge']);
   if (o.rebrief) {
     // A brief is read once, at start, so a new rule in brief.md reached only workers started after it
     // (owner 2026-11-03). Rewrite each brief from the current template, keeping what the old one said

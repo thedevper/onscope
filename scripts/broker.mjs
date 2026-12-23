@@ -680,6 +680,20 @@ const spend = (lib, D, input, worker, go) => lib.record(D, {
   decision: 'allow', by: 'master', via: 'broker', proof: 'go-merge', carried: go.id, session: input.session_id,
 });
 
+// #1277: what holds a go the judge gave (deploys: judged) when it is spent, beyond what holds every go: the switch is still
+// judge here, and goStop's own checks (its age, the exact files or pull request, the default branch as origin has it now).
+// Read before the approvals lock (it asks the remote); the function returned says why the go read under the lock does not
+// carry the merge, or ''. Any other go is ''.
+async function judgedStop(lib, input, worker, D, sent) {
+  const { JUDGED, configOf, goStop } = await import('./judge.mjs');
+  const go = unspentGo(lib, D, worker, () => {});
+  let why = '';
+  if (go?.deploys === JUDGED) {
+    why = (await approvalsHere(input, worker))?.value === 'judge' ? goStop(go, { worktree: worker.worktree, sent, merges: () => configOf(judgeCfg(D)).merges, deadline: Date.now() + 20_000 }) : `the approvals switch is no longer judge, so the judged go ${go.id} carries no merge: ask the master for a new --go`;
+  }
+  return (now) => (now.deploys !== JUDGED ? '' : now.id === go?.id ? why : `the go changed to ${now.id} meanwhile: run the merge again`);
+}
+
 // #995: a GitHub-side merge by a worker (gh pr merge, gh api …/pulls/<n>/merge, raised by the worker settings' ask
 // rules) runs on the master's go as the merge push does, and spends it: one gh call of plain words (no shell operator,
 // quote or expansion, no --admin) that pins the go's reviewed head (gh pr merge --match-head-commit <sha>, or the merge
@@ -714,6 +728,8 @@ async function goMerge(input, worker, D, why = {}) {
   }
   if (positional.length !== 1 || (api && !/^\/?repos\/[\w.-]+\/[\w.-]+\/pulls\/\d+\/merge$/.test(positional[0]))) return no(api ? 'a go merge names the endpoint once, as repos/<owner>/<repo>/pulls/<n>/merge: it is no go merge, and no press in the pane runs it' : 'a go merge names one PR: it is no go merge, and no press in the pane runs it');
   const named = (re) => opts.filter(([n]) => re.test(n));
+  // gh takes the last of several, so a judged go checked against the first would merge in another repo.
+  if (named(/^(?:-R|--repo)$/).length > 1) return no('the merge names more than one repo: it is no go merge, and no press in the pane runs it');
   // The merge endpoint takes PUT alone, named once: gh sends POST without -X, which the endpoint refuses (a 404), and
   // a go spent on that call would be lost.
   const method = named(/^(?:-X|--method)$/);
@@ -728,9 +744,12 @@ async function goMerge(input, worker, D, why = {}) {
   try {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
+    const stop = await judgedStop(lib, input, worker, D, api ? { pr: Number(positional[0].split('/').at(-2)), repo: positional[0].replace(/^\/?repos\//, '').split('/').slice(0, 2).join('/') } : { pr: Number(positional[0].replace(/^#/, '')), repo: named(/^(?:-R|--repo)$/)[0]?.[1] });
     return withLock(join(D, lib.APPROVALS_FILE), () => {
       const go = unspentGo(lib, D, worker, no);
       if (!go) return false;
+      const judgedNo = stop(go);
+      if (judgedNo) return no(judgedNo);
       if (go.head !== pinned[0]) return no(`the go ${go.id} is for ${String(go.head ?? 'no head').slice(0, 12)}, not ${pinned[0].slice(0, 12)}: ask the master for a go at the PR's head`);
       spend(lib, D, input, worker, go);
       return true;
@@ -846,9 +865,12 @@ async function goPush(input, worker, D, why = {}) {
   }
   try {
     const { withLock } = await import('./lib/lock.mjs');
+    const stop = await judgedStop(lib, input, worker, D, { rev: `refs/heads/${branch}` });
     return withLock(join(D, lib.APPROVALS_FILE), () => {
       const go = unspentGo(lib, D, worker, no);
       if (!go) return false;
+      const judgedNo = stop(go);
+      if (judgedNo) return no(judgedNo);
       if (named(go) && named(go) !== branch) return no(`the go ${go.id} is for branch ${named(go)}, not ${branch}: push that branch, or ask the master for a go naming ${branch}`);
       // #1122: the own-branch check again with this go: one recorded with no branch since the read above never carries
       // the branch only the earlier go named.

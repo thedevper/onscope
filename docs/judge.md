@@ -20,8 +20,9 @@ preview, confirm line and yes as any loosening. Nothing changes until then.
 | `money` | new real money (for example paying an extra $3) | the owner, in the pane; or the judge and a second check, for a spend the owner declared | room in the monthly line the owner set, counted by the code ("A spend" below); any other money is never allowed by the judge |
 | `never` | typing passwords, cards or tokens, financial trades, CAPTCHAs | nobody: not movable | never allowed by the judge |
 
-A merge call keeps its own path in this first step: it runs only on the master's go (`goPush`, `goMerge`), which is
-already a model's decision, and the judge never sees it.
+A merge call keeps its own path: it runs only on the master's go (`goPush`, `goMerge`), and the judge never sees the call.
+The go for a merge that deploys can come from the judge instead of the owner's press, in a repo the owner declared: the
+master asks for it ("A merge that deploys" below).
 
 The judge is shown fewer requests than the table names (step 3 below): only one the code reads whole. Of the `routine`
 row that is the worker's own plain push; a review, a restart, a scope widening or any tool the gate cannot read
@@ -229,6 +230,82 @@ An allow needs all of these, read by code (`scripts/lib/judge-deploys.mjs`):
    So is a path they name that is on disk but not in the commit (build output: let the deploy script make it, unnamed, or
    deploy from tracked files), a file git does not track in a listed folder, ignored ones too, and a tracked link or submodule. After a wanted change the owner declares it again.
 
+## A merge that deploys
+
+A merge that deploys needs a yes on its go (`worker.mjs --go … --deploys <id>`, #674). While the switch is `judge` at the
+worker's worktree and the owner declared the repo, the master asks the judge for that yes instead (#1277):
+`worker.mjs --go <worker> <reviewed head> --deploys judged`. Any other repo, switch value or merge is as before.
+
+The declaration, in `broker.json` `judge.merges` (none by default, one per repo):
+
+```json
+{"repo": "/Users/me/work/shop", "deploys": "the host builds main on push", "rollback": "revert",
+ "health": "https://shop.example.com/healthz", "waitSeconds": 180, "watchSeconds": 300,
+ "checks": ["build"], "owner": ["src/billing/**"], "files": [], "sha256": "<the pin>"}
+```
+
+- `repo`: the absolute path of the main clone, whose `origin` is on github.com. `deploys`: how a merge deploys, in words.
+- `rollback`: a command in a deploy's forms, or `revert` ("After the merge" below). A platform with no such command: put its
+  own CLI call in a script of the repo, or use `revert`, which makes the platform build the old files again.
+- `health`: a command in the same forms, or a plain http or https URL that answers 2xx with no redirect. `waitSeconds` (120):
+  how long a deploy takes. `watchSeconds` (300, at least 30): how long the health check is read after it. Both at most 3600.
+- `checks`: names of CI checks that must be green besides the ones GitHub requires. `tests`: the command `done-check.mjs`
+  runs, for a repo with no CI. `owner`: globs whose change stays with the owner. `files`: what the pin covers besides
+  `package.json`'s scripts and npm's own files.
+- To declare one the owner asks Claude, who runs `node scripts/lib/judge-merges.mjs --pin '<the object without sha256>'` and
+  shows it for the owner's `broker.json`. The pin is a deploy's: after a change of the scripts the owner declares it again.
+
+**What the code reads first** (`scripts/lib/judge-merges.mjs`), all for the exact reviewed head. One fact missing or one read
+that fails is no go, with every reason named, and no model is asked:
+
+1. The worktree is at that head and clean, and the head contains `origin`'s default branch as the remote itself answers now.
+2. One open pull request, no draft, has that head and goes into the default branch.
+3. Every required check ended in success, and no other check on the head is red or still running. Required are the checks
+   GitHub requires of the branch (protection and rulesets, both readable without admin rights) and `checks`. A missing,
+   skipped, neutral or cancelled one is not green. Of several runs of one check the newest per workflow and event counts. A
+   commit status set by a user account proves nothing, since any account that may push can set one: a red one counts, and the
+   models are not shown its name among the facts. Where none is required or
+   declared, the newest `tests` record of the head's files in the tested-trees ledger must have passed.
+4. No changed file is on the owner's list: `owner`, the files the pin covers, and the built-in list (migrations, SQL and
+   schema files, infrastructure folders, CI, container and hosting config, deploy scripts, `.env` files but `.env.example`, `.sample` and `.template`), in any letter case, and no submodule moved. The refusal names them.
+5. The pin holds, and the patch can be read whole: at most 120,000 characters without lock files (those are named, not
+   shown), no credential shape, no text file that git is told to show as binary.
+6. The health check answers healthy now, so a red one after the merge means the merge.
+
+**Then the judge**, as for a `production` row: both models get the facts in `checked`, the PR's title and text in `published` and
+the patch in `change`, the last two as the worker's words. A model that finds a delete of data, a new charge or a weakened check
+denies it. After both allow, the declaration and the facts (the health check too) are read again, and the switch under the lock
+the go is written in.
+
+**No go:** the command says why, and the worker raises the owner's question as before. A deny is recorded; a repo that is not
+declared or a switch that is not `judge` is no decision and writes no line. The command takes up to 4 minutes.
+
+**What the go carries.** Only that merge, within 15 minutes, while the switch is still `judge` and the repo still declared: a push whose files are exactly the
+reviewed head's (a squash passes, one more changed file does not), or `gh pr merge` of that very pull request while it still goes into the default branch; and only while
+the default branch on `origin` is still the commit the facts were read against.
+
+**After the merge** the master (or the worker, when its go line says so) runs `worker.mjs --after-merge <worker>` in the
+background, before `--end`. It goes in steps:
+
+1. **The merge on `origin`:** a commit after `base` on the default branch that holds exactly the reviewed head's files. Another
+   commit there is not this merge: none in 2 minutes is a `FAILED`, and nothing is watched.
+2. **The deploy:** at least `waitSeconds`, then until every check, status and workflow run of that commit has ended, for 30
+   minutes more at most. A red one, or one that still runs then, is a `FAILED` that names it, with what the health check says at
+   that moment and no rollback: the old version may still be the one answering.
+3. **The health check,** every 15 seconds for `watchSeconds`. Three red answers in a row are red. Healthy takes three green ones in a
+   row at the end; a service that is up and down is read 5 minutes longer, then it is a `FAILED` with no rollback.
+4. **The rollback,** once ever, only when the check is red and the default branch still holds this merge's files alone. Then the
+   health check must turn green three times in a row.
+
+It prints one line for the owner: healthy (exit 0), `ROLLED BACK` (exit 2) or `FAILED` (exit 1). Where the commit has no check at
+all, the healthy line says that the service answers, not that the new version does. A health URL with no answer is red only while
+`origin` can be reached; when it cannot, this machine is offline, nothing is rolled back and it is a `FAILED`.
+
+- **`revert`** makes one new commit on top of the default branch with the files from before the merge, and pushes it as a plain
+  fast-forward, on a go of its own in the log; never a force push. It fails,
+  loudly, where the default branch takes no direct push: declare a command there.
+- **A command** runs in the worker's worktree, only while that still holds the merged files alone and the pin holds.
+
 ## A permanent delete
 
 After both models allow, the broker copies what the command could lose to a new folder,
@@ -340,6 +417,10 @@ One line per judge decision, next to today's lines:
 A deny by the code's own check has no `model` when it came before any call. An allowed delete carries `backup`, the folder, and an allowed spend `spend` ("A spend" above).
 A failure carries `error` in place of the model's reason (`timed out`, `claude exited 1`, `the answer is not JSON`).
 `via: "broker"` keeps these lines out of the owner's decisions (`lastDecision`), as for the switch's own allows.
+A go the judge gave is a `kind: "go"` line with `deploys: "judged"`, `by: "judge"`, both models' words and what it is bound to:
+`head`, `base` (the default branch's commit), `into`, `pr`, `github`. The watch after the merge writes `kind: "merge-watch"`
+lines with `carried` (the go's id) and `result`: `healthy`, `rolling-back`, `rolled-back`, `rollback-failed`, `deploy-failed` or `not-watched`. A
+revert has a go line of its own, `deploys: "revert"`, spent at once.
 The master pane shows why a waiting request was denied under its card, from that line's `second.reason` or
 `second.error` when it has `second`, else from `reason` or `error`.
 
@@ -352,6 +433,8 @@ first status of the week, or when the owner asks what the judge did, and tells t
   wrong: a spend with no amount above 0, a month's spending that cannot be counted, an allow in the `never` row or in no known row, one without the judge's own proof, a high-risk one no
   second model agreed to, a delete with no backup or whose backup folder is gone, judge failures, and log lines that do not parse. In a month
   with a spend, also how much new real money it came to at most.
+- **Merges:** each merge the judge let deploy, with what the watch after it said. One that ran with no watch on record, or whose watch
+  ended in a failure, is in the first lines.
 - **Then:** counts by row; each allowed money, production, delete and send with both reasons and its backup; what was restored; each
   denial the owner then allowed (a sign the judge is too strict); each failure.
 - **A denial the owner then allowed** is found by the worker, the broker's process id and the time (within 610 s), in the
@@ -370,8 +453,8 @@ model. `tests/judge-golden.test.mjs` checks the runner with stub models.
 
 ## Config: broker.json
 
-`"judge": {"model": "claude-opus-5-6", "second": "claude-sonnet-5-6", "timeoutSeconds": 60, "hosts": [], "deploys": [], "spends": []}`,
-all optional, as is `ghWrapper` (below); `deploys` and `spends` are above. `timeoutSeconds` is 5 to 120. `hosts` is the owner's list of hosts a `curl` or `wget` may be shown for (step
+`"judge": {"model": "claude-opus-5-6", "second": "claude-sonnet-5-6", "timeoutSeconds": 60, "hosts": [], "deploys": [], "merges": [], "spends": []}`,
+all optional, as is `ghWrapper` (below); `deploys`, `merges` and `spends` are above. `timeoutSeconds` is 5 to 120. `hosts` is the owner's list of hosts a `curl` or `wget` may be shown for (step
 3): at most 50 names in lower case, each `host` or `host:port` (`"hooks.example.com"`, `"ci.example.com:8443"`), no
 pattern and no URL. The owner writes it: `broker.json` is one of the controls of step 4, so no request that names it
 reaches the judge. A value of the wrong kind stops the judge (the request waits in the pane) and says so on stderr.
@@ -401,13 +484,20 @@ An owner who sends gh through a script of their own (one that picks the account 
 **What it stops.** A worker's request that breaks the gate table or leaves its destination from running unseen: the
 request is read by a model that did not write it, the high-risk rows by two, and the table's hard lines (money outside a declared spend and the month's line,
 never-movable, a deploy whose tests, rollback or health check, or a delete whose backup, the code did not check, a missing pattern, a downgrade of the gate's own label) are held
-by code whatever the model says. A worker cannot turn the judge on, add a send pattern, raise the monthly line, declare a deploy, a spend or a gh wrapper or change its config: those
+by code whatever the model says. A worker cannot turn the judge on, add a send pattern, raise the monthly line, declare a deploy, a merge, a spend or a gh wrapper or change its config: those
 ride the owner's yes mark, and a request that names those files never reaches the judge.
 
 **What it does not stop.**
 - **A faked test record. This is the weakest link of a deploy's facts; know it before turning the switch on.** The
   tested-trees ledger is a plain file in the repo's git folder that the worker can write. A worker that adds a passing line
   by hand is believed: the ledger stops stale and forgotten test runs, not a worker that sets out to cheat.
+- **A merge whose tests do not show the bug.** A judged merge stops red or missing checks, a data or infrastructure change, an
+  undeclared repo, an unhealthy service and a pull request that talks the judge into a go. It does not stop a bug that neither
+  the tests nor the health check show, a test the change itself weakened where both models miss it, or data the new version
+  wrote before the rollback. A health URL says the service answers, not that the new version is the one answering. While a slow check
+  of the merged commit still runs, the health check is not read, so a service that is down is reported only when that check ends.
+- **A check run faked by another app.** A check with no app named by the repo (a `checks` name, an old protection rule) is believed
+  from any app or bot that may write checks on the repo.
 - **What a spend really costs.** `maxUsd` is the owner's word and one allow is one run of the command: a script that buys twice, or a
   price that rose, is counted as one `maxUsd`. Only spends the judge allowed are counted, not what the owner allows in the pane.
 - **The end of the log cut off.** The count sees a missing first or middle line, not the last ones removed by hand; a worker's own
