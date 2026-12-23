@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
 import { inboxFile, MASTER_BOX, send, take } from '../scripts/lib/inbox.mjs';
-import { githubRepo, inboxWatch } from '../skills/master/scripts/lib/inbox-watch.mjs';
+import { githubRepo, inboxWatch, tellCarryOn } from '../skills/master/scripts/lib/inbox-watch.mjs';
 import { dead } from './fixtures/real/claude-agents-stalled.ts';
 
 const HOUR = 3_600_000;
@@ -141,6 +141,9 @@ test('an ended worker with its PR open and no report since its last commit is na
   assert.match(out[0][1], /PR open \(https:\/\/example\.com\/pr\/1\) and no report .*--nudge refund$/);
   await lines();
   assert.deepEqual(gh, [[null, 'feat/x']], 'a local remote names no GitHub repo');
+  send(D, MASTER_BOX, { from: 'refund', text: 'plan', kind: 'plan' });
+  take(D, MASTER_BOX);
+  assert.deepEqual(keys(await lines()), [`noreport:refund:${head}`], '#1278: a plan is no done report');
   send(D, MASTER_BOX, { from: 'refund', text: 'done' });
   take(D, MASTER_BOX);
   assert.deepEqual(await lines(), [], 'a report after the last commit, read or not, is the report');
@@ -241,4 +244,14 @@ test('githubRepo reads owner/repo from https, ssh and scp URLs, and nothing else
   assert.equal(githubRepo('git@github.com:example/my.app.git\n'), 'example/my.app');
   assert.equal(githubRepo('ssh://git@github.com/example/app.git'), 'example/app');
   for (const bad of ['/tmp/remote.git', 'https://gitlab.com/example/app.git', 'https://github.com.evil.example/a/b', 'https://github.com/a/b/c', '']) assert.equal(githubRepo(bad), null, bad);
+});
+
+// #1278: the watch's own carry-on note asks nobody to wake the worker.
+test('an ended worker whose only unread message is the carry-on note is not named', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  tellCarryOn(D, 'refund');
+  assert.deepEqual(await inboxWatch({ D, claude: '/bin/claude', run: runner([]), now: later })(), []);
+  send(D, 'refund', { from: 'onscope-master', text: 'go' });
+  assert.equal((await inboxWatch({ D, claude: '/bin/claude', run: runner([]), now: later })()).length, 1);
 });

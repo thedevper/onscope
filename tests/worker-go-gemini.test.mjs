@@ -48,7 +48,7 @@ function setup({ file = 'src/app.js', body = 'console.log(1);\n', installed = tr
   assert.equal(ms.status, 0, ms.stderr);
   Object.assign(env, JSON.parse(readFileSync(join(data, 'master-settings.json'), 'utf8')).env);
   writeFileSync(join(data, 'master-session.json'), JSON.stringify({ sessionId: 'master-sid', at: '2026-11-08T00:00:00.000Z' }));
-  const go = () => spawnSync(process.execPath, [WORKER, '--go', 'refund', head, '--deploys', 'no'], { env, cwd, encoding: 'utf8' });
+  const go = (...extra) => spawnSync(process.execPath, [WORKER, '--go', 'refund', head, '--deploys', 'no', ...extra], { env, cwd, encoding: 'utf8' });
   const gos = () => (existsSync(join(data, 'approvals.jsonl')) ? readFileSync(join(data, 'approvals.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).filter((r) => r.kind === 'go') : []);
   const ran = (h = head, ok = false) => appendFileSync(join(data, 'gemini-runs.jsonl'), `${JSON.stringify({ date: new Date().toISOString(), repo: 'example-app', base: null, head: h, ok, why: ok ? null : 'agy exited 3: print timeout', secs: 600.2, model: 'gemini-4-hydrogen-high' })}\n`);
   return { cfg, tree, head, go, gos, ran };
@@ -61,6 +61,8 @@ test('--go refuses a depth 1-2 head Gemini was never tried on, naming the run; a
   assert.match(no.stderr, new RegExp(`no go: Gemini was never tried on ${s.head.slice(0, 12)} \\(depth 1 or 2, gemini-review on in .*example-app\\)\\. Run node '\\S+gemini-review\\.mjs' run main ${s.head} in `));
   assert.match(no.stderr, /a failed or timed-out run counts/);
   assert.equal(s.gos().length, 0, 'no go recorded');
+  assert.equal(s.go('--send', 'squash').status, 1);
+  assert.equal(existsSync(join(s.cfg, 'onscope', 'inbox', 'refund.jsonl')), false, '#1278: a refused go sends no line');
   // Another head's run is not this one's.
   s.ran('0'.repeat(40), true);
   assert.equal(s.go().status, 1);

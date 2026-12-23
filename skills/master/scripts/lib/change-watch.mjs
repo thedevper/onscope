@@ -21,7 +21,7 @@ import { unread } from '../../../../scripts/lib/inbox.mjs';
 import { quote } from '../../../../scripts/lib/quote.mjs';
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
 import { listAgents, MASTER_VAR, STALL_SETTLE_MS, stalled } from '../../../../scripts/lib/wake.mjs';
-import { FAIL_WAKE_MS, failStreaks, githubRepo, RETRY_MS } from './inbox-watch.mjs';
+import { FAIL_WAKE_MS, failStreaks, githubRepo, isCarryOn, RETRY_MS } from './inbox-watch.mjs';
 
 export { FAIL_WAKE_MS, RETRY_MS };
 export const CHANGE_POLL_MS = 300_000;
@@ -155,7 +155,7 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
       if (t - since < STALL_SETTLE_MS) continue;
       let mail = [];
       try {
-        mail = unread(D, w.name);
+        mail = unread(D, w.name).filter((m) => !isCarryOn(m)); // as inbox-watch.mjs counts it, else nobody names this worker (#1278)
       } catch {} // a name no inbox can have
       if (mail.length) continue; // inbox-watch.mjs names it with its unread messages
       lines.push([`dead:${w.name}:${a.sessionId}`, `${w.name}'s session died mid-turn (listed working with no process) and nothing in its inbox would wake it: wake it now with worker.mjs --nudge ${w.name}`]);

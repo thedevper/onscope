@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 import { send } from '../scripts/lib/inbox.mjs';
 import { STALL_SETTLE_MS } from '../scripts/lib/wake.mjs';
+import { tellCarryOn } from '../skills/master/scripts/lib/inbox-watch.mjs';
 import { BEAT_DAY_MS, beatState, beatStep, changeWatch, plist, repoOf, WATCH_GRACE_MS } from '../skills/master/scripts/lib/change-watch.mjs';
 
 const MIN = 60_000;
@@ -221,15 +222,16 @@ const died = (name) => listed(name, { pid: null, status: null });
 
 test('a worker that died mid-turn is named after the settle time; a running one and one with unread mail are not', async () => {
   const D = tempDir();
-  registry(D, [bg('refund'), bg('search'), bg('mail'), { name: 'mine', kind: 'adopted', session: 'sid-mine' }]);
+  registry(D, [bg('refund'), bg('search'), bg('mail'), bg('told'), { name: 'mine', kind: 'adopted', session: 'sid-mine' }]);
   send(D, 'mail', { from: 'onscope-master', text: 'go' });
+  tellCarryOn(D, 'told'); // #1278: the inbox watch names nobody for this note alone, so this one must
   const c = clock();
-  const agents = [died('refund'), listed('search'), died('mail'), died('mine')];
+  const agents = [died('refund'), listed('search'), died('mail'), died('told'), died('mine')];
   const lines = changeWatch({ D, run: runner({ agents }), claude: '/bin/claude', everyMs: 5 * MIN, now: c.now });
   assert.deepEqual(await lines(), [], 'a session starting lists the same shape for ~2 s');
   c.t += STALL_SETTLE_MS;
   const out = await lines();
-  assert.deepEqual(keys(out), ['dead:refund:sid-refund']);
+  assert.deepEqual(keys(out), ['dead:refund:sid-refund', 'dead:told:sid-told']);
   assert.match(out[0][1], /^refund's session died mid-turn .*worker\.mjs --nudge refund$/);
 });
 

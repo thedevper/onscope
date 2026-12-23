@@ -91,7 +91,8 @@ test('the brief and the go line merge by the target repo\'s own rule, and the br
   for (const text of [brief, skill]) assert.match(text, /onscope's squash-and-fast-forward.* only for onscope itself or a repo with no merge rule of its own/);
   assert.match(brief, /\*\*Who merges and how:\*\* When the master's go line comes, you run the merge it names yourself, at once: that line is your permission to push <your branch> to the default branch/);
   assert.match(brief, /or push to the default branch on your own \(the push a master go line names is the one exception\)/);
-  assert.match(skill, /Send the ready `This is your go line: …` text `--go` prints \(#1128\), after replacing its `<RULE>` placeholder/);
+  // #1278: --send fills the ready line's rule (#1128) and sends it, only once the go is recorded.
+  assert.match(skill, /with `--send "<merge rule>"`: once the go is recorded it sends the go line/);
   assert.match(brief, /never `gh pr merge`, `gh api …\/merge` or GitHub's merge button\) only for onscope itself/);
   assert.match(brief, /A destination that says "PR, not merged" stops at the PR, and nobody merges it until the owner says merge/);
   assert.match(brief, /Where it deploys, the merge is production: merge only on a go line that cites the owner's recorded yes or `FULL CONTROL <project>`/);

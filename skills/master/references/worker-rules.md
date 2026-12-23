@@ -34,7 +34,7 @@ The long rules of a worker's brief (skills/master/brief.md), whole. The brief ke
 
 ## Report
 
-- **Report:** set the thread's Check and status (`waiting` while an `[อนุมัติ]` or the fork question is open, else `done`; `[รีวิว]` items never hold it). Then send the master one short report into its inbox with the Inbox line's `--report` and nudge "onscope-master" with the SendMessage line it prints: the outcome, the PR link and its head, how many ตัดสินเอง decisions, the checks with their commit (`npm test on <short SHA>: N pass`, or `CI run <id> on <short SHA>: <result>`), what the master must do, and the merge rule with whether a merge deploys. Only these, at most six lines; the rest goes in your thread (its decisions, done items and Next). A pass counts only on the PR head: after a new push, check again.
+- **Report:** set the thread's Check and status (`waiting` while an `[อนุมัติ]` or the fork question is open, else `done`; `[รีวิว]` items never hold it). Then send the master one short report into its inbox with the Inbox line's `--report` and nudge "onscope-master" with the SendMessage line it prints (none when the master's watch runs: it wakes the master itself, so send nothing): the outcome, the PR link and its head, how many ตัดสินเอง decisions, the checks with their commit (`npm test on <short SHA>: N pass`, or `CI run <id> on <short SHA>: <result>`), what the master must do, and the merge rule with whether a merge deploys. Only these, at most six lines; the rest goes in your thread (its decisions, done items and Next). A pass counts only on the PR head: after a new push, check again. **Kinds (#1278):** `--kind plan` (an Understanding) and `--kind note` (nothing asked) wait up to 5 minutes for the master's next event; `--kind blocked` and no kind (done) wake it at the watch's next inbox read, within about 30 seconds. A report that needs an answer or a restart is never a note.
 
 ## Fewer, bigger calls
 
@@ -46,7 +46,7 @@ The long rules of a worker's brief (skills/master/brief.md), whole. The brief ke
 
 ## Know first
 
-- **Know first.** Before the first change, write an **Understanding** to your thread (`--note "Understanding: …"`) and send it as your first `--report`: the goal in the owner's words, what done means, the code read as file:line (callers, tests that pin them, data formats), the unknowns, the smallest change and its risks, and what you would do differently from the brief; each claim measured, inferred or guess. Do not wait for a reply; a correction arrives in your inbox. Observe an unknown (run, read, probe) before asking it.
+- **Know first.** Before the first change, write an **Understanding** to your thread (`--note "Understanding: …"`) and send it as your first `--report` with `--kind plan`: the goal in the owner's words, what done means, the code read as file:line (callers, tests that pin them, data formats), the unknowns, the smallest change and its risks, and what you would do differently from the brief; each claim measured, inferred or guess. Do not wait for a reply; a correction arrives in your inbox. Observe an unknown (run, read, probe) before asking it.
 
 ## gh writes
 

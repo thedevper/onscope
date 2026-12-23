@@ -1463,7 +1463,8 @@ async function watch(args) {
   const boxEvery = Math.min(Math.max(Number(cfg.inboxPollMs) || 30_000, 50), 600_000);
   const g = Number(cfg.inboxGraceSeconds ?? 90);
   const grace = Math.min(Math.max(Number.isFinite(g) ? g : 90, 0), 86_400) * 1000;
-  const { inboxWatch } = await import('../skills/master/scripts/lib/inbox-watch.mjs');
+  const { due, inboxWatch, lastReports, watchBeat } = await import('../skills/master/scripts/lib/inbox-watch.mjs');
+  const live = watchBeat(D); // #1278: while it beats, a worker's --report leaves the wake to this watch
   const { which } = await import('./lib/tools.mjs');
   let claude = null;
   try {
@@ -1479,7 +1480,7 @@ async function watch(args) {
         res(err && typeof err.code !== 'number' ? undefined : { exitCode: err ? err.code : 0, stdout: stdout ?? '', stderr: stderr ?? '' }),
       ),
     );
-  const inboxLines = inboxWatch({ D, claude, run, graceMs: grace, everyMs: boxEvery });
+  const inboxLines = inboxWatch({ D, claude, run, graceMs: grace, everyMs: boxEvery, since: live.at });
   // PR care: each background worker's open PR, read with gh every prPollMs (default 3 minutes, 30 s to an hour); an
   // event goes to the worker's inbox and wakes it (worker.mjs --nudge, with the master's own environment, which --nudge
   // checks), and only a failed read or a wake that did not land is a line here. prWatch: false in broker.json turns it off.
@@ -1580,24 +1581,43 @@ async function watch(args) {
   const end = Date.now() + secs * 1000;
   let doneAt = Infinity; // --once: a second after its first request
   while (Date.now() < end && Date.now() < doneAt) {
+    live.beat();
     readBoxes();
     readPrs();
     readChanges();
     readContexts();
-    for (const [key, line] of allLines()) {
+    const all = allLines();
+    for (const [key] of all) if (late.has(key)) seen.add(key);
+    // #1278: a held line (a plan or note, a worker told to carry on) waits, unseen, for a line that wakes the master.
+    const { wake, print } = due(all.filter(([key]) => !seen.has(key)), doneAt !== Infinity);
+    if (once && wake && doneAt === Infinity) {
+      doneAt = Date.now() + 1000;
+      live.stop(); // a report from now on nudges: this watch may not read it any more
+    }
+    for (const [key, line] of print) {
       if (seen.has(key)) continue;
       seen.add(key);
-      if (late.has(key)) continue;
-      // #844: the off line is said, never a wake by itself (an unsaved seen file would make every --once wake on it)
-      if (once && doneAt === Infinity && key !== 'agent-stall-off') doneAt = Date.now() + 1000;
       process.stdout.write(`${line}\n`);
     }
     await new Promise((res) => setTimeout(res, 500));
   }
+  live.stop();
+  // #1278: a report sent since the last inbox read, while this watch still beat, got no nudge: named now, held or not.
+  let last = [];
+  try {
+    last = lastReports(D, { graceMs: grace, since: live.at });
+  } catch (err) {
+    process.stdout.write(`the watch could not read the master's inbox as it ended (${String(err.message).split('\n')[0].slice(0, 160)}): read it now with worker.mjs --inbox master\n`);
+  }
+  for (const [key, line] of last) {
+    if (seen.has(key) || late.has(key)) continue;
+    seen.add(key);
+    process.stdout.write(`${line}\n`);
+  }
   // #584: a plain watch saves its seen ids too, so the --once its stop line hands over does not ping
   // the owner again; only ids a pass saw, so a request queued after the last pass is still new to that --once.
   try {
-    const open = openIds();
+    const open = new Set([...openIds(), ...last.map(([k]) => k)]);
     // A --once that ends before its first change read lands keeps the saved red, did-not-run, dead and failed-read keys it could not read yet.
     const notRead = changeLanded ? [] : [...late].filter((id) => /^(?:(?:main-red|main-norun|dead|main-read-failed):|dead-list-failed$)/.test(id));
     writeJsonAtomic(seenFile, [...[...seen].filter((id) => open.has(id)), ...notRead]);

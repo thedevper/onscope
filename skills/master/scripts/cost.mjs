@@ -24,6 +24,7 @@ import { configDir, dataDir } from '../../../scripts/lib/paths.mjs';
 import { quiet } from '../../../scripts/lib/sessions.mjs';
 import { parseDate } from '../../../scripts/lib/skill-usage.mjs';
 import { transcriptFile } from '../../../scripts/lib/wake.mjs';
+import { carryOnOver, tellCarryOn, toldCarryOn } from './lib/inbox-watch.mjs';
 
 const HEAD = 512 * 1024; // the first prompt sits after the SessionStart hooks' output, well inside this
 const ID = /^[A-Za-z0-9-]{1,100}$/;
@@ -187,7 +188,11 @@ export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextO
       lines.push([`context-read-failed:${w.name}:${w.session}`, `${w.name}'s context could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): it is not checked against ${k}; read it with worker.mjs --context ${w.session}`], ...kept(w.name));
       continue;
     }
-    if (c !== null && c > max) {
+    if (c === null || c <= max) {
+      try {
+        carryOnOver(D, w.name);
+      } catch {} // unwritten: tried again at the next read below the limit
+    } else {
       let shots = '';
       try {
         const n = images(w.session);
@@ -197,9 +202,24 @@ export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextO
       // A worker that passes the limit soon after its start gains nothing from a fresh one (#1217: ten restarts, one step each).
       const age = Date.parse(w.started);
       const mins = Number.isFinite(age) ? Math.floor((now - age) / 60_000) : -1;
-      lines.push([`context:${w.name}:${w.session}`, mins >= 0 && mins < YOUNG_MINUTES
-        ? `${head} ${mins} min after its start${shots}: do not --fresh it again; tell it to carry on (Claude Code compacts its context itself) and cut what fills it`
-        : `${head}${shots}: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${w.name}`]);
+      // #1278: the watch tells such a worker itself, once a crossing, in its inbox. That line asks the master for nothing, so
+      // it is held for good (inbox-watch.mjs due), also after the 30 minutes, under a key of its own: a later crossing's
+      // waking line is never taken for one already said.
+      const key = `context:${w.name}:${w.session}`;
+      let told = false;
+      let untold = '';
+      try {
+        told = toldCarryOn(D, w.name);
+        if (!told && mins >= 0 && mins < YOUNG_MINUTES) {
+          tellCarryOn(D, w.name);
+          told = true;
+        }
+      } catch (err) {
+        untold = String(err.message).split('\n')[0].slice(0, 160);
+      }
+      if (told) lines.push([`${key}:told`, `${head}${shots}, first passed soon after its start: its inbox tells it to carry on; do not --fresh it, nothing to do`, Infinity]);
+      else if (mins >= 0 && mins < YOUNG_MINUTES) lines.push([key, `${head} ${mins} min after its start${shots}: do not --fresh it again; its inbox could not be written (${untold}), so tell it to carry on (Claude Code compacts its context itself) and cut what fills it`]);
+      else lines.push([key, `${head}${shots}: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${w.name}`]);
     }
   }
   return lines;

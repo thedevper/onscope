@@ -8,9 +8,10 @@
 // The listing of sessions (claude agents --json) and gh run only when a worker could be one of these, so an idle
 // master costs a file read. A listing that fails is never read as "none ended", and is said once it has
 // failed for FAIL_WAKE_MS (failStreaks).
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
-import { inboxFile, MASTER_BOX, messages, unread } from '../../../../scripts/lib/inbox.mjs';
+import { inboxFile, MASTER_BOX, messages, send, unread } from '../../../../scripts/lib/inbox.mjs';
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
 import { ended, listAgents, stalled } from '../../../../scripts/lib/wake.mjs';
 import { git } from './worktrees.mjs';
@@ -105,10 +106,114 @@ export const asksFresh = (text) => /(?:^|[:;.,]\s*)restart me fresh\s*[.!]?\s*$/
 // What the master does instead for an adopted worker that asks (#1136): the owner's own open session is never restarted.
 export const adoptedFresh = (name) => `${name} is an adopted session, which --fresh never restarts: tell it to carry on; Claude Code compacts its context itself`;
 
-// One watcher: `inboxLines()` returns the pairs now. `claude` is the found claude (or null), `run` stopAndWake's runner
+// #1278: --report --kind, the message's own `kind` field (lib/inbox.mjs), never read from its words; none is done. A plan
+// or note needs no answer, so the watch holds it for up to HOLD_MS for the next event.
+export const KINDS = ['plan', 'done', 'blocked', 'note'];
+export const HOLD_MS = 300_000;
+const isQuiet = (m) => m.kind === 'plan' || m.kind === 'note';
+
+// #1278: a worker past its context limit soon after its start is told so once, in its own inbox, by the watch. Nobody has
+// to wake it for that note: unread, it is no reason for the master to act.
+const CARRY_ON = 'Your context passed the limit soon after your start. Do not ask for a fresh restart: carry on (Claude Code compacts your context itself) and keep reads small: grep or a line range, no whole files, short command output, few screenshots.';
+export const isCarryOn = (m) => m.kind === 'carry-on';
+// A note covers the crossing it was sent for: once the worker is seen below its limit, D/carry-on-over.json names the note
+// ({ <worker>: <message id> }) and the next crossing is a new one.
+const OVER = 'carry-on-over.json';
+const lastNote = (D, name) => messages(D, name).findLast(isCarryOn)?.id;
+const overOf = (D) => {
+  try {
+    const v = readJson(join(D, OVER));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {}; // damaged: every note still covers
+  }
+};
+export const toldCarryOn = (D, name) => {
+  const id = lastNote(D, name);
+  return id !== undefined && overOf(D)[name] !== id;
+};
+export function carryOnOver(D, name) {
+  if (toldCarryOn(D, name)) writeJsonAtomic(join(D, OVER), { ...overOf(D), [name]: lastNote(D, name) });
+}
+export const tellCarryOn = (D, name) => void send(D, name, { from: 'onscope-watch', text: CARRY_ON, kind: 'carry-on' });
+
+// #1278: the running watch's heartbeat, D/watch-live.json: { pid, session, claude, at (its start), beat }. A report made
+// while the recorded master's own watch runs needs no nudge, since that watch wakes the master for it. Every doubt (no
+// file, a dead pid, an old beat, another session's watch, a dead Claude Code above it) is "no watch": the worker nudges.
+const LIVE = 'watch-live.json';
+export const BEAT_MS = 10_000;
+const alive = (pid) => {
+  try {
+    return Number.isInteger(pid) && pid > 1 && process.kill(pid, 0);
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+};
+export function watchBeat(D, { env = process.env, now = Date.now } = {}) {
+  const file = join(D, LIVE);
+  const own = { pid: process.pid, session: env.CLAUDE_CODE_SESSION_ID ?? null, claude: Number(env.CLAUDE_PID) || null, at: now() };
+  let last = -Infinity;
+  return {
+    at: own.at,
+    beat() {
+      if (now() - last < BEAT_MS) return;
+      last = now();
+      try {
+        writeJsonAtomic(file, { ...own, beat: last });
+      } catch {} // unwritten: workers nudge, as with no watch
+    },
+    stop() {
+      last = Infinity; // no beat after the stop
+      try {
+        if (readJson(file)?.pid === own.pid) rmSync(file, { force: true });
+      } catch {} // left behind: its beat grows old
+    },
+  };
+}
+export function watchRuns(D, now = Date.now()) {
+  try {
+    const v = readJson(join(D, LIVE));
+    const master = readJson(join(D, 'master-session.json'))?.sessionId;
+    return Boolean(v && master && v.session === master && now - v.beat >= 0 && now - v.beat < 3 * BEAT_MS && alive(v.pid) && (v.claude === null || alive(v.claude)));
+  } catch {
+    return false;
+  }
+}
+
+// #1278: which of the watch's lines ([key, line, held until?]) to print now, in order. A held line wakes nobody: it goes out
+// with a line that does (`waking`: one already did in this run), or once its time is up. The stall watch's off line is said
+// at once and wakes nobody either (#844). `wake`: this pass ends a --once.
+export function due(lines, waking, now = Date.now()) {
+  const held = ([, , until]) => until > now;
+  const wake = waking || lines.some((l) => l[0] !== 'agent-stall-off' && !held(l));
+  return { wake, print: lines.filter((l) => wake || !held(l)) };
+}
+
+// The unread reports of the master's inbox as watch lines, of its messages `box`: past the grace, or sent since `since`.
+function reportLines(D, box, { t, graceMs, since }) {
+  let all = [];
+  try {
+    all = readJson(join(D, 'workers.json'))?.workers ?? [];
+  } catch {} // a registry being rewritten: the lines name no --fresh
+  // A report asking for a fresh restart (brief.md) names --fresh too; --inbox verifies who sent it first (#996 item 4).
+  // An adopted worker's never (#1136): --fresh does not restart the owner's own open session.
+  const fresh = (m) => {
+    if (m.note || !asksFresh(m.text)) return '';
+    if (all.some((w) => w?.name === m.from && w.kind === 'adopted')) return `; ${adoptedFresh(m.from)}`;
+    return `; it asks for a fresh restart: once --inbox shows it verified, run worker.mjs --fresh ${m.from}`;
+  };
+  return box
+    .filter((m) => m.read === null && (t - Date.parse(m.at) >= graceMs || Date.parse(m.at) >= since))
+    .map((m) => [`inbox:${m.id}`, `report ${m.id} from ${m.from} waits in the master's inbox (sent ${hhmm(m.at)}): read it now with worker.mjs --inbox ${MASTER_BOX}${fresh(m)}`, ...(isQuiet(m) && !asksFresh(m.text) ? [Date.parse(m.at) + HOLD_MS] : [])]);
+}
+// #1278: a watch's last read, after its heartbeat ended: a report told "send no nudge" since the read before is still named.
+export const lastReports = (D, opts) => reportLines(D, messages(D, MASTER_BOX), { t: Date.now(), ...opts });
+
+// One watcher: `inboxLines()` returns the pairs now, a plan or note with a third element, the time it is held until. A
+// report sent since `since` (the watch's start) got no nudge (watchRuns), so it is named with no grace. `claude` is the found claude (or null), `run` stopAndWake's runner
 // (argv, timeout, cwd). `pr` is cached per worker and head, so gh runs once per commit, not once a pass; a "no PR"
 // only for 10 minutes, so a PR opened later on the same head is still seen, and a failed read not at all.
-export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000, now = Date.now, gh = (repo, branch) => openPr(run, D, repo, branch) }) {
+export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000, now = Date.now, since = Infinity, gh = (repo, branch) => openPr(run, D, repo, branch) }) {
   const prs = new Map();
   const streaks = failStreaks(join(D, 'inbox-watch-reads.json'), everyMs); // #1122: the listing's failures
   return async function inboxLines() {
@@ -127,23 +232,16 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000,
     try {
       all = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && typeof w.name === 'string');
     } catch {} // a registry being rewritten: the next pass reads it
-    // A report asking for a fresh restart (brief.md) names --fresh too; --inbox verifies who sent it first (#996 item 4).
-    // An adopted worker's never (#1136): --fresh does not restart the owner's own open session.
-    const fresh = (m) => {
-      if (m.note || !asksFresh(m.text)) return '';
-      if (all.some((w) => w.name === m.from && w.kind === 'adopted')) return `; ${adoptedFresh(m.from)}`;
-      return `; it asks for a fresh restart: once --inbox shows it verified, run worker.mjs --fresh ${m.from}`;
-    };
-    for (const m of box) if (m.read === null && old(m)) out.push([`inbox:${m.id}`, `report ${m.id} from ${m.from} waits in the master's inbox (sent ${hhmm(m.at)}): read it now with worker.mjs --inbox ${MASTER_BOX}${fresh(m)}`]);
+    out.push(...reportLines(D, box, { t, graceMs, since }));
     const workers = all.filter((w) => w.kind === 'bg');
     const cands = [];
     for (const w of workers) {
       let mine = [];
       try {
-        mine = unread(D, w.name).filter(old);
+        mine = unread(D, w.name).filter((m) => old(m) && !isCarryOn(m));
       } catch {} // a name no inbox can have: it has no inbox
       const p = boxRead && typeof w.worktree === 'string' ? pushed(w.worktree) : null;
-      const reported = p && box.some((m) => m.from === w.name && Date.parse(m.at) >= p.time);
+      const reported = p && box.some((m) => m.from === w.name && !isQuiet(m) && Date.parse(m.at) >= p.time);
       if (mine.length || (p && !reported)) cands.push({ w, mine, p: reported ? null : p });
     }
     if (!cands.length) return out;

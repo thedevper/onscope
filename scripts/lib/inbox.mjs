@@ -5,10 +5,12 @@
 //   master (no worker name starts with a dot; worker.mjs refuses a worker named master, the master's box on the
 //   command line). The master pane appends its answers outside the
 //   lock (a mod has no node:fs; each line starts on a line of its own, so a torn line never eats it).
-// - A message line: {"id", "at", "from", "text", "session"?, "question"?}; a read line: {"read": "<id>", "at",
+// - A message line: {"id", "at", "from", "text", "session"?, "question"?, "kind"?}; a read line: {"read": "<id>", "at",
 //   "session"?}. Nothing is rewritten: a message is unread while no read line names its id.
 // - #628: an answer the master pane writes names the questions it answers (`question`, a list). A later message from
 //   the same sender naming every one of them supersedes it: unread, it is never handed to a reader; read, it stays read.
+// - #1278: `kind` says what a message is, apart from its words: a report's plan, blocked or note (none: done), or the
+//   watch's own carry-on note to a worker (skills/master/scripts/lib/inbox-watch.mjs).
 // - Every append and every read-and-mark runs under the file's lock (lib/lock.mjs), so one reader at a time takes a
 //   batch and marks it, and two readers never both take the same message.
 // It imports nothing from skills/: a worker's --report and the master's tools share it.
@@ -87,11 +89,11 @@ const mine = (D, to) => {
 export const newId = (now = Date.now()) => `m-${now}-${randomBytes(3).toString('hex')}`;
 
 // Put one message in `to`'s inbox, with a new id; returns it.
-export function send(D, to, { from, text, session }) {
+export function send(D, to, { from, text, session, kind }) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('an inbox message needs words');
   const file = mine(D, to);
   return withLock(file, () => {
-    const m = { id: newId(), at: new Date().toISOString(), from: String(from), text, ...(session ? { session } : {}) };
+    const m = { id: newId(), at: new Date().toISOString(), from: String(from), text, ...(session ? { session } : {}), ...(kind ? { kind } : {}) };
     append(file, [m]);
     return { ...m, read: null };
   });
@@ -114,5 +116,5 @@ export function take(D, to, { session, deliver } = {}) {
 // The batch as a reader sees it: each message with its id, time, sender and words, or a line saying there is none.
 export function batchText(batch, to) {
   if (!batch.length) return `nothing unread in ${to === MASTER_BOX ? "the master's" : `${to}'s`} inbox\n`;
-  return `${batch.length} unread message${batch.length > 1 ? 's' : ''}, now marked read:\n${batch.map((m) => `--- ${m.id} from ${m.from} at ${m.at}${m.note ? ` (${m.note})` : ''}\n${m.text.trim()}\n`).join('')}--- end\n`;
+  return `${batch.length} unread message${batch.length > 1 ? 's' : ''}, now marked read:\n${batch.map((m) => `--- ${m.id} from ${m.from} at ${m.at}${typeof m.kind === 'string' ? ` [${m.kind}]` : ''}${m.note ? ` (${m.note})` : ''}\n${m.text.trim()}\n`).join('')}--- end\n`;
 }

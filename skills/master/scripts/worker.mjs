@@ -58,6 +58,13 @@
 //                                       <branch>:main push that fast-forwards origin/main, once
 //   node worker.mjs --go <worker> <commit> --tag <tag>   the master's tag go (#1264), on the owner's own release order naming
 //                                       the tag: the broker passes that one tag's push, at that commit, for an hour
+//                                       --send "<merge rule>" (#1278): once the go is recorded, its go line with that rule goes to
+//                                       the worker as --wake sends it (exit 3: SendMessage the printed nudge)
+//   node worker.mjs --pr <worker>       its PR in one block (#1278): head, draft, checks, size, issues, default branch held,
+//                                       review depth, then every unread report as --inbox master prints them
+//   node worker.mjs --land <worker>     after its merge report (#1278): the merge holds the reviewed tree, the main clone is
+//                                       fast-forwarded, then --reported and --end; any doubt ends nothing
+//   node worker.mjs --report <worker> "<report>" [--kind plan|done|blocked|note]   into the master's inbox (none: done)
 //   node worker.mjs --scope <name> [--owns <files>] [--shares <files>] [--replace]   add to the files an existing worker
 //                                       owns or shares (--replace sets each list given instead, and names what it replaced)
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
@@ -102,7 +109,7 @@ import { openWindow } from './terminal.mjs';
 import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
-import { adoptedFresh, asksFresh } from './lib/inbox-watch.mjs';
+import { adoptedFresh, asksFresh, githubRepo, isCarryOn, KINDS, watchRuns } from './lib/inbox-watch.mjs';
 import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { missingTool, STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
@@ -123,7 +130,7 @@ import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 import { defaults, effective, judgeOf, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mjs';
 import { configOf, historyOf, judgeMerge } from '../../../scripts/judge.mjs';
-import { GO_MS, JUDGED, mergeOf, watchGo } from '../../../scripts/lib/judge-merges.mjs';
+import { GO_MS, JUDGED, mergeOf, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
@@ -445,7 +452,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'handoff', 'fresh', 'missed-done', 'after-merge'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -542,10 +549,14 @@ if (o.deps) alone('deps', '--deps takes nothing else');
 if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185)', ['model']);
 if (o['after-merge'] !== undefined) alone('after-merge', '--after-merge takes only the worker name');
 if (o.tag !== undefined && o.go === undefined) fail('--tag goes only with --go <worker> <commit>: nothing was changed');
+if (o.send !== undefined && (o.go === undefined || o.tag !== undefined)) fail('--send goes only with --go <worker> <reviewed head> --deploys …: nothing was changed');
+if (o.send !== undefined && (!o.send.trim() || /[<>\p{C}\p{Zl}\p{Zp}]/u.test(o.send))) fail('--send takes the merge rule the go line names, in one line, as in --send "the repo\'s own rule: squash merge": nothing was changed');
+if (o.kind !== undefined && (o.report === undefined || !KINDS.includes(o.kind))) fail(`--kind goes only with --report, and is one of ${KINDS.join(', ')}: nothing was sent`);
+for (const k of ['pr', 'land']) if (o[k] !== undefined) alone(k, `--${k} takes only the worker name`);
 if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
 // #864, the master's review of #903: --go with --scope was dropped (the --scope run exits before --go is read).
 if (o.go !== undefined) {
-  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys' && k !== 'tag');
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys' && k !== 'tag' && k !== 'send');
   if (extra.length) fail(`--go takes only the worker, the reviewed head and --deploys: --${extra[0]} goes on a run of its own. Nothing was changed`);
 }
 // The sweep (#476): every Claude Code worktree of the registered repos, the clean, merged, idle ones removed (their
@@ -566,10 +577,10 @@ if (positionals.length && o.wake === undefined && o.ask === undefined && o.appro
 // #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
 const boxCmds = ['inbox', 'report', 'nudge', 'missed-done'].filter((k) => o[k] !== undefined);
 if (boxCmds.length) {
-  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0]);
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0] && !(k === 'kind' && boxCmds[0] === 'report'));
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'];
+const master = o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -667,7 +678,7 @@ async function tellPeers(peers, name) {
 // whose value is not given is left out, and so is the line when nothing else is on it: each is printed
 // only when known.
 // #572: brief.md's {{inbox}} line.
-const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints.`;
+const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints, if it prints one.`;
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
   return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
@@ -915,7 +926,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || o.nudge !== undefined || o['respawn-all'] || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.go !== undefined || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.nudge !== undefined || o['respawn-all'] || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.go !== undefined || o.pr !== undefined || o.land !== undefined || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
     // as the master's: only the master runs it, as only the master wakes. --pending only reads (the registry, the
     // queue, the threads, all in the data folder), so it runs from any folder and any session: the master in a
@@ -1041,13 +1052,17 @@ const nudgeText = (name, id) => (id
 // #969: why a go line for worker w would carry no go, else null: no go recorded since it started, or its latest one
 // spent by a merge the broker let through (as broker.mjs unspentGo reads them).
 function goLineRefused(w) {
+  const { go, spent, why } = latestGo(w);
+  return why ?? (spent ? `its go ${go.id} was spent on an earlier merge push` : null);
+}
+// The worker's latest go since it started, { go, spent }, or { why } there is none.
+function latestGo(w) {
   const since = startedOk(w) ? Date.parse(w.started) : NaN;
-  if (!Number.isFinite(since)) return `its started in workers.json is not an ISO time, so no go can be dated after it`;
+  if (!Number.isFinite(since)) return { why: 'its started in workers.json is not an ISO time, so no go can be dated after it' };
   const recs = transcriptEntries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === w.name);
   const go = recs.findLast((r) => r.kind === GO && Date.parse(r.at) >= since);
-  if (!go || typeof go.id !== 'string') return 'no go is recorded for it since it started';
-  if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return `its go ${go.id} was spent on an earlier merge push`;
-  return null;
+  if (!go || typeof go.id !== 'string') return { why: 'no go is recorded for it since it started' };
+  return { go, spent: recs.some((r) => r.carried === go.id && r.proof === 'go-merge') };
 }
 async function wakeWorker(name, words, { record = true } = {}) {
   const said = words.join(' ').trim();
@@ -1270,9 +1285,14 @@ async function report(name, words) {
   if (words.length !== 1 || !text.trim()) fail('--report takes the worker and one quoted report, or - to read it from stdin: --report <worker> "<report>"');
   let m;
   try {
-    m = sendInbox(D, MASTER_BOX, { from: name, text, session: ownSession().sid || undefined });
+    m = sendInbox(D, MASTER_BOX, { from: name, text, session: ownSession().sid || undefined, kind: o.kind === 'done' ? undefined : o.kind });
   } catch (err) {
     fail(`could not put the report in the master's inbox (${String(err.message).split('\n')[0].slice(0, 200)}); send it with SendMessage to "${MASTER_NAME}" instead`);
+  }
+  // #1278: one wake per report: the master's running watch names it, so the nudge would be a second one.
+  if (watchRuns(D)) {
+    process.stdout.write(`report ${m.id} is in the master's inbox, and the master's running watch wakes it: send no nudge\n`);
+    process.exit(0);
   }
   process.stdout.write(`report ${m.id} is in the master's inbox. Nudge the master with SendMessage to "${MASTER_NAME}", word for word: Report ${m.id} from ${name} waits in your inbox: read it with worker.mjs --inbox ${MASTER_BOX}\n`);
   process.exit(0);
@@ -1557,7 +1577,7 @@ async function fresh(name) {
   // An answer the owner gave that the worker never used is no open approval: its question waits in the thread for the new session.
   const pending = pendingOf(w).filter((l) => !/^\S+ \S+ answered .*, (expired unused|read by the worker with --approved at \d\d:\d\d; use not tracked): /.test(l));
   if (pending.length) no(`it has approvals listed by --pending:\n${pending.join('\n')}\nRun --fresh ${name} again once none is listed`);
-  const unread = unreadInbox(D, name).length;
+  const unread = unreadInbox(D, name).filter((m) => !isCarryOn(m)).length;
   if (unread) no(`its inbox holds ${unread} unread message${unread > 1 ? 's' : ''}: wake it with --nudge ${name} to read ${unread > 1 ? 'them' : 'it'} first`);
   const text = threadText(w.thread).replace(/\r\n?/g, '\n');
   if (!text) no(`its thread ${w.thread} could not be read`);
@@ -1666,7 +1686,8 @@ function goneWhy(name, id) {
 // #573: --go <worker> <reviewed head> --deploys no|<id>|full-control|judged: the master's merge go, after its review, as the go line is sent. It records a
 // mark the broker spends on the worker's next `git push origin <its branch>:main` that fast-forwards origin/main, once
 // (owner 2026-11-27: no nonce, no hour, no tree match). The head is only recorded, as the commit the master reviewed.
-function go(name, [rev, ...more]) {
+// #1278: --send "<merge rule>" then sends the go line with that rule, through --wake's own path; a refused go fails before it.
+async function go(name, [rev, ...more]) {
   if (!rev || more.length) fail('--go takes the worker and the reviewed head: --go <worker> <commit>');
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   if (!w) fail(`no worker named ${name}`);
@@ -1681,14 +1702,160 @@ function go(name, [rev, ...more]) {
   // #719: the go line names the branch the worker really works on, not one guessed from the PR's type.
   const b = spawnSync('git', ['-C', w.worktree, 'branch', '--show-current'], { encoding: 'utf8', timeout: 10_000 });
   const branch = b.status === 0 ? b.stdout.trim() : '';
+  if (o.send !== undefined && !branch) fail(`no go: ${name}'s worktree is on no branch (detached HEAD), so --send has no branch to name: run --go without --send`);
   // #1134: a worker moved to another branch than the one it was started on: the go names that branch, and the broker
   // lets the merge push of that branch (and of no other) through on it.
   const moved = branch && typeof w.branch === 'string' && w.branch !== branch;
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, ...(moved && { branch }), deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
+  // #1278: for --land, once the head itself is on the default branch: where the PR's change starts, as last fetched.
+  const mergeBase = quiet(() => git(['-C', w.worktree, 'merge-base', head, 'origin/HEAD']), undefined);
+  if (mergeBase && mergeBase !== head) rec.mergeBase = mergeBase;
   if (deploys === JUDGED) judgedGo(w, head, rec);
   else recordApproval(D, rec);
+  const pushTo = branch ? `git push origin ${branch}:main` : 'git push origin <your branch>:main';
   const onWhat = deploys === FULL_CONTROL ? 'FULL CONTROL' : deploys === JUDGED ? `the approvals judge's go, within ${GO_MS / 60_000} minutes and with exactly these files` : `the owner's yes ${deploys}`;
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main, or one gh pr merge <n> --match-head-commit ${head}, passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${onWhat}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\nGo line to send (#1128), fill in <RULE> first: "This is your go line: you may push to main now, and you run it yourself at once. Merge by <RULE> (the repo's own merge rule, or onscope's squash-and-fast-forward for onscope itself or a repo with no rule); its final push is ${branch ? `git push origin ${branch}:main` : 'git push origin <your branch>:main'}, or gh pr merge <n> --match-head-commit ${head} where the repo merges on GitHub${deploys === 'no' ? '' : `. It deploys to live on ${onWhat}`}."${deploys === JUDGED ? ` Once it is merged run ${afterMerge(name)} in the background: it waits for the deploy, reads the health check and rolls back once when it is red.` : ''}${geminiSaid}${skippedRoles(w)}\n`);
+  const line = (rule) => `This is your go line: you may push to main now, and you run it yourself at once. Merge by ${rule}; its final push is ${pushTo}, or gh pr merge <n> --match-head-commit ${head} where the repo merges on GitHub${deploys === 'no' ? '' : `. It deploys to live on ${onWhat}`}.`;
+  const how = o.send !== undefined ? 'The go line goes to its inbox now (--send).' : `Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\nGo line to send (#1128), fill in <RULE> first: "${line("<RULE> (the repo's own merge rule, or onscope's squash-and-fast-forward for onscope itself or a repo with no rule)")}"`;
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main, or one gh pr merge <n> --match-head-commit ${head}, passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${onWhat}`}. ${how}${deploys === JUDGED ? ` Once it is merged run ${afterMerge(name)} in the background: it waits for the deploy, reads the health check and rolls back once when it is red.` : ''}${geminiSaid}${skippedRoles(w)}\n`);
+  if (o.send !== undefined) await wakeWorker(name, [line(o.send.trim())]); // exits: 0 woken, 3 with the nudge to send
+  process.exit(0);
+}
+// Text from GitHub or a commit, on one line and with nothing a terminal obeys.
+const plain = (s) => String(s).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ').trim();
+// #1278: --pr <name>: what the master reads before a review or a go, in one block, each fact read now and one that could
+// not be read said as failed, never as none. It ends with --inbox master's own read, so the reports come with it. It
+// decides nothing: the review and --go's own checks stay as they are.
+async function prBlock(name) {
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  if (!w) fail(`no worker named ${name}`);
+  if (!w.worktree || !existsSync(w.worktree)) fail(`${name} has no worktree to read its branch in`);
+  const say = (what, read) => {
+    let text;
+    try {
+      text = read();
+    } catch (err) {
+      text = `READ FAILED: ${String(err.stderr || err.message).trim().split('\n')[0].slice(0, 200)}`;
+    }
+    process.stdout.write(`${what}: ${plain(text)}\n`);
+  };
+  let pr;
+  let why = '';
+  try {
+    const branch = git(['-C', w.worktree, 'branch', '--show-current']);
+    if (!branch) throw new Error('its worktree is on no branch (detached HEAD)');
+    const repo = githubRepo(git(['-C', w.worktree, 'config', '--get', 'remote.origin.url']));
+    if (!repo) throw new Error('origin is no GitHub repo');
+    const r = await runFor([which('gh'), 'pr', 'list', '-R', repo, '--head', branch, '--state', 'all', '--limit', '50', '--json', 'number,url,state,isDraft,isCrossRepository,headRefOid,changedFiles,additions,deletions,commits,closingIssuesReferences,statusCheckRollup'], 30_000);
+    if (r?.exitCode !== 0) throw new Error(r ? r.stderr.trim() || `gh exited ${r.exitCode}` : 'gh did not run or ran past 30 s');
+    // --head matches a fork's branch of the same name too: only this repo's own count, the one at the worktree's head first.
+    const list = JSON.parse(r.stdout).filter((x) => x.isCrossRepository === false && /^[0-9a-f]{40}$/.test(x.headRefOid));
+    const at = git(['-C', w.worktree, 'rev-parse', 'HEAD']);
+    pr = list.find((x) => x.state === 'OPEN' && x.headRefOid === at) ?? list.find((x) => x.state === 'OPEN') ?? list.find((x) => x.headRefOid === at) ?? list[0];
+    if (!pr) why = `no PR on ${branch} in ${repo}`;
+  } catch (err) {
+    why = `READ FAILED: ${String(err.message).split('\n')[0].slice(0, 200)}`;
+  }
+  const head = pr?.headRefOid;
+  if (!pr) process.stdout.write(`PR of ${name}: ${plain(why)}\n`);
+  else {
+    const checks = (pr.statusCheckRollup ?? []).map((c) => `${JSON.stringify(plain(c.name ?? c.context))} ${plain(c.conclusion || c.state || c.status || 'unknown')}`);
+    process.stdout.write(`PR of ${name}: #${Number(pr.number)} ${plain(pr.state)}${pr.isDraft ? ' DRAFT' : ''} ${plain(pr.url)}\nhead: ${head}\nchecks: ${checks.join(', ') || 'none on this head'}\nsize: ${Number(pr.changedFiles)} files, +${Number(pr.additions)} -${Number(pr.deletions)}, ${pr.commits.length} commits\ncloses: ${pr.closingIssuesReferences.map((i) => `#${Number(i.number)}`).join(', ') || 'no issue'}\n`);
+    say('worktree', () => {
+      const at = git(['-C', w.worktree, 'rev-parse', 'HEAD']);
+      const n = uncommitted(w.worktree).length;
+      return `${at === head ? 'on the PR head' : `HEAD ${at.slice(0, 12)} is not the PR head`}, ${n ? `${n} uncommitted files` : 'clean'}`;
+    });
+    let base;
+    say('contains the default branch', () => {
+      const b = defaultBase(w.worktree);
+      base = b.ref; // as last fetched, when the fetch failed: good enough for the depth, never for this line
+      if (b.failed) throw new Error(`git fetch origin: ${b.failed}`);
+      const n = Number(git(['-C', w.worktree, 'rev-list', '--count', `${head}..${b.ref}`]));
+      return n ? `NO, ${n} commits of ${b.ref} are missing` : `yes, all of ${b.ref}`;
+    });
+    say('review depth', () => {
+      if (!base) throw new Error('no default branch to read it against');
+      const d = spawnSync(process.execPath, [join(ROOT, 'skills', 'review', 'scripts', 'depth.mjs'), base, head], { cwd: w.worktree, encoding: 'utf8', timeout: 60_000 });
+      if (d.status !== 0) throw new Error((d.stderr || d.stdout || `depth.mjs exit ${d.status}`).trim());
+      return d.stdout.trim();
+    });
+  }
+  const skipped = skippedRoles(w).trim();
+  if (skipped) process.stdout.write(`${skipped}\n`);
+  await readInbox(MASTER_BOX);
+}
+// #1278: --land <name>: the steps after a worker's merge report, in one call: a commit on origin's default branch brought
+// exactly the reviewed change, no later one touched its files (others are listed), the main clone is fast-forwarded, then --reported and --end run as their own commands, with
+// their own checks. Everything is read before anything changes, and any doubt ends nothing.
+function land(name) {
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  if (!w) fail(`no worker named ${name}`);
+  const no = (why) => fail(`${name} was not landed: ${why}. Nothing was ended`);
+  const { go, spent, why } = latestGo(w);
+  if (why) no(why);
+  if (!spent) no(`its go ${go.id} is not spent, so no merge went through on it`);
+  if (go.reverts) no(`its merge was rolled back (${go.id} reverts ${go.reverts})`);
+  if (go.deploys === JUDGED && !transcriptEntries(join(D, APPROVALS_FILE)).some((r) => r?.worker === name && r.kind === WATCH && r.carried === go.id && r.result === 'healthy')) no(`the judge gave its go and no watch of the deploy ended healthy: run ${afterMerge(name)} first`);
+  let main;
+  let ref;
+  let merged;
+  let note = '';
+  try {
+    main = mainTree(w.repoPath ?? w.worktree);
+    const at = (...args) => git(['-C', main, ...args]);
+    const def = defaultBase(main);
+    if (def.failed) no(`git fetch origin failed (${def.failed})`);
+    if (def.note || !def.ref.startsWith('origin/')) no(`origin's default branch could not be told (${def.note.trim() || def.ref})`);
+    ref = def.ref;
+    // The PR's own change: from its merge base, or the one the go recorded when the reviewed commits are on the default
+    // branch themselves (a fast-forward, a merge commit). Compared by file, mode and blob.
+    const from = at('merge-base', go.head, ref);
+    const held = from === go.head;
+    const base = held ? go.mergeBase : from;
+    if (!base) no(`${go.head.slice(0, 12)} is on ${ref} already and its go names no merge base to read the PR's change from: check it by hand`);
+    const change = (a, b) => at('diff', '--no-ext-diff', '--no-renames', '--raw', '--no-abbrev', a, b);
+    const own = change(base, go.head);
+    const files = git(['-C', main, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, go.head], true).split('\0').filter(Boolean);
+    if (!files.length) no(`the reviewed head ${go.head.slice(0, 12)} changes no file against ${base.slice(0, 12)}`);
+    const line = at('log', '--first-parent', '--format=%H %T', `${base}..${ref}`).split('\n').filter(Boolean).reverse().map((l) => l.split(' ')); // oldest first
+    const names = (list) => `${list.slice(0, 5).map(plain).join(', ')}${list.length > 5 ? ` and ${list.length - 5} more` : ''}`;
+    if (held && line.some(([c]) => c === go.head)) merged = go.head;
+    else if (held) {
+      // A merge commit: the oldest one on the default branch that holds the head, and it brought the PR's change alone.
+      const by = at('rev-list', '--first-parent', '--ancestry-path', `${go.head}..${ref}`).split('\n').at(-1);
+      if (change(`${by}^1`, by) !== own) no(`the merge commit ${by.slice(0, 12)} did not bring exactly the PR's change: compare them by hand`);
+      merged = by;
+    } else {
+      const tree = at('rev-parse', `${go.head}^{tree}`);
+      const same = line.filter(([, x]) => x === tree).map(([c]) => c);
+      if (!same.length) no(`no commit in ${from.slice(0, 12)}..${ref} has the tree of the reviewed head ${go.head.slice(0, 12)}: compare them by hand`);
+      // A squash changes exactly what the PR does; a rebase leaves only the PR's own commits before it. Anything else that
+      // landed in between is undone by the reviewed tree, which never held it.
+      const others = (c) => (change(`${c}^1`, c) === own ? [] : at('cherry', go.head, c, from).split('\n').filter((l) => l.startsWith('+ ') && l.slice(2) !== c).map((l) => at('log', '-1', '--format=%h %s', l.slice(2))));
+      merged = same.find((c) => !others(c).length);
+      if (!merged) no(`${names(others(same[0]))} landed before its merge ${same[0].slice(0, 12)} and the reviewed head never held it, so this merge may have undone it: tell the owner, and have ${name} send the fix`);
+    }
+    const after = (...paths) => git(['-C', main, '--literal-pathspecs', 'log', '--first-parent', '--format=%h %s', `${merged}..${ref}`, ...paths]).split('\n').filter(Boolean);
+    const touched = after('--', ...files);
+    if (touched.length) no(`later commit${touched.length > 1 ? 's change' : ' changes'} its files on ${ref}: ${names(touched)}: read them first`);
+    const later = after();
+    if (later.length) note = `later on ${ref}, on other files: ${names(later)}\n`;
+    const dirty = uncommitted(main);
+    if (dirty.length) no(`the main clone ${main} has ${dirty.length} uncommitted file${dirty.length > 1 ? 's' : ''} (${dirty.slice(0, 3).join(', ')})`);
+    const on = at('branch', '--show-current');
+    if (on !== ref.slice('origin/'.length)) no(`the main clone ${main} is on ${on || 'no branch'}, not ${ref.slice('origin/'.length)}`);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+    git(['-C', main, 'merge', '-q', '--ff-only', ref], false, 120_000, env); // the owner's own config: a filter such as LFS needs it
+  } catch (err) {
+    no(String(err.stderr || err.message).trim().split('\n')[0].slice(0, 300));
+  }
+  process.stdout.write(`${name}'s merge is ${merged.slice(0, 12)} on ${ref}, with the change of the reviewed head ${go.head.slice(0, 12)}; ${main} is at ${ref}\n${note}`);
+  for (const step of ['--reported', '--end']) {
+    const r = spawnSync(process.execPath, [SELF, step, name], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES });
+    process.stdout.write(step === '--end' ? r.stdout ?? '' : '');
+    process.stderr.write(r.stderr ?? '');
+    if (r.status !== 0) fail(`${step} ${name} failed (${r.error?.message ?? `exit ${r.status}`}): run it by hand`);
+  }
   process.exit(0);
 }
 const afterMerge = (name) => `node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --after-merge ${name}`;
@@ -2632,7 +2799,9 @@ try {
   if (o.fresh !== undefined) await fresh(o.fresh);
   if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);
-  if (o.go !== undefined) go(o.go, positionals);
+  if (o.go !== undefined) await go(o.go, positionals);
+  if (o.pr !== undefined) await prBlock(o.pr);
+  if (o.land !== undefined) land(o.land);
   if (o['after-merge'] !== undefined) afterMergeOf(o['after-merge']);
   if (o.rebrief) {
     // A brief is read once, at start, so a new rule in brief.md reached only workers started after it

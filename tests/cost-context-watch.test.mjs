@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contextOf, contextWatch, imagesOf } from '../skills/master/scripts/cost.mjs';
+import { messages } from '../scripts/lib/inbox.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 // #1167: 55-70% of worker reports were sent past 150k; the broker watch names a worker past the limit once.
@@ -129,13 +130,37 @@ test('contextWatch: the line adds the screenshot count when the session holds an
 });
 
 // A worker past the limit soon after its start is not restarted fresh again (#1217: ten restarts, one step each).
-test('contextWatch: past the limit under 30 minutes after its start, the line says carry on; later, or with no usable started, it asks for a fresh restart', () => {
+test('contextWatch: past the limit under 30 minutes after its start, its inbox says carry on, once, and its line is held for good; later, or with no usable started, it asks for a fresh restart', () => {
   const now = Date.parse('2026-12-20T10:00:00Z');
   const at = (min) => new Date(now - min * 60_000).toISOString();
   const D = data([{ ...bg('alpha', S1), started: at(4) }, { ...bg('beta', S2), started: at(30) }, { ...bg('gamma', 'g-3'), started: 'soon' }, { ...bg('delta', 'd-4'), started: at(-5) }, bg('eps', 'e-5')]);
   const lines = contextWatch({ D, now, read: () => 213_400, images: (id) => (id === S1 ? 12 : 0) });
-  assert.equal(lines[0][1], 'alpha context 213k past 200k 4 min after its start (12 screenshots): do not --fresh it again; tell it to carry on (Claude Code compacts its context itself) and cut what fills it');
+  const held = [`context:alpha:${S1}:told`, 'alpha context 213k past 200k (12 screenshots), first passed soon after its start: its inbox tells it to carry on; do not --fresh it, nothing to do', Infinity];
+  assert.deepEqual(lines[0], held);
+  const notes = () => messages(D, 'alpha').map((m) => [m.kind, m.from]);
+  assert.deepEqual(notes(), [['carry-on', 'onscope-watch']]);
+  // #1278: an hour later it is still not asked for a fresh restart, and is not told again.
+  assert.deepEqual(contextWatch({ D, now: now + 3_600_000, read: () => 213_400, images: (id) => (id === S1 ? 12 : 0) })[0], held);
+  assert.equal(notes().length, 1);
+  assert.equal(messages(D, 'beta').length, 0);
+  // The note covers the crossing it was sent for: once seen below the limit, a later one asks for a fresh restart again.
+  const alpha = (min, n) => contextWatch({ D, now: now + min * 60_000, read: (id) => (id === S1 ? n : 1) }).map((l) => [l[0], /restart me fresh/.test(l[1]), l[2]]);
+  assert.deepEqual(alpha(10, 90_000), []);
+  assert.deepEqual(alpha(15, 210_000), [[`context:alpha:${S1}:told`, false, Infinity]], 'a new crossing, still young: a new note');
+  assert.equal(notes().length, 2);
+  assert.deepEqual(alpha(70, 240_000), [[`context:alpha:${S1}:told`, false, Infinity]], 'the same crossing');
+  assert.deepEqual(alpha(80, null), []);
+  assert.deepEqual(alpha(360, 480_000), [[`context:alpha:${S1}`, true, undefined]]);
+  assert.equal(notes().length, 2);
   for (const [i, n] of [[1, 'beta'], [2, 'gamma'], [3, 'delta'], [4, 'eps']]) assert.equal(lines[i][1], `${n} context 213k past 200k: ask it to write its handoff and report restart me fresh, then worker.mjs --fresh ${n}`, n);
+});
+
+test('#1278: a young worker whose inbox cannot be written is a waking line, as before', () => {
+  const D = data([{ ...bg('alpha', S1), started: new Date().toISOString() }]);
+  writeFileSync(join(D, 'inbox'), 'no folder');
+  const [[, line, held]] = contextWatch({ D, read: () => 213_400, images: () => 0 });
+  assert.match(line, /do not --fresh it again; its inbox could not be written \(.+\), so tell it to carry on/);
+  assert.equal(held, undefined);
 });
 
 // #1214: a fresh worker reads its thread first. The file grows with every note (the largest measured was 78.5 KB, about
