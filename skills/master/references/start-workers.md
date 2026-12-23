@@ -7,4 +7,5 @@ Read when changing which files a running worker owns or shares, when a worker sh
 - `--dry-run` starts nothing.
 - A thread another session holds: start on its own `--thread <name> --parent <thread>`; a running worker moves with `--rethread <name> --thread <thread>`.
 - The repo's `.worktreeinclude` names the gitignored files (an `.env`) a new worktree gets copied from the main clone.
+- A worker starts with claude.ai connectors and synced skills, user MCP servers, Chrome, artifacts and workflows off (#1278). Work that needs one: `--keep-tools "<why>"`, also with `--fresh` for a running worker.
 - **A session the owner already has open** for the work: `<worker command> --adopt <session> --name … --domain … --destination '…' --type … --owns "…" --master <this master's session id>` (the `--master` value of the SKILL.md's start command, `${CLAUDE_CODE_SESSION_ID}` in the shell; a reference file gets no substitution), then send the SendMessage line it prints. It stays the owner's own; `--end` gives it back.

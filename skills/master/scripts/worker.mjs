@@ -166,7 +166,7 @@ const SHAPE_NAMES = [
 // What a master does about text it passed on a command line.
 const PASS_QUOTED = `Pass that text in single quotes ('…'), or write it with the Write tool, so the shell keeps $(...) and $t literal, e.g. 't="$(gh auth token -u <account>)" && GH_TOKEN="$t" gh …'; a real token there goes out of the text, and one that reached a brief is rotated by its owner`;
 // The option each fill field comes from, for the refusal; a field not listed is named by its key.
-const FIELD_OPTS = { destination: '--destination', check: '--check', outOfScope: '--out-of-scope', owns: '--owns', shares: '--shares', domain: '--domain', thread: '--thread', branch: 'the branch', repo: '--repo', where: 'the Where part', role: 'the role part', brief: 'existing brief' };
+const FIELD_OPTS = { destination: '--destination', check: '--check', outOfScope: '--out-of-scope', owns: '--owns', shares: '--shares', domain: '--domain', thread: '--thread', branch: 'the branch', repo: '--repo', where: 'the Where part', role: 'the role part', brief: 'existing brief', keepTools: '--keep-tools' };
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 mkdirSync(dataDir(), { recursive: true });
 const D = realpathSync.native(dataDir());
@@ -452,7 +452,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -546,7 +546,7 @@ if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
 if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
-if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185)', ['model']);
+if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185) or --keep-tools "<why>" (#1278)', ['model', 'keep-tools']);
 if (o['after-merge'] !== undefined) alone('after-merge', '--after-merge takes only the worker name');
 if (o.tag !== undefined && o.go === undefined) fail('--tag goes only with --go <worker> <commit>: nothing was changed');
 if (o.send !== undefined && (o.go === undefined || o.tag !== undefined)) fail('--send goes only with --go <worker> <reviewed head> --deploys …: nothing was changed');
@@ -681,8 +681,28 @@ async function tellPeers(peers, name) {
 const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints, if it prints one.`;
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
-  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks|record)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks|record|off)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
+
+// Read by --rebrief too, which runs above the start code, so they stand here.
+const declared = (h) => (typeof h === 'string' || Array.isArray(h) ? h.length > 0 : !!h && typeof h === 'object' && Object.keys(h).length > 0);
+const manifest = (dir) => quiet(() => readJson(join(dir, '.claude-plugin', 'plugin.json')), {}) ?? {};
+const hasMcp = (dir) => typeof dir === 'string' && (existsSync(join(dir, '.mcp.json')) || declared(manifest(dir).mcpServers));
+// A missing file or folder is no error; any other one is said once, with what it leaves on, and the start goes on.
+const saidUnread = new Set();
+function readOr(path, read, fallback, stays) {
+  try {
+    return read(path);
+  } catch (err) {
+    if (err.code !== 'ENOENT' && !saidUnread.has(path)) {
+      saidUnread.add(path);
+      process.stderr.write(`onscope worker: ${path} could not be read (${err.code ?? String(err.message).split('\n')[0].slice(0, 160)}): ${stays}.\n`);
+    }
+    return fallback;
+  }
+}
+// The brief's line for a worker started with its tools off (#1278).
+const toolsLine = (name) => `**Off for this worker (#1278):** claude.ai connectors and synced skills, the user's MCP servers, Claude in Chrome, artifacts and workflows. Need one: ask the master in your report for \`worker.mjs --fresh ${name} --keep-tools "<why>"\` (write your handoff first). Read code by symbol, in narrow ranges.`;
 
 // A worker whose files take in a plugin's mods/ or hooks/ folder is told to use Claude Code's plugin-authoring skill for
 // them, a role or not (owner 2026-11-25). A plugin is a folder holding .claude-plugin/plugin.json, the root or a nested
@@ -1612,7 +1632,7 @@ async function fresh(name) {
   if (at?.why) no(`its worktree ${w.worktree} ${at.why}, so a start again would not reopen it: run --fresh ${name} again once it is the worker's worktree on a work branch`);
   // #1167: a start needs --model; an entry started before that has none and ran on Claude Code's default model, which
   // `--model default` keeps.
-  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', o.model || w.model || 'default'], ['--master', w.master]];
+  const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', o.model || w.model || 'default'], ['--keep-tools', o['keep-tools'] || w.keepTools], ['--master', w.master]];
   // --flag=value: a value starting with - (a destination "- refunds …") is no option to parseArgs then.
   const args = [['--repo', w.repoPath], ['--name', name], ['--domain', domain], ['--thread', w.thread], ['--destination', destination], ['--type', type[1]], ['--owns', w.owns], ...given].flatMap(([f, v]) => (v ? [`${f}=${v}`] : []));
   // A `reported` mark would let --end mark its thread done (closeEndedThread): the work goes on in the new session. It
@@ -2575,6 +2595,8 @@ try {
     if (!isModel(o.model)) fail(`--model takes ${MODEL_HINT}, not ${JSON.stringify(o.model.slice(0, 60))}`);
   }
   if (o.replace && (!o.scope || (o.owns === undefined && o.shares === undefined))) fail('--replace goes with --scope <name> --owns "<globs>" or --shares "<globs>": it sets each list given in place of the one the worker has');
+  if (o['keep-tools'] !== undefined && o.fresh === undefined && (o.name === undefined || o.adopt !== undefined || o.trust !== undefined || o.rebrief || o.rethread || o.bind || o.end || o.who || o.scope)) fail('--keep-tools is read when a worker starts and by --fresh (#1278)');
+  if (o['keep-tools'] !== undefined && !o['keep-tools'].trim()) fail('--keep-tools needs the why: --keep-tools "<why>"');
   if (o.shares !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who)) fail('--shares is read when a worker starts or is adopted, and by --scope; --rebrief reads the shares its entry already has');
   if (o.end) {
     // A background worker's session is stopped first, and the entry goes only once it is gone: left running it would
@@ -2854,6 +2876,7 @@ try {
       fill.git = gitLine(fill.branch);
       fill.handoff = handoffLine(fill.domain, w.thread);
       fill.restart = restartLine(w.kind);
+      if (w.toolsOff) fill.off = toolsLine(w.name);
       // The list its session started with (its ask rules are read at a start), never a newer one: judge words with no rule
       // behind them would let a gate call run unseen. Moving into judge takes a start (--fresh).
       const forms = formsOf(w);
@@ -3072,8 +3095,6 @@ function pluginsOff(repoDir, roles, given) {
   // A hook is declared by hooks/hooks.json (with its `hooks` wrapper or without) or plugin.json `hooks` (a path, a list of
   // paths or the hooks themselves); an empty one is none. An MCP server (.mcp.json, plugin.json `mcpServers`) stays on as
   // exa does: its tools are deferred, so little rides in the prompt, and a database or browser tool off is a regression.
-  const declared = (h) => (typeof h === 'string' || Array.isArray(h) ? h.length > 0 : !!h && typeof h === 'object' && Object.keys(h).length > 0);
-  const manifest = (dir) => quiet(() => readJson(join(dir, '.claude-plugin', 'plugin.json')), {}) ?? {};
   const hooksFile = (dir) => {
     const j = quiet(() => readJson(join(dir, 'hooks', 'hooks.json')), undefined);
     if (!j || typeof j !== 'object') return undefined;
@@ -3081,7 +3102,6 @@ function pluginsOff(repoDir, roles, given) {
     return 'hooks' in j ? j.hooks : rest;
   };
   const hasHooks = (dir) => typeof dir === 'string' && (declared(hooksFile(dir)) || declared(manifest(dir).hooks));
-  const hasMcp = (dir) => typeof dir === 'string' && (existsSync(join(dir, '.mcp.json')) || declared(manifest(dir).mcpServers));
   const keep = new Set(loaded.filter((id) => {
     const [name, market] = id.split('@');
     return roleIds.includes(id) || (market === 'onscope' && typeof roleOf(id) !== 'string') || KEEP_TOOLS.has(name) || isLsp(id, on(id).installPath) || hasHooks(on(id).installPath) || hasMcp(on(id).installPath);
@@ -3098,6 +3118,52 @@ function pluginsOff(repoDir, roles, given) {
   for (const id of loaded) if (uses.includes(id.split('@')[0])) keep.add(id);
   return loaded.filter((id) => !keep.has(id)).sort();
 }
+// #1278: a worker starts with a small context: no claude.ai connectors, no user MCP server, no synced claude.ai skills
+// and no Claude in Chrome, unless the start keeps them. Why it keeps them, or '' to leave them off. Plugin MCP servers
+// stay on either way (none of the settings below reaches them).
+function keepToolsWhy(repoDir, roles, given) {
+  if (o['keep-tools']?.trim()) return o['keep-tools'].trim();
+  if (readOr(join(domainDir(o.domain), 'domain.md'), (f) => frontmatter(readText(f)).kind, '', 'its kind is not known, so the tools are off as for a code domain') === 'non-tech') return 'a non-code domain';
+  if (existsSync(join(repoDir, '.mcp.json'))) return "the repo's .mcp.json";
+  const { plugins } = pluginsFor(repoDir);
+  const on = loadsIn(plugins, CFG, repoDir);
+  const uses = roles.flatMap((r) => r.brief?.plugins ?? []);
+  const mcp = given && Object.keys(plugins).find((id) => on(id) && (roles.some((r) => r.id === id) || uses.includes(id.split('@')[0])) && hasMcp(on(id).installPath));
+  return mcp ? `${mcp} of its role declares an MCP server` : '';
+}
+// The settings that keep them off (code.claude.com/docs: settings-reference disableClaudeAiConnectors, deniedMcpServers,
+// skillOverrides, enableArtifact, enableWorkflows; env-vars CLAUDE_CODE_ENABLE_CFC), so a wake or a respawn keeps them with no flag. syncClaudeAiSkills
+// is not used: it may move the user's downloaded skills to .trash/. A synced skill the destination names by
+// "anthropic-skills:<name>" or "<name> skill" stays on; the user's own skills are listed by name only.
+const LEAN_KEYS = ['disableClaudeAiConnectors', 'deniedMcpServers', 'skillOverrides', 'enableArtifact', 'enableWorkflows', 'env'];
+// Bundled skills a coding worker rarely needs: listed by name only, so each still works when named.
+const BUNDLED_BY_NAME = ['claude-api', 'claude-approvals', 'dataviz', 'eval-builder', 'fewer-permission-prompts', 'init', 'keybindings-help', 'loop', 'schedule', 'update-config'];
+function leanSettings(repoDir) {
+  const dirs = (d, stays) => readOr(d, (p) => readdirSync(p, { withFileTypes: true }), [], stays).filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => e.name);
+  const own = join(CFG, 'skills');
+  const ownNames = dirs(own, "the user's own and synced claude.ai skills stay on in full").filter((n) => n !== 'synced');
+  const syncedStay = 'synced claude.ai skills stay on';
+  const synced = dirs(join(own, 'synced'), syncedStay).flatMap((d) => dirs(join(own, 'synced', d), syncedStay));
+  const named = (n) => new RegExp(`anthropic-skills:${n}(?![\\w-])|(?<![\\w-])${n} skill`, 'i').test(o.destination);
+  // A skill any of the user's three settings files already sets is left to it: --settings would outrank them.
+  const files = [join(repoDir, '.claude', 'settings.local.json'), join(repoDir, '.claude', 'settings.json'), join(CFG, 'settings.json')];
+  const mine = new Set(files.flatMap((f) => Object.keys(readOr(f, readJson, {}, 'a skill it sets may be overridden for this worker')?.skillOverrides ?? {})));
+  const overrides = Object.fromEntries([
+    ...[...BUNDLED_BY_NAME, ...ownNames].map((n) => [n, 'name-only']),
+    ...synced.filter((n) => !named(n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).map((n) => [`anthropic-skills:${n}`, 'off']),
+  ].filter(([n]) => !mine.has(n)));
+  const json = readOr(trustFile, readJson, {}, 'user MCP servers it names stay on') ?? {};
+  const local = Object.entries(json.projects ?? {}).find(([p]) => real(p) === repoDir)?.[1]?.mcpServers;
+  const servers = [...new Set([...Object.keys(json.mcpServers ?? {}), ...Object.keys(local ?? {})])].sort();
+  return {
+    disableClaudeAiConnectors: true,
+    ...(servers.length ? { deniedMcpServers: servers.map((serverName) => ({ serverName })) } : {}),
+    skillOverrides: overrides,
+    enableArtifact: false,
+    enableWorkflows: false,
+    env: { CLAUDE_CODE_ENABLE_CFC: '0' },
+  };
+}
 // A new worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
 // in the folder is never under it (an adopted one returned above, its folder found clean).
 // A Node repo's node_modules: cloned there from the main clone before the first install (#476), as --deps says.
@@ -3109,7 +3175,8 @@ const reopen = existsSync(tree);
 const reopened = reopen ? reopenAt(repo, tree) : undefined;
 o.onBranch = reopened?.branch ?? o.branch;
 const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner in the pane (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_SH} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
-let { fill, peers, brief, briefFile, fitted } = briefFor(startIn);
+let { fill, peers, brief, briefFile, fitted, keepWhy } = briefFor(startIn);
+const startRoles = role ? [role, ...helpers] : fitted;
 const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
 // is no longer read: each start says so, so an owner who set it knows.
@@ -3123,10 +3190,9 @@ const oldTerminal = readJson(join(D, 'broker.json'))?.workerTerminal === true ? 
 // before #580 keeps the shared file its job names (worker-settings.json, worker-settings-unsandboxed.json), rewritten
 // while it is registered.
 const workerSettings = join(D, 'worker-settings', `${o.name}.json`);
-const offPlugins = pluginsOff(repo, role ? [role, ...helpers] : fitted, Boolean(role));
+const offPlugins = pluginsOff(repo, startRoles, Boolean(role));
 // #784: a plugin the destination names by its name that this start turns off is said, with the way to keep it.
 const offNamed = offPlugins.filter((id) => new RegExp(`(?<![\\w-])${id.split('@')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(o.destination));
-const pluginsLine = offPlugins.length ? ` Plugins off for it: ${offPlugins.join(', ')}.${offNamed.length ? ` Its destination names ${offNamed.join(', ')}, turned off for it: for a role plugin, start it with --role <lead>,<that role> to keep both on.` : ''}` : '';
 // No mode flag: the master settings' defaultMode, bypassPermissions (a start runs only in a master, checked above).
 const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(callerMode());
 // #562: a worker that ends its turn on a question to the owner in its own session is told, once, to put it where the
@@ -3145,13 +3211,18 @@ const WORKER_SETTINGS = {
   permissions: { ask: [...PUSH_ASKS, ...askRules(startForms())] },
   hooks: { ...STOP_HOOK },
   ...(offPlugins.length ? { enabledPlugins: Object.fromEntries(offPlugins.map((id) => [id, false])) } : {}),
+  ...(keepWhy ? {} : leanSettings(repo)),
 };
+const pluginsLine = offPlugins.length ? ` Plugins off for it: ${offPlugins.join(', ')}.${offNamed.length ? ` Its destination names ${offNamed.join(', ')}, turned off for it: for a role plugin, start it with --role <lead>,<that role> to keep both on.` : ''}` : '';
+// #1278: a start that turns the tools off says so, and names what its destination asks for by name.
+const askedFor = keepWhy ? [] : [...new Set([...(o.destination.match(/(?<![\w-])(?:chrome|browser|connector)s?(?![\w-])/gi) ?? []), ...(WORKER_SETTINGS.deniedMcpServers ?? []).map((d) => d.serverName).filter((n) => new RegExp(`(?<![\\w-])${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'i').test(o.destination))])];
+const toolsNote = keepWhy ? '' : ` Off for it (#1278): claude.ai connectors, user MCP servers, synced claude.ai skills and Chrome; --keep-tools "<why>" keeps them.${askedFor.length ? ` Its destination names ${askedFor.join(', ')}.` : ''}`;
 // --model (#659) is a saved option of the job: a wake by `claude --resume <id> --bg` keeps it (spike 1e).
-const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', workerSettings, '--name', o.name, ...(o.model ? ['--model', o.model] : []), prompt];
+const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', ...(keepWhy ? [] : ['--no-chrome']), '--settings', workerSettings, '--name', o.name, ...(o.model ? ['--model', o.model] : []), prompt];
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), ...(startForms().length ? { judgeForms: startForms() } : {}) };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), ...(startForms().length ? { judgeForms: startForms() } : {}), ...(keepWhy ? (o['keep-tools']?.trim() ? { keepTools: keepWhy } : {}) : { toolsOff: true }) };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -3201,7 +3272,8 @@ function startBackground() {
   // A worker started before #580 runs on the shared file its job names (worker-settings.json or
   // worker-settings-unsandboxed.json): while one is registered with no file of its own, those files are rewritten as before.
   // A file that cannot be read or written is named, never skipped without a word.
-  const { enabledPlugins: _own, ...rest } = WORKER_SETTINGS;
+  const rest = Object.fromEntries(Object.entries(WORKER_SETTINGS).filter(([k]) => k !== 'enabledPlugins' && !LEAN_KEYS.includes(k)));
+  const ownKeys = (old) => Object.fromEntries(['enabledPlugins', ...LEAN_KEYS].filter((k) => k in old).map((k) => [k, old[k]]));
   const shared = { ...rest, permissions: { ask: PUSH_ASKS } };
   const notRewritten = (file, why) => process.stderr.write(`onscope worker: ${file} was not rewritten (${String(why?.message ?? why).split('\n')[0].slice(0, 160)}); a worker woken on it keeps its old settings.\n`);
   withLock(SETTINGS_LOCK, () => {
@@ -3224,7 +3296,7 @@ function startBackground() {
         continue;
       }
       try {
-        writeJsonAtomic(file, { ...shared, permissions: { ask: [...PUSH_ASKS, ...(askOf[f] ?? [])] }, ...(old.enabledPlugins ? { enabledPlugins: old.enabledPlugins } : {}) });
+        writeJsonAtomic(file, { ...shared, permissions: { ask: [...PUSH_ASKS, ...(askOf[f] ?? [])] }, ...ownKeys(old) });
       } catch (err) {
         notRewritten(file, err);
       }
@@ -3405,9 +3477,12 @@ function briefFor(where, kind, refuse = fail) {
   const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(repo), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
   fill.asks = kind === 'adopted' ? '' : judgeLine(startForms());
-  const secret = briefSecret(fill);
+  // Only a background start has its tools turned off (WORKER_SETTINGS); filled here so every brief written has the line.
+  const keepWhy = kind === 'adopted' ? '' : keepToolsWhy(repo, role ? [role, ...helpers] : fitted, Boolean(role));
+  if (kind !== 'adopted' && !keepWhy) fill.off = toolsLine(o.name);
+  const secret = briefSecret({ ...fill, ...(o['keep-tools'] ? { keepTools: o['keep-tools'] } : {}) });
   if (secret) refuse(secret);
-  return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
+  return { fill, peers, fitted, keepWhy, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
 }
 
 // The master's session id as its SessionStart recorded it (D/master-session.json), which must be this master's: --approve
@@ -3799,7 +3874,7 @@ try {
     writeJsonAtomic(marker, { worker: o.name });
   }
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
 } catch (err) {
   try {
     drop();

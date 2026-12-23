@@ -33,7 +33,7 @@ test('starts a background session by default: claude --bg in a worktree it made,
   assert.equal(gitIn(tree, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim(), 'feat/refund');
   assert.equal(gitIn(tree, 'rev-parse', 'HEAD').stdout, gitIn(s.repo, 'rev-parse', 'HEAD').stdout);
   const settings = join(realpathSync(s.data), 'worker-settings', 'refund.json');
-  assert.deepEqual(argv.slice(0, -1), ['--bg', '--permission-mode', 'bypassPermissions', '--settings', settings, '--name', 'refund', '--model', 'sonnet']);
+  assert.deepEqual(argv.slice(0, -1), ['--bg', '--permission-mode', 'bypassPermissions', '--no-chrome', '--settings', settings, '--name', 'refund', '--model', 'sonnet']);
   assert.match(argv.at(-1), /^Read your onscope worker brief at .*briefs\/refund\.md and start\.$/);
   // The master's own variables never reach the worker: it must not read as a master.
   assert.deepEqual(env, {});
@@ -45,7 +45,7 @@ test('starts a background session by default: claude --bg in a worktree it made,
   // Its marker, so the broker queues its permission prompts for the pane.
   assert.ok(existsSync(join(s.data, 'sessions', w.session)));
   const dry = run(s, ['--repo', s.repo, '--name', 'other', ...BASE, '--thread', 'shop-demo/other', '--dry-run']);
-  assert.match(JSON.parse(dry.stdout).open.command, /^'?\/[^ ]+claude'? --bg --permission-mode bypassPermissions --settings /);
+  assert.match(JSON.parse(dry.stdout).open.command, /^'?\/[^ ]+claude'? --bg --permission-mode bypassPermissions --no-chrome --settings /);
 });
 
 test('a start copies the files .worktreeinclude names; a start again under the name reopens its worktree and branch, any other folder there is refused', () => {
@@ -205,7 +205,7 @@ test('a master in bypass leaves crossSessionInbound unset (mode parity); one in 
   // A real start writes the same, so Claude Code holds a prompting session's message (its schema; not run here).
   assert.equal(runUnder(s, ['--permission-mode', 'bypassPermissions'], ['--repo', s.repo, '--name', 'refund', ...BASE]).code, 0);
   const written = JSON.parse(readFileSync(settings, 'utf8'));
-  assert.deepEqual(Object.keys(written), ['permissions', 'hooks']);
+  assert.deepEqual(Object.keys(written), ['permissions', 'hooks', 'disableClaudeAiConnectors', 'skillOverrides', 'enableArtifact', 'enableWorkflows', 'env']);
   // A master in auto: its messages would be held until they expire, so every peer's is accepted (spike 1h).
   const auto = runUnder(s, ['--permission-mode', 'auto'], ['--repo', s.repo, '--name', 'other', ...BASE, '--thread', 'shop-demo/other']);
   assert.equal(auto.code, 0, auto.stderr);

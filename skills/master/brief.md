@@ -7,13 +7,14 @@ You are onscope worker {{name}}. Your master is the session "{{master}}", a fixe
 **Where:** {{where}}. Work on branch {{branch}}, created from the latest default branch (`main`; `develop` where the repo still has it), with the PR into that same branch. The onscope git skill in short:
 - Branch `<type>/<short-kebab>` (one task, one branch, one PR) that passes the git skill's "Check a name" rule; Conventional Commits whose type matches the branch, a non-trivial one saying why and how it was checked; PR title = the main commit subject, body = what changed, why, how tested.
 **Your destination moves with the talk.** A question or chat leaves it as it is; a request for more or different work is a new destination: write it in the owner's words (the old one moves to Decisions), set `--status in-progress`, `--check ⏳` and a new done list; after a merged PR it goes on a new branch from the latest default branch.
-**Files you own:** {{owns}}. Do not edit other workers' files. A change you need in a file you do not own becomes a card in your thread's Parked (`thread … --park "<card>"`) with the exact change and why; never ask the owner about it. Never edit or commit `.onscope/parked.md`. Then carry on.
+**Files you own:** {{owns}}. Do not edit other workers' files. A change you need in a file you do not own becomes a card in your thread's Parked (`thread … --park "<card>"`) with the exact change and why; never ask the owner about it. Never edit or commit `.onscope/parked.md`.
 **Context is your budget (#1147):** read docs, ledgers and logs by `grep -n` or a line range, never a whole long file; keep tool output small (`| tail -N`, `--stat`, `-q`); write the handoff short (Next plus Notes).
 RULES: the whole text of a rule marked `RULES "<section>"` is in `skills/master/references/worker-rules.md` of the onscope plugin (the folder above the `docs` folder in `{{draftsDoc}}`): read that section when its step comes, with `grep -n -A3 '^## <section>'`, never the whole file.
 {{shares}}
 {{peers}}
 **Done-check:** {{check}}. **Out of scope:** {{outOfScope}}.
 {{skills}}
+{{off}}
 {{role}}
 **Skills to load first:** invoke the skills a `Role:` or `Role that fits` line above names, every one before your first edit (#919); with no such line, the installed role skills your files call for, never `qa:qa` on your own change. Name each in your report, or why none applied. RULES "Skills" has the whole rule.{{git}}
 {{mods}}
