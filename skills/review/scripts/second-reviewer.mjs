@@ -9,8 +9,8 @@
 // fable and opus that differs runs instead (not sonnet: the first lens already runs on it), and stderr says so.
 // Exit 1 on a bad flag or value: no guess (the Agent tool takes only these four aliases).
 import { parseArgs } from 'node:util';
+import { FAMILIES, familyOf } from '../../../scripts/lib/model.mjs';
 
-const FAMILIES = ['opus', 'sonnet', 'haiku', 'fable'];
 const FALLBACK = ['fable', 'opus'];
 const DEFAULT = FALLBACK[0];
 
@@ -18,13 +18,6 @@ function fail(msg) {
   console.error(`second reviewer: ${msg}`);
   process.exit(1);
 }
-
-// The family a model id or alias names: claude-sonnet-5-5 and sonnet are both sonnet; null when none or two.
-const familyOf = (model) => {
-  const parts = model.toLowerCase().split(/[^a-z]+/);
-  const hits = FAMILIES.filter((f) => parts.includes(f));
-  return hits.length === 1 ? hits[0] : null;
-};
 
 let values;
 try {

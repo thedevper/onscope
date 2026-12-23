@@ -737,3 +737,23 @@ test('a missed finding logged under other gets one hint to name the check that s
   assert.doesNotMatch(hint[0], /again/, 'the rows are already written: asking for a second add would duplicate them');
   assert.equal(add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: 'd', outcome: 'missed' }]).stderr, '');
 });
+
+// #1281: a finding is tied to the worker whose PR it is: --worker, or the registered worktree the review runs in.
+test('--worker and a registered worker\'s own worktree put the worker on a row; a cause row and another folder do not', () => {
+  const { env, file } = setup();
+  const tree = tempDir();
+  spawnSync('git', ['init', '-q'], { cwd: tree });
+  mkdirSync(join(env.CLAUDE_CONFIG_DIR, 'onscope'), { recursive: true });
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), JSON.stringify({ workers: [{ name: 'refund', worktree: tree }] }));
+  const one = [{ check: 'guards', finding: 'x', outcome: 'missed' }];
+  const addIn = (cwd, args, findings = one) => run(LOG, { args: ['add', '--repo', 'shop-demo-api', '--depth', '1', ...args], env, cwd, input: JSON.stringify(findings) });
+  assert.equal(addIn(tree, []).code, 0);
+  assert.equal(addIn(tree, [], [{ ...one[0], cause: { pr: 7 } }]).code, 0);
+  assert.equal(addIn(tempDir(), []).code, 0);
+  assert.equal(addIn(tempDir(), ['--worker', 'payout']).code, 0);
+  assert.deepEqual(lines(file).map((r) => r.worker), ['refund', undefined, undefined, 'payout']);
+  assert.match(addIn(tree, ['--worker', '../x']).stderr, /--worker must be a worker name/);
+  assert.equal(addIn(tree, [], [{ ...one[0], product_bug: true }]).code, 0);
+  assert.equal(lines(file).at(-1).product_bug, true);
+  assert.match(addIn(tree, [], [{ ...one[0], product_bug: 'yes' }]).stderr, /product_bug must be true or false/);
+});

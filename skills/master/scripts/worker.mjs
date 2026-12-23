@@ -125,8 +125,9 @@ import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MI
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
+import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
-import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
+import { CREDENTIAL_SHAPES, stripPrivate } from '../../../scripts/lib/redact.mjs';
 import { defaults, effective, judgeOf, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mjs';
 import { configOf, historyOf, judgeMerge } from '../../../scripts/judge.mjs';
@@ -452,7 +453,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'why'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -546,7 +547,7 @@ if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
 if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
-if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185) or --keep-tools "<why>" (#1278)', ['model', 'keep-tools']);
+if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185) with --why "<reason>", or --keep-tools "<why>" (#1278)', ['model', 'why', 'keep-tools']);
 if (o['after-merge'] !== undefined) alone('after-merge', '--after-merge takes only the worker name');
 if (o.tag !== undefined && o.go === undefined) fail('--tag goes only with --go <worker> <commit>: nothing was changed');
 if (o.send !== undefined && (o.go === undefined || o.tag !== undefined)) fail('--send goes only with --go <worker> <reviewed head> --deploys …: nothing was changed');
@@ -1633,6 +1634,18 @@ async function fresh(name) {
   // #1167: a start needs --model; an entry started before that has none and ran on Claude Code's default model, which
   // `--model default` keeps.
   const given = [['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', o.model || w.model || 'default'], ['--keep-tools', o['keep-tools'] || w.keepTools], ['--master', w.master]];
+  // #1281: the model it will run on, given or kept, is held against today's proposal before --end, so a refusal
+  // changes nothing: an owned riskiest file is never run below it, and a lower tier given needs --why, as at a start.
+  const model = o.model || w.model || 'default';
+  const proposal = proposeTier({ owns: w.owns, shares: w.shares, type: type[1], destination, role: w.role });
+  const rank = (m) => TIERS.indexOf(tierOf(m));
+  const raised = Boolean(o.model) && rank(w.model) >= 0 && rank(o.model) > rank(w.model);
+  const lowered = Boolean(o.model) && (rank(w.model) < 0 || rank(o.model) < rank(w.model));
+  const refused = tierRefusal({ model, proposal, why: lowered ? o.why : 'kept or raised' });
+  if (refused) no(refused);
+  // The start again gets a reason whenever its own check needs one, so its printed command works by hand too.
+  const why = o.why || (raised ? 'raised at --fresh' : model === (w.model || 'default') ? w.why : undefined) || (tierRefusal({ model, proposal }) ? 'kept at --fresh' : undefined);
+  if (why) given.push(['--why', why]);
   // --flag=value: a value starting with - (a destination "- refunds …") is no option to parseArgs then.
   const args = [['--repo', w.repoPath], ['--name', name], ['--domain', domain], ['--thread', w.thread], ['--destination', destination], ['--type', type[1]], ['--owns', w.owns], ...given].flatMap(([f, v]) => (v ? [`${f}=${v}`] : []));
   // A `reported` mark would let --end mark its thread done (closeEndedThread): the work goes on in the new session. It
@@ -2594,6 +2607,12 @@ try {
     o.model = o.model.trim();
     if (!isModel(o.model)) fail(`--model takes ${MODEL_HINT}, not ${JSON.stringify(o.model.slice(0, 60))}`);
   }
+  // --why (#1281): the reason a start's --model is not the proposed tier; kept in the entry and the work ledger.
+  if (o.why !== undefined) {
+    if (o.fresh === undefined && (o.name === undefined || o.adopt !== undefined)) fail('--why is read only with --model, when a worker starts or restarts fresh');
+    if (shapeOf(o.why)) fail(`--why holds ${shapeOf(o.why)}: give the reason without it`);
+    o.why = stripPrivate(o.why).replace(/\s+/g, ' ').trim().slice(0, 300);
+  }
   if (o.replace && (!o.scope || (o.owns === undefined && o.shares === undefined))) fail('--replace goes with --scope <name> --owns "<globs>" or --shares "<globs>": it sets each list given in place of the one the worker has');
   if (o['keep-tools'] !== undefined && o.fresh === undefined && (o.name === undefined || o.adopt !== undefined || o.trust !== undefined || o.rebrief || o.rethread || o.bind || o.end || o.who || o.scope)) fail('--keep-tools is read when a worker starts and by --fresh (#1278)');
   if (o['keep-tools'] !== undefined && !o['keep-tools'].trim()) fail('--keep-tools needs the why: --keep-tools "<why>"');
@@ -2995,7 +3014,6 @@ try {
     for (const k of [o.adopt === undefined ? 'repo' : 'adopt', 'name', 'domain', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
     // #1167: a start with no --model ran on the master's own top model (94-99% of worker output on two Macs), so the
     // master picks one from the task. An adopted session already runs its own.
-    if (o.adopt === undefined && !o.model) fail(`--model is required: pick it from the task. ${MODEL_TIERS}`);
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
     if (o.name === MASTER_BOX) fail(`--name ${MASTER_BOX} is the master's own inbox (--inbox ${MASTER_BOX}): pick another name`);
     if (o.type !== undefined && !/^(feat|fix|hotfix|release|chore)$/.test(o.type)) fail('--type must be feat, fix, hotfix, release or chore (skills/git)');
@@ -3006,6 +3024,13 @@ try {
     if (same) fail(taken(same));
     o.owns = ownsOf(o.owns);
     o.shares = sharesOf(o.shares);
+    // #1281: the tier this start's own facts propose.
+    if (o.adopt === undefined) {
+      o.tier = proposeTier({ owns: o.owns, shares: o.shares, type: o.type ?? 'feat', destination: o.destination, role: renamedRole(o.role?.split(',')[0].trim() ?? '').role });
+      if (!o.model) fail(`--model is required: ${proposalLine(o.tier)}. ${MODEL_TIERS}`);
+      const refused = tierRefusal({ model: o.model, proposal: o.tier, why: o.why });
+      if (refused) fail(refused);
+    }
     // No --thread: the worker's own thread, named after it (owner 2026-11-06: each worker on its own thread).
     o.thread = threadId(o.thread?.trim() || o.name);
     if (o.parent !== undefined) {
@@ -3222,7 +3247,7 @@ const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', ...(keepWhy ? 
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), ...(startForms().length ? { judgeForms: startForms() } : {}), ...(keepWhy ? (o['keep-tools']?.trim() ? { keepTools: keepWhy } : {}) : { toolsOff: true }) };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), proposed: o.tier.tier, ...(o.why ? { why: o.why } : {}), ...(startForms().length ? { judgeForms: startForms() } : {}), ...(keepWhy ? (o['keep-tools']?.trim() ? { keepTools: keepWhy } : {}) : { toolsOff: true }) };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -3248,7 +3273,7 @@ try {
 }
 
 if (o['dry-run']) {
-  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o), globsOf(o.owns)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ dryRun: true, tier: { ...o.tier, chosen: o.model }, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o), globsOf(o.owns)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -3874,6 +3899,7 @@ try {
     writeJsonAtomic(marker, { worker: o.name });
   }
   const linked = o.parent ? linkParent() : '';
+  process.stdout.write(`${proposalLine(o.tier)}; started on ${o.model}${o.why ? `, why: ${o.why}` : ''}\n`);
   process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
 } catch (err) {
   try {

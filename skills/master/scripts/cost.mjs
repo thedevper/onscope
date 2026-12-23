@@ -7,6 +7,9 @@
 // --since <date>: a date alone is local midnight.
 //
 //   node cost.mjs [--since <date>] [--json]      --since defaults to 7 days ago
+//   node cost.mjs --tiers [--ledger <file>]... [--json]
+//                                                #1281: the work ledger's tasks by tier and role; --ledger reads these
+//                                                files (other machines' too) instead of this machine's
 //   node cost.mjs --context <session> [--cwd <dir>]
 //                                                the session's context now: `context <tokens>` (#964)
 //
@@ -25,6 +28,7 @@ import { quiet } from '../../../scripts/lib/sessions.mjs';
 import { parseDate } from '../../../scripts/lib/skill-usage.mjs';
 import { transcriptFile } from '../../../scripts/lib/wake.mjs';
 import { carryOnOver, tellCarryOn, toldCarryOn } from './lib/inbox-watch.mjs';
+import { TIERS, tierOf } from './lib/model-tier.mjs';
 
 const HEAD = 512 * 1024; // the first prompt sits after the SessionStart hooks' output, well inside this
 const ID = /^[A-Za-z0-9-]{1,100}$/;
@@ -225,6 +229,93 @@ export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextO
   return lines;
 }
 
+// #1281: API list prices in USD per million tokens: [input, output, cache read, cache write (1 h, which Claude Code's
+// sessions use)], from platform.claude.com/docs/en/about-claude/pricing on PRICES_AS_OF; a model not here has no
+// cost. Haiku 5.5 is priced at its under-100k-prompt rate, which the ledger's sums cannot tell apart, so it is a floor.
+export const PRICES_AS_OF = '2026-12-23';
+const PRICES = {
+  'claude-fable-5-2': [8, 40, 0.2, 16], 'claude-fable-5-1': [10, 50, 0.25, 20], 'claude-fable-5': [10, 50, 1, 20],
+  'claude-opus-5-6': [4, 20, 0.2, 8], 'claude-opus-5-5': [4, 20, 0.2, 8], 'claude-opus-5': [5, 25, 0.5, 10],
+  'claude-opus-4-8': [5, 25, 0.5, 10], 'claude-opus-4-7': [5, 25, 0.5, 10], 'claude-opus-4-6': [5, 25, 0.5, 10],
+  'claude-sonnet-5-6': [2, 10, 0.1, 4], 'claude-sonnet-5-5': [2, 10, 0.1, 4], 'claude-sonnet-5': [2, 10, 0.2, 4],
+  'claude-sonnet-4-6': [3, 15, 0.3, 6], 'claude-haiku-5-5': [0.1, 0.5, 0.01, 0.2], 'claude-haiku-4-5': [1, 5, 0.1, 2],
+};
+// The USD of a ledger line's `tokens` ({model: counts}), or null when a model in it has no price.
+export function usdOf(tokens) {
+  let usd = 0;
+  for (const [id, t] of Object.entries(tokens)) {
+    const price = PRICES[id.replace(/(?:-\d{8})?(?:\[[^\]]*\])?$/, '')];
+    if (!price) return null;
+    const [input, output, read, write] = price;
+    usd += ((t.input || 0) * input + (t.output || 0) * output + (t.cacheRead || 0) * read + (t.cacheWrite || 0) * write) / 1e6;
+  }
+  return usd;
+}
+
+export const TOO_FEW = 5;
+// One task per worker: the lines a --fresh restart ended (end "fresh") and the line that follows them in the same file.
+// Its tier is the first one it ran on, the pick being judged. A field no line holds stays unknown, never 0.
+export function tasksOf(texts) {
+  const tasks = [];
+  const seen = new Set();
+  for (const text of texts) {
+    const open = new Map();
+    for (const l of lines(text, '"worker"')) {
+      const key = JSON.stringify(l);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let task = open.get(l.worker);
+      if (!task) {
+        task = { tier: l.tier_chosen ?? tierOf(l.model) ?? 'unknown', role: l.role ?? '-' };
+        tasks.push(task);
+        open.set(l.worker, task);
+      }
+      for (const k of ['rounds', 'missed', 'qa_bugs']) if (typeof l[k] === 'number') task[k] = (task[k] ?? 0) + l[k];
+      if (l.tokens) {
+        const n = Object.values(l.tokens).reduce((a, t) => a + TOKENS.reduce((b, k) => b + (t[k] || 0), 0), 0);
+        task.tokens = (task.tokens ?? 0) + n;
+        const usd = usdOf(l.tokens);
+        task.usd = usd === null || task.usd === null ? null : (task.usd ?? 0) + usd;
+      }
+      if (l.end !== 'fresh') open.delete(l.worker);
+    }
+  }
+  return tasks;
+}
+
+const known = (xs, k) => xs.map((x) => x[k]).filter((v) => typeof v === 'number');
+const median = (xs) => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s.length ? (s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2 : null;
+};
+const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+// Per tier and role; a number needs TOO_FEW tasks that hold it, else it is null ("too few").
+export function byTier(tasks) {
+  const groups = new Map();
+  for (const t of tasks) {
+    const k = `${t.tier} ${t.role}`;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(t);
+  }
+  const rank = (g) => `${TIERS.indexOf(g[0].tier) + 1}${g[0].role}`;
+  return [...groups.values()].sort((a, b) => rank(a).localeCompare(rank(b))).map((g) => {
+    const of = (k, f) => {
+      const xs = known(g, k);
+      return xs.length >= TOO_FEW ? f(xs) : null;
+    };
+    return { tier: g[0].tier, role: g[0].role, workers: g.length, tokens: of('tokens', median), usd: of('usd', median), rounds: of('rounds', mean), missed: of('missed', mean), qaBugs: of('qa_bugs', mean) };
+  });
+}
+
+export function renderTiers(rows) {
+  const num = (v, f) => (v === null ? 'too few' : f(v));
+  const table = [['tier', 'role', 'workers', 'median tokens', 'median USD', 'rounds/worker', 'missed/worker', 'real QA bugs/worker'],
+    ...rows.map((r) => [r.tier, r.role, n(r.workers), num(r.tokens, (v) => n(Math.round(v))), num(r.usd, (v) => v.toFixed(2)), num(r.rounds, (v) => v.toFixed(2)), num(r.missed, (v) => v.toFixed(2)), r.role === 'qa' ? num(r.qaBugs, (v) => v.toFixed(2)) : '-'])];
+  const width = table[0].map((_, i) => Math.max(...table.map((r) => r[i].length)));
+  return [`onscope tiers: one row per tier and role; "too few" = under ${TOO_FEW} workers hold that number. USD = API list prices of ${PRICES_AS_OF}, not what a subscription costs.`,
+    ...table.map((r) => r.map((c, i) => (i < 2 ? c.padEnd(width[i]) : c.padStart(width[i]))).join('  ').trimEnd())].join('\n');
+}
+
 function add(a, b) {
   for (const k of SUMS) a[k] += b[k];
   for (const [m, n] of Object.entries(b.models)) a.models[m] = (a.models[m] || 0) + n;
@@ -336,7 +427,17 @@ export function render(rows, since, skipped = []) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
-    const { values: o } = parseArgs({ options: { since: { type: 'string' }, json: { type: 'boolean' }, context: { type: 'string' }, cwd: { type: 'string' } } });
+    const { values: o } = parseArgs({ options: { since: { type: 'string' }, json: { type: 'boolean' }, context: { type: 'string' }, cwd: { type: 'string' }, tiers: { type: 'boolean' }, ledger: { type: 'string', multiple: true } } });
+    if (o.ledger && !o.tiers) throw new Error('--ledger goes with --tiers');
+    if (o.tiers) {
+      if (o.since !== undefined || o.context !== undefined || o.cwd !== undefined) throw new Error('--tiers takes only --ledger and --json');
+      // A file named but not readable fails; this machine's own ledger not there yet is no line.
+      const mine = join(dataDir(), 'work-ledger.jsonl');
+      const texts = (o.ledger ?? (existsSync(mine) ? [mine] : [])).map((f) => readFileSync(f, 'utf8'));
+      const rows = byTier(tasksOf(texts));
+      process.stdout.write(`${o.json ? JSON.stringify({ pricesAsOf: PRICES_AS_OF, tiers: rows }, null, 2) : renderTiers(rows)}\n`);
+      process.exit(0);
+    }
     if (o.cwd !== undefined && o.context === undefined) throw new Error('--cwd goes with --context <session>');
     if (o.context !== undefined) {
       if (o.since !== undefined || o.json) throw new Error('--context takes only --cwd');

@@ -1,5 +1,8 @@
 // The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
-//   add --repo <name> --depth <0|1|2>   stdin: [{"check","kind"?,"finding","outcome","cause"?,"dup_of"?}, ...]
+//   add --repo <name> --depth <0|1|2> [--worker <name>]   (--worker: whose PR was reviewed, #1281; left out, a registered
+//                                       worker's own worktree gives its name, except on a row with a cause)
+//                                       stdin: [{"check","kind"?,"finding","outcome","cause"?,"dup_of"?,"product_bug"?}, ...]
+//                                       product_bug: true marks a bug a QA worker found in the product, not a defect of its own PR
 //                                       dup_of: the 1-based index, earlier in this array, of the finding this one repeats; the row keeps
 //                                       dup_of: <that finding's check>
 //                                       cause (outcome missed only): {repo?, pr?, sha?, depth?} of the change that brought the bug in
@@ -11,7 +14,7 @@
 //     <data>/machines/<machine>/). A line found in two files counts once.
 // Checks, outcomes and their meaning: docs/formats.md (Review log). real = fixed + reported + carded.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { atOrAboveHome, dataDir } from '../../../scripts/lib/paths.mjs';
@@ -63,7 +66,7 @@ let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true,
-    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' }, until: { type: 'string' }, log: { type: 'string', multiple: true }, model: { type: 'string' } },
+    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' }, until: { type: 'string' }, log: { type: 'string', multiple: true }, model: { type: 'string' }, worker: { type: 'string' } },
   });
 } catch (err) {
   fail(err.message);
@@ -97,6 +100,19 @@ function repoName() {
   // 'unknown' when the folder itself is HOME or above it.
   if (root && !atOrAboveHome(root)) return basename(root);
   return atOrAboveHome(process.cwd()) ? 'unknown' : basename(process.cwd());
+}
+
+// #1281: the registered worker whose worktree this review runs in, else undefined (a person's own session, a master's
+// review, a registry that cannot be read).
+function ownWorker() {
+  const r = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  if (r.status !== 0) return undefined;
+  try {
+    const top = realpathSync(r.stdout.trim());
+    return JSON.parse(readFileSync(join(dataDir(), 'workers.json'), 'utf8')).workers.find((w) => typeof w.worktree === 'string' && existsSync(w.worktree) && realpathSync(w.worktree) === top)?.name;
+  } catch {
+    return undefined;
+  }
 }
 
 const oneLine = (s) => stripPrivate(String(s)).trim().replace(/\r?\n/g, ' ⏎ ').slice(0, 300);
@@ -143,6 +159,9 @@ function add() {
     console.error(`review log: --model must be ${MODEL_HINT}; the rows are written without it`);
     model = undefined;
   }
+  const given = values.worker?.trim();
+  if (values.worker !== undefined && !/^[a-z0-9][a-z0-9-]{0,39}$/.test(given)) fail('--worker must be a worker name (lowercase letters, digits and dashes)');
+  const own = given ? undefined : ownWorker();
   let findings;
   try {
     findings = JSON.parse(readFileSync(0, 'utf8'));
@@ -160,13 +179,16 @@ function add() {
     if (f.kind != null && typeof f.kind !== 'string') fail(`finding ${i + 1}: kind must be a string`);
     if (typeof f.finding !== 'string' || !f.finding.trim()) fail(`finding ${i + 1}: finding is missing`);
     if (!OUTCOMES.includes(f.outcome)) fail(`finding ${i + 1}: outcome must be one of ${OUTCOMES.join(', ')}`);
+    if (f.product_bug !== undefined && typeof f.product_bug !== 'boolean') fail(`finding ${i + 1}: product_bug must be true or false`);
     const cause = f.cause == null ? undefined : asCause(f.cause, f.outcome, i + 1);
     const named = asCheck(oneLine(f.check), oneLine(f.kind ?? ''));
     if (f.dup_of != null && (!Number.isSafeInteger(f.dup_of) || f.dup_of < 1)) fail(`finding ${i + 1}: dup_of must be a positive whole number (the 1-based index of an earlier finding)`);
     if (f.dup_of != null && f.dup_of >= i + 1) fail(`finding ${i + 1}: dup_of ${f.dup_of} must point at an earlier finding, not ${f.dup_of === i + 1 ? 'itself' : f.dup_of > findings.length ? 'past the last' : 'a later one'}`);
     // Checked on the raw text (a cut could leave half a key) and on the final row (removing a
     // <private> span could join a key back together).
-    const row = { date, repo, depth, ...(model && { model }), check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome, ...(cause && { cause }), ...(f.dup_of != null && { dup_of: checkOf[f.dup_of - 1] }) };
+    // A cause row is a bug linked back to an older change, so the worktree it is logged from does not own it.
+    const worker = given || (cause ? undefined : own);
+    const row = { date, repo, depth, ...(model && { model }), ...(worker && { worker }), check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome, ...(cause && { cause }), ...(f.product_bug && { product_bug: true }), ...(f.dup_of != null && { dup_of: checkOf[f.dup_of - 1] }) };
     if ([repo, f.check, f.kind ?? '', f.finding, f.cause?.repo ?? '', JSON.stringify(row)].some(hasCredential)) dropped++;
     else {
       rows.push(row);
@@ -320,6 +342,7 @@ function summary() {
 }
 
 if (values.model !== undefined && positionals[0] !== 'add') fail('--model is read only by add');
+if (values.worker !== undefined && positionals[0] !== 'add') fail('--worker is read only by add');
 if (positionals[0] === 'add') add();
 else if (positionals[0] === 'summary') summary();
 else fail('usage: log.mjs add --repo <name> --depth <0|1|2> < findings.json | log.mjs summary [--since <date>] [--until <date>] [--log <file or folder>]...');

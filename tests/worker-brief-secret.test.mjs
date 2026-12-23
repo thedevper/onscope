@@ -50,7 +50,7 @@ const opts = (over = {}) => {
   const o = { '--domain': 'shop-demo', '--destination': 'a customer can request a refund', '--owns': 'api/refunds/**', '--master': 'master-sid', ...over };
   return [...Object.entries(o).flat(), '--dry-run'];
 };
-const start = (s, over) => run(s, ['--repo', s.repo, '--name', 'refund', '--model', 'sonnet', ...opts(over)]);
+const start = (s, over) => run(s, ['--repo', s.repo, '--name', 'refund', '--model', 'opus', ...opts(over)]);
 
 // The refusal names the field and the shape, says how to keep the hint literal, and never prints the value.
 function refused(res, field, shape, value) {

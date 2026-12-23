@@ -181,7 +181,7 @@ export function setup({ register = true, trust = true, master = true } = {}) {
   return { home, bin, cfg, data, repo: realpathSync(repo), cwd, env, calls, osaCalls, claudeCalls, session, registry: join(data, 'workers.json') };
 }
 
-export const BASE = ['--domain', 'shop-demo', '--thread', 'shop-demo/refund-flow', '--destination', 'a customer can request a refund', '--owns', 'api/refunds/**', '--master', 'master-sid', '--model', 'sonnet'];
+export const BASE = ['--domain', 'shop-demo', '--thread', 'shop-demo/refund-flow', '--destination', 'a customer can request a refund', '--owns', 'api/refunds/**', '--master', 'master-sid', '--model', 'opus'];
 export const run = (s, args, env = {}) => {
   const res = spawnSync(process.execPath, [WORKER, ...args], { env: { ...s.env, ...env }, cwd: s.cwd, encoding: 'utf8' });
   return { code: res.status, stdout: res.stdout, stderr: res.stderr };

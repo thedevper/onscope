@@ -2,16 +2,18 @@
 // handoff by one command, with the same arguments; refused with the reason, nothing changed, while it is mid-command, an
 // approval of it is listed, its inbox holds unread messages or its thread has no handoff from its session. The fakes and
 // setup are tests/lib/worker-fixture.mjs's (a fake claude whose --bg writes the session file).
+import { spawnSync } from 'node:child_process';
+import { quote } from '../scripts/lib/quote.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { send } from '../scripts/lib/inbox.mjs';
 import { asksFresh, inboxWatch } from '../skills/master/scripts/lib/inbox-watch.mjs';
-import { AS_WORKER, NO_THREAD, gitIn, roles, run, setup, threadFile, workers } from './lib/worker-fixture.mjs';
+import { AS_WORKER, NO_THREAD, gitIn, roles, run, setup, threadFile, workers, WORKER } from './lib/worker-fixture.mjs';
 
 const TAIL = 'Resume from the handoff in thread:refund.';
-const EXTRA = ['--shares', 'docs/formats.md', '--check', 'npm test', '--out-of-scope', 'the billing page', '--model', 'sonnet'];
+const EXTRA = ['--shares', 'docs/formats.md', '--check', 'npm test', '--out-of-scope', 'the billing page', '--model', 'opus'];
 
 // A started worker with one commit in its worktree and its thread as a worker that asked for a fresh restart leaves it:
 // its latest destination, a handoff note from its session (`by`), and `waiting` questions.
@@ -56,6 +58,8 @@ test('--fresh restarts a worker whose entry has no model (started before --model
   const { s } = started();
   const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
   delete reg.workers[0].model;
+  // Owns no riskiest file: such a one needs an explicit tier (#1281).
+  reg.workers[0].owns = 'src/list/**';
   writeFileSync(s.registry, JSON.stringify(reg));
   const res = run(s, ['--fresh', 'refund']);
   assert.equal(res.code, 0, res.stderr);
@@ -467,7 +471,7 @@ test('#1136 --inbox master and the inbox watch name no --fresh for an adopted wo
 // session starts on it; without --model the recorded tier stays; a bad tier is refused like at a start.
 test('--fresh <name> --model fable records the new tier in the entry and starts the fresh session on it', () => {
   const { s } = started();
-  assert.equal(workers(s)[0].model, 'sonnet');
+  assert.equal(workers(s)[0].model, 'opus');
   const res = run(s, ['--fresh', 'refund', '--model', 'fable']);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(workers(s)[0].model, 'fable');
@@ -479,8 +483,55 @@ test('--fresh without --model keeps the recorded tier', () => {
   const { s } = started();
   assert.equal(run(s, ['--fresh', 'refund']).code, 0);
   const again = bgStarts(s).at(-1).argv;
-  assert.equal(again[again.indexOf('--model') + 1], 'sonnet');
-  assert.equal(workers(s)[0].model, 'sonnet');
+  assert.equal(again[again.indexOf('--model') + 1], 'opus');
+  assert.equal(workers(s)[0].model, 'opus');
+});
+
+// #1281: what the entry holds, over made-up files: a plain task, or one that owns a guard.
+const reEntry = (s, more) => {
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  writeFileSync(s.registry, JSON.stringify({ ...reg, workers: [{ ...reg.workers[0], ...more }] }));
+};
+
+test('--fresh checks the model it will run on every time: given, kept or unknown', () => {
+  for (const [model, args, use] of [['haiku', ['--model', 'sonnet'], 'opus'], ['sonnet', [], 'opus'], [undefined, [], 'opus']]) {
+    const { s } = started();
+    reEntry(s, { model, owns: 'scripts/kill-guard.mjs' });
+    const before = workers(s);
+    const res = run(s, ['--fresh', 'refund', ...args]);
+    assert.notEqual(res.code, 0, String(model));
+    assert.match(res.stderr, new RegExp(`refund was not restarted: .*use --model ${use}.*Nothing was changed`), String(model));
+    assert.equal(bgStarts(s).length, 1);
+    assert.deepEqual(workers(s), before);
+  }
+});
+
+test('--fresh raises without --why and records it; a kept tier that is not the proposed one carries a reason into the start again', () => {
+  const up = started();
+  reEntry(up.s, { model: 'haiku', owns: 'src/list/**' });
+  assert.equal(run(up.s, ['--fresh', 'refund', '--model', 'sonnet']).code, 0);
+  assert.equal(workers(up.s)[0].why, 'raised at --fresh');
+  const kept = started();
+  reEntry(kept.s, { model: 'sonnet', owns: 'src/list/**' });
+  writeFileSync(join(kept.s.bin, 'mode'), 'untrusted');
+  const res = run(kept.s, ['--fresh', 'refund']);
+  const line = /start it with: (node .*)$/m.exec(res.stderr)?.[1];
+  assert.match(line ?? '', /--why=kept at --fresh/);
+  assert.match(line, /--model=sonnet/);
+  writeFileSync(join(kept.s.bin, 'mode'), '');
+  const again = spawnSync('sh', ['-c', line.replace(/^node \S+/, `node ${quote(WORKER)}`)], { env: kept.s.env, cwd: kept.s.cwd, encoding: 'utf8' });
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(workers(kept.s)[0].why, 'kept at --fresh');
+});
+
+// #1281: a riskiest row (this entry owns refunds files) is never restarted on a lower tier.
+test('--fresh --model below a risky proposal is refused before anything is ended', () => {
+  const { s, w } = started();
+  const lower = run(s, ['--fresh', 'refund', '--model', 'sonnet', '--why', 'small']);
+  assert.notEqual(lower.code, 0);
+  assert.match(lower.stderr, /refund was not restarted: .*never lowered.*Nothing was changed/);
+  assert.equal(bgStarts(s).length, 1);
+  assert.deepEqual(workers(s), [w]);
 });
 
 test('--fresh --model with a bad tier is refused before anything is ended, and no other flag joins --fresh', () => {

@@ -6,6 +6,8 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MASTER_NAME } from '../../../../scripts/lib/master.mjs';
+import { tierOf } from './model-tier.mjs';
 import { usageOf } from '../cost.mjs';
 
 export const LEDGER_FILE = 'work-ledger.jsonl';
@@ -92,6 +94,11 @@ export function decidedSelf(text) {
   return m ? m[1].split('\n').filter((l) => /^- /.test(l) && l.includes('ตัดสินเอง')).length : 0;
 }
 
+// #1281: a review round sent back is the master's inbox message in the send-back format (references/review.md, "A
+// finding sent back": `Cause:` with `Repro:`, or `Fix guide:`). Reworded ones are not seen.
+export const sentBack = (text) => /\bFix guide:/i.test(text) || (/\bCause\b[^\n]{0,60}:/.test(text) && /\bRepro:/.test(text));
+const REAL = ['fixed', 'reported', 'carded'];
+
 // The ledger line of worker entry `w`, ended at `at`. `D` is the data folder, `config` the Claude Code config folder,
 // `sessions` the session ids the worker ran under, `thread` its thread file's text ('' when none), `domain` the
 // thread's domain, `end` 'end' or 'fresh' (the --end a --fresh restart runs).
@@ -116,6 +123,10 @@ export function ledgerLine({ w, D, config, at = new Date().toISOString(), sessio
   });
   const top = tokens && Object.entries(tokens).sort((a, b) => b[1].calls - a[1].calls)[0]?.[0];
   if (w.model || top) line.model = w.model || top;
+  // #1281: the tier the start proposed and the one it ran on, with the master's reason when they differ.
+  if (w.proposed) line.tier_proposed = w.proposed;
+  if (tierOf(line.model)) line.tier_chosen = tierOf(line.model);
+  if (w.why) line.why = w.why;
   if (known) {
     line.started = w.started;
     line.ended = at;
@@ -146,7 +157,21 @@ export function ledgerLine({ w, D, config, at = new Date().toISOString(), sessio
   // The worker's inbox, read before --end moves it aside: the messages sent to it (wakes, go lines, pane answers) by
   // sender; read lines carry no `from` and are not counted.
   const inbox = tryOr(() => jsonl(join(D, 'inbox', `${w.name}.jsonl`)).filter((x) => typeof x.id === 'string' && typeof x.from === 'string' && Date.parse(x.at) >= since));
-  if (inbox) line.messages = count(inbox, 'from');
+  if (inbox) {
+    line.messages = count(inbox, 'from');
+    line.rounds = inbox.filter((x) => x.from === MASTER_NAME && typeof x.text === 'string' && sentBack(x.text)).length;
+  }
+  // The findings logged under this worker's name (review/scripts/log.mjs). No log at all is no reading.
+  const found = tryOr(() => (existsSync(join(D, 'review-log.jsonl')) ? jsonl(join(D, 'review-log.jsonl')).filter((x) => x.worker === w.name && Date.parse(x.date) >= since) : undefined));
+  // With no row under its name nothing is known: left out, never a zero a mean would take.
+  if (found?.length) {
+    const { missed = 0, ...outcomes } = count(found, 'outcome');
+    line.findings = outcomes;
+    line.missed = missed;
+    // A QA worker's product bugs that held up, apart from its own PR's defects: only rows marked so.
+    const bugs = found.filter((x) => x.product_bug === true);
+    if (w.role === 'qa' && bugs.length) line.qa_bugs = bugs.filter((x) => REAL.includes(x.outcome)).length;
+  }
   const self = decidedSelf(thread);
   if (self !== undefined) line.decided_self = self;
   return line;
