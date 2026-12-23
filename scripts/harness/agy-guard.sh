@@ -13,13 +13,17 @@
 # which the adapter reads after the run. Every call first touches <deny log>.hooked: the adapter's proof that agy
 # loaded this hook at all.
 # No job control (set -m fails under dash without a tty): the policy stays in agy's process group, so the adapter's
-# one group kill ends the policy and its guards too. Temp files go in the run's own folder, which the adapter removes.
-pid='' tin='' tout=''
+# one group kill ends the policy and its guards too. The policy reads the hook input itself, so the watchdog covers an
+# input that is never closed and no file holds it; its answer goes to a file in the run's own folder, which the adapter
+# removes, under a name known before the file is made.
+pid='' tout=''
 log=${4:-}
 cleanup() {
+  p=''
   # The wait returns when the policy is gone, not only signalled (#1259: a busy machine still showed it after the exit).
-  [ -n "$pid" ] && { kill -9 "$pid"; wait "$pid"; } 2>/dev/null
-  [ -n "$tin" ] && rm -f "$tin"
+  # A signal between the policy's fork and pid=$! finds pid empty: $! is the policy then (the first background job).
+  [ "$pid" = gone ] || p=${pid:-$!}
+  [ -n "$p" ] && { kill -9 "$p"; wait "$p"; } 2>/dev/null
   [ -n "$tout" ] && rm -f "$tout"
 }
 deny() {
@@ -33,14 +37,15 @@ deny() {
 }
 trap 'deny "the guard was stopped by a signal"' TERM INT HUP
 [ $# -eq 5 ] || deny "wrapper called with $# arguments, not 5"
-{ [ -n "$log" ] && : > "$log.hooked"; } 2>/dev/null || deny "could not write the hook marker next to the deny log"
+# true, not ":": a failed redirect on a special builtin ends dash with nothing printed (fail open).
+{ [ -n "$log" ] && true > "$log.hooked"; } 2>/dev/null || deny "could not write the hook marker next to the deny log"
 [ -f "$1" ] || deny "policy script $1 is missing"
 [ -d "$5" ] || deny "the run temp folder $5 is missing"
 command -v node >/dev/null 2>&1 || deny "node is not on PATH, so the guards cannot run"
-tin=$(mktemp "$5/in.XXXXXX") || deny "could not make a temp file"
-tout=$(mktemp "$5/out.XXXXXX") || deny "could not make a temp file"
-cat > "$tin" || deny "could not read the hook input"
-node "$1" "$2" "$3" < "$tin" > "$tout" 2>/dev/null &
+tout="$5/out.$$"
+true > "$tout" || deny "could not make a temp file"
+# Through fd 3: a background job's own stdin is /dev/null.
+{ node "$1" "$2" "$3" <&3 3<&- > "$tout" 2>/dev/null & } 3<&0
 pid=$!
 # The watchdog ends a policy that runs past 50 s, inside the 60 s hook timeout the adapter writes (an agy timeout
 # would fail open). It is never signalled: a TERM that reaches a shell between fork and exec is lost (measured:
@@ -59,7 +64,7 @@ w=$$
 ) </dev/null >/dev/null 2>&1 &
 wait "$pid"
 rc=$?
-pid=''
+pid=gone
 first=$(sed -n 1p "$tout")
 why=$(sed -n 2p "$tout")
 [ "$rc" -eq 0 ] || deny "the policy exited $rc (crash, kill or timeout)"

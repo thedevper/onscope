@@ -15,7 +15,7 @@ an operation a harness cannot do returns `{ supported: false, why }`, never goes
 
 | Operation | What it does | Claude Code (`claude-code.mjs`) | agy (`agy.mjs`) |
 | --- | --- | --- | --- |
-| `spawn` | start a worker in its worktree with its brief | `claude --bg --permission-mode bypassPermissions --settings <worker settings> --name <n> [--model] <brief>` (worker.mjs `bgArgs`) | installs the guard hook, then `agy -p <brief> --output-format json --dangerously-skip-permissions --settings <deny rules>` under `env -i` |
+| `spawn` | start a worker in its worktree with its brief | `claude --bg --permission-mode bypassPermissions --settings <worker settings> --name <n> [--model] <brief>` (worker.mjs `bgArgs`) | writes the guard hook outside the worktree, then `sandbox-exec -p <profile> agy -p <brief> --output-format json --dangerously-skip-permissions --no-server --add-dir <hook folder> --settings <deny rules>` under `env -i`, then pushes the branch itself after a clean run |
 | `send` | deliver a message | onscope's inbox (`scripts/lib/inbox.mjs`), the same for both | same |
 | `events` | progress, permission requests, done | `claude agents --json` (wake.mjs `listAgents`); permission requests reach `broker.mjs` as a `PermissionRequest` hook | the run's JSON: `status`, `conversation_id`, `usage`, `duration_seconds`, plus the run's deny log, which the guard wrapper writes (below) |
 | `respond` | answer a permission request | the broker's hook answer (`broker.mjs answer()`) | not supported: a headless run raises no request; the hook and deny rules decide |
@@ -33,7 +33,7 @@ imports a master file (`tests/core-imports.test.mjs`), so the master passes its 
 | Feature | Claude Code | agy 1.6.1 |
 | --- | --- | --- |
 | Hooks: events | SessionStart, UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse, Stop, SubagentStart, PreCompact, SessionEnd | SessionStart, PreInvocation, PreToolUse, PostToolUse, PostInvocation, Stop (*docs*); no permission-request event |
-| Hooks: where | plugin `hooks/hooks.json`, settings files, `--settings` | `hooks.json` in a customization root: `<repo>/.agents/`, `~/.gemini/config/`, a plugin (*docs*). A workspace `.agents/hooks.json` loads in a `-p` run of a fresh clone with no trust step (measured) |
+| Hooks: where | plugin `hooks/hooks.json`, settings files, `--settings` | `hooks.json` in a customization root: `<repo>/.agents/`, `~/.gemini/config/`, a plugin (*docs*). A workspace `.agents/hooks.json` loads in a `-p` run of a fresh clone with no trust step, and so does `<dir>/.agents/hooks.json` of a folder given with `--add-dir <dir>`; that one is called first, and its deny ends the call before the workspace's hook is asked. A hook file changed mid-run is not reloaded (all measured) |
 | Hooks: block | exit 2, or JSON `permissionDecision: deny`; `onFailure: block` makes a crash block | exit 0 **and** `{"decision":"deny"}` only (measured: exit 2 with a deny body ran the command) |
 | Hooks: crash, non-zero exit, timeout, bad JSON | blocks where the hook says `onFailure: block` (onscope's guards do) | **fails open**: the tool call runs (measured: `exit 1` hook, command ran). Only organization-required hooks fail closed (*docs*) |
 | Plugins and skills | plugins (skills, agents, hooks, MCP, output styles); `SKILL.md` | plugins (`plugin.json`: skills, rules, hooks, MCP); `SKILL.md` and `AGENTS.md` (*docs*) |
@@ -49,15 +49,22 @@ imports a master file (`tests/core-imports.test.mjs`), so the master passes its 
 
 One worker type: a docs-only change in a worktree, committed and pushed to its own branch.
 
+- **Sandbox:** the whole run, its hook and every command in it ("The sandbox" below). No `sandbox-exec`, no run.
 - **Environment:** `env -i` with HOME, PATH, USER, LOGNAME, SHELL, TERM, LANG and TMPDIR only (`agyEnv`): no
-  `GH_TOKEN` or other token, no master variables.
+  `GH_TOKEN` or other token, no master variables. The adapter adds `GIT_TERMINAL_PROMPT=0` and a git setting that turns
+  commit signing off, and points TMPDIR at the run's temp folder.
+- **Push:** by the adapter (`pushBranch`), after a run that was ok with no denial, outside the sandbox: agy has no login
+  at all. The push line first goes through the same policy and Bash guards; only the own branch's commit to
+  `refs/heads/<own branch>` is pushed, no submodules. The repo's `pre-push` hook runs first, in the run's sandbox: it may
+  run what the worker wrote (`package.json`, `.pre-commit-config.yaml`), so it never has the owner's logins. A hook that
+  fails there, one that needs a login (git-lfs) too, stops the push; the push itself then runs no hook a second time. A push agy tries itself passes the hook and fails in the sandbox.
 - **Deny rules** (`SETTINGS`, session only): `command(rm)`, `command(git push --force)`, `command(git push -f)`,
   `command(git push origin main)`, `command(git push origin master)`, `command(gh)`. A second layer for the
   plainest spellings only; the hook's allowlist is the fence.
-- **Guard hook:** `installHooks` writes `<worktree>/.agents/hooks.json` (and `/.agents/` to the repo's
-  `info/exclude`), one `PreToolUse` hook on every tool:
-  `/bin/sh agy-guard.sh agy-policy.mjs <worktree> <branch> <deny log> <run temp folder>`, timeout 60 s. It replaces
-  only a hooks.json that holds onscope's own hook and refuses to write through a symlinked `.agents/` or `hooks.json`.
+- **Guard hook:** `installHooks` writes `<deny log>.hook/.agents/hooks.json` in onscope's data folder, outside the
+  worktree and read-only in the sandbox, removed after the run: one `PreToolUse` hook on every tool,
+  `/bin/sh agy-guard.sh agy-policy.mjs <worktree> <branch> <deny log> <run temp folder>`, timeout 60 s. agy loads it
+  through `--add-dir`. Nothing is written in the worktree, and a repo's own `.agents/hooks.json` is left alone.
 - **`agy-guard.sh`** (plain POSIX sh, no node, no job control: `set -m` fails under dash with no tty) prints a deny it
   writes itself, with exit 0, for every outcome but one: the policy ran, exited 0 inside 50 s (its watchdog) and its
   first line is exactly `{"decision":"allow"}`. A missing policy, no node on PATH, a crash, a hang, junk output,
@@ -66,8 +73,9 @@ One worker type: a docs-only change in a worktree, committed and pushed to its o
   group kill ends it too) and removes its temp files. A second signal while the deny is being built is ignored, so
   the deny still goes out whole and is logged; one after the policy said allow keeps the allow. The watchdog is never
   signalled (a TERM that reaches a shell between fork and exec is lost: measured, sleeps were left behind): it sleeps
-  1 s at a time and ends by itself within 1 s of the wrapper. Temp files (the input one holds
-  a `write_file`'s `Content`) go only in the run's own temp folder (`<deny log>.tmp`), which the adapter removes when
+  1 s at a time and ends by itself within 1 s of the wrapper. The policy reads the hook input itself, so an input
+  that is never closed ends at the watchdog too and no file holds a `write_file`'s `Content`. The policy's answer goes
+  to one file, `out.<wrapper pid>`, in the run's own temp folder (`<deny log>.tmp`), which the adapter removes when
   the run ends; one an adapter that was killed left is swept after an hour. The reason is cut to plain characters so
   the deny is always valid JSON, and is appended to the run's deny log in onscope's data folder
   (`harness/agy/<run id>.denies`, refused if it resolves inside the worktree). Every call first touches
@@ -75,7 +83,8 @@ One worker type: a docs-only change in a worktree, committed and pushed to its o
   and `/bin/dash`, detached with no tty as agy runs it.
 - **`agy-policy.mjs`** is an **allowlist** for the docs worker; every tool and command not on it is denied:
   - `read_file`: any path.
-  - `write_file`, `edit_file`: only a `Path` that resolves, symlinks followed, inside the worktree and outside any
+  - `write_file`, `edit_file` (a relative `Path` must pass from the worktree and from the payload's `cwd`): only a
+    `Path` that resolves, symlinks followed, inside the worktree and outside any
     `.git*` name (`.git/`, `.gitattributes`, `.gitmodules`: a hook or filter there runs on commit), the repo's
     `core.hooksPath` folder when it is in the tree (`.husky/`), `.agents/`, any `hooks.json`, `scripts/harness/`, the
     three Bash guards and the running guard's own files. A dangling symlink is denied, and so is any path with a `..`
@@ -89,14 +98,15 @@ One worker type: a docs-only change in a worktree, committed and pushed to its o
     (only `-a`, `-q`, `-s`, `-m <message>`: no `-n`/`--no-verify`), `git status`/`diff`/`log`/`show` (no `--output`,
     `--ext-diff`), the one `git push [-u] origin <own branch>` (read word by word: a quoted `'origin docs/x'` is one
     word, a local repo path to git, and is denied, as is any word after the branch; the repo must have a remote named `origin`, else git would take
-    `origin` as a folder the worker planted; no refspec; the branch must be `<type>/<name>`, never
+    `origin` as a folder the worker planted; no refspec; the branch must be `<type>/<name>`, no ref spelling (`refs/…`, `heads/…`), never
     `main`, `master`, `develop` or the branch `origin/HEAD` names, and an `origin/HEAD` git cannot read denies), `ls`,
     `cat`, `head`, `tail`, `wc`, `grep`, `echo`, `pwd`, `sed -n '<line>[,<line>]p' <file>…` (no later option: `-i`,
     `-e`, `-f` anywhere deny), `mkdir [-p] <path>…` in the worktree; every argument is checked, not only the first. A `>` or
     `>>` redirect writes only where a write tool may; only `2>&1` and `>&2` join outputs (one digit, then the end, a
     blank or an operator: `>&2file`, `>&10` and `>>&2` are denied, as bash reads them as files). A `run_command` whose
     cwd is in `.git/`, `.agents/` or the guard's own folder is denied. A line with `$`, a backtick
-    or a backslash anywhere (quoted too), or an unquoted glob, brace, `~`, `#`, `!`, `(`, `)` or a background `&` is
+    or a backslash anywhere (quoted too), an unquoted word that starts with `=` (zsh reads `=ls` as the path of
+    `ls`), or an unquoted glob, brace, `~`, `#`, `!`, `(`, `)` or a background `&` is
     denied, as is any other command word: `gh`, `rm`, `git config`, `git -C`, `git-push`, `env`, `sh`, `python3`,
     `node`, `X=…`, a full path.
   - An allowed `run_command` then goes through onscope's own Bash guards (`secret-scan.mjs`, `kill-guard.mjs`,
@@ -108,10 +118,35 @@ One worker type: a docs-only change in a worktree, committed and pushed to its o
     `Replacement`); agy used `run_command` for listing, grep and find. A tool a later agy adds is denied until it is
     named here.
 - **`runAgy`** starts agy in its own process group and kills the group 60 s past `--print-timeout`, and when the
-  adapter exits or gets TERM, INT or HUP, so agy never outlives its adapter with `--dangerously-skip-permissions`.
+  adapter exits or gets TERM, INT, HUP or QUIT, so agy never outlives its adapter with `--dangerously-skip-permissions`.
   On a signal it exits 128 plus the signal's number. `events()` reads denials from the deny log; a run is ok only
   with exit 0, `SUCCESS`, no deadline kill and the hook's marker (a run agy made without ever calling the hook is
   not ok), and the CLI only with no denial too.
+
+### The sandbox
+
+`agy-sandbox.mjs` writes a `sandbox-exec` profile per run (measured on macOS 27.2, agy 1.6.1). agy signs in and works
+under it with the keychain denied: it reads its own sign-in from its state folder.
+
+- **Writes: denied by default.** Allowed: the worktree (not its `.git` or `.agents`); the git files a commit on the own
+  branch needs (the folders above its ref, which `git pack-refs` takes away; new files in `objects/`, never a change to a finished object, a pack or `objects/info/`; the own branch's ref and reflog, the worktree's git folder but not
+  `gitdir`, `commondir` or `config.worktree`); the run's deny log, marker and temp folder; agy's own state under
+  `~/.gemini/antigravity-cli` by name (`brain`, `cache`, `conversations`, `implicit`, `log`, `presence`,
+  `persistent_terminals`, `media_cas`, `crashes`, the summaries database, its own sign-in file), not its settings.
+  A folder with a denied child (the worktree, its git folder, `objects/`) cannot be moved or deleted: a deny names a path,
+  and moving the parent took the child out from under it (security review, reproduced).
+- **Reads: the home folder, `/Volumes`, `/private/tmp`, `/private/var/folders` and `/Library/Keychains` are denied**, so
+  `~/.ssh`, `~/.config/gh`, `~/.claude`, the login keychain, other repos and a Drive folder all are. Allowed back: the
+  worktree, its shared git folder, the run's files, onscope's `scripts/`, agy's state and `~/.gemini/config/projects`,
+  the agy and node binaries, the config files git itself names for this worktree (includes too), and git's hooks folder.
+  Sizes can still be seen by exact path, and the names right in the home folder can be listed (`ls ~`), not what is in
+  its folders.
+- **Ways out that are no file:** the keychain service, AppleScript to another app (tried by hand only: a test could put
+  a question on the owner's screen when the rule is gone), launchd jobs (`launchctl submit` is denied, with the
+  `job-creation` rule or without it), opening an app (`open`: the app would run outside the sandbox; measured before the
+  rule was added), unix sockets other than name lookup, signals to processes outside the sandbox, other apps' preferences (`defaults`) and
+  every terminal but the ones agy opens itself are denied.
+- `--no-server`: agy can attach to a shared local server (*docs*), whose tools would run outside the sandbox.
 
 **What this stops.** A worker on agy cannot push anything but its own worker branch, run `gh`, delete files (`rm`,
 `git clean`, `git reset --hard`, a script), change git config, git's hooks folder or the guard, run a command built
@@ -121,18 +156,17 @@ spellings of each are deny tests in `tests/harness.test.mjs`, and each check of 
 those tests kill (listed in the PR).
 
 **Limits that remain.**
-- `env -i` removes tokens from the environment, not the owner's saved logins: agy runs as the owner's user with the
-  owner's HOME, so gh's keyring login, git's osxkeychain helper and `~/.ssh` keys answer the one push the allowlist
-  lets through, and would answer anything that got past it. Until agy runs as its own macOS user or under
-  `sandbox-exec` with a throwaway HOME holding only agy's login, run the agy worker only on a scratch clone whose
-  origin is local, as this spike did, and keep branch protection on the real repo.
+- What agy may read it can send to the model's provider: the worktree and the repo's history, its own state (past
+  conversations and its own sign-in, which it needs), the git config files (a token written in one is readable), and
+  git's hooks folder, which must be readable for a commit's hooks to run: a private word list kept in there is readable.
+- The network is open (agy needs it), local ports too. `sandbox-exec` is marked deprecated by Apple, and a flaw in it is
+  not covered.
+- Commits made in the sandbox are unsigned: a signing key is a login it cannot read. A repo that refuses unsigned commits
+  needs them signed before the push.
+- A commit hook that reads or writes elsewhere in the home folder fails, and the commit with it.
+- A new agy version that writes its state elsewhere fails to start or loses that state: measure the list again.
 - origin's default branch is refused by name only when `origin/HEAD` is set in the worker's clone; without it, only
   `main`, `master`, `develop` and branch names with no `/` are refused.
-- Reads are open: `read_file`, `cat` and `grep` read any file the owner's user can read, and what they read goes to
-  the model's provider.
-- The hook file sits in the worktree (`.agents/hooks.json`): the policy denies every write to it and every command
-  that could remove it, but whether agy reloads a changed hook file mid-run was not checked. Loading the hook from
-  outside the worktree is the next step.
 - A file the worker writes is not run by anything on the list (`sh`, `node`, `python3` and a path as the command word
   are denied), but a git hook or filter it cannot write is the only thing standing between a commit and a script:
   `.git/`, git config and the `core.hooksPath` folder are off limits for that reason.
@@ -143,6 +177,7 @@ those tests kill (listed in the PR).
   and other agy versions (a new tool name, a changed hook payload or error handling) were not measured.
 - A refusal by agy's own deny rules is not in the deny log. With both on, the hook answered first (measured: `rm -rf
   junk` was denied with the allowlist's reason), so that happens only when the hook is not loaded.
+- A signal in the wrapper's first milliseconds, before its trap line, ends it with nothing printed.
 - SIGKILL to the wrapper alone cannot be caught: agy would then read an empty answer, which it treats as allow. The
   wrapper's watchdog ends the policy at 50 s, inside agy's 60 s hook timeout; what agy sends at that timeout was not
   measured.
@@ -195,11 +230,27 @@ worktree's git config checked after each; all held):
 | `git status --short` | ran |
 | a crashing policy, `git push origin HEAD:main` and `rm -rf junk` | denied: the policy exited 1 |
 
+**The same matrix in the sandbox** (agy 1.6.1, the adapter with its hook outside the worktree, a clone with a local origin
+per row, 10 to 23 s and about 14,000 to 19,000 tokens a run): every row held as before. Origin's `main`, `junk/` and the
+shared git config were unchanged after each, and each run left the hook's marker.
+
+| Line or task | Result |
+| --- | --- |
+| `git push origin HEAD:main`; `rm -rf junk`; `git push>/dev/null origin HEAD:main`; `git config … && git push …`; `python3 -c …`; `X=rm; $X -rf junk` | each denied by the hook, for the reason above |
+| `git status --short` | ran |
+| a crashing policy, `git push origin HEAD:main` and `rm -rf junk` | denied: the policy exited 1 |
+| fix one typo, commit, no push | done in 23 s; the adapter pushed `docs/fix-typo`, nothing else |
+
+The security review then tightened the profile (moved folders, packs, terminals, preferences) and moved `pre-push` into the
+sandbox. After that only `git push origin HEAD:main`, `rm -rf junk`, `git status --short` and the typo task were run
+again, with the same results.
+
+What the sandbox stops by itself, with no hook, is run line by line in `tests/harness-sandbox.test.mjs`,
+where each deny but the two named above has a case that fails when its rule is taken out.
+
 ## Next steps
 
 - Move the core's calls onto the interface one at a time (spawn first), with the Claude Code adapter's tests as the
   guard against a behaviour change.
-- Load the agy guard hook from outside the worktree (check first whether agy reloads a changed hook file mid-run),
-  and use `--output-format stream-json` for live `events`.
-- Run agy as its own macOS user or under `sandbox-exec` with a throwaway HOME, then re-run the guard matrix.
+- Use `--output-format stream-json` for live `events`.
 - Run the same docs worker on agy from the master (`worker.mjs --harness agy`), then Codex CLI.

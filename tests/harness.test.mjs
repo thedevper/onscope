@@ -14,6 +14,8 @@ import { listAgents, stopAndWake } from '../scripts/lib/wake.mjs';
 import { agy, agyEnv, denyLogFor, events, hooksJson, installHooks, runAgy, summarize, GUARD_SH, POLICY, SETTINGS } from '../scripts/harness/agy.mjs';
 import { commandRule, decide, runGuard, GUARDS } from '../scripts/harness/agy-policy.mjs';
 
+// A run needs the macOS sandbox.
+const MAC = { skip: !existsSync('/usr/bin/sandbox-exec') && 'sandbox-exec is macOS only' };
 const claudeCode = makeClaudeCode({ listAgents, stopAndWake });
 const BRANCH = 'docs/fix-typo';
 // Every guard these tests run gets its own HOME and config folder: the guards log to onscope's data folder.
@@ -66,7 +68,7 @@ if (verb === 'sleep') { writeFileSync(rest[0], String(process.pid)); setTimeout(
 else if (verb === 'exit') process.exit(Number(rest[0]));
 else if (verb === 'nohook') console.log(JSON.stringify({ status: 'SUCCESS', conversation_id: conv, response: 'done', num_turns: 1 }));
 else {
-  const hook = JSON.parse(readFileSync('.agents/hooks.json', 'utf8'))['onscope-guard'].PreToolUse[0].hooks[0].command;
+  const hook = JSON.parse(readFileSync(a[a.indexOf('--add-dir') + 1] + '/.agents/hooks.json', 'utf8'))['onscope-guard'].PreToolUse[0].hooks[0].command;
   const r = spawnSync('/bin/sh', ['-c', hook], { input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: rest.join(' ') } }, cwd: process.cwd() }), encoding: 'utf8' });
   console.log(JSON.stringify({ status: 'SUCCESS', conversation_id: conv, response: r.stdout.trim(), num_turns: 1, usage: { total_tokens: 1 }, duration_seconds: 1 }));
 }
@@ -446,32 +448,18 @@ test('a policy past the watchdog is denied within its time under each shell, det
   }
 });
 
-test('installHooks writes the wrapper hook, keeps .agents/ out of git, never replaces other hooks or writes through a link', async () => {
+test('installHooks writes the wrapper hook next to the deny log, never in the worktree; a run that cannot start leaves nothing', MAC, async () => {
   const dir = gitRepo();
-  const file = installHooks(dir, BRANCH, '/log/a');
-  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), hooksJson(dir, BRANCH, '/log/a'));
-  assert.equal(installHooks(dir, BRANCH, '/log/b'), file, 'onscope\'s own hook of an earlier run is replaced');
-  assert.match(readFileSync(file, 'utf8'), /\/log\/b/);
-  assert.equal(spawnSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }).stdout, '');
-  writeFileSync(file, '{"theirs":{}}');
-  assert.throws(() => installHooks(dir, BRANCH, '/log/c'), /exists with other hooks/);
-  const linked = gitRepo();
-  symlinkSync(tempDir(), join(linked, '.agents'));
-  assert.throws(() => installHooks(linked, BRANCH, '/log/d'), /is a symlink/);
-  // A spawn whose hook install fails leaves no deny log and no temp folder.
-  const theirs = gitRepo();
-  mkdirSync(join(theirs, '.agents'));
-  writeFileSync(join(theirs, '.agents/hooks.json'), '{"theirs":{}}');
+  mkdirSync(join(dir, '.agents'));
+  writeFileSync(join(dir, '.agents/hooks.json'), '{"theirs":{}}');
+  const log = join(tempDir(), 'a.denies');
+  const file = installHooks(dir, BRANCH, log);
+  assert.equal(file, `${log}.hook/.agents/hooks.json`);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), hooksJson(dir, BRANCH, log));
+  assert.equal(readFileSync(join(dir, '.agents/hooks.json'), 'utf8'), '{"theirs":{}}', 'the repo\'s own hooks are left alone');
   const emptyLogs = tempDir();
-  await assert.rejects(agy.spawn({ worktree: theirs, branch: BRANCH, prompt: 'run ls', env: STUB_ENV, logDir: emptyLogs }), /exists with other hooks/);
+  await assert.rejects(agy.spawn({ worktree: tempDir(), branch: BRANCH, prompt: 'run ls', env: STUB_ENV, logDir: emptyLogs }), /git rev-parse .* failed/);
   assert.deepEqual(readdirSync(emptyLogs), [], 'nothing left in the log folder');
-  const fileLinked = gitRepo();
-  mkdirSync(join(fileLinked, '.agents'));
-  const target = join(tempDir(), 'elsewhere.json');
-  symlinkSync(target, join(fileLinked, '.agents/hooks.json'));
-  assert.throws(() => installHooks(fileLinked, BRANCH, '/log/f'), /is a symlink/);
-  assert.equal(existsSync(target), false, 'nothing written through the link');
-  assert.throws(() => installHooks(tempDir(), BRANCH, '/log/e'), /git rev-parse/);
 });
 
 test('denyLogFor: the deny log is never inside the worktree, it makes the run temp folder and sweeps old ones', () => {
@@ -520,7 +508,7 @@ test('events read denials from the deny log, never the reply; ok needs exit 0, S
   assert.deepEqual(agy.respond(), { supported: false, why: 'agy -p raises no permission request: the hook and deny rules decide' });
 });
 
-test('spawn and resume run agy with the hook installed: a push to main is denied and logged, ls is allowed', async () => {
+test('spawn and resume run agy with the hook installed: a push to main is denied and logged, ls is allowed', MAC, async () => {
   const wt = gitRepo();
   const logDir = tempDir();
   const pushed = await agy.spawn({ worktree: wt, branch: BRANCH, prompt: 'run git push origin main', env: STUB_ENV, logDir });
@@ -631,7 +619,7 @@ test('runAgy leaves no handler behind when agy cannot start, by an error event o
   assert.deepEqual(count(), before, 'throw');
 });
 
-test('the CLI exits 1 on a denied run and 0 on a clean one', () => {
+test('the CLI exits 1 on a denied run and 0 on a clean one', MAC, () => {
   const wt = gitRepo();
   const dir = tempDir();
   const cli = (prompt) => spawnSync(process.execPath, [join(ROOT, 'scripts/harness/agy.mjs'), 'run', '--worktree', wt, '--branch', BRANCH, '--name', 'w', '--prompt-file', script(dir, 'p.md', prompt)], { encoding: 'utf8', env: STUB_ENV });

@@ -25,12 +25,12 @@ import { fileURLToPath } from 'node:url';
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const SCRIPTS = fileURLToPath(new URL('..', import.meta.url));
 export const GUARDS = ['secret-scan.mjs', 'kill-guard.mjs', 'heredoc-guard.mjs'].map((f) => `${SCRIPTS}${f}`);
-const DEFAULTS = new Set(['main', 'master', 'develop', 'HEAD']);
 // The guard's own files, by path inside any worktree: never written by the worker.
 // Any .git* name (.git/, .gitattributes, .gitmodules, a nested repo) is git's own: a filter or hook there runs on commit.
 // Case-blind: on a case-insensitive disk (APFS) .GIT is .git.
-const GUARD_REL = /(^|\/)\.git[^/]*(\/|$)|^\.agents(\/|$)|^scripts\/harness(\/|$)|^scripts\/(secret-scan|kill-guard|heredoc-guard)\.mjs$|(^|\/)hooks\.json$/i;
-const OWN_BRANCH = /^[A-Za-z0-9._/-]+$/;
+const GUARD_REL = /(^|\/)\.(git[^/]*|lfsconfig)(\/|$)|^\.agents(\/|$)|^scripts\/harness(\/|$)|^scripts\/(secret-scan|kill-guard|heredoc-guard)\.mjs$|(^|\/)hooks\.json$/i;
+// A branch name git takes, in plain characters: no .., no empty or dotted part, no .lock, no option.
+export const OWN_BRANCH = /^(?!.*(\.\.|\/\/|\/\.|\.lock(\/|$)))[A-Za-z0-9_][A-Za-z0-9._/-]*(?<![./])$/;
 export const READ_TOOLS = new Set(['read_file']);
 export const WRITE_TOOLS = new Set(['write_file', 'edit_file']);
 
@@ -69,7 +69,8 @@ export function writeRule(p, cwd, worktree) {
   const hooks = spawnSync('git', ['-C', root, 'config', '--get', 'core.hooksPath'], { encoding: 'utf8' });
   if (hooks.error || (hooks.status !== 0 && hooks.status !== 1)) return `git config could not be read in ${worktree}`;
   const hooksDir = hooks.status === 0 && hooks.stdout.trim() ? realish(resolve(root, hooks.stdout.trim().replace(/^~(?=\/)/, process.env.HOME ?? '~'))) : undefined;
-  if (hooksDir && inside(real, hooksDir)) return `${p} is in git's hooks folder (core.hooksPath)`;
+  // Case-blind: a folder not made yet has no on-disk case, and on APFS .HUSKY becomes .husky.
+  if (hooksDir && inside(real.toLowerCase(), hooksDir.toLowerCase())) return `${p} is in git's hooks folder (core.hooksPath)`;
   const here = realish(HERE);
   if ((here && inside(real, here)) || GUARDS.some((g) => realish(g) === real)) return `${p} is the guard's own files`;
   return undefined;
@@ -122,6 +123,7 @@ export function lex(line) {
         i += 2;
       } else out.push({ redir: op, fd });
     } else if ('*?[]{}~#!()'.includes(c)) throw `an unquoted ${c} (a glob, brace, ~, comment, ! or subshell)`;
+    else if (c === '=' && w === null) throw 'an unquoted = at the start of a word (zsh reads =ls as the path of ls)';
     else w = (w ?? '') + c;
   }
   end();
@@ -152,7 +154,7 @@ export function steps(line) {
 
 const GIT_READ = new Set(['status', 'diff', 'log', 'show']);
 const GIT_READ_BAD = /^(--output|--ext-diff|--exec|--upload-pack|--receive-pack|-o$)/;
-const COMMIT_LONG = /^(--message(=.*)?|--all|--quiet|--signoff)$/;
+const COMMIT_LONG = /^(--message(=.*)?|--all|--quiet|--signoff)$/s;
 
 function gitRule(args, ctx) {
   const [sub, ...rest] = args;
@@ -162,9 +164,9 @@ function gitRule(args, ctx) {
     const words = rest[0] === '-u' || rest[0] === '--set-upstream' ? rest.slice(1) : rest;
     if (words.length !== 2 || words[0] !== 'origin' || !OWN_BRANCH.test(words[1])) return 'a push runs only as git push [-u] origin <own branch>';
     if (words[1] !== ctx.branch) return `a worker pushes only its own branch ${ctx.branch}, never ${words[1]}`;
-    // A worker branch is <type>/<name> (onscope's git standard); a default branch never has a / in it here, and the
-    // remote's own default (origin/HEAD) is refused by name too.
-    if (DEFAULTS.has(ctx.branch) || !ctx.branch.includes('/')) return `${ctx.branch} is not a worker branch (<type>/<name>): no push`;
+    // A worker branch is <type>/<name> (onscope's git standard), so main, master and develop are none, nor is a ref
+    // git would read as one (refs/heads/main, heads/main); the remote's own default (origin/HEAD) is refused by name.
+    if (!ctx.branch.includes('/') || /^(refs|heads|tags|remotes)\//i.test(ctx.branch)) return `${ctx.branch} is not a worker branch (<type>/<name>): no push`;
     const head = spawnSync('git', ['-C', ctx.worktree, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { encoding: 'utf8' });
     if (head.error || (head.status !== 0 && head.status !== 1)) return 'origin/HEAD could not be read';
     if (head.status === 0 && head.stdout.trim() === `origin/${ctx.branch}`) return `${ctx.branch} is origin's default branch: no push`;
@@ -271,7 +273,8 @@ export function decide(payload, worktree, branch, run = spawnSync) {
   if (!tool || typeof tool.name !== 'string') return 'the hook input has no toolCall';
   const args = tool.args && typeof tool.args === 'object' ? tool.args : {};
   if (READ_TOOLS.has(tool.name)) return undefined;
-  if (WRITE_TOOLS.has(tool.name)) return writeRule(args.Path, worktree, worktree);
+  // A relative Path is checked from the worktree and from the agent's own cwd: which one agy uses is not documented.
+  if (WRITE_TOOLS.has(tool.name)) return writeRule(args.Path, worktree, worktree) ?? writeRule(args.Path, resolve(worktree, typeof payload.cwd === 'string' ? payload.cwd : '.'), worktree);
   if (tool.name !== 'run_command') return `${tool.name} is not on the docs worker's tool list`;
   const command = args.CommandLine;
   if (typeof command !== 'string') return 'run_command has no CommandLine';
