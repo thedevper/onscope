@@ -1,0 +1,262 @@
+{
+  "heads": [
+    {
+      "id": "pr1238",
+      "pr": 1238,
+      "base": "c741884f768471847e048ade96b87ace181c6dbb",
+      "head": "bcda56989423d2f3b7328f3e92fbfed6baa039b1",
+      "destination": "The master pane shows, under a request that waits in the pane, the approvals judge's reason (or failure) for not allowing it, read from approvals.jsonl deny lines written by the judge (by: \"judge\", decision: \"deny\") that judged() in scripts/broker.mjs writes. Display only: it never answers, changes or dedupes a request.",
+      "bugs": [
+        {
+          "id": "second-reason",
+          "kind": "two-side",
+          "at": "mods/lib/judge-reason.mjs:58",
+          "text": "When the second model denies or fails, the pane shows the first model's reason for allowing as the reason for not allowing: the writer puts the real reason under second.*, the reader ignores it."
+        },
+        {
+          "id": "trim",
+          "kind": "two-side",
+          "at": "mods/lib/judge-reason.mjs:24",
+          "text": "The stored request text is trimmed and the computed one is not, so a command ending in whitespace, or cut at a space, shows no reason."
+        },
+        {
+          "id": "c1",
+          "kind": "input",
+          "at": "mods/lib/judge-reason.mjs:11",
+          "text": "C1 control characters (U+0080-009F) in a model's reason reach the terminal."
+        },
+        {
+          "id": "match-window",
+          "kind": "logic",
+          "at": "mods/lib/judge-reason.mjs:53",
+          "text": "The 330 s lead window and the no-id branch can attach an older deny line to a new request."
+        },
+        {
+          "id": "failed-label",
+          "kind": "two-side",
+          "at": "mods/lib/judge-reason.mjs:58",
+          "text": "A line written because the approvals switch changed (the judge allowed) is shown as 'judge failed'."
+        }
+      ]
+    },
+    {
+      "id": "pr1306",
+      "pr": 1306,
+      "base": "7a0e2942c16c3dfcd260fe5869619a59a4d6a88a",
+      "head": "43287ab0690058b1ff7cfc9b82f9c66bade72e91",
+      "destination": "Three fixes in the master's scripts. (1) worker.mjs --ask refuses, before the owner sees it, a merge question whose yes choice --go would later not read as a merge yes, and --go's refusal names the pressed label as the cause. (2) worker.mjs --pr reads a PR without passing GitHub's GraphQL node limit (a plain list, then one gh pr view). (3) worker.mjs --land accepts a merge made inside a merge script (its go never spent by the guard) once its own reads show the reviewed change is on origin's default branch, and spends the go then; a judged go stays refused.",
+      "bugs": [
+        {
+          "id": "ask-misses",
+          "kind": "two-side",
+          "at": "skills/master/scripts/lib/approve.mjs:413",
+          "text": "--ask only checks a question that starts with the merge word or whose first choice names a merge, so ordinary merge questions pass --ask and --go then refuses the yes."
+        },
+        {
+          "id": "ask-refuses",
+          "kind": "logic",
+          "at": "skills/master/scripts/lib/approve.mjs:413",
+          "text": "--ask refuses questions that ask no merge (merge conflict, merge main into it, merge strategy)."
+        },
+        {
+          "id": "go-blames-label",
+          "kind": "message",
+          "at": "skills/master/scripts/worker.mjs:2058",
+          "text": "--go blames the pressed label when the question (it names no merge) is the cause."
+        },
+        {
+          "id": "spent-on-fail",
+          "kind": "error-path",
+          "at": "skills/master/scripts/worker.mjs:1913",
+          "text": "The go is spent before the fast-forward; when the fast-forward fails nothing says the go is gone."
+        },
+        {
+          "id": "guard-race",
+          "kind": "race",
+          "at": "skills/master/scripts/worker.mjs:1913",
+          "text": "When the guard spends the go while --land reads, --land still ends the worker and prints that no push was seen."
+        }
+      ]
+    },
+    {
+      "id": "pr1291",
+      "pr": 1291,
+      "base": "118417bc435eb99cc6d56da9b97ece45c6b4a6c1",
+      "head": "1a749d0319d48e6ccaa868a5f4ceeb50eed1c1d1",
+      "destination": "The master needs far fewer calls per worker event, with nothing lost and no approval rule changed. A. Fewer wakes: the watch no longer exits for a worker past 200k soon after its start (that worker is told once by its inbox); one wake per report (--report prints the nudge only when no watch of the recorded master runs); --report --kind plan|done|blocked|note: a plan or note is held at most 5 minutes, done and blocked wake at once, no kind = done. B. Fewer calls: worker.mjs --pr <name> prints one block of facts, each read now, a failed read said as failed; --go ... --send sends the standard go line only when the go was recorded; --land <name> after the merge report verifies the merged tree is the reviewed head's, fast-forwards the main clone, then runs --reported and --end; any mismatch, dirty clone, unspent go or failed fetch ends nothing. Nothing here records a go, an approval or an end that today's checks would refuse.",
+      "bugs": [
+        {
+          "id": "pr-node-limit",
+          "kind": "escaped",
+          "at": "skills/master/scripts/worker.mjs",
+          "text": "--pr's gh query passes GitHub's node limit, so it fails for an ordinary PR (found after the merge)."
+        },
+        {
+          "id": "land-script-merge",
+          "kind": "escaped",
+          "at": "skills/master/scripts/worker.mjs",
+          "text": "--land refuses after a merge made by a script, whose go the guard never spends (found after the merge)."
+        },
+        {
+          "id": "land-weak",
+          "kind": "logic",
+          "at": "skills/master/scripts/worker.mjs:1806",
+          "text": "--land ends a worker whose merge landed changed or was reverted."
+        },
+        {
+          "id": "land-warn-ends",
+          "kind": "logic",
+          "at": "skills/master/scripts/worker.mjs:1811",
+          "text": "A mismatch prints a warning and still ends the worker."
+        },
+        {
+          "id": "carry-on-unnamed",
+          "kind": "two-side",
+          "at": "skills/master/scripts/lib/change-watch.mjs:160",
+          "text": "A worker that dies with only the unread carry-on note is named by no watch."
+        },
+        {
+          "id": "report-lost",
+          "kind": "race",
+          "at": "scripts/broker.mjs:1593",
+          "text": "A done report sent after the last inbox read and before the watch exits gets no nudge and no line."
+        },
+        {
+          "id": "context-hold",
+          "kind": "logic",
+          "at": "skills/master/scripts/cost.mjs:207",
+          "text": "After one carry-on note every later crossing of the context limit is held for good."
+        },
+        {
+          "id": "pr-trusts-gh",
+          "kind": "input",
+          "at": "skills/master/scripts/worker.mjs:1746",
+          "text": "--pr shows another branch owner's PR and prints check names raw, so a name can forge a line."
+        }
+      ]
+    },
+    {
+      "id": "pr1248",
+      "pr": 1248,
+      "base": "bb9d020a4957925de06f2028e9051f53675fdb9d",
+      "head": "057b2347f26a26a6d68aa89dcf0f27dae1029f93",
+      "destination": "The approvals judge may allow a production deploy only when code verified it: the owner declared the exact command, rollback and health check in broker.json judge.deploys (pinned by sha256), the tests ledger holds a pass for HEAD's tree, and HEAD equals the remote default branch head. It may allow a permanent delete only after the broker itself made and verified a backup just before recording the allow. One missing means a deny naming it. Switch off: behaviour unchanged. It does not stop a declared deploy that is itself bad; the tests ledger and git config are worker-writable (a known limit).",
+      "bugs": [
+        {
+          "id": "replace-ref",
+          "kind": "input",
+          "at": "scripts/lib/judge-deploys.mjs:20",
+          "text": "git replace lets unmerged code pass 'HEAD is the default branch head'."
+        },
+        {
+          "id": "ignored-input",
+          "kind": "logic",
+          "at": "scripts/lib/judge-deploys.mjs:107",
+          "text": "An ignored, untracked file a declared command names is not pinned and passes."
+        },
+        {
+          "id": "backup-committable",
+          "kind": "logic",
+          "at": "scripts/lib/judge-backup.mjs:192",
+          "text": "A whitelist .gitignore lets the backup, secrets included, be committed."
+        },
+        {
+          "id": "case-collision",
+          "kind": "platform",
+          "at": "scripts/lib/judge-backup.mjs:221",
+          "text": "Staged paths that differ only in case overwrite each other in the backup, which still passes."
+        }
+      ]
+    },
+    {
+      "id": "pr1300",
+      "pr": 1300,
+      "base": "f3c821c77e055ffe0565dec4dd0be09f5f5376c0",
+      "head": "82ee10437358db99f32503ac45c0e255655965b2",
+      "destination": "A batch of PRs is checked together before its reviews start (skills/review/scripts/combine.mjs), a PR made from stacked PRs gets its own whole review, a contract between two sides is run or named unchecked, no PR is called ready early. The script must leave the main clone unchanged, must not be able to push, must never print green on a failed read, a conflict or a red base, must blame the right PR, must refuse a fork's PR unless told, and must always remove its temp folder and end what the check started. Prompt text stays inside the skill size limits, with no rule lost by the rewording.",
+      "bugs": [
+        {
+          "id": "modules-write",
+          "kind": "logic",
+          "at": "skills/review/scripts/combine.mjs:117",
+          "text": "A check writes through node_modules links into the owner's checkout."
+        },
+        {
+          "id": "readonly-temp",
+          "kind": "error-path",
+          "at": "skills/review/scripts/combine.mjs:145",
+          "text": "A read-only folder left by the check keeps the temp clone and turns green into exit 1."
+        },
+        {
+          "id": "find-flaky",
+          "kind": "logic",
+          "at": "skills/review/scripts/combine.mjs:231",
+          "text": "--find blames the last PR for a check that failed once by chance."
+        },
+        {
+          "id": "old-code",
+          "kind": "two-side",
+          "at": "skills/review/scripts/combine.mjs:117",
+          "text": "An installed package loads the owner's old workspace package by its real path."
+        },
+        {
+          "id": "no-deadline",
+          "kind": "error-path",
+          "at": "skills/review/scripts/combine.mjs:29",
+          "text": "git, gh and the check have no time limit."
+        },
+        {
+          "id": "check-option",
+          "kind": "input",
+          "at": "skills/review/scripts/combine.mjs:49",
+          "text": "--check takes the next option as its command."
+        }
+      ]
+    },
+    {
+      "id": "pr1303",
+      "pr": 1303,
+      "base": "f3c821c77e055ffe0565dec4dd0be09f5f5376c0",
+      "head": "2479f610db908a0e5a2698724010b1f04c97a0c4",
+      "destination": "The approvals switch is judge by default for every user instead of ask. A stored ask (or any stored approvals switch) keeps winning, and a switch file that is broken or out of reach reads as ask. The default judge has no send pattern, no monthly line, and gives no declared deploy, merge or spend: production, new money and sending to others still wait for the user. The user is told once per machine, with how to turn it off.",
+      "bugs": [
+        {
+          "id": "moved-worktree",
+          "kind": "two-side",
+          "at": "scripts/broker.mjs:1071",
+          "text": "A moved worktree turns a domain ask into the default judge (only repo switches are guarded)."
+        },
+        {
+          "id": "renamed-repo",
+          "kind": "logic",
+          "at": "scripts/safety.mjs:244",
+          "text": "A stored ask of a renamed repo or an empty folder list reads as the default judge."
+        },
+        {
+          "id": "malformed-entry",
+          "kind": "input",
+          "at": "scripts/broker.mjs:1071",
+          "text": "A repo entry that is no object is not counted as a switch."
+        },
+        {
+          "id": "undo-stores-judge",
+          "kind": "logic",
+          "at": "scripts/safety.mjs:657",
+          "text": "The printed undo of ask stores an owner judge switch, which counts more than the default."
+        },
+        {
+          "id": "stale-docs",
+          "kind": "two-side",
+          "at": "docs/judge.md:601",
+          "text": "docs/judge.md and docs/formats.md still state the old default."
+        },
+        {
+          "id": "notice-used-up",
+          "kind": "logic",
+          "at": "scripts/session-start.mjs:218",
+          "text": "A headless session uses up the once-per-machine notice, so the owner is never told."
+        }
+      ]
+    }
+  ]
+}

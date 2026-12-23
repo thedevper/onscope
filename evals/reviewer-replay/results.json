@@ -1,0 +1,32 @@
+{
+  "notes": "tokens = input + cache creation + output; cache reads are left out. recorded = a review that ran on this head at the time; blind = run for this set by run.mjs on claude-opus-5-6. false = findings judged wrong or unreachable by reading the code; null = not judged. unprompted = a recorded Claude review whose prompt asked about no specific risk.",
+  "runs": [
+    { "head": "pr1238", "reviewer": "lens", "source": "recorded", "model": "claude-sonnet-5-5", "caught": ["second-reason", "trim", "c1", "match-window"], "false": 0, "tokens": 65431, "minutes": 1.3 },
+    { "head": "pr1238", "reviewer": "second-reviewer", "source": "recorded", "model": "claude-fable-5-2", "caught": ["second-reason", "c1", "match-window", "failed-label"], "unprompted": true, "false": 0, "tokens": 106623, "minutes": 3.3 },
+    { "head": "pr1238", "reviewer": "gemini", "source": "recorded", "model": "gemini-helium-high", "caught": ["trim"], "false": 2, "tokens": 47982, "minutes": 0.9 },
+    { "head": "pr1238", "reviewer": "own-pass", "source": "blind", "model": "claude-opus-5-6", "caught": ["second-reason", "trim", "c1"], "false": 0, "tokens": 91348, "minutes": 1.5 },
+    { "head": "pr1238", "reviewer": "security-review", "source": "blind", "model": "claude-opus-5-6", "caught": ["second-reason"], "false": 0, "tokens": 125573, "minutes": 1.5 },
+    { "head": "pr1306", "reviewer": "lens", "source": "recorded", "model": "claude-opus-5-6", "caught": ["ask-misses", "ask-refuses", "go-blames-label", "spent-on-fail", "guard-race"], "false": 0, "tokens": 170055, "minutes": 12.1 },
+    { "head": "pr1306", "reviewer": "second-reviewer", "source": "recorded", "model": "claude-fable-5-2", "caught": ["ask-misses", "ask-refuses", "go-blames-label", "spent-on-fail"], "false": 0, "tokens": 133951, "minutes": 9 },
+    { "head": "pr1306", "reviewer": "gemini", "source": "recorded", "model": "gemini-4-hydrogen-high", "caught": [], "false": 0, "tokens": 52200, "minutes": 0.9 },
+    { "head": "pr1306", "reviewer": "own-pass", "source": "blind", "model": "claude-opus-5-6", "caught": ["ask-misses", "ask-refuses", "go-blames-label", "spent-on-fail"], "false": 0, "tokens": 101146, "minutes": 3.9 },
+    { "head": "pr1306", "reviewer": "security-review", "source": "blind", "model": "claude-opus-5-6", "caught": ["ask-misses", "ask-refuses"], "false": 0, "tokens": 163499, "minutes": 4.6 },
+    { "head": "pr1248", "reviewer": "lens", "source": "recorded", "model": "claude-sonnet-5-6", "caught": ["replace-ref", "ignored-input", "backup-committable", "case-collision"], "false": 0, "tokens": 174215, "minutes": 16.1 },
+    { "head": "pr1248", "reviewer": "second-reviewer", "source": "recorded", "model": "claude-fable-5-2", "caught": [], "false": 0, "tokens": 139711, "minutes": 19.4 },
+    { "head": "pr1248", "reviewer": "gemini", "source": "recorded", "model": "gemini-helium-high", "caught": [], "false": 4, "tokens": 166116, "minutes": 2.2 },
+    { "head": "pr1248", "reviewer": "own-pass", "source": "blind", "model": "claude-opus-5-6", "caught": ["replace-ref", "ignored-input"], "false": null, "tokens": 196632, "minutes": 7.1 },
+    { "head": "pr1248", "reviewer": "security-review", "source": "blind", "model": "claude-opus-5-6", "caught": ["ignored-input"], "false": null, "tokens": 359899, "minutes": 6.1 },
+    { "head": "pr1291", "reviewer": "lens", "source": "recorded", "model": "claude-fable-5-2", "caught": ["land-weak", "land-warn-ends", "carry-on-unnamed", "report-lost", "context-hold", "pr-trusts-gh"], "false": 0, "tokens": 251065, "minutes": 26.2 },
+    { "head": "pr1291", "reviewer": "second-reviewer", "source": "blind", "model": "claude-fable-5-2", "caught": ["land-weak", "land-warn-ends", "report-lost"], "false": null, "tokens": 197210, "minutes": 15.4 },
+    { "head": "pr1291", "reviewer": "gemini", "source": "recorded", "model": "gemini-4-hydrogen-high", "caught": [], "false": 0, "tokens": 125087, "minutes": 1.9 },
+    { "head": "pr1291", "reviewer": "own-pass", "source": "blind", "model": "claude-opus-5-6", "caught": ["land-weak", "carry-on-unnamed", "pr-trusts-gh", "report-lost"], "false": null, "tokens": 214758, "minutes": 14.8 },
+    { "head": "pr1291", "reviewer": "security-review", "source": "blind", "model": "claude-opus-5-6", "caught": [], "false": 0, "tokens": 153220, "minutes": 1.7 },
+    { "head": "pr1300", "reviewer": "lens", "source": "recorded", "model": "claude-opus-5-6", "caught": ["modules-write", "readonly-temp", "find-flaky", "old-code", "no-deadline", "check-option"], "false": 0, "tokens": 149601, "minutes": 15.6 },
+    { "head": "pr1300", "reviewer": "gemini", "source": "recorded", "model": "gemini-4-hydrogen-high", "caught": [], "false": 0, "tokens": 72828, "minutes": 1.4 },
+    { "head": "pr1300", "reviewer": "own-pass", "source": "blind", "model": "claude-opus-5-6", "caught": ["modules-write", "readonly-temp"], "false": null, "tokens": 121781, "minutes": 18.8 },
+    { "head": "pr1300", "reviewer": "security-review", "source": "blind", "model": "claude-opus-5-6", "caught": ["modules-write", "old-code", "readonly-temp", "find-flaky"], "false": null, "tokens": 180225, "minutes": 4.7 },
+    { "head": "pr1303", "reviewer": "lens", "source": "recorded", "model": "claude-opus-5-6", "caught": ["moved-worktree", "renamed-repo", "malformed-entry", "undo-stores-judge", "stale-docs", "notice-used-up"], "false": 0, "tokens": 231592, "minutes": 11.3 },
+    { "head": "pr1303", "reviewer": "gemini", "source": "recorded", "model": "gemini-4-hydrogen-high", "caught": [], "false": 0, "tokens": 70884, "minutes": 1.1 },
+    { "head": "pr1303", "reviewer": "own-pass", "source": "blind", "model": "claude-opus-5-6", "caught": ["renamed-repo", "undo-stores-judge", "notice-used-up", "stale-docs"], "false": null, "tokens": 165201, "minutes": 2.9 }
+  ]
+}
