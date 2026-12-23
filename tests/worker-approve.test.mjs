@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { mergeLabel, mergeYes } from '../skills/master/scripts/lib/approve.mjs';
 import { setup, run, workers, listAgents, resumes, threadFile, NO_THREAD, PUSH_Q, approvals, pressRows, peerReady, MERGE_Q, inboxRows } from './lib/worker-fixture.mjs';
 
 // #763: a peer's message no longer hides an older yes, so a yes typed before an id was asked must not approve it.
@@ -222,6 +223,9 @@ test('--go says whether the merge deploys: no, the owner\'s allowed merge questi
     const r = run(s, ['--go', 'refund', head, '--deploys', id]);
     assert.equal(r.code, 1, id);
     assert.match(r.stderr, new RegExp(`no go: ${id} is no merge the owner allowed for refund`));
+    // #1294: an allow whose label is the cause names that label.
+    assert.equal(/with the choice "([^"]+)", which is not read/.exec(r.stderr)?.[1], { 'a-44444444': 'not yet' }[id]);
+    assert.equal(/whose question names no merge/.test(r.stderr), id === 'a-33333333', 'the question is the cause, not the choice');
   }
   // No production switch set: production asks, so full-control is refused.
   assert.match(run(s, ['--go', 'refund', head, '--deploys', 'full-control']).stderr, /no go: production is ask in .*, not FULL CONTROL/);
@@ -443,6 +447,62 @@ test('--ask makes the master\'s own [อนุมัติ] question that --pend
   writeFileSync(recs, `${JSON.stringify({ ...r, at: new Date(Date.now() - 10 * 60_000).toISOString() })}\n`);
   writeFileSync(join(s.data, 'asks.jsonl'), `${JSON.stringify({ ...rec, at: new Date().toISOString() })}\n`);
   assert.match(run(s, ['--pending']).stdout, new RegExp(`^refund ${id} question `, 'm'), 'a re-ask is a new question');
+});
+
+// #1294: the owner pressed a merge label --go does not read as a merge, so the same thing was asked twice.
+test('--ask refuses a merge yes that --go would refuse, naming a label it takes, and records nothing', () => {
+  const s = setup();
+  approvals(s);
+  for (const args of [
+    ['merge example-app #12?', 'merge #12 ขึ้นจริง', 'ยังไม่ merge'],
+    ['merge example-app #12? [merge #12 ขึ้นจริง | ยังไม่ merge]'],
+    ['merge example-app #12?', 'merge #13', 'wait'],
+    ['merge example-app #12?', 'go ahead', 'wait'],
+    ['merge example-app #12?', 'not yet', 'merge #12'],
+    ['ship example-app #12?', 'merge #12', 'wait'],
+  ]) {
+    const r = run(s, ['--ask', 'refund', ...args]);
+    assert.equal(r.code, 1, args.join(' '));
+    const [, label] = /such as "([^"]+)"/.exec(r.stderr) ?? [];
+    assert.equal(label, 'merge #12', r.stderr);
+    assert.equal(existsSync(join(s.data, 'asks.jsonl')), false);
+    assert.equal(run(s, ['--ask', 'refund', 'merge example-app #12?', label, 'wait']).code, 0, 'the label it names passes');
+    rmSync(join(s.data, 'asks.jsonl'));
+  }
+  // The question must name the merge too, or --go refuses the best label: the refusal gives one that does.
+  const ship = run(s, ['--ask', 'refund', 'ship example-app #12?', 'merge #12', 'wait']).stderr;
+  const [, asked] = /ask it as "([^"]+)"/.exec(ship) ?? [];
+  assert.ok(mergeYes(asked, 'merge #12'), ship);
+  // Two PRs in the question: no label with a number passes, so none is named.
+  assert.match(run(s, ['--ask', 'refund', 'merge #12 and #13?', 'merge #12', 'wait']).stderr, /such as "merge"/);
+  // A question that only mentions a merge is none.
+  for (const args of [['merge example-app #12?', 'merge #12 ขึ้น production', 'ยังไม่ merge'], ['run the migration before the merge of #12?', 'run it', 'wait'], ['merge example-app #12?']]) {
+    const r = run(s, ['--ask', 'refund', ...args]);
+    assert.equal(r.code, 0, r.stderr);
+  }
+});
+
+test('a question is a merge ask by what it asks, not by its first word; a yes --go reads, and a question that asks no merge, are left alone', () => {
+  const first = (q) => /\[([^|\]]*)/.exec(q)[1].trim();
+  for (const q of [
+    'Can I merge #12? [yes | wait]', 'ขอ merge #12 ขึ้น production? [ตกลง | ยังไม่]', 'ให้ merge #12 เลยไหม [ได้เลย | รอก่อน]', 'refund: merge #12? [yes | no]', 'PR #12 พร้อม merge ไหม [ใช่ | รอ]',
+    'merge PR 12 into main? [go | wait]', 'approve the merge of #12? [yes | no]', 'fix the merge guard first, then merge #12? [yes | no]', 'When CI is green, merge #12? [yes | no]', 'เมิร์จ #12 ไหม [เอา | รอ]',
+    'PR #7 is reviewed and green. Merge it? [do it | wait]', 'refund PR #7: squash-merge to main? [yes | no]', 'CI ผ่านแล้ว merge #7 ได้ไหม [ได้ | ยัง]', '#7 and #8 are ready, merge both? [both | none]', 'approve the merge of #7 into main? [yes | no]',
+    'squash and merge #12? [go ahead | wait]', 'ship #12? [merge | wait]', 'ship it? [merge #12 | wait]', 'merge refund into main? [yes | no]', 'merge #12 after #11? [yes | no]', 'merge #12 and #13? [yes | no]',
+  ]) {
+    const fix = mergeLabel(q, first(q));
+    assert.ok(fix, q);
+    assert.equal(mergeYes(q, first(q)), false, q);
+    for (const l of [fix.label, `${fix.label} ขึ้น production`]) assert.ok(mergeYes(fix.ask ?? q, l), `${q}: ${l}`);
+  }
+  for (const q of [
+    'bring #12 up to date how? [merge main into it | rebase]', 'delete the branch now or later? [delete after merge | keep]', 'merge conflict in #12: whose side? [ours | theirs]', 'which strategy for this repo? [squash | rebase]',
+    'the merge of #7 broke staging: roll back? [roll back | fix]', 'merge commit or squash for #7? [merge commit | squash]', 'who should review #7 before we merge? [refund | billing]', 'ลบ worktree หลัง PR #7 merge แล้วไหม [ลบ | เก็บ]',
+    'how should #12 land? [squash | rebase]', '#12: squash or rebase? [squash | rebase]', 'merge main into #12? [yes | no]', 'run the migration before the merge of #12? [run it | wait]', 'deploy docs after merge #12? [deploy | wait]',
+    'revert the merge of #12? [revert | keep]', 'turn on auto-merge for #12? [turn on | leave]', 'when do we merge #12? [tonight | tomorrow]', 'merge #12 แล้ว ลบ branch ไหม [ลบ | เก็บ]', 'ลบ branch หลัง merge #12 ไหม [ลบ | เก็บ]',
+    '#12 changes the merge script: ok? [ok | drop it]', 'which goes first, #12 or #13? [merge #12 first | merge #13 first]', 'tag v1.2.0? [tag | wait]',
+    'merge #12? [merge | wait]', 'merge #12? [merge #12 ขึ้น production | wait]', 'ขอ merge #12? [อนุมัติ merge | wait]',
+  ]) assert.equal(mergeLabel(q, first(q)), undefined, q);
 });
 
 test('--ask runs only in the master, for a registered worker, with a question and two choices or none', () => {

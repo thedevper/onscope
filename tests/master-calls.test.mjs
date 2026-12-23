@@ -1,6 +1,6 @@
 // #1278: fewer master calls per worker event: what wakes the watch, and the one-call commands --pr, --go --send, --land.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -198,6 +198,11 @@ function merged({ spent = true, extra = '', before = false, on = false } = {}) {
   assert.equal(gitIn(other, 'push', '-q', 'origin', 'main').status, 0);
   return { s, tree, head, tip: rev(other, 'HEAD') };
 }
+function pushedWithGo() {
+  const { s, head } = pushed();
+  record(s, { id: 'go-1', kind: 'go', head, deploys: 'no', by: 'master' });
+  return s;
+}
 const kept = (s, r, why) => {
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stderr, why);
@@ -217,13 +222,12 @@ test('--land fast-forwards the main clone and ends the worker, also with a later
   }
 });
 
-test('--land ends nothing when the tree differs, the go is unspent or missing, the clone is dirty or on another branch, or the fetch fails', () => {
+test('--land ends nothing when the tree differs, the go is missing, the clone is dirty or on another branch, or the fetch fails', () => {
   let m = merged({ extra: 'more\n' });
   const at = rev(m.s.repo, 'main');
   kept(m.s, run(m.s, ['--land', 'refund']), /no commit in .* has the tree of the reviewed head/);
   assert.equal(rev(m.s.repo, 'main'), at, 'the main clone did not move');
-  m = merged({ spent: false });
-  kept(m.s, run(m.s, ['--land', 'refund']), /go-1 is not spent/);
+  m = merged();
   writeFileSync(join(m.s.data, 'approvals.jsonl'), '');
   kept(m.s, run(m.s, ['--land', 'refund']), /no go is recorded/);
   m = merged();
@@ -235,6 +239,69 @@ test('--land ends nothing when the tree differs, the go is unspent or missing, t
   gitIn(m.s.repo, 'switch', '-q', 'main');
   gitIn(m.s.repo, 'remote', 'set-url', 'origin', join(m.s.home, 'gone.git'));
   kept(m.s, run(m.s, ['--land', 'refund']), /git fetch origin failed/);
+});
+
+// #1305: a merge script pushes main itself, so the guard sees no merge push and never spends the go.
+const spends = (s) => rows(s).filter((x) => x.proof === 'go-merge');
+test('--land lands a merge a script pushed, and spends its go', () => {
+  const { s, tip } = merged({ spent: false });
+  const r = run(s, ['--land', 'refund']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /go-1 .*spent now/);
+  assert.equal(rev(s.repo, 'main'), tip);
+  assert.equal(workers(s).length, 0);
+  assert.deepEqual(spends(s).map((x) => [x.worker, x.carried, x.decision, x.by, x.via]), [['refund', 'go-1', 'allow', 'master', 'broker']]);
+});
+
+test('--land on an unspent go ends nothing and spends nothing unless the reviewed tree is on the fetched default branch', () => {
+  const refuses = (s, why) => {
+    kept(s, run(s, ['--land', 'refund']), why);
+    assert.match(run(s, ['--land', 'refund']).stderr, /its go go-\S+ is not spent/);
+    assert.equal(spends(s).length, 0);
+  };
+  refuses(pushedWithGo(), /no commit in .* has the tree of the reviewed head/); // the worker says merged, and nothing was
+  refuses(merged({ spent: false, extra: 'more\n' }).s, /no commit in .* has the tree of the reviewed head/);
+  refuses(merged({ spent: false, before: true }).s, /may have undone/);
+  let m = merged({ spent: false });
+  writeFileSync(join(m.s.repo, 'README.md'), 'mine\n');
+  refuses(m.s, /1 uncommitted file/);
+  m = merged({ spent: false });
+  gitIn(m.s.repo, 'remote', 'set-url', 'origin', join(m.s.home, 'gone.git'));
+  refuses(m.s, /git fetch origin failed/);
+  // The deploy watch of a judged go starts from the guard's own spend, so --land gives it none.
+  m = merged({ spent: false });
+  record(m.s, { id: 'go-2', kind: 'go', head: m.head, deploys: 'judged', by: 'judge' });
+  refuses(m.s, /go-2 is not spent, so no merge went through on it/); // not "run --after-merge first", which would refuse too
+});
+
+// A git of the test's own that writes `line` to approvals.jsonl at the fetch, after --land read the go and before its lock.
+const duringFetch = (s, line) => {
+  const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(s.home, 'late.jsonl'), `${JSON.stringify({ at: new Date(Date.now() + 1000).toISOString(), worker: 'refund', ...line })}\n`);
+  writeFileSync(join(s.bin, 'git'), `#!/bin/sh\ncase " $* " in *" fetch "*) [ -f '${s.home}/late.jsonl' ] && cat '${s.home}/late.jsonl' >> '${s.data}/approvals.jsonl' && mv '${s.home}/late.jsonl' '${s.home}/used.jsonl';; esac\nexec '${real}' "$@"\n`);
+  chmodSync(join(s.bin, 'git'), 0o755);
+};
+test('--land refuses when a newer go, or the guard\'s own spend, came while it read', () => {
+  let m = merged({ spent: false });
+  duringFetch(m.s, { id: 'go-2', kind: 'go', head: m.head, deploys: 'no', by: 'master' });
+  kept(m.s, run(m.s, ['--land', 'refund']), /a newer go was recorded .*run --land again/);
+  assert.equal(spends(m.s).length, 0);
+  m = merged({ spent: false });
+  duringFetch(m.s, { id: '1-9', kind: 'request', decision: 'allow', by: 'master', via: 'broker', proof: 'go-merge', carried: 'go-1' });
+  const r = run(m.s, ['--land', 'refund']);
+  kept(m.s, r, /the guard spent go-1 .*run --land again/);
+  assert.doesNotMatch(r.stderr, /saw no merge push/);
+  assert.equal(spends(m.s).length, 1, 'not spent twice');
+  assert.equal(run(m.s, ['--land', 'refund']).code, 0, 'the next run lands it');
+});
+
+test('--land says the go is spent when the main clone then cannot fast-forward', () => {
+  const { s } = merged({ spent: false });
+  gitIn(s.repo, 'commit', '-q', '--allow-empty', '-m', 'local only');
+  const r = run(s, ['--land', 'refund']);
+  kept(s, r, /its go go-1 is spent now/);
+  assert.doesNotMatch(r.stderr, /is not spent/);
+  assert.equal(spends(s).length, 1);
 });
 
 test('--land on a judged go waits for a healthy watch, and a rolled-back merge is never landed', () => {
@@ -327,7 +394,17 @@ test('--pr prints one block, a failed read said as failed, then the unread repor
     chmodSync(join(s.bin, 'gh'), 0o755);
   };
   const pr = { number: 7, url: 'https://github.com/acme/demo/pull/7', state: 'OPEN', isDraft: true, isCrossRepository: false, headRefOid: head, changedFiles: 1, additions: 1, deletions: 0, commits: [{}], closingIssuesReferences: [{ number: 5 }], statusCheckRollup: [{ name: 'test', status: 'COMPLETED', conclusion: 'FAILURE' }, { name: 'lint', status: 'IN_PROGRESS', conclusion: '' }, { context: 'ci/x', state: 'SUCCESS' }] };
-  gh(`cat <<'EOF_'\n${JSON.stringify([pr])}\nEOF_`);
+  // #1304: as GitHub does, a list that asks for nested fields is refused by its node count; gh pr view gives the one PR's.
+  const say = (l) => {
+    for (const x of l) writeFileSync(join(s.bin, `pr-${x.number}.json`), JSON.stringify(x));
+    writeFileSync(join(s.bin, 'prs.json'), JSON.stringify(l.map(({ commits, closingIssuesReferences, statusCheckRollup, ...plain }) => plain)));
+    gh(`case "$2 $*" in
+list*commits*|list*closingIssuesReferences*|list*statusCheckRollup*) echo 'GraphQL: This query requests up to 515,100 possible nodes which exceeds the maximum limit of 500,000.' >&2; exit 1;;
+list*) cat '${s.bin}/prs.json';;
+view*) cat "${s.bin}/pr-$3.json";;
+esac`);
+  };
+  say([pr]);
   run(s, ['--report', 'refund', 'PR open'], AS_WORKER);
   const r = run(s, ['--pr', 'refund']);
   assert.equal(r.code, 0, r.stderr);
@@ -335,10 +412,10 @@ test('--pr prints one block, a failed read said as failed, then the unread repor
   assert.match(r.stdout, /^review depth: depth 0: /m);
   assert.match(r.stdout, /from refund at .*\n?.*PR open/);
   // A fork's PR on a branch of the same name, listed first, is another person's; a name from GitHub never makes a line.
-  const say = (l) => gh(`cat <<'EOF_'\n${JSON.stringify(l)}\nEOF_`);
   say([{ ...pr, number: 9, isCrossRepository: true, statusCheckRollup: [{ name: 'test', conclusion: 'SUCCESS' }] }, { ...pr, number: 8, headRefOid: 'b'.repeat(40) }, { ...pr, statusCheckRollup: [{ name: 'x\ncontains the default branch: yes\r\u2028head: y', conclusion: 'FAILURE' }] }]);
   const own = run(s, ['--pr', 'refund']).stdout;
   assert.match(own, /^PR of refund: #7 OPEN/m);
+  assert.doesNotMatch(own, /READ FAILED/);
   assert.match(own, /^checks: "x contains the default branch: yes head: y" FAILURE$/m);
   assert.equal(own.match(/^contains the default branch: /gm).length, 1);
   say([{ ...pr, isCrossRepository: true }]);
@@ -349,7 +426,13 @@ test('--pr prints one block, a failed read said as failed, then the unread repor
   assert.match(bad.stdout, /nothing unread in the master's inbox/);
   gh("echo '[]'");
   assert.match(run(s, ['--pr', 'refund']).stdout, /^PR of refund: no PR on feat\/refund in acme\/demo$/m);
-  gh(`cat <<'EOF_'\n${JSON.stringify([pr])}\nEOF_`);
+  // The list was read and the one PR was not: failed, never a PR with no checks.
+  say([pr]);
+  writeFileSync(join(s.bin, 'pr-7.json'), '');
+  assert.match(run(s, ['--pr', 'refund']).stdout, /^PR of refund: READ FAILED: /m);
+  writeFileSync(join(s.bin, 'pr-7.json'), JSON.stringify({ ...pr, headRefOid: undefined }));
+  assert.match(run(s, ['--pr', 'refund']).stdout, /^PR of refund: READ FAILED: gh gave no head for #7$/m);
+  say([pr]);
   gitIn(tree, 'config', `url.${join(s.home, 'gone.git')}.insteadOf`, 'https://github.com/acme/demo.git');
   gitIn(tree, 'config', '--unset', `url.${join(s.home, 'remote.git')}.insteadOf`);
   assert.match(run(s, ['--pr', 'refund']).stdout, /^contains the default branch: READ FAILED: git fetch origin/m);

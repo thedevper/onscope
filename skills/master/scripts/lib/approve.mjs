@@ -405,6 +405,39 @@ const mergeChoice = (label, asked) => {
 const askedWords = (question) => unTagged(String(question ?? '')).replace(/\[[^\]]*\|[^\]]*\][^[]*$/, '');
 export const mergeYes = (question, choice) => isMerge(askedWords(question))
   && (choice === undefined || mergeChoice(choiceLabel(choice), askedWords(question)));
+// #1294: for --ask, before the owner sees it: when the question asks to merge a PR and mergeYes refuses its yes choice, a
+// { label } that passes, with { ask }, the question's words to use, when it names no merge itself; else undefined. It
+// only refuses an ask, and gives no yes: mergeYes alone does. A question asks to merge a PR when a merge word in it is the
+// act asked for (not "before the merge", "merge conflict", "merge main into it", "merge #12 แล้ว", nor who, when or how)
+// and it names a PR or the default branch as the target; or when its yes choice is the merge word, alone or with the PR.
+const NAMES_PR = /#\d+|\bPR\b/i;
+const INTO = /\b(?:into|to)\s+(?:main|master|production|live|the default branch)\b|(?:ขึ้น|เข้า)\s*(?:main|master|production|live)/i;
+const NO_ACT_BEFORE = /(?:(?<!squash)[-./]|\b(?:before|after|until|once|on|at|auto|revert|undo|not|don'?t)\s+(?:(?:we|you|I|the|a)\s+)?|(?:ก่อน|หลัง(?:จาก)?|เมื่อ|ตอน|ไม่|อย่า)\s*)$/i;
+// "the merge of #7 broke staging" tells of one; "the merge of #7 into main" asks for it.
+const NO_ACT_AFTER = /^(?:[-/.]\w|\s+of\s+(?:PR\s*)?#\d+\s+(?!(?:to|into|now|today|at|in|on|until|before|after|and|or)\b)[a-z]|\s*(?:conflicts?|scripts?|guard|commit|base|queue|button|message|rules?|order|checks?|method|strategy)\b|\s+(?:origin\/)?(?:main|master|develop)\b|\s*(?:(?:PR\s*)?#\d+\s*)?แล้ว)/i;
+const WHICH = String.raw`\b(?:who|when|which|how|what|where|why)\b`;
+const WHICH_THAI = /ใคร|เมื่อไ(?:ร|หร่)|ยังไง|อย่างไร|(?:แบบ|อัน|ตัว)ไหน/;
+const asksMerge = (asked) => !WHICH_THAI.test(asked) && [...asked.matchAll(new RegExp(MERGE, 'gi'))].some((m) => {
+  const before = asked.slice(0, m.index);
+  const after = asked.slice(m.index + m[0].length);
+  if (/squash/i.test(m[0]) && (/\bor\s+$/i.test(before) || /^\s+or\b/i.test(after))) return false; // which way, not whether
+  return !NO_ACT_BEFORE.test(before) && !NO_ACT_AFTER.test(after) && !new RegExp(`${WHICH}[^,:;]*$`, 'i').test(before) && (NAMES_PR.test(asked) || INTO.test(after));
+});
+const choosesMerge = (asked, choice, others) => {
+  const head = MERGE_HEAD.exec(choice);
+  const rest = head && choice.slice(head[0].length);
+  if (!head || !/^\s*(?:$|(?:PR\s*)?#\d|PR\b)/i.test(rest) || !NAMES_PR.test(`${asked} ${choice}`)) return false;
+  // "squash or rebase?" picks a way, and so does a question of which or how.
+  return !WHICH_THAI.test(asked) && !new RegExp(WHICH, 'i').test(asked) && !(rest.trim() === '' && others.some((c) => /^rebase$/i.test(c)));
+};
+export const mergeLabel = (question, choice) => {
+  const asked = askedWords(question).trim();
+  const yes = choiceLabel(choice);
+  if (mergeYes(question, yes) || !(asksMerge(asked) || choosesMerge(asked, yes, choicesOf(question)))) return undefined;
+  const pr = ownPr(asked) ?? (NAMES_PR.test(asked) ? undefined : ownPr(yes));
+  const label = pr ? `merge #${pr}` : 'merge';
+  return isMerge(asked) ? { label } : { label, ask: pr ? `merge PR #${pr}?` : 'merge these PRs?' };
+};
 // #1135: when a merge yes lapses, as ms, if its question names a window: a range ("05:00-12:00", "05:00 ถึง 12:00")
 // ends at its end, "until"/"ถึง"/"ก่อน" a time at that time, "at"/"ตอน"/"เวลา" a time an hour after it. Times are the
 // master's local time (as the owner reads the pane), HH:MM only; the day is a YYYY-MM-DD before the time, else a weekday

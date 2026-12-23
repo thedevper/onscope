@@ -123,7 +123,7 @@ import { bgArgs, claudeCode } from '../../../scripts/harness/claude-code.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
@@ -1785,13 +1785,26 @@ async function prBlock(name) {
     if (!branch) throw new Error('its worktree is on no branch (detached HEAD)');
     const repo = githubRepo(git(['-C', w.worktree, 'config', '--get', 'remote.origin.url']));
     if (!repo) throw new Error('origin is no GitHub repo');
-    const r = await runFor([which('gh'), 'pr', 'list', '-R', repo, '--head', branch, '--state', 'all', '--limit', '50', '--json', 'number,url,state,isDraft,isCrossRepository,headRefOid,changedFiles,additions,deletions,commits,closingIssuesReferences,statusCheckRollup'], 30_000);
-    if (r?.exitCode !== 0) throw new Error(r ? r.stderr.trim() || `gh exited ${r.exitCode}` : 'gh did not run or ran past 30 s');
+    // #1304: GitHub counts the limit times every nested list before it runs a query, and refuses 50 PRs with their
+    // commits, issues and checks: the list takes plain fields, and the one PR is read with the nested ones.
+    const gh = async (...args) => {
+      const r = await runFor([which('gh'), 'pr', ...args], 30_000);
+      if (r?.exitCode !== 0) throw new Error(r ? r.stderr.trim() || `gh exited ${r.exitCode}` : 'gh did not run or ran past 30 s');
+      return JSON.parse(r.stdout);
+    };
+    const all = await gh('list', '-R', repo, '--head', branch, '--state', 'all', '--limit', '50', '--json', 'number,state,isCrossRepository,headRefOid');
     // --head matches a fork's branch of the same name too: only this repo's own count, the one at the worktree's head first.
-    const list = JSON.parse(r.stdout).filter((x) => x.isCrossRepository === false && /^[0-9a-f]{40}$/.test(x.headRefOid));
+    const list = all.filter((x) => x.isCrossRepository === false && /^[0-9a-f]{40}$/.test(x.headRefOid));
     const at = git(['-C', w.worktree, 'rev-parse', 'HEAD']);
     pr = list.find((x) => x.state === 'OPEN' && x.headRefOid === at) ?? list.find((x) => x.state === 'OPEN') ?? list.find((x) => x.headRefOid === at) ?? list[0];
     if (!pr) why = `no PR on ${branch} in ${repo}`;
+    else {
+      const { number } = pr;
+      pr = undefined; // a failed read of it is no PR read, below
+      const one = await gh('view', String(Number(number)), '-R', repo, '--json', 'number,url,state,isDraft,headRefOid,changedFiles,additions,deletions,commits,closingIssuesReferences,statusCheckRollup');
+      if (!/^[0-9a-f]{40}$/.test(one?.headRefOid)) throw new Error(`gh gave no head for #${Number(number)}`);
+      pr = one;
+    }
   } catch (err) {
     why = `READ FAILED: ${String(err.message).split('\n')[0].slice(0, 200)}`;
   }
@@ -1832,10 +1845,15 @@ async function prBlock(name) {
 function land(name) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   if (!w) fail(`no worker named ${name}`);
-  const no = (why) => fail(`${name} was not landed: ${why}. Nothing was ended`);
+  let unspent = '';
+  const no = (why) => fail(`${name} was not landed: ${why}${unspent}. Nothing was ended`);
   const { go, spent, why } = latestGo(w);
   if (why) no(why);
-  if (!spent) no(`its go ${go.id} is not spent, so no merge went through on it`);
+  // #1305: the guard spends a go on the merge push it sees, never on one inside a merge script. So an unspent go is no
+  // refusal by itself: the reads below say whether the reviewed change is on origin's default branch, and only then is
+  // the go spent here. A judged go's deploy watch (--after-merge) starts from the guard's own spend: refused, as before.
+  if (!spent && go.deploys === JUDGED) no(`its go ${go.id} is not spent, so no merge went through on it`);
+  if (!spent) unspent = ` (its go ${go.id} is not spent either: the guard saw no merge push on it)`;
   if (go.reverts) no(`its merge was rolled back (${go.id} reverts ${go.reverts})`);
   if (go.deploys === JUDGED && !transcriptEntries(join(D, APPROVALS_FILE)).some((r) => r?.worker === name && r.kind === WATCH && r.carried === go.id && r.result === 'healthy')) no(`the judge gave its go and no watch of the deploy ended healthy: run ${afterMerge(name)} first`);
   let main;
@@ -1886,6 +1904,21 @@ function land(name) {
     if (dirty.length) no(`the main clone ${main} has ${dirty.length} uncommitted file${dirty.length > 1 ? 's' : ''} (${dirty.slice(0, 3).join(', ')})`);
     const on = at('branch', '--show-current');
     if (on !== ref.slice('origin/'.length)) no(`the main clone ${main} is on ${on || 'no branch'}, not ${ref.slice('origin/'.length)}`);
+    // Spent before anything moves, so the go cannot carry one more push. Read again under the lock the guard spends it in,
+    // and recorded as the guard's own spend is (via broker: no decision of the owner's, lastDecision).
+    if (!spent) {
+      const changed = withLock(join(D, APPROVALS_FILE), () => {
+        const now = latestGo(w);
+        if (now.go?.id !== go.id) return 'a newer go was recorded while it read';
+        if (now.spent) return `the guard spent ${go.id} while it read`;
+        recordApproval(D, { at: new Date().toISOString(), worker: name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: `merge ${merged.slice(0, 12)} on ${ref}, pushed out of the guard's sight`, decision: 'allow', by: 'master', via: 'broker', proof: 'go-merge', carried: go.id });
+        return '';
+      });
+      unspent = '';
+      if (changed) no(`${changed}: run --land again`);
+      unspent = ` (its go ${go.id} is spent now: one more push needs a new go, --land does not)`;
+      note += `its go ${go.id} was not spent by a push the guard saw (a merge script), so it is spent now\n`;
+    }
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
     git(['-C', main, 'merge', '-q', '--ff-only', ref], false, 120_000, env); // the owner's own config: a filter such as LFS needs it
   } catch (err) {
@@ -2023,7 +2056,9 @@ function deployYes(name, w, said) {
   const picked = r?.choice ?? choicesOf(r?.what ?? '')[0];
   // #1138: the same merge-yes check --approved reads (mergeYes), so a press it recorded in any language is a go.
   if (!r || r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || !mergeYes(r.what, picked)) {
-    fail(`no go: ${said} is no merge the owner allowed for ${name} (${r ? `its last decision is ${r.decision} by ${r.by}${r.what ? ` on "${String(r.what).slice(0, 80)}"` : ''}` : 'no decision recorded for it'}): ${how}`);
+    // #1294: the owner's allow is there, and the question's words or the label they pressed is the cause.
+    const unread = !(r?.kind === 'question' && r.decision === 'allow' && r.by === 'owner') ? '' : !mergeYes(r.what) ? ', whose question names no merge' : `, with the choice "${picked}", which is not read as a yes to a merge`;
+    fail(`no go: ${said} is no merge the owner allowed for ${name} (${r ? `its last decision is ${r.decision} by ${r.by}${r.what ? ` on "${String(r.what).slice(0, 80)}"` : ''}${unread}` : 'no decision recorded for it'}): ${how}`);
   }
   // #864: once the question has left the thread, its allow counts for an hour, as --approved reads one (RELAY_MS): an
   // older yes may be for an earlier PR asked in the same words.
@@ -2096,6 +2131,9 @@ function askOwner(name, [question, ...given]) {
   if (choices.length && choicesOf(q).length) fail('the question already ends in [choices]: give them there or as arguments, not both');
   if (new Set(choices.map(choiceLabel)).size !== choices.length) fail('two choices are the same');
   const asked = `[อนุมัติ] ${q}${choices.length ? ` [${choices.join(' | ')}]` : ''}`;
+  const yes = choicesOf(asked)[0];
+  const fix = yes === undefined ? undefined : mergeLabel(asked, yes);
+  if (fix) fail(`--go would not read "${yes}" as the owner's yes to this merge, so the owner would be asked twice: ${fix.ask ? `ask it as "${fix.ask}" and ` : ''}give the yes first, such as "${fix.label}" (or "${fix.label} ขึ้น production"). Not asking to merge a PR? Reword it so it does not read as one`);
   // The worker's own question with the same words and choices, its spacing or (แนะนำ) marks aside, is this one: its id.
   const same = (x) => `${unTagged(x).replace(/\s*\[[^\]]*\|[^\]]*\][^[]*$/, '').replace(/\s+/g, ' ').trim()} [${choicesOf(x).join(' | ')}]`;
   const held = questionsOf(w).find((x) => same(x) === same(asked));
