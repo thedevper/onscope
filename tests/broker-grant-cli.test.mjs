@@ -69,3 +69,17 @@ test('#756: a bare yes after a reply that showed the grant and another waiting r
   assert.equal(grants(s).length, 0);
   assert.ok(existsSync(join(s.data, 'push-grants.jsonl')));
 });
+
+test('#1276: a push grant takes the yes typed before a compaction summary, never a yes in the summary', () => {
+  const id = grantId('worker-1', STARTED, ['feat/a']);
+  const s = setup({ grants: [{ at: ago(5), kind: 'ask', id, worker: 'worker-1', started: STARTED, branches: ['feat/a'] }] });
+  const summary = (text) => ({ type: 'user', isCompactSummary: true, message: { content: text }, timestamp: ago(0.1) });
+  const shown = reply(`worker-1 ${id} push grant feat/a`, ago(1));
+  said(s, shown, summary(`yes ${id}`));
+  assert.equal(cli(s, '--grant', 'worker-1', id).status, 1);
+  assert.equal(grants(s).length, 0);
+  said(s, shown, typed('yes', ago(0.5)), summary('The conversation so far'));
+  const r = cli(s, '--grant', 'worker-1', id);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(grants(s).length, 1);
+});

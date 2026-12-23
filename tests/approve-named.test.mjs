@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { orderProof, ownerProof, pressedProof, pushAsksLine, questionId } from '../skills/master/scripts/lib/approve.mjs';
+import { orderProof, ownerProof, paneProof, pressedProof, pushAsksLine, questionId, releaseOrder } from '../skills/master/scripts/lib/approve.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
@@ -344,4 +344,59 @@ test('#1201: a typed order to merge nothing or on a later day is no merge order 
   const order = (text) => orderProof([shown, { ...typed(text), timestamp: ts(3000) }], 'worker-a', now, { pr: '3' });
   for (const t of ['merge', 'merge worker-a', 'merge worker-a วันนี้', 'merge worker-a now, nothing else is open', 'merge worker-a in main', 'merge worker-a หน้า login']) assert.equal(order(t).ok, true, t);
   for (const t of ['merge none', 'merge, nothing', 'merge tomorrow', 'merge worker-a tonight', 'merge worker-a on Friday', 'merge worker-a พรุ่งนี้', 'merge วันจันทร์', 'merge worker-a คืนนี้', 'merge worker-a มะรืน', 'merge worker-a in an hour', 'merge worker-a in 2 days', 'merge worker-a in 30 minutes', 'merge worker-a at 18:00', 'merge worker-a ตอน 18:00', 'merge worker-a อีก 2 ชั่วโมง', 'merge worker-a อีกสองวัน', 'merge worker-a this weekend', 'merge worker-a this month', 'merge worker-a เย็นนี้', 'merge worker-a สัปดาห์หน้า', 'merge worker-a เดือนหน้า']) assert.match(order(t).why, /is not for now/, t);
+});
+
+// #1276: a compaction writes its summary as a user entry (isCompactSummary, no origin, no promptSource), and a typed /compact
+// writes two more after it (the shapes of 210 real summaries, Claude Code 2.1.331 to 2.1.357). None is a prompt: the owner's
+// yes before it still counts, and a yes inside the summary's text is nobody's yes.
+const summary = (text = 'This session is being continued from a previous conversation. The owner said: yes') => ({ type: 'user', isCompactSummary: true, isVisibleInTranscriptOnly: true, turnOrigin: 'human', message: { role: 'user', content: text }, timestamp: ts(500) });
+const compactRows = [
+  { type: 'user', isMeta: true, message: { content: '<local-command-caveat>The command below was run directly</local-command-caveat>' }, timestamp: ts(480) },
+  { type: 'user', message: { content: '<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>' }, timestamp: ts(470) },
+  { type: 'user', message: { content: '<local-command-stdout>\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m</local-command-stdout>' }, timestamp: ts(460) },
+];
+const alone = reply(`worker-a asks ${A}`);
+const proofOf = (...rows) => ownerProof(rows, A, 'worker-a', now, { workers: ['worker-a'], owners: { [A]: 'worker-a' } });
+
+test('#1276: a yes typed just before a compaction still approves, after an automatic one and a typed /compact', () => {
+  for (const said of ['yes', `yes ${A}`, 'worker-a อนุมัติ']) {
+    for (const [what, rows] of [['automatic', [summary()]], ['typed', [summary(), ...compactRows]], ['two', [summary(), summary()]]]) {
+      const r = proofOf(alone, typed(said), ...rows);
+      assert.equal(r.ok, true, `${said}, ${what}: ${r.why}`);
+      assert.equal(r.text, said);
+      assert.equal(r.skipped, true, 'an undated ask still reads the yes as possibly old');
+    }
+  }
+});
+
+test('#1276: the text of a compaction summary is never a yes, an order or a stop', () => {
+  for (const text of ['yes', 'อนุมัติ', `yes ${A}`, 'worker-a อนุมัติ']) {
+    // Even one that carried the owner's own origin: the mark alone makes it no prompt.
+    for (const s of [summary(text), { ...summary(text), origin: { kind: 'human' }, promptSource: 'typed' }]) {
+      assert.match(proofOf(alone, s).why, /holds no prompt/, text);
+      assert.equal(proofOf(alone, typed('what does it do?'), s).ok, false, text);
+      assert.equal(proofOf(alone, typed('no'), s).ok, false, text);
+    }
+  }
+  const own = (text) => ({ ...summary(text), origin: { kind: 'human' }, promptSource: 'typed' });
+  const ready = reply('worker-a PR #3 is ready to merge');
+  assert.equal(orderProof([ready, own('merge worker-a')], 'worker-a', now, { pr: '3' }).ok, false);
+  assert.equal(orderProof([ready, typed('merge worker-a'), own('stop')], 'worker-a', now, { pr: '3' }).ok, true);
+  assert.equal(releaseOrder([own('release 1.2.3')], 'v1.2.3', now).ok, false);
+  assert.equal(releaseOrder([typed('release 1.2.3'), own('wait')], 'v1.2.3', now).ok, true);
+  const q = '[อนุมัติ] run it? [run it | skip]';
+  assert.equal(paneProof([own('run it')], q, 'worker-a', now).decision, undefined);
+  assert.equal(paneProof([reply('run it?'), typed('yes'), summary('wait')], q, 'worker-a', now).decision, 'allow');
+});
+
+test('#1276: a later no, another command and a person\'s own text that looks like a /compact row still hide the yes', () => {
+  assert.equal(proofOf(alone, typed('yes'), summary(), typed('no')).ok, false);
+  assert.equal(proofOf(alone, typed('yes'), typed('wait'), summary()).ok, false);
+  const row = (content, over = {}) => ({ type: 'user', message: { content }, timestamp: ts(400), ...over });
+  const compact = (args) => `<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args>${args}</command-args>`;
+  assert.equal(proofOf(alone, typed('yes'), row(compact(''))).ok, true, 'the bare command, as the look-alikes below');
+  for (const r of [row(compact('and do not push yet')), row('<command-name>/clear</command-name>'), row('<local-command-stdout>ok</local-command-stdout>'), row('no <command-name>/compact</command-name>'),
+    row(compact(''), { origin: { kind: 'human' }, promptSource: 'typed' })]) {
+    assert.equal(proofOf(alone, typed('yes'), r).ok, false, JSON.stringify(r));
+  }
 });

@@ -244,6 +244,11 @@ test('every domain file the lens names exists, each one there is named, and each
   }
 });
 
+// 2026-12-23: a report cut at 10 findings read as complete, so the real ones past the cap were never fixed or carded.
+test('a report cut at 10 findings counts and names the real ones it left out', () => {
+  assert.match(lensText().split('## Report\n')[1] ?? '', /more than 10 real findings, one line after the tenth: `Left out: <N> more: <file>:<line>, …`, N the exact count and each one named/);
+});
+
 test('the report keeps the lines the review skill reads', () => {
   const report = lensText().split('## Report\n')[1] ?? '';
   assert.ok(report.includes('`1. [<lens name>: <bug kind>] <file>:<line> - <what is wrong, in one sentence> - <inside destination: yes | no>[; outside the threat model: <reason>]`'));

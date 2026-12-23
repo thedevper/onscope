@@ -465,3 +465,17 @@ test('--grant of an ask granted before it started says there is no open ask and 
   assert.doesNotMatch(r.stderr, /granted meanwhile/);
   assert.equal(records(s).filter((x) => x.kind === 'grant').length, 1);
 });
+
+test('#1276: a kill grant takes the yes typed before a compaction summary, never a yes in the summary', () => {
+  const s = setup();
+  const id = idOf(cli(s, ['--ask', String(helper.pid)]).stdout);
+  const summary = (text) => ({ ...typed(text), origin: undefined, promptSource: undefined, isCompactSummary: true });
+  const shown = reply(`${id} kill grant: one kill of pid ${helper.pid}. Yes?`);
+  said(s, shown, summary(`yes ${id}`));
+  assert.equal(cli(s, ['--grant', id]).status, 1);
+  assert.ok(!records(s).some((x) => x.kind === 'grant'));
+  said(s, shown, typed('yes'), summary('The conversation so far'));
+  const r = cli(s, ['--grant', id]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(records(s).some((x) => x.kind === 'grant'));
+});

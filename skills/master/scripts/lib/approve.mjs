@@ -79,7 +79,12 @@ export const pushAsksLine = (r) => (typeof r?.pushAsks === 'string' && r.pushAsk
 // context, reminders) are not prompts; a peer's message is (isMeta with origin peer), so it counts as the latest.
 // #425: a harness task notification (a background job ended) is Claude Code's, not anyone's message: no prompt, so one
 // that lands after the owner's yes or press never hides it.
-const isPrompt = (e) => e?.type === 'user' && !isResult(e) && !(e.isMeta === true && e.origin == null) && e.origin?.kind !== 'task-notification';
+// #1276: nor is a compaction: its summary (isCompactSummary, whatever its text says), and the two rows a typed /compact
+// leaves after it, the command and its output, which carry no origin (an owner's or a peer's own text always has one).
+// A /compact with words after it is a prompt: they are the owner's, and may take the yes back.
+const COMPACT_ROW = /^(?:<command-name>\/compact<\/command-name>\s*<command-message>compact<\/command-message>\s*<command-args>\s*<\/command-args>\s*$|<local-command-stdout>(?:\x1b\[\d+m)*Compacted\b)/;
+const isCompaction = (e) => e.isCompactSummary === true || (e.origin == null && e.promptSource === undefined && COMPACT_ROW.test(textOf(e.message?.content)));
+const isPrompt = (e) => e?.type === 'user' && !isResult(e) && !(e.isMeta === true && e.origin == null) && e.origin?.kind !== 'task-notification' && !isCompaction(e);
 // Approval-shaped: a yes, or one of these, once every id, the worker's name and the choice are taken out.
 const APPROVE_WORDS = new Set(['อนุมัติ', 'อนุมัติเลย', 'อนุมัติทั้งหมด', 'อนุญาต', 'approve', 'approved', 'approve all', 'allow', 'ทั้งหมด', 'all']);
 const ANY_ID = /\b(?:[0-9]{1,16}-[0-9]{1,10}|a-[0-9a-f]{8})\b/g;

@@ -857,3 +857,19 @@ test('#1122 --approve allow takes "<worker> อนุมัติ" for the worke
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual([a.records()[0].by, a.records()[0].decision], ['owner', 'allow']);
 });
+
+// #1276: the issue's repro, through --approve: the owner's yes, then a compaction summary.
+test('--approve allow takes the owner\'s yes when a compaction summary landed after it, and never a yes in the summary', () => {
+  const s = setup();
+  const a = approvals(s);
+  const summary = (text) => ({ type: 'user', isCompactSummary: true, isVisibleInTranscriptOnly: true, message: { role: 'user', content: text }, timestamp: new Date().toISOString() });
+  const asked = a.reply('refund asks to run git push (1763300000000-4242). อนุมัติไหม?');
+  a.say([asked, summary('yes 1763300000000-4242')]);
+  assert.equal(run(s, ['--approve', 'refund', a.req.id, 'allow']).code, 1);
+  assert.equal(a.decision(), null);
+  a.say([asked, a.prompt('อนุมัติ'), summary('This session is being continued from a previous conversation.')]);
+  const res = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(a.decision(), `allow ${a.req.nonce}`);
+  assert.equal(a.records()[0].prompt, 'อนุมัติ');
+});
