@@ -64,7 +64,15 @@ function hook({ recorded = MASTER, since = 5 * 60_000, env = { ONSCOPE_MASTER: '
   // This master's pane stamped once, then went quiet: the restart case. `never` leaves it out.
   const stale = () => writeFileSync(join(D, 'pane-events.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - STALE_MS - 60_000).toISOString(), kind: 'poll.alive', master: MASTER })}\n`);
   const go = (session = MASTER) => run(SCRIPT, { env: { HOME: home, CLAUDE_CONFIG_DIR: config, ...(process.env.CLAUDE_PLUGIN_ROOT && { CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT }), ...env }, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session ?? undefined, prompt: 'hi' }) });
-  return { D, go, stale };
+  // An installed orca-bridge of version `v`, as Claude Code records it.
+  const bridge = (v) => {
+    const root = join(config, 'plugins', 'cache', 'onscope', 'orca-bridge', v);
+    for (const d of ['scripts', '.claude-plugin']) mkdirSync(join(root, d), { recursive: true });
+    writeFileSync(join(root, 'scripts', 'orca.mjs'), '');
+    writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'orca-bridge', version: v }));
+    writeFileSync(join(config, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'orca-bridge@onscope': [{ scope: 'user', installPath: root }] } }));
+  };
+  return { D, go, stale, bridge };
 }
 
 test('in the master with no recent log line the hook adds the notice, naming the way back', () => {
@@ -146,7 +154,7 @@ test("the hook in a master whose pane is lost speaks though another master's pan
   assert.equal(contextOf(go().stdout), NOTICE);
 });
 
-// #753 round 2. B1: in an Orca tab restart.mjs --self resumes the same conversation, in an Orca chat or agent pane (#864: the shared inOrcaSession) it skips, and a desktop master has no
+// #753 round 2. B1: in an Orca tab with no orca-bridge that takes --fresh (#1278) restart.mjs --self starts no fresh master, in an Orca chat or agent pane (#864: the shared inOrcaSession) it skips, and a desktop master has no
 // restart, so there the notice asks the owner and names no restart. B2: one notice per master session, and a pane
 // never stamped in this session (its mods never loaded) is told apart from one that went stale: no restart for it.
 test('in an Orca tab or a desktop master the notice asks the owner and never names a restart', () => {
@@ -160,6 +168,17 @@ test('in an Orca tab or a desktop master the notice asks the owner and never nam
   const tmux = hook({ env: { ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'tmux', TMUX: '/tmp/t,1,0' } });
   tmux.stale();
   assert.equal(contextOf(tmux.go().stdout), NOTICE, 'tmux outside Orca restarts fresh');
+});
+
+test('in an Orca tab whose orca-bridge takes --fresh the notice names the fresh restart; an older one, a chat or a desktop master asks the owner (#1278)', () => {
+  const TAB = { ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'Orca' };
+  const CHAT = { ONSCOPE_MASTER: 'set', TERM_PROGRAM: '', CLAUDE_CODE_ENTRYPOINT: 'orca' };
+  for (const [env, v, want] of [[TAB, '0.2.10', NOTICE], [TAB, '0.10.0', NOTICE], [TAB, '0.2.9', OWNER_NOTICE], [CHAT, '0.2.10', OWNER_NOTICE], [{ TERM_PROGRAM: 'Orca' }, '0.2.10', OWNER_NOTICE]]) {
+    const h = hook({ env });
+    h.stale();
+    h.bridge(v);
+    assert.equal(contextOf(h.go().stdout), want, `${JSON.stringify(env)} ${v}`);
+  }
 });
 
 test('one notice per master session; a pane never stamped in it is told apart, with no restart', () => {

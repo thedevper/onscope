@@ -144,10 +144,10 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 > "restart and resume keeping the pane" (the owner, via the master's brief, 2026-11-30)
 
 - AC9.1 When the owner asks the master to restart, it writes a handoff into its thread, says in one line it comes back in the same pane, and ends its turn.
-- AC9.2 After the restart, the session in the same tmux pane, cmux surface or Orca tab is named `onscope-master` and holds the same conversation (its earlier messages are on screen).
+- AC9.2 After the restart, the session in the same tmux pane, cmux surface or Orca tab is named `onscope-master`. With `--self --thread <name>` it is a new session that names its handoff thread and goes on from its Next; with `--resume-same` it holds the same conversation (its earlier messages are on screen).
 - AC9.3 After the restart, the master pane shows again within 60 seconds, with the same workers on its board.
 - AC9.4 After the restart, the owner's answers and picks made before it are still in the pane (none of the answered questions comes back).
-- AC9.5 A restart of a master in an Orca tab opens a new tab named `onscope master` on the same conversation, and the old tab's claude has ended.
+- AC9.5 A restart of a master in an Orca tab opens a new tab named `onscope master`, as a fresh session with `--self --thread <name>` (orca-bridge 0.2.10 or later; an older one resumes the conversation and says so) and on the same conversation with `--resume-same`, and the old tab's claude has ended.
 - AC9.6 A non-master session asked to restart comes back in the same pane with the same name, model and permission mode it started with; when it cannot, it prints one line starting `restart: skipped:` that names what to type.
 - AC9.7 A new session opened with work pending says in one line where the work stopped and then waits: it makes no change until the owner says to go on.
 - AC9.8 A started worker's brief holds the whole handoff command `node <…>/map.mjs thread <domain> <thread> --session "${CLAUDE_CODE_SESSION_ID}" --next "…" --note "handoff: …"`; once its session wrote a note through it, `worker.mjs --fresh <name>` restarts it on the first run, also when the session wrote more notes after the handoff, and the new start's destination names those notes by time (#1130).

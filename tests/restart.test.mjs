@@ -280,8 +280,9 @@ test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also w
   assert.equal(real.code, 3);
   assert.match(real.stdout, /\norca restart pane=\n$/);
   assert.match(underClaude([...same, '--owner-asked'], env).stdout, /\norca restart --owner-asked pane=\n$/, "the owner's ask is passed on");
-  // A fresh restart (--thread) in Orca resumes the same conversation, and says so.
-  assert.match(underClaude(['--self', '--thread', 'main', '--dry-run'], env).stdout, /note: in Orca the master comes back on the same conversation \(--resume\), not as a fresh session\norca restart --dry-run pane=\n$/);
+  // An orca-bridge older than 0.2.10 has no --fresh (#1278): a fresh restart resumes the same conversation, and says so.
+  assert.match(underClaude(['--self', '--thread', 'main', '--dry-run'], env).stdout, /note: orca-bridge 0\.2\.8 cannot start a fresh session \(0\.2\.10 or later can\), so the master comes back on the same conversation \(--resume\)\norca restart --dry-run pane=\n$/);
+  assert.ok(!existsSync(join(env.ONSCOPE_MASTER, 'master-handoff.json')), 'a resumed master gets no handoff record');
   // TMUX inherited with no %N pane at all, or one of another shape (even where tmux would answer for it): not tmux.
   assert.match(underClaude([...same, '--dry-run'], { ...env, TMUX_PANE: '' }).stdout, /note: tmux pane \(none named\) does not run this master[^\n]*\norca restart --dry-run pane=\n$/);
   assert.match(underClaude([...same, '--dry-run'], { ...env, TMUX_PANE: 'x', FAKE_HOLD: '1' }).stdout, /note: tmux pane x does not run this master[^\n]*\norca restart --dry-run pane=\n$/);
@@ -308,6 +309,47 @@ test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also w
   assert.match(own.stdout, /^onscope-master: would run tmux 'respawn-pane' '-k' '-t' '%3' /, own.stdout);
   assert.ok(!/orca restart|tmux is not used/.test(own.stdout), own.stdout);
   assert.ok(readFileSync(join(dir, 'calls'), 'utf8').includes('show-environment'), 'its own tmux is read');
+});
+
+test('restart.mjs --self in an Orca tab starts a fresh master from a checked handoff, and keeps its record only while a tab may open (#1278)', () => {
+  const dir = tempDir();
+  const root = join(dir, '.claude', 'plugins', 'cache', 'onscope', 'orca-bridge', '0.2.10');
+  mkdirSync(join(root, 'scripts'), { recursive: true });
+  mkdirSync(join(root, '.claude-plugin'));
+  const env = { ...masterEnv({ TMUX: '', TMUX_PANE: '', CMUX_SURFACE_ID: '', TERM_PROGRAM: 'Orca' }), HOME: dir };
+  const handoff = join(env.ONSCOPE_MASTER, 'master-handoff.json');
+  // The fake says what it was given and whether the record was there before it ran, then ends as FAKE_EXIT says.
+  writeFileSync(join(root, 'scripts', 'orca.mjs'), "import { existsSync } from 'node:fs'; process.stdout.write(`orca ${process.argv.slice(2).join(' ')} record=${existsSync(process.env.ONSCOPE_MASTER + '/master-handoff.json')}\\n`); if (process.env.FAKE_EXIT === 'kill') process.kill(process.pid, 'SIGKILL'); process.exit(Number(process.env.FAKE_EXIT ?? 0));\n");
+  const version = (v) => writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'orca-bridge', ...(v && { version: v }) }));
+  version('0.2.10');
+  writeFileSync(join(dir, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'orca-bridge@onscope': [{ scope: 'user', installPath: root }] } }));
+  const restart = (args, extra = {}) => underClaude(['--self', ...args], { ...env, ...extra });
+  // No thread, or one with no handoff of this master: skipped as in tmux, orca-bridge never run.
+  assert.match(restart([]).stdout, /^onscope-master: skipped: a fresh restart needs --thread .*or restart with --resume-same\n$/);
+  assert.match(restart(['--thread', 'nope']).stdout, /^onscope-master: skipped: no thread nope in the map; [^\n]*\n$/);
+  assert.match(restart(['--thread', 'main'], { CLAUDE_CODE_SESSION_ID: '' }).stdout, /^onscope-master: skipped: this session's id is unknown\n$/);
+  assert.match(restart(['--thread', 'main'], { ONSCOPE_MASTER: '' }).stdout, /^onscope-master: skipped: this is not a master session\n$/);
+  assert.equal(run('skills/map/scripts/map.mjs', { args: ['init', 'work'], env }).code, 0);
+  const m = run('skills/map/scripts/map.mjs', { args: ['thread', 'work', 'main', '--session', SID, '--note', 'handoff: running: worker a'], env });
+  assert.equal(m.code, 0, m.stderr);
+  const dry = restart(['--thread', 'main', '--dry-run']);
+  assert.equal(dry.stdout, 'onscope-master: note: a fresh session (new id); it reads its handoff in thread:main\norca restart --fresh --dry-run record=false\n');
+  assert.ok(!existsSync(handoff), 'a dry run records nothing');
+  const r = restart(['--thread', 'main', '--owner-asked']);
+  assert.equal(r.code, 0, r.stdout);
+  assert.match(r.stdout, /\norca restart --fresh --owner-asked record=true\n$/, 'recorded before the tab opens');
+  const h = JSON.parse(readFileSync(handoff, 'utf8'));
+  assert.deepEqual({ ...h, at: undefined }, { from: SID, domain: 'work', thread: 'thread:main', at: undefined });
+  // No clear answer (exit 2) or orca.mjs killed: the tab may still open, so the record stays. A refusal: it goes.
+  for (const [exit, code, kept] of [['2', 2, true], ['kill', 1, true], ['1', 1, false]]) {
+    const x = restart(['--thread', 'main'], { FAKE_EXIT: exit });
+    assert.equal(x.code, code, x.stdout);
+    assert.equal(existsSync(handoff), kept, exit);
+  }
+  assert.equal(restart(['--resume-same']).stdout, 'orca restart record=false\n', '--resume-same is as before');
+  // A copy that names no version is not known to take --fresh.
+  version();
+  assert.match(restart(['--thread', 'main']).stdout, /note: orca-bridge of an unknown version cannot start a fresh session .*\norca restart record=false\n$/);
 });
 
 // #864 item 5: restart.mjs reads Orca by the shared inOrcaSession. A master in an Orca chat (no TERM_PROGRAM) is no

@@ -4,13 +4,15 @@
 //   node orca.mjs open --resume [<session id>] [--dry-run]   the same on an earlier master conversation (#1107): the id,
 //                                       else the one master-session.json recorded, else the newest titled onscope-master,
 //                                       with the permission mode it last ran with
-//   node orca.mjs restart [--dry-run] [--owner-asked]   run by the master itself: it comes back in a new tab there on the
-//                                       same conversation; never while its input box holds a draft (#1239), and with a box
-//                                       that cannot be read only with --owner-asked
+//   node orca.mjs restart [--fresh] [--dry-run] [--owner-asked]   run by the master itself: it comes back in a new tab
+//                                       there on the same conversation, or with --fresh as a new session (onscope's
+//                                       restart.mjs --self records its handoff first, #1278); never while its input box
+//                                       holds a draft (#1239), and with a box that cannot be read only with
+//                                       --owner-asked
 //   node orca.mjs bot install <template> [--bot <name>] [--dry-run]   a read-only bot template (bots/) as an Orca
 //                                       automation; --dry-run prints the orca call and runs nothing
 // Run open from a session that is not the master, after onscope's master is set up (`worker.mjs --master-settings` in the
-// master folder). Exit 0 opened (or printed), 1 not.
+// master folder). Exit 0 opened (or printed), 1 not, 2 (restart --fresh only) Orca did not say whether the tab opened.
 //
 // Standalone: Node's own modules only, nothing imported from onscope, so onscope runs as before without this plugin.
 // What it needs from onscope is its documented data (<config>/onscope/master-settings.json, master-session.json,
@@ -107,14 +109,18 @@ export function findRepo(repos, folder) {
 function orca(args) {
   const what = `orca ${args.slice(0, 2).join(' ')}`;
   const r = spawnSync(ORCA, [...args, '--json'], { env: { HOME: process.env.HOME ?? '', USER: process.env.USER ?? '', PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 30000 });
-  if (r.error) throw new Error(r.error.code === 'ENOENT' ? `Orca's CLI is not at ${ORCA}: install Orca (orca-bridge README)` : `${what} did not run: ${r.error.message}`);
+  // `refused`: Orca did not do it (no CLI, or its own ok: false). After any other failure (a timeout, a crash, an answer
+  // of another shape) it may have done it all the same.
+  if (r.error?.code === 'ENOENT') throw Object.assign(new Error(`Orca's CLI is not at ${ORCA}: install Orca (orca-bridge README)`), { refused: true });
+  if (r.error) throw new Error(`${what} did not run: ${r.error.message}`);
   let d;
   try {
     d = JSON.parse(r.stdout);
   } catch {
     throw new Error(`${what} failed (exit ${r.status}): ${(r.stderr || r.stdout).trim().split('\n')[0] || 'no output'}`);
   }
-  if (d?.ok !== true) throw new Error(`${what} failed: ${d?.error?.message ?? JSON.stringify(d?.error ?? d).slice(0, 300)}`);
+  if (d?.ok !== true) throw Object.assign(new Error(`${what} failed: ${d?.error?.message ?? JSON.stringify(d?.error ?? d).slice(0, 300)}`), { refused: d?.ok === false });
+  if (!d.result) throw new Error(`${what} answered ok with no result`);
   return d.result;
 }
 
@@ -156,17 +162,23 @@ function openTab(folder, line) {
   const at = real(folder);
   const found = findRepo(orca(['repo', 'list']).repos, at);
   const repo = found ?? orca(['repo', 'add', '--path', at, '--kind', 'folder']).repo;
-  const t = orca(['terminal', 'create', '--worktree', `path:${at}`, '--title', TITLE, '--command', line, '--focus']).terminal;
+  let t;
+  try {
+    t = orca(['terminal', 'create', '--worktree', `path:${at}`, '--title', TITLE, '--command', line, '--focus']).terminal;
+  } catch (e) {
+    throw Object.assign(e, { maybeOpened: !e.refused }); // a call before this one opens nothing, whatever it said
+  }
   return `tab "${TITLE}" in project ${repo?.displayName ?? folder}${found ? '' : ' (added it to Orca as a folder project)'}${repo?.hiddenAt ? ' (the project is hidden in Orca\'s sidebar: show it there)' : ''}, terminal ${t?.handle ?? 'unknown'}`;
 }
 
 const SESSION_ID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
 
-// onscope's start line with `flags` and `--resume <sid>` put in: before and after its own words, as a restart does.
+// onscope's start line with `flags` and, given a `sid`, `--resume <sid>` put in: before and after its own words, as a
+// restart does.
 function resumeLine(begin, flags, sid) {
   const tail = ' --name onscope-master';
   if (!begin.endsWith(tail) || !/^claude /.test(begin)) throw new Error(`onscope's start line is not claude … --name onscope-master: ${begin}`);
-  return `claude ${[...flags, begin.slice('claude '.length, -tail.length)].join(' ')} --resume ${sid}${tail}`;
+  return `claude ${[...flags, begin.slice('claude '.length, -tail.length)].join(' ')}${sid ? ` --resume ${sid}` : ''}${tail}`;
 }
 
 // An earlier master conversation of `folder`, from Claude Code's transcripts (<config>/projects/<folder, every
@@ -250,6 +262,10 @@ export function open({ dryRun = false, resume } = {}) {
 export const waitOld = (pid, start) =>
   `o() { set -- $(LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p ${pid} 2>/dev/null); [ "$*" = "${start}" ] || { [ -z "$*" ] && kill -0 ${pid} 2>/dev/null; }; }; sleep 2; if o; then kill -TERM ${pid} 2>/dev/null; n=0; while o && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; o && kill -KILL ${pid} 2>/dev/null; fi; while o; do sleep 0.5; done`;
 
+// The first step of a fresh restart's tab, before waitOld: with no claude on the PATH the new master would start with, it
+// says so and ends there, so the old master is not ended with none to follow it.
+const HAS_CLAUDE = `( ${CLEAN}; command -v claude ) >/dev/null 2>&1 || { echo "onscope: claude is not on this tab's PATH, so the old master was left running and no new one was started"; exit 1; }`;
+
 // The permission and model flags of a claude command line (ps's words), kept on a restart as onscope's restart.mjs keeps
 // them; a value that is not a plain word is left out. The model is quoted: a name like opus[1m] is a glob to sh.
 export function keptFlags(command) {
@@ -331,8 +347,10 @@ const psOf = (pid, field) => spawnSync('/bin/ps', ['-ww', '-o', `${field}=`, '-p
 // onscope's restart.mjs --self does in tmux or cmux. Its own session record is found by its claude process (the nearest
 // ancestor with a running record: after a /clear the record follows the conversation, CLAUDE_CODE_SESSION_ID may not).
 // onscope's start line with this claude's permission and model flags and --resume <its session id>, Orca's variables
-// cleaned (cleanLine), after the tab has ended this master (waitOld). Returns what it did.
-export function restart({ dryRun = false, ownerAsked = false } = {}) {
+// cleaned (cleanLine), after the tab has ended this master (waitOld). Returns what it did. `fresh` (#1278): the same
+// without --resume, so a new session starts; its handoff record is the caller's (onscope's restart.mjs), and exit code 2
+// tells it that Orca gave no clear answer, so the tab may still open and need that record.
+export function restart({ dryRun = false, ownerAsked = false, fresh = false } = {}) {
   if (!process.env.ONSCOPE_MASTER) throw new Error('this is not the master; open the master in Orca with orca.mjs open');
   if (process.env.TERM_PROGRAM !== 'Orca') throw new Error("this master does not run in an Orca tab; restart it with onscope's restart.mjs --self (the restart skill)");
   const { D, folder, live, master } = masterSetup();
@@ -359,9 +377,10 @@ export function restart({ dryRun = false, ownerAsked = false } = {}) {
   const before = readFileSync(settings, 'utf8');
   const begin = startLine(D, folder);
   const wrote = readFileSync(settings, 'utf8');
-  const resumed = resumeLine(begin, keptFlags(psOf(own.pid, 'command')), sid);
-  const line = cleanLine(resumed, process.env.CLAUDE_CONFIG_DIR, waitOld(own.pid, start));
-  if (dryRun) return `would restart the master in Orca, in ${folder}, on session ${sid}, with: ${line}`;
+  const next = resumeLine(begin, keptFlags(psOf(own.pid, 'command')), fresh ? undefined : sid);
+  const wait = waitOld(own.pid, start);
+  const line = cleanLine(next, process.env.CLAUDE_CONFIG_DIR, fresh ? `${HAS_CLAUDE}; ${wait}` : wait);
+  if (dryRun) return `would restart the master in Orca, in ${folder}, ${fresh ? 'as a fresh session' : `on session ${sid}`}, with: ${line}`;
   try {
     look();
   } catch (e) {
@@ -378,7 +397,14 @@ export function restart({ dryRun = false, ownerAsked = false } = {}) {
     }
     throw e;
   }
-  return `restarting the master in Orca: ${openTab(folder, line)}. In about 2 s it ends this master (pid ${own.pid}) and starts it there again with --resume ${sid}; this turn ends here. The old tab stays at its shell: close it once the new one is up.`;
+  let tab;
+  try {
+    tab = openTab(folder, line);
+  } catch (e) {
+    if (!fresh || !e.maybeOpened) throw e;
+    throw Object.assign(new Error(`${e.message}. Orca did not say whether the tab opened: if it did, it ends this master (pid ${own.pid}) in about 2 s and starts a fresh one there; look at Orca before another restart`), { exitCode: 2 });
+  }
+  return `restarting the master in Orca: ${tab}. In about 2 s it ends this master (pid ${own.pid}) and starts it there again ${fresh ? 'as a fresh session' : `with --resume ${sid}`}; this turn ends here. The old tab stays at its shell: close it once the new one is up.`;
 }
 
 // A read-only bot template (bots/<id>.json, README "Morning report bot") as the `orca automations create` arguments that
@@ -414,10 +440,10 @@ export function installBot(id, { bot, dryRun = false } = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const usage = 'usage: node orca.mjs open [--resume [<session id>]] [--dry-run] | restart [--dry-run] [--owner-asked] | bot install <template> [--bot <name>] [--dry-run]\n';
+  const usage = 'usage: node orca.mjs open [--resume [<session id>]] [--dry-run] | restart [--fresh] [--dry-run] [--owner-asked] | bot install <template> [--bot <name>] [--dry-run]\n';
   let a;
   try {
-    a = parseArgs({ allowPositionals: true, options: { 'dry-run': { type: 'boolean' }, 'owner-asked': { type: 'boolean' }, bot: { type: 'string' }, resume: { type: 'boolean' } } });
+    a = parseArgs({ allowPositionals: true, options: { 'dry-run': { type: 'boolean' }, 'owner-asked': { type: 'boolean' }, fresh: { type: 'boolean' }, bot: { type: 'string' }, resume: { type: 'boolean' } } });
   } catch {}
   const [cmd, ...pos] = a?.positionals ?? [];
   const dryRun = !!a?.values['dry-run'];
@@ -425,14 +451,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const isBot = cmd === 'bot' && pos[0] === 'install' && pos.length === 2 && !resume;
   // open --resume takes one optional session id; nothing else takes a positional.
   const isOpen = cmd === 'open' && pos.length <= (resume ? 1 : 0);
-  if (!a || !(isBot || isOpen || (cmd === 'restart' && !pos.length && !resume)) || (!isBot && a.values.bot !== undefined) || (cmd !== 'restart' && a.values['owner-asked'])) {
+  if (!a || !(isBot || isOpen || (cmd === 'restart' && !pos.length && !resume)) || (!isBot && a.values.bot !== undefined) || (cmd !== 'restart' && (a.values['owner-asked'] || a.values.fresh))) {
     process.stderr.write(usage);
     process.exit(1);
   }
   try {
-    process.stdout.write(`${isBot ? installBot(pos[1], { bot: a.values.bot, dryRun }) : cmd === 'open' ? open({ dryRun, resume: resume ? (pos[0] ?? true) : undefined }) : restart({ dryRun, ownerAsked: !!a.values['owner-asked'] })}\n`);
+    process.stdout.write(`${isBot ? installBot(pos[1], { bot: a.values.bot, dryRun }) : cmd === 'open' ? open({ dryRun, resume: resume ? (pos[0] ?? true) : undefined }) : restart({ dryRun, ownerAsked: !!a.values['owner-asked'], fresh: !!a.values.fresh })}\n`);
   } catch (e) {
     process.stderr.write(`orca.mjs: ${e.message}\n`);
-    process.exit(1);
+    process.exit(e.exitCode ?? 1);
   }
 }

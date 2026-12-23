@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The master restarts itself, so it picks up new settings and plugins:
-//   node restart.mjs --self --thread <name> [--dry-run]   (inside tmux or a cmux surface) a fresh session: same name and settings,
+//   node restart.mjs --self --thread <name> [--dry-run]   (inside tmux, a cmux surface or an Orca tab) a fresh session: same name and settings,
 //                                                          a new id, no --resume; its handoff note is in thread <name>
 //   node restart.mjs --self --resume-same [--dry-run]     the old way: --resume <its id>, the whole context carried over
 // Fresh is the default (owner 2026-11-13): a master resumed all day carried about 268k tokens of context into every
@@ -436,6 +436,8 @@ export function orcaScript(cfg) {
 
 // The first orca-bridge whose orca.mjs restart looks for an unsent draft and takes --owner-asked (#1239).
 export const ORCA_RESTART_SINCE = '0.2.8';
+// The first one whose restart takes --fresh (#1278).
+export const ORCA_FRESH_SINCE = '0.2.10';
 // The version in the plugin.json of the orca-bridge copy that holds orca.mjs `script`; '' when it has none.
 export function orcaVersion(script) {
   try {
@@ -445,6 +447,10 @@ export function orcaVersion(script) {
     return '';
   }
 }
+// Whether orca-bridge `v` (orcaVersion; '' unknown: no) is `since` or later, and whether its restart can start a fresh
+// master. pane-watch.mjs asks the same, for the notice of a master in an Orca tab.
+const orcaSince = (v, since) => v !== '' && v.localeCompare(since, undefined, { numeric: true }) >= 0;
+export const orcaTakesFresh = (v) => orcaSince(v, ORCA_FRESH_SINCE);
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const { values: o } = parseArgs({ options: { 'dry-run': { type: 'boolean' }, self: { type: 'boolean' }, session: { type: 'boolean' }, 'into-master': { type: 'boolean' }, 'resume-same': { type: 'boolean' }, 'owner-asked': { type: 'boolean' }, thread: { type: 'string' } }, allowPositionals: true }); // a session name (the form before 0.3.11) gets the line below
@@ -579,7 +585,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     process.stdout.write(`${MASTER_NAME}: skipped: this master runs in an Orca chat or agent pane, not an Orca tab, and neither orca-bridge nor tmux can restart it there; quit it and ask for the master again (it opens in an Orca tab)\n`);
     process.exit(1);
   }
-  // An Orca tab (no tmux pane of its own): orca-bridge brings the master back in a new tab on the same conversation.
+  const NO_THREAD = { error: 'a fresh restart needs --thread <the thread holding its handoff note>; or restart with --resume-same' };
+  // Where the fresh master finds its handoff: master-start.mjs reads it once (docs/formats.md, master-handoff.json).
+  const handoff = join(process.env.ONSCOPE_MASTER || '', 'master-handoff.json');
+  const recordHandoff = (from, h) => writeJsonAtomic(handoff, { from, domain: h.domain, thread: h.thread, at: new Date().toISOString() });
+  // An Orca tab (no tmux pane of its own): orca-bridge brings the master back in a new tab, as a fresh session or
+  // (--resume-same, or an orca-bridge with no --fresh) on the same conversation.
   if (!process.env.TMUX && inOrca(process.env.TERM_PROGRAM)) {
     const script = orcaScript(configDir());
     if (!script) {
@@ -587,19 +598,36 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       process.exit(1);
     }
     const v = orcaVersion(script);
-    if (v && v.localeCompare(ORCA_RESTART_SINCE, undefined, { numeric: true }) < 0) {
+    if (v && !orcaSince(v, ORCA_RESTART_SINCE)) {
       process.stdout.write(`${MASTER_NAME}: skipped: orca-bridge ${v} cannot restart the master without risking an unsent draft; update it to ${ORCA_RESTART_SINCE} or later, then restart again\n`);
       process.exit(1);
     }
-    if (fresh) process.stdout.write(`${MASTER_NAME}: note: in Orca the master comes back on the same conversation (--resume), not as a fresh session\n`);
+    const anew = fresh && orcaTakesFresh(v);
+    if (fresh && !anew) process.stdout.write(`${MASTER_NAME}: note: orca-bridge ${v || 'of an unknown version'} cannot start a fresh session (${ORCA_FRESH_SINCE} or later can), so the master comes back on the same conversation (--resume)\n`);
+    if (anew) {
+      // The same check as in tmux, before anything is written. orca.mjs writes the master settings itself, with the
+      // installed worker.mjs, and puts them back on a late draft: no refreshSettings here.
+      const sid = process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID || '';
+      const h = !process.env.ONSCOPE_MASTER ? { error: 'this is not a master session' } : !/^[0-9A-Fa-f-]{36}$/.test(sid) ? { error: "this session's id is unknown" } : o.thread ? findHandoff(o.thread, sid) : NO_THREAD;
+      if (h.error) {
+        process.stdout.write(`${MASTER_NAME}: skipped: ${h.error}\n`);
+        process.exit(1);
+      }
+      // Before the tab opens: its master may start as soon as this one ended.
+      if (!o['dry-run']) recordHandoff(sid, h);
+      process.stdout.write(`${MASTER_NAME}: note: a fresh session (new id); it reads its handoff in ${h.thread}\n`);
+    }
     // No timeout: a kill midway could leave a new tab that ends this master with nothing said here.
-    const t = spawnSync(process.execPath, [script, 'restart', ...(o['dry-run'] ? ['--dry-run'] : []), ...(o['owner-asked'] ? ['--owner-asked'] : [])], { stdio: 'inherit' });
+    const t = spawnSync(process.execPath, [script, 'restart', ...(anew ? ['--fresh'] : []), ...(o['dry-run'] ? ['--dry-run'] : []), ...(o['owner-asked'] ? ['--owner-asked'] : [])], { stdio: 'inherit' });
+    // Refused, no tab: this master runs on, so its next start is no fresh restart. Exit 2 or a kill midway: the tab may
+    // still open and need the record, which counts for 10 minutes only.
+    if (anew && !o['dry-run'] && t.status === 1) rmSync(handoff, { force: true });
     if (t.status === null) process.stdout.write(`${MASTER_NAME}: failed: orca.mjs restart did not finish (${t.error?.message || t.signal})\n`);
     process.exit(t.status ?? 1);
   }
   const master = masterProcess();
   const r = selfRespawn(process.env, master?.argv ?? [], names, { resume: !fresh, old: master, cmux, shellParent: Boolean(cmux) && shellRuns(master), surface: lookup(master) });
-  const h = r.error || !fresh ? {} : o.thread ? findHandoff(o.thread, r.sid) : { error: 'a fresh restart needs --thread <the thread holding its handoff note>; or restart with --resume-same' };
+  const h = r.error || !fresh ? {} : o.thread ? findHandoff(o.thread, r.sid) : NO_THREAD;
   if (r.error || h.error) {
     process.stdout.write(`${MASTER_NAME}: skipped: ${r.error ? because(r.error) : h.error}\n`);
     process.exit(1);
@@ -645,9 +673,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     }
   };
   stopOnDraft(putBack);
-  // Where the fresh master finds its handoff: master-start.mjs reads it once (docs/formats.md, master-handoff.json).
-  const handoff = join(process.env.ONSCOPE_MASTER, 'master-handoff.json');
-  if (fresh && !o['dry-run']) writeJsonAtomic(handoff, { from: r.sid, domain: h.domain, thread: h.thread, at: new Date().toISOString() });
+  if (fresh && !o['dry-run']) recordHandoff(r.sid, h);
   const notes = [refreshed, fresh ? `a fresh session (new id); it reads its handoff in ${h.thread}` : ''].filter(Boolean);
   const [cmd, argv] = r.cmux ? ['/bin/sh', helper(r.cmux)] : ['tmux', r.args];
   process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} ${cmd} ${argv.map(quote).join(' ')}\n${notes.map((n) => `${MASTER_NAME}: note: ${n}\n`).join('')}`);

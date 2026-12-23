@@ -54,8 +54,10 @@ when there is no earlier master conversation. `--dry-run` prints the plan.
 ## Restarting the master in Orca
 
 The master restarts itself there with `scripts/orca.mjs restart` (`--dry-run` prints the tab's command and opens
-nothing), run from inside the master, like onscope's `restart.mjs --self` in tmux or cmux, but on the same
-conversation:
+nothing), run from inside the master, like onscope's `restart.mjs --self` in tmux or cmux: on the same conversation, or
+with `--fresh` as a new session (#1278). A fresh one knows nothing of the old conversation but its handoff, so start it
+with onscope's `restart.mjs --self --thread <name>`, which checks the handoff note, records where it is and runs
+`restart --fresh`:
 
 1. It checks that it runs in the master (`ONSCOPE_MASTER`) in an Orca tab (`TERM_PROGRAM=Orca`; elsewhere onscope's
    `restart.mjs --self` restarts it), and finds its claude process's running record in `<config>/sessions/` (the
@@ -64,7 +66,7 @@ conversation:
    session stops it.
 2. It gets onscope's start line as `open` does, keeps the permission and model flags that claude was started with
    (`--permission-mode`, `--dangerously-skip-permissions`, `--model`; a mode switched later with Shift+Tab is not on its
-   command line), and adds `--resume <session id>` before `--name onscope-master`.
+   command line), and adds `--resume <session id>` before `--name onscope-master` (not with `--fresh`).
 3. It reads the input box of the master's tab (`orca terminal list` and `terminal read --screen`) and opens nothing while
    an unsent draft or a message still waiting its turn is there (#1239), or, without `--owner-asked`, when the box cannot be read. The draft's text is never
    printed or stored. Text typed in the old tab after this look, in the about 2 s before step 4 ends it, is still lost;
@@ -72,7 +74,11 @@ conversation:
 4. It opens a tab named `onscope master` in Orca's project for the master folder. The tab's command waits 2 s so the
    master can end its turn, sends its claude TERM (KILL after 10 s more), and waits while that pid still runs with
    the same start time (or while ps prints nothing for a pid that still runs). Only then does it clean Orca's variables, as below, and start the master. A pid that runs
-   with another start time is another process: it is never signalled. So two masters never run at once.
+   with another start time is another process: it is never signalled. So two masters never run at once. With `--fresh`
+   the tab first checks that the cleaned `PATH` has a `claude`; with none it says so and leaves the old master running.
+
+It exits 0 once Orca opened the tab and 1 when nothing was opened. With `--fresh` it exits 2 when Orca gave no clear
+answer: the tab may still open, so onscope keeps the handoff record for it.
 
 The old tab stays at its shell afterwards; close it.
 

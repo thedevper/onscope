@@ -285,6 +285,86 @@ test("restart opens a tab that resumes this conversation as the master, with Orc
   assert.equal(readFileSync(join(s.home, 'shim-cwd'), 'utf8'), s.desk);
 });
 
+// onscope #1278: the same restart as a new session.
+test('restart --fresh opens the same tab without --resume, and stops for a draft as before', () => {
+  const at = (answers, args = [], opened = {}) => {
+    const s = setup((desk) => ({ ...READY, 'repo list': { repos: [{ path: desk, displayName: 'desk' }] }, ...opened, ...tabs(desk, answers) }));
+    const r = s.open(asMaster(s), ['restart', '--fresh', ...args]);
+    const create = s.calls().map((c) => c.a).find((a) => a[1] === 'create');
+    return { ...r, s, line: create?.[create.indexOf('--command') + 1] };
+  };
+  const r = at({}, [], TERMINAL);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`it ends this master \\(pid ${process.pid}\\) and starts it there again as a fresh session; this turn ends here`));
+  assert.ok(!r.line.includes('--resume') && r.line.includes(waitOld(process.pid, lstart(process.pid)).slice(0, 40)), r.line);
+  assert.ok(r.line.endsWith(`--settings '\\''${join(r.s.cfg, 'onscope', 'master-settings.json')}'\\'' --name onscope-master' sh '${r.s.cfg}'`), r.line);
+  for (const args of [[], ['--owner-asked']]) {
+    const d = at({ draft: 'mock' }, args, TERMINAL);
+    assert.equal(d.code, 1);
+    assert.match(d.stderr, /holds an unsent draft.*nothing was opened/);
+    assert.equal(d.line, undefined);
+  }
+  // Orca refuses the tab: exit 1. Anything but a clear refusal: exit 2, since the tab may still open.
+  const refused = at({});
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /orca terminal create failed: made-up failure\n$/);
+  const silent = (args, does = 'process.exit(9);') => {
+    const s = setup((desk) => ({ ...READY, 'repo list': { repos: [{ path: desk }] }, ...tabs(desk) }));
+    writeFileSync(s.env.ONSCOPE_ORCA, readFileSync(s.env.ONSCOPE_ORCA, 'utf8').replace("const a = process.argv.slice(2);", `const a = process.argv.slice(2);\nif (a[1] === 'create') { ${does} }`));
+    return s.open(asMaster(s), ['restart', ...args]);
+  };
+  assert.equal(silent(['--fresh']).code, 2);
+  assert.match(silent(['--fresh']).stderr, /failed \(exit 9\): no output\. Orca did not say whether the tab opened/);
+  assert.equal(silent([]).code, 1, 'without --fresh as before');
+  for (const answer of ['{"ok":true}', '{"ok":true,"result":null}', 'null', '{}']) {
+    const does = `process.stdout.write('${answer}'); process.exit(0);`;
+    const x = silent(['--fresh'], does);
+    assert.equal(x.code, 2, `${answer}: ${x.stderr}`);
+    assert.match(x.stderr, /orca terminal create (?:answered ok with no result|failed: .*)\. Orca did not say whether the tab opened/);
+    assert.equal(silent([], does).code, 1, 'without --fresh as before');
+  }
+  // A call spawnSync itself cuts off, as its 30 s timeout does; here by more output than it holds, which takes no wait.
+  const cut = silent(['--fresh'], "process.stdout.write('x'.repeat(3 << 20)); return;");
+  assert.equal(cut.code, 2, cut.stderr);
+  assert.match(cut.stderr, /orca terminal create did not run: .*ENOBUFS\. Orca did not say whether the tab opened/);
+  assert.match(setup({}).open({}, ['open', '--fresh']).stderr, /^usage: /, '--fresh is for restart only');
+});
+
+test('a fresh tab that finds no claude leaves the old master running and starts nothing; with one it ends it, then starts', async () => {
+  const s = setup((desk) => ({ ...READY, 'repo list': { repos: [{ path: desk }] }, ...TERMINAL, ...tabs(desk) }));
+  const old = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+  try {
+    assert.equal(s.open(asMaster(s), ['restart', '--fresh']).code, 0);
+    const t = s.calls().at(-1).a;
+    // The tab's line, with the stand-in for the old master in place of this test process.
+    const line = t[t.indexOf('--command') + 1].replaceAll(String(process.pid), String(old.pid)).replaceAll(lstart(process.pid), lstart(old.pid));
+    // Orca's own folder holds a claude, which the cleaned PATH does not have.
+    const orcaBin = join(s.home, 'orca-cli');
+    mkdirSync(orcaBin);
+    writeFileSync(join(orcaBin, 'claude'), '#!/bin/sh\necho started\n', { mode: 0o755 });
+    // Run without blocking this process, which must reap the stand-in once it ends (as runWait), and never past 20 s.
+    const tab = (path) => new Promise((res) => {
+      const c = spawn('/bin/sh', ['-c', line], { env: { PATH: path, ORCA_CLI_BIN_DIR: orcaBin }, timeout: 20000, killSignal: 'SIGKILL' });
+      let stdout = '';
+      c.stdout.on('data', (b) => (stdout += b));
+      c.on('close', (status, signal) => res({ status, signal, stdout }));
+    });
+    const none = await tab(`${orcaBin}:/usr/bin:/bin`);
+    assert.equal(none.signal, null, 'the tab ended by itself, not by the 20 s timeout');
+    assert.equal(none.status, 1);
+    assert.match(none.stdout, /claude is not on this tab's PATH, so the old master was left running/);
+    assert.equal(lstart(old.pid) !== '' && old.exitCode === null && old.signalCode === null, true);
+    const own = join(s.home, 'own');
+    mkdirSync(own);
+    writeFileSync(join(own, 'claude'), '#!/bin/sh\necho started\n', { mode: 0o755 });
+    const some = await tab(`${orcaBin}:${own}:/usr/bin:/bin`);
+    assert.deepEqual(some, { status: 0, signal: null, stdout: 'started\n' });
+    assert.equal(old.signalCode, 'SIGTERM');
+  } finally {
+    old.kill('SIGKILL');
+  }
+});
+
 test('restart keeps the permission and model flags claude was started with, and only plain words of them', () => {
   assert.deepEqual(keptFlags("claude --permission-mode auto --model opus[1m] --settings '/x y/s.json' --name onscope-master"), ['--permission-mode', 'auto', '--model', "'opus[1m]'"]);
   assert.deepEqual(keptFlags('/usr/local/bin/claude --dangerously-skip-permissions --permission-mode=plan --model=claude-opus-5-5'), ['--dangerously-skip-permissions', '--permission-mode=plan', "'--model=claude-opus-5-5'"]);

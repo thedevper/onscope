@@ -18,8 +18,8 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync } 
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
-import { dataDir, pluginRoot } from '../../../scripts/lib/paths.mjs';
-import { inOrcaSession } from './lib/orca.mjs';
+import { configDir, dataDir, pluginRoot } from '../../../scripts/lib/paths.mjs';
+import { inOrca, inOrcaSession } from './lib/orca.mjs';
 
 const ALIVE_MIN = 10; // ALIVE_MS in mods/master-pane.tsx: the poll logs poll.alive this often
 export const STALE_MS = (ALIVE_MIN + 5) * 60_000; // and 5 to spare
@@ -83,21 +83,35 @@ const RESTART = join(pluginRoot(), 'skills/master/scripts/restart.mjs');
 const GONE = `onscope: the master pane has logged nothing to pane-events.jsonl for ${STALE_MS / 60_000} minutes or more, though its poll logs poll.alive every ${ALIVE_MIN}, so its mods are likely unloaded (a Claude Code update in the background, or a resume of a big transcript). Unless the pane is on screen:`;
 // No /master-pane or /restart for the owner to type (#753): a master that lost its mods gets them back only from a new
 // session, and a resume of its big transcript is what lost them, so the master starts a fresh one, once the owner
-// says yes (#1239: they may be typing), where restart.mjs --self really starts one (tmux, cmux; elsewhere it skips).
+// says yes (#1239: they may be typing), where restart.mjs --self really starts one (tmux, cmux, an Orca tab whose
+// orca-bridge takes --fresh, #1278; elsewhere it skips).
 export const NOTICE = `${GONE} tell the owner in one line, before the rest of your reply, that the pane is gone and ask whether to start a fresh master now; only on the owner's yes, write your handoff to your thread (master skill) and run \`node "${RESTART}" --self --thread <that thread>\`, a new session with the mods, not a resume (add \`--owner-asked\`: the owner's last message was that yes; an unsent draft still stops it). Where that skips: ask the owner in one line to quit this master and open a new master session, not a resume of this one.`;
-// In an Orca tab restart.mjs --self brings the master back on the same conversation (orca-bridge resumes it), in an
-// Orca chat it cannot restart at all (#864: the shared inOrcaSession reads both), and a
+// In an Orca tab with an older orca-bridge, or none, restart.mjs --self cannot start a fresh master (it resumes the
+// conversation, or skips), in an Orca chat it cannot restart at all (#864: the shared inOrcaSession reads both), and a
 // desktop master has no restart: there only the owner can start a fresh one. Orca counts with a TMUX set too, since a
 // TMUX inherited from elsewhere (#669) sends restart.mjs down its Orca way.
 export const OWNER_NOTICE = `${GONE} ask the owner in one line, before the rest of your reply, to quit this master and open a new master session, not a resume of this one. Do not run restart.mjs for it: here it cannot start a fresh master (it would resume this conversation, which is what loses the mods, or cannot restart at all).`;
 // Never stamped in this session: its mods did not load at all, and a fresh session would fare the same.
 export const NEVER_NOTICE = `onscope: the master pane has logged nothing in this session, so this master's mods did not load (no pane). Unless the pane is on screen: tell the owner so in one line, before the rest of your reply. Do not restart for it: a new session loads the same mods.`;
 
-// The notice for a pane in `state`, in a master with environment `env`; undefined when none is due.
-export function noticeFor(state, env) {
+// The notice for a pane in `state`, in a master with environment `env`; undefined when none is due. `orcaFresh`: whether
+// the installed orca-bridge can start a fresh master in an Orca tab (restart.mjs orcaTakesFresh).
+export function noticeFor(state, env, orcaFresh = false) {
   if (state === 'never') return NEVER_NOTICE;
   if (state !== 'stale') return undefined;
-  return !env.ONSCOPE_MASTER || inOrcaSession(env) ? OWNER_NOTICE : NOTICE;
+  return !env.ONSCOPE_MASTER || (inOrcaSession(env) && !(orcaFresh && inOrca(env.TERM_PROGRAM))) ? OWNER_NOTICE : NOTICE;
+}
+// Read only when it decides the notice: this hook runs at every prompt. What cannot be read is no: the owner is asked.
+async function orcaFreshHere(state, env) {
+  if (state !== 'stale' || !env.ONSCOPE_MASTER || !inOrca(env.TERM_PROGRAM)) return false;
+  try {
+    const { orcaScript, orcaTakesFresh, orcaVersion } = await import('./restart.mjs');
+    const script = orcaScript(configDir());
+    return Boolean(script) && orcaTakesFresh(orcaVersion(script));
+  } catch (err) {
+    process.stderr.write(`onscope pane-watch: orca-bridge's version could not be read (${err.message})\n`);
+    return false;
+  }
 }
 
 // One notice per master session (#753): a master told to restart that did not (a skip, a refusal) is not told again
@@ -134,7 +148,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     const now = Date.now();
     // undefined (not the master) and NaN (a record with no time) both fail the compare: no notice.
     const since = masterSince(D, input.session_id);
-    let notice = since < now - GRACE_MS && !toldAlready(D, input.session_id) ? noticeFor(paneState(D, now, input.session_id), process.env) : undefined;
+    const state = since < now - GRACE_MS && !toldAlready(D, input.session_id) ? paneState(D, now, input.session_id) : undefined;
+    let notice = noticeFor(state, process.env, await orcaFreshHere(state, process.env));
     if (notice) {
       try {
         writeJsonAtomic(join(D, TOLD), { session: input.session_id, at: new Date(now).toISOString() });
