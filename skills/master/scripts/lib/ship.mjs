@@ -56,7 +56,14 @@ export const landTask = (tasks, { branch, pr, at, ...on }) => tasks.flatMap((x) 
 });
 // The line in approvals.jsonl that voids every go and yes of a row's task from before it (goVoid): a hold's, or (`asked`) a new ask's.
 export const voidRow = (x, { at, worker, asked }) => ({ at, worker, id: x.id, kind: SHIP, decision: 'deny', ...(asked && { asked }), by: 'master', via: 'master', repoPath: x.repoPath, github: x.github, names: x.names, branches: x.branches, prs: x.prs });
-// What the owner last said on a row, `rec` the newest answer to its id since it was asked: { yes: rec }, { why, since } while it is held
+// Whether line `r` of approvals.jsonl answers row `x` for PR `pr`: an answer to its question, or the owner's order to ship that very PR
+// (--ship), which speaks for every row that rules the PR and for no other PR.
+export const isAnswer = (r, x, pr) => Date.parse(r?.at) >= Date.parse(x.at) && ((r.kind === 'question' && r.id === x.id) || (r.kind === SHIP && r.decision === 'allow' && pr !== undefined && r.pr === pr && sameRepo(r, x)));
+// The later of two answers to a row, by when the owner gave a yes and by when a no was recorded: a yes recorded after a no, from words
+// typed before it, is not the later one. A no wins a tie.
+const saidAt = (r) => Date.parse((r.decision === 'allow' && r.promptAt) || r.at);
+export const laterAnswer = (a, b) => (!a || saidAt(b) > saidAt(a) || (saidAt(b) === saidAt(a) && a.decision === 'allow') ? b : a);
+// What the owner last said on a row, `rec` the newest answer to it since it was asked (isAnswer, laterAnswer): { yes: rec }, { why, since } while it is held
 // or unanswered (`since`: only a word of theirs after it counts), or {} once it lapsed.
 export function wordOn(x, rec) {
   const at = Date.parse(x.at);
@@ -93,6 +100,41 @@ const SHIPS = /(?<![\w-])(?:ship(?:s|ped|ping)?|deploy(?:s|ed|ing|ment)?|releas(
 const goAhead = (text, name) => new RegExp(String.raw`^[^\p{L}\p{N}]*(?:(?:ok|okay|yes|please|master)[\s,:]+)*(?:ship|merge|deploy|release) (?:(?:it|${escape(name)}|PR ?#?\d+|#\d+) )?when (?:it(?:'s| is) )?(?:done|ready|green)[\s.!]*$|^[^\p{L}\p{N}]*ไม่ต้องถาม(?:แล้ว)?\s*ขึ้น(?:ได้)?เลย(?:ครับ|ค่ะ|คะ|นะ)*[\s.!]*$`, 'iu').test(text);
 const HOLDS = new RegExp(String.raw`(?<![\w-])(?:no|not|${NT}|never|nothing|later|after|until|before|first|unless|if|when|only|ask|check with|let me|tomorrow|except|without)(?![\w-])|อย่า|ไม่|ยัง(?!ไง)|ก่อน|ถ้า|หลัง|ถาม|พรุ่งนี้|ยกเว้น|เว้น|ห้าม`, 'i');
 export const isAbout = (text, { name, pr }) => names(text, name) || (pr !== undefined && prsIn(text).includes(pr));
+
+// The owner's order to ship held PRs: a ship verb, which ones, politeness, and nothing more, so a condition, a delay or an unknown
+// name is no order. `rows`: the ready list ([{ id, ready }]); `shown`: what the last --ready before the message printed ({ at, rows: [{ id,
+// pr, head }] }); `reply`: the master's text just before it. { picks: [{ x, head }], left } or { why }. "all" takes what was printed, at
+// the head printed then (`head`), "these" what `reply` names of that by name and number; `left` says what they leave out.
+const ORDER_END = String.raw`(?:[ ,]+(?:now|please|(?:to )?(?:production|prod))|[ ,]*(?:ขึ้น *(?:production|prod)|ได้เลย|เลย|ครับ|ค่ะ|คะ|นะ))`;
+const ORDER = new RegExp(String.raw`^(?:(?:ok|okay|yes|please|go ahead and|โอเค|ช่วย),? *)?(?:(?:ship|deploy) |(?:เอา|ส่ง)?ขึ้น|ปล่อย) *(?:(?:ได้)?เลย *)?(?:(?:production|prod) +)?(?<what>\S.*?)${ORDER_END}*[.!]*$`, 'i');
+const ORDER_ALL = /^(?:all|all of them|them all|everything|ทั้งหมด|ทุกตัว|ทุกอัน)$/i;
+const ORDER_THESE = /^(?:these|them|those|พวกนี้|เหล่านี้)$/i;
+export function shipOrder(said, { rows, shown, reply = '' }) {
+  const text = foldQuotes(String(said)).replace(/\s+/g, ' ').trim();
+  const quoted = `the owner's latest message ("${text.slice(0, 80)}")`;
+  const what = ORDER.exec(text)?.groups.what;
+  if (!what) return { why: `${quoted} is no plain order to ship` };
+  const tag = ({ ready: r }) => `${r.worker} PR #${r.pr}`;
+  if (ORDER_ALL.test(what) || ORDER_THESE.test(what)) {
+    if (!shown) return { why: `no --ready list was printed before ${quoted}: print it, show it, and let the owner order again` };
+    const seen = (x) => (Date.parse(x.ready.at) < Date.parse(shown.at) ? shown.rows.find((y) => y.id === x.id && y.pr === x.ready.pr) : undefined);
+    const named = (x) => ORDER_ALL.test(what) || (names(reply, x.ready.worker) && prsIn(reply).includes(x.ready.pr));
+    const picks = rows.filter((x) => seen(x) && named(x)).map((x) => ({ x, head: seen(x).head }));
+    const left = rows.filter((x) => !picks.some((p) => p.x === x)).map((x) => `${tag(x)}: ${seen(x) ? 'your message before the order does not name it with its PR number' : `not in the list printed before the order, at ${shown.at}`}`);
+    return picks.length ? { picks, left } : { why: `${quoted} covers none of the ready list${left.length ? ` (${left.join('; ')})` : ''}` };
+  }
+  const picks = [];
+  let named; // the PR of the name just before, whose own number may follow it ("refund #12")
+  for (const word of what.replace(/\bPR *#?(?=\d)/gi, '#').split(/ +|(,)/).filter(Boolean)) {
+    if (/^(?:,|and|&|และ|กับ)$/i.test(word)) { named = undefined; continue; }
+    const hit = rows.filter(({ ready: r }) => word.toLowerCase() === r.worker || word === `#${r.pr}`);
+    if (hit.length !== 1) return { why: `${quoted} says "${word.slice(0, 40)}", which is ${hit.length ? 'more than one' : 'no'} PR of the ready list (${rows.map(tag).join(', ') || 'it is empty'})` };
+    if (named && word[0] === '#' && named !== hit[0]) return { why: `${quoted} gives ${tag(named)} the number of ${tag(hit[0])}` };
+    named = word[0] === '#' ? undefined : hit[0];
+    if (!picks.some((p) => p.x === hit[0])) picks.push({ x: hit[0] });
+  }
+  return picks.length ? { picks, left: [] } : { why: `${quoted} names nothing to ship` };
+}
 // Whether the owner's message takes back an earlier ship yes for worker `name` (its PR `pr`, when known). `workers`: the
 // other workers' names, so a stop that names only them is theirs. `own`: typed in this worker's own session, where every
 // word is about it. `beside`: a note typed with the yes itself, so any condition in it counts.

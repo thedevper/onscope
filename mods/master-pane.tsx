@@ -31,6 +31,7 @@ import type { Report } from './lib/reports'
 import { addToFeed, feedItems, loadFeed, nameColor, seeFeed, seeWorker } from './lib/feed'
 import { judgeDenials, judgeReason } from './lib/judge-reason.mjs'
 import type { JudgeDenial } from './lib/judge-reason.mjs'
+import { MAX_READY, READY_FILE, readyOf } from './lib/ready'
 import { clean, destructive, jobTmp, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
 import { movedIn, ringOf } from './lib/focus'
@@ -773,7 +774,7 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[], g
   return { questions, loose: found, hidden }
 }
 
-type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number; decisions: string[]; missed: Missed[] }
+type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number; decisions: string[]; ready: string[]; missed: Missed[] }
 // #823 item 4: a call denied while the owner was away, offered again; `req` and `danger` as a live card reads them.
 // `askOnly`: the ledger line holds no full input (over 8000 characters) or no key, so the owner never sees the whole
 // call here: the row shows its summary line and its press only wakes the worker to ask it again live, never an allow.
@@ -827,6 +828,14 @@ async function readDecisions($: EngineInterface, D: string): Promise<string[] | 
   return decisionsOf(text)
 }
 
+// #1327: the PRs held for the owner's word (lib/ready.ts): no file is none, and one that cannot be read is a problem line.
+async function readReady($: EngineInterface, D: string): Promise<string[] | string> {
+  const path = `${D}/${READY_FILE}`
+  const text = await $.fs.read(path).catch(async () => ((await $.fs.exists(path).catch(() => true)) ? null : undefined))
+  if (text === undefined) return []
+  return (text === null ? undefined : readyOf(text)) ?? `อ่าน ${READY_FILE} ไม่ได้`
+}
+
 // The edits less the review skill's scratch files (#764): a path under the clone's tmp/ that git ignores there
 // (tmp/pr.md, tmp/review-findings.json) is no work outside owns. Only tmp/ is asked: any other ignored edit (.env, a
 // local config) still counts. Each path is asked of git once (`check-ignore -z`, so a name git would quote still
@@ -868,7 +877,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const reg = await readWorkers($, D)
   const list = typeof reg === 'string' ? [] : reg
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
-  const [cards, live, threads, ownerDecisions] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D)])
+  const [cards, live, threads, ownerDecisions, held] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D), readReady($, D)])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
   const missedRead = readMissed($, D, list, threads).catch(() => [] as Missed[]) // read beside the rest of the poll
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list, await goneLoose($, threads))
@@ -931,9 +940,9 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     const edits = [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())]
     return scopeOf(w.name, scopeGlobs(w), clone, await notIgnored($, clone, edits))
   }))
-  const problems = [typeof reg === 'string' ? reg : '', live.error ?? '', typeof ownerDecisions === 'string' ? ownerDecisions : ''].filter(Boolean)
+  const problems = [typeof reg === 'string' ? reg : '', live.error ?? '', typeof ownerDecisions === 'string' ? ownerDecisions : '', typeof held === 'string' ? held : ''].filter(Boolean)
   const missed = await missedRead
-  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length, decisions: typeof ownerDecisions === 'string' ? [] : ownerDecisions, missed }
+  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length, decisions: typeof ownerDecisions === 'string' ? [] : ownerDecisions, ready: typeof held === 'string' ? [] : held, missed }
 }
 
 // Minutes a worker's thread has been done without the master marking the report received (worker.mjs
@@ -3603,11 +3612,11 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const stale = await markStale($, qs, now)
   current()
   // #545: the master writing owner-decisions.md redraws too, so a decision it adds shows within a poll.
-  const owned = top?.find(x => x.name === DECISIONS_FILE)
+  const owned = [DECISIONS_FILE, READY_FILE].map(n => top?.find(x => x.name === n))
   pollNow = now
   const stallDue = stallWaiting && paneSeenAt > 0 && now - Math.max(lastPressAt, paneSeenAt) >= STALL_MS // #1139: crossing 10 minutes redraws once
   const deadDue = stallWaiting && paneSeenAt > 0 && now - Math.max(lastPressAt, paneSeenAt) >= DEAD_MS // crossing 20 minutes redraws once
-  const sig = `${stallDue}${deadDue}#` + files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${[...looseGone].join()}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
+  const sig = `${stallDue}${deadDue}#` + files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${[...looseGone].join()}#${stale}#${owned.map(x => (x ? `${x.mtimeMs}:${x.size}` : '')).join()}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -3719,7 +3728,7 @@ async function keepReport($: EngineInterface, reg: Worker[], w: Worker, text: st
 // A read running past TICK_STUCK_MS by the poll's clock is stuck: the next draw starts another, and the stuck one, should
 // it resume, is dropped (as tick does).
 type Prepared = { D: string | undefined; now: number; snap: Snapshot; theme: Theme }
-const EMPTY_SNAPSHOT: Snapshot = { cards: [], questions: [], rows: [], scopes: [], problems: [], working: 0, decisions: [], missed: [] }
+const EMPTY_SNAPSHOT: Snapshot = { cards: [], questions: [], rows: [], scopes: [], problems: [], working: 0, decisions: [], ready: [], missed: [] }
 let prepared: Prepared | undefined
 let preparing = false
 let preparingAt = 0
@@ -4373,6 +4382,15 @@ export const register: Register = on => {
       </Box>
     )
 
+    // #1327: the finished PRs held for the owner's word. Read only: they go out on the owner's own typed order in the master's chat.
+    const readyBox = snap.ready.length > 0 && (
+      <Box key="ready" borderStyle="round" borderColor={P.accent} flexDirection="column" paddingX={1}>
+        <Text bold color={P.accent}>พร้อมขึ้น production {snap.ready.length} <Text color={P.dim}>สั่งใน chat ของ master เช่น {'ship <ชื่อ>'}</Text></Text>
+        {snap.ready.slice(0, MAX_READY).map((r, i) => <Text key={`ready-${i}`} wrap="wrap" color={P.text}>{i + 1}. {r}</Text>)}
+        {snap.ready.length > MAX_READY && <Text key="more-ready" dimColor>อีก {snap.ready.length - MAX_READY} PR ในไฟล์ {READY_FILE}</Text>}
+      </Box>
+    )
+
     // Review items: already acted on (each a ตัดสินเอง), answered whenever the owner likes; an answer can still change one.
     const reviewBox = reviews.length > 0 && (
       <Box key="reviews" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} gap={1}>
@@ -4632,6 +4650,7 @@ export const register: Register = on => {
         {!phone && parkedBox}
         {waitBox}
         {decisionsBox}
+        {readyBox}
         {phone && scopeWarn}
         {phone && foldKey}
         {phone && parkedBox}

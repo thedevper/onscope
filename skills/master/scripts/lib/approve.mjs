@@ -549,14 +549,31 @@ export function releaseOrder(all, tag, now = Date.now()) {
   if (!/\d+\.\d+/.test(tag)) return { ok: false, why: `${tag} holds no version, so no release order can name it` };
   const version = `v?${escape(tag.replace(/^v(?=\d)/, ''))}`;
   const order = new RegExp(`^(?:(?:ok|okay|yes|please|go ahead and|โอเค|ช่วย),? *)?(?:release|publish|ship|ปล่อย|ออก|รีลีส) *(?:(?:version|tag|release|เวอร์ชัน|เวอร์ชั่น) *)?${version}(?:[ ,]*(?:now|please|เลย|ได้เลย|ครับ|ค่ะ|คะ|นะ))*[.!]?$`, 'i');
+  const { p, off, old, typed } = newestPrompt(all, now);
+  if (off) return { ok: false, why: `the owner answered a question after the prompt "${p.text.slice(0, 80)}", which may put a release off` };
+  if (old) return { ok: false, why: `no release order of the owner's own that names ${tag} in the master chat within the last hour` };
+  if (!typed || !order.test(p.text)) return { ok: false, why: `the owner's latest prompt ("${p.text.slice(0, 80)}") is no plain order to release ${tag}` };
+  return { ok: true, entry: { ...p.e, timestamp: p.at }, text: p.text };
+}
+// The owner's newest prompt `p` in the master chat (at `at`), and what keeps it from being an order: `off`, `old`, not `typed`.
+function newestPrompt(all, now) {
   // A person's prompt that was not typed (an accepted suggestion) is no order, but it does come after one.
   const at = all.findLastIndex((x) => { const q = promptOf(x); return q && (ownerTyped(q.e) || q.e.origin?.kind === 'human'); });
   const p = at < 0 ? undefined : promptOf(all[at]);
   // So does an answer pressed on a question of the master's own ("CI is red, release anyway?").
-  if (p && all.slice(at + 1).some((e) => e?.type === 'user' && isResult(e) && e.toolUseResult?.answers)) return { ok: false, why: `the owner answered a question after the prompt "${p.text.slice(0, 80)}", which may put a release off` };
-  if (!p || !(now - Date.parse(p.at) < RELAY_MS)) return { ok: false, why: `no release order of the owner's own that names ${tag} in the master chat within the last hour` };
-  if (!ownerTyped(p.e) || !order.test(p.text)) return { ok: false, why: `the owner's latest prompt ("${p.text.slice(0, 80)}") is no plain order to release ${tag}` };
-  return { ok: true, entry: { ...p.e, timestamp: p.at }, text: p.text };
+  const off = Boolean(p) && all.slice(at + 1).some((e) => e?.type === 'user' && isResult(e) && e.toolUseResult?.answers);
+  return { p, at, off, old: !p || !(now - Date.parse(p.at) < RELAY_MS), typed: Boolean(p) && ownerTyped(p.e) };
+}
+// #1327: the owner's newest typed message, for worker.mjs --ship, by the same proof: { text, at, reply } with the master's text just
+// before it, or { why }. Whether it is an order to ship is shipOrder's to say (lib/ship.mjs).
+export function ownersLast(all, now = Date.now()) {
+  const { p, at, off, old, typed } = newestPrompt(all, now);
+  if (off) return { why: `the owner answered a question after typing "${p.text.slice(0, 80)}", which may put it off` };
+  if (old || !typed) return { why: 'the newest message in the master chat is not one the owner typed within the last hour' };
+  // Any other word of theirs after it too: sent through the pane, or typed as the reason they turned a tool call down.
+  const more = all.slice(at + 1).flatMap(saidByOwner)[0];
+  if (more) return { why: `the owner said "${more.text.slice(0, 80)}" after typing "${p.text.slice(0, 80)}", which may put it off` };
+  return { text: p.text, at: p.at, reply: lastReplyBefore(all, at, Date.parse(p.at)) };
 }
 // The pushes a merge makes, and no other: one plain `git push` to origin of a branch or `<branch>:<branch>`, with at
 // most one --force-with-lease (the broker's form, scripts/lib/lease.mjs, #962) and -u; no other flag (--force,
@@ -763,6 +780,6 @@ export function record(D, rec) {
 }
 // The last decision recorded for worker `name` and `id` (any id when it is left out), or undefined (from the file's last 4 MiB: some 10,000 decisions).
 // A failed wake's line (kind wake), the master's merge go (kind go, #573) and the push switch's own allow (by switch,
-// #625) are no decision.
+// #625) are no decision. Nor is a line about shipping (kind ship, #1327): a hold, or the owner's order, which only --go reads.
 // #756: an allow the broker gives itself (via broker: a switch's, a go's or a grant's) is no decision on a request or question.
-export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.kind !== TAG_GO && r.by !== 'switch' && r.via !== 'broker' && (id === undefined || r.id === id)).at(-1);
+export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.kind !== TAG_GO && r.kind !== SHIP && r.by !== 'switch' && r.via !== 'broker' && (id === undefined || r.id === id)).at(-1);

@@ -1685,3 +1685,49 @@ test('a claude still running in the session\'s folder, or under its name, keeps 
   expect(await reopenShown(ui)).toBe(true)
   await ui.unmount()
 })
+
+// #1327: the finished PRs held for the owner's word, in a box of their own; read only.
+const READY = `${DATA}/ready.json`
+const heldPr = (pr: number, line = 'refunds') => ({ id: `a-${pr}`, ready: { worker: `w${pr}`, pr, repo: 'demo-api', line, at: '2026-01-02T12:00:00.000Z' } })
+test('the PRs held for the owner are drawn in their own box, with no button, and one more shows within a poll', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [READY]: { text: JSON.stringify({ tasks: [heldPr(12, 'a\u202e refund'), { id: 'a-1' }] }), mtimeMs: NOW } })
+  await $.session.start(START)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount(pane(surface))
+    const t = await texts(ui)
+    expect(t).toMatch(/พร้อมขึ้น production 1 สั่งใน chat ของ master เช่น ship <ชื่อ>/)
+    expect(t).toMatch(/1\. w12 PR #12 demo-api: a refund/)
+    expect(t).not.toContain('\u202e')
+    expect((await ui.findAll({ type: 'Button' })).filter(b => /ready|ship/.test(b.key ?? ''))).toEqual([])
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(1_000)
+  const base = w.invalidates()
+  w.files[READY] = { text: JSON.stringify({ tasks: Array.from({ length: 22 }, (_, i) => heldPr(i + 1)) }), mtimeMs: NOW + 5_000 }
+  await w.clock.advance(6_000)
+  expect(w.invalidates()).toBeGreaterThan(base)
+  const t = await texts(ui)
+  expect(t).toMatch(/20\. w20 PR #20/)
+  expect(t).not.toMatch(/21\. w21/)
+  expect(t).toMatch(/อีก 2 PR ในไฟล์ ready\.json/)
+  await ui.unmount()
+})
+
+for (const [what, file] of [['cannot be read', { unreadable: true, mtimeMs: NOW }], ['is not the one --hold writes', { text: '{"tasks":1}', mtimeMs: NOW }]] as const) test(`a ready list that ${what} is a problem line, never none`, async ($, on) => {
+  world(on, { ...workers(), ...threads(), [READY]: file })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const t = await texts(ui)
+  expect(t).toMatch(/อ่าน ready\.json ไม่ได้/)
+  expect(t).not.toMatch(/พร้อมขึ้น production/)
+  await ui.unmount()
+})
+
+test('no box is drawn when no PR is held', async ($, on) => {
+  world(on, { ...workers(), ...threads(), [READY]: { text: JSON.stringify({ tasks: [{ id: 'a-1' }] }), mtimeMs: NOW } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toMatch(/พร้อมขึ้น production|ready\.json/)
+  await ui.unmount()
+})

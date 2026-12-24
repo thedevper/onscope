@@ -5,10 +5,10 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { addedLines, askTask, beyondYes, holdTask, joinTask, landTask, voidRow, SHIP_HOLD, SHIP_YES, startTask, takesShipBack, wordOn } from '../skills/master/scripts/lib/ship.mjs';
+import { addedLines, askTask, beyondYes, holdTask, isAnswer, joinTask, landTask, laterAnswer, voidRow, SHIP_HOLD, SHIP_YES, startTask, takesShipBack, wordOn } from '../skills/master/scripts/lib/ship.mjs';
 import { goVoid, sameTask, saidByOwner } from '../skills/master/scripts/lib/approve.mjs';
 import { ROOT } from './helpers.mjs';
-import { adopt, listAgents, NO_THREAD, ownSession, pressRows, run, setup, threadFile, workers } from './lib/worker-fixture.mjs';
+import { adopt, AS_WORKER, listAgents, NO_THREAD, ownSession, pressRows, run, setup, threadFile, WORKER, workers } from './lib/worker-fixture.mjs';
 
 test('a stop takes an early ship yes back; the go-ahead itself and a plain message do not', () => {
   const at = { name: 'refund', pr: 12, workers: ['refund', 'invoice'] };
@@ -640,11 +640,13 @@ test('F: deploy config and migrations in a test or doc folder are shown, never s
 test('no order of steps loses a hold or an unanswered question', () => {
   const HOUR = 3_600_000;
   const iso = (ms) => new Date(ms).toISOString();
-  const seen = { states: 0, blocked: 0, passed: 0, voided: 0 };
+  const seen = { states: 0, blocked: 0, passed: 0, voided: 0, ordered: 0, stale: 0 };
   const open = (q) => q.is === 'open' || q.is === 'held';
   const on = (n, b) => ({ repoPath: '/r', names: [n], branches: b ? [b] : [], prs: [] });
   const goOn = (s, n, b) => ({ ...on(n, b), prs: [s.pr[b]] });
-  const words = (s, n, b) => s.tasks.filter((x) => sameTask(x, goOn(s, n, b))).map((x) => ({ x, ...wordOn(x, s.said[x.id]) }));
+  // As shipAnswer finds it (worker.mjs), line by line: the latest answer to the row, for the PR on that branch.
+  const lastWord = (s, x, pr) => [{ ...s.said[x.id], id: x.id, kind: 'question' }, ...s.orders].filter((r) => isAnswer(r, x, pr)).sort((a, b) => (a.at < b.at ? -1 : 1)).reduce(laterAnswer, undefined);
+  const words = (s, n, b) => s.tasks.filter((x) => sameTask(x, goOn(s, n, b))).map((x) => ({ x, ...wordOn(x, lastWord(s, x, s.pr[b])) }));
   // Each step gives the next state, or undefined where it cannot be taken. s.qs is the model: { id, by, own, wait, is, at }.
   const steps = {};
   for (const n of ['n1', 'n2']) {
@@ -655,7 +657,7 @@ test('no order of steps loses a hold or an unanswered question', () => {
       s.rows = [...s.rows, voidRow(s.tasks.at(-1), { at: iso(s.now), worker: n, asked: true })];
       if (b) s.void = [...new Set([...s.void, b])];
       const q = s.qs.find((x) => x.id === id) ?? { id, by: n, own: [] };
-      s.qs = [...s.qs.filter((x) => x !== q), { ...q, own: b ? [...new Set([...q.own, b])] : q.own, wait: !b, is: 'open', at: s.now }];
+      s.qs = [...s.qs.filter((x) => x !== q), { ...q, own: b ? [...new Set([...q.own, b])] : q.own, wait: !b, is: 'open', at: s.now, since: s.now }];
       return s;
     };
     steps[`ask ${n}`] = (s) => ask(s, `a-${s.now}`);
@@ -669,8 +671,8 @@ test('no order of steps loses a hold or an unanswered question', () => {
       const hit = (q) => (b ? q.own.includes(b) || (q.wait && q.by === n) : q.by === n);
       const was = s.qs.filter(hit);
       s.void = [...new Set([...s.void, ...(b ? [b] : []), ...was.flatMap((q) => q.own)])];
-      s.qs = s.qs.map((q) => (hit(q) ? { ...q, is: 'held', hold: true } : q));
-      if (b && !was.some((q) => q.own.includes(b))) s.qs.push({ id, by: n, own: [b], is: 'held', hold: true, at: s.now });
+      s.qs = s.qs.map((q) => (hit(q) ? { ...q, is: 'held', hold: true, since: s.now } : q));
+      if (b && !was.some((q) => q.own.includes(b))) s.qs.push({ id, by: n, own: [b], is: 'held', hold: true, at: s.now, since: s.now });
       if (ready) {
         assert.equal(s.tasks.filter((x) => x.ready?.pr === s.pr[b]).length, 1, 'one row of the ready list per PR');
         delete s.run[n];
@@ -720,7 +722,7 @@ test('no order of steps loses a hold or an unanswered question', () => {
     s.said[q.id] = { decision: 'deny', by: 'master', at: iso(s.now) };
     s.rows = [...s.rows, { ...s.said[q.id], id: q.id, worker: 'master', kind: 'question' }];
     s.void = [...new Set([...s.void, ...q.own])];
-    s.qs = s.qs.map((x) => (x === q ? { ...x, is: 'held' } : x));
+    s.qs = s.qs.map((x) => (x === q ? { ...x, is: 'held', since: s.now } : x));
     return s;
   };
   for (const b of ['b1', 'b2']) {
@@ -740,12 +742,32 @@ test('no order of steps loses a hold or an unanswered question', () => {
       return s;
     };
   }
+  // --ship: the owner's order for the one PR of that branch on the ready list. It lifts what was open or held before it, for that PR alone.
+  for (const b of ['b1', 'b2']) {
+    steps[`ship ${b}`] = (s) => {
+      if (!s.tasks.some((x) => x.ready?.pr === s.pr[b])) return undefined;
+      s.orders = [...s.orders, { kind: 'ship', decision: 'allow', by: 'owner', id: `ship-${s.now}`, repoPath: '/r', pr: s.pr[b], at: iso(s.now), promptAt: iso(s.now) }];
+      s.shipped = { ...s.shipped, [s.pr[b]]: s.now };
+      return s;
+    };
+    // The same, recorded now from a message older than the step before this one.
+    steps[`ship ${b}, typed earlier`] = (s) => {
+      if (!s.tasks.some((x) => x.ready?.pr === s.pr[b])) return undefined;
+      const at = s.now - 1500;
+      s.orders = [...s.orders, { kind: 'ship', decision: 'allow', by: 'owner', id: `ship-${s.now}`, repoPath: '/r', pr: s.pr[b], at: iso(s.now), promptAt: iso(at) }];
+      s.shipped = { ...s.shipped, [s.pr[b]]: Math.max(at, s.shipped[s.pr[b]] ?? 0) };
+      seen.stale++;
+      return s;
+    };
+  }
   steps['an hour passes'] = (s) => (s.qs.some((q) => q.wait) ? { ...s, now: s.now + HOUR } : undefined);
   const check = (s, path) => {
     seen.states++;
     for (const [n, b] of Object.entries(s.run)) {
       const no = words(s, n, b).filter((w) => w.why).map((w) => w.x.id);
-      const must = s.qs.filter((q) => q.own.includes(b) && open(q)).map((q) => q.id);
+      const mine = s.qs.filter((q) => q.own.includes(b) && open(q));
+      const must = mine.filter((q) => !(s.shipped[s.pr[b]] > q.since)).map((q) => q.id);
+      if (mine.length && !must.length) seen.ordered++;
       if (must.length) seen.blocked++;
       else if (!no.length) seen.passed++;
       if (must.some((id) => !no.includes(id))) assert.fail(`${path.join(', ')}: ${n} on ${b} is held by ${must}, and the go names ${no}`);
@@ -768,7 +790,7 @@ test('no order of steps loses a hold or an unanswered question', () => {
       if (depth > 1) walk(next, way, depth - 1);
     }
   };
-  const none = { now: Date.now(), tasks: [], run: {}, said: {}, qs: [], rows: [], gos: [], void: [], pr: { b1: 12, b2: 13 }, next: 14 };
+  const none = { now: Date.now(), tasks: [], run: {}, said: {}, orders: [], shipped: {}, qs: [], rows: [], gos: [], void: [], pr: { b1: 12, b2: 13 }, next: 14 };
   walk(none, [], 5);
   // Every order of five steps, then longer ones, the same ones each run.
   let seed = 1327;
@@ -785,7 +807,7 @@ test('no order of steps loses a hold or an unanswered question', () => {
       path.push(name);
     }
   }
-  assert.ok(seen.blocked > 1000 && seen.passed > 1000 && seen.voided > 100, JSON.stringify(seen));
+  assert.ok(seen.blocked > 1000 && seen.passed > 1000 && seen.voided > 100 && seen.ordered > 100 && seen.stale > 100, JSON.stringify(seen));
 });
 
 test('a go is void from a hold in its own millisecond, by name, branch, PR, or a no to the question it rests on', () => {
@@ -977,4 +999,187 @@ test('a no to a question about the PR takes the yes back, pressed or typed; so d
     const r = t.go();
     assert.equal(r.code, 0, `${said}: ${r.stderr}`);
   }
+});
+
+// The refund worker's finished PR on the ready list, its worker ended, and the list printed.
+const listed = (o) => {
+  const t = world(o);
+  t.hold = (head = t.head) => (listAgents(t.s, []), t.sh(['--hold', 'refund', head]));
+  t.order = (text, ...more) => t.say([t.typed('add refunds', ago(DAY)), t.reply('refund PR #12 is ready'), t.typed(text), ...more]);
+  t.again = () => (t.start(), t.sayOwn([]));
+  t.orders = () => t.records().filter((r) => r.kind === 'ship' && r.decision === 'allow');
+  t.noShip = (why) => {
+    const was = t.orders().length;
+    const r = t.run(['--ship']);
+    assert.equal(r.code, 1, r.stdout);
+    assert.match(r.stdout + r.stderr, why);
+    assert.equal(t.orders().length, was, 'no yes is recorded');
+  };
+  o?.move?.(t);
+  t.hold();
+  return t;
+};
+
+test('--ready prints each held PR as GitHub has it, and a merged or closed one leaves the list', () => {
+  const t = listed();
+  const list = () => t.sh(['--ready']).stdout;
+  assert.match(list(), /^refund PR #12 https:\/\/github\.com\/acme\/demo-api\/pull\/12 \| \S+ \| a customer can ask for a refund \| waits since \d\d:\d\d \| merges cleanly into main \| checks green\n/);
+  assert.deepEqual(t.records().at(-1).rows, [{ id: t.id, pr: 12, head: t.head }], 'what was shown is kept');
+  t.gh('f'.repeat(40), { check: 'failure', pull: { state: 'open', merged: false, mergeable: false } });
+  assert.match(list(), /CONFLICTS with main \| checks NOT green: .*test is failure.* \| has commits newer than the reviewed head/);
+  t.gh(t.head, { down: true });
+  assert.match(list(), /refund PR #12 .*READ FAILED: .*no network/);
+  assert.deepEqual([t.list().length, t.records().at(-1).rows], [1, []], 'a failed read keeps the row, and shows no head');
+  for (const pull of [{ state: undefined }, { state: 'open', head: {} }]) {
+    t.gh(t.head, { pull });
+    assert.match(list(), /refund PR #12 .*READ FAILED: GitHub's answer holds no state and head of #12/);
+    t.order('ship refund');
+    t.noShip(/READ FAILED \(GitHub's answer holds no state/);
+  }
+  t.gh(t.head);
+  // A check the branch requires that never ran: what did run is green.
+  writeFileSync(join(t.s.bin, 'gh-rules.json'), JSON.stringify([[{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'e2e' }] } }]]));
+  assert.match(list(), /checks NOT green: the check e2e is missing/);
+  t.gh(t.head);
+  writeFileSync(join(t.s.bin, 'gh-checks.json'), 'not json');
+  assert.match(list(), /\| merges cleanly into main \| checks: READ FAILED|\| merges cleanly into main \| checks NOT green/);
+  t.gh(t.head, { pull: { state: 'closed', merged: true } });
+  assert.match(list(), /refund PR #12 .*merged on GitHub: off the list now/);
+  assert.equal(list(), 'nothing is held for production\n');
+  assert.ok(t.rows()[0].heldAt, 'its hold stays');
+  writeFileSync(join(t.s.data, 'ready.json'), '{"tasks": 1}');
+  for (const how of ['--ready', '--ship']) {
+    t.order('ship refund');
+    const no = t.run([how]);
+    assert.equal(no.code, 1, how);
+    assert.match(no.stderr, /could not be read as the ready list/, how);
+  }
+});
+
+test('the owner types "ship all": the held PR goes out on that yes, under every condition of a ship go', () => {
+  const t = listed();
+  t.sh(['--ready']);
+  t.order('ship all');
+  const r = t.sh(['--ship']);
+  assert.match(r.stdout, /recorded for this PR\. One at a time, .*\n1\. refund PR #12 of .*start it again: node .* '--name=refund' .*PR #12 is on the branch feat\/refund: .*Take origin\/main into it.*\n {3}A diff changed .*reviewed again.*--deploys ship/);
+  // A branch name is GitHub's text: it reaches the printed command quoted.
+  t.editRows((x) => ({ ...x, ready: { ...x.ready, branch: '$(id)/x' } }));
+  assert.match(t.sh(['--ship']).stdout, / '--destination=PR #12 is on the branch \$\(id\)\/x: [^']*' /);
+  t.editRows((x) => ({ ...x, ready: { ...x.ready, branch: 'feat/refund' } }));
+  const [yes, , ...none] = t.orders();
+  // The order's line is the go's to read, never a yes the worker may act on.
+  const own = t.run(['--approved', 'refund', yes.id]);
+  assert.deepEqual([own.code, /^NOT APPROVED: /.test(own.stdout)], [1, true], own.stdout);
+  assert.deepEqual([yes.pr, yes.by, yes.prompt, yes.github, none.length], [12, 'owner', 'ship all', GH, 0]);
+  t.again();
+  t.gh(t.head, { check: 'failure' });
+  t.refused(/the checks are not green/);
+  t.gh(t.head);
+  // For that PR alone.
+  const orders = t.orders().map((x) => x.id);
+  t.edit((x) => (orders.includes(x.id) ? { ...x, pr: 13 } : x));
+  for (const how of ['ship', 'judged', 'no', 'full-control']) t.refused(/the last word on .* is a hold/, how);
+  t.edit((x) => (orders.includes(x.id) ? { ...x, pr: 12 } : x));
+  // A stop after it, in the worker's session, takes it back.
+  t.sayOwn([t.typed('stop', ago(-10))]);
+  t.refused(/typed "stop"/);
+  t.sayOwn([]);
+  // The row's early yes was used for another PR: the order names this one.
+  t.editRows((x) => ({ ...x, sent: { pr: 11, at: ago(DAY) } }));
+  const go = t.go();
+  assert.equal(go.code, 0, go.stderr);
+  assert.equal(t.merge(), 'allow');
+  t.sh(['--hold', 'refund']);
+  t.refused(/put on hold after the owner's yes/);
+  t.noShip(/refund PR #12: asked or held since that message/);
+});
+
+test('--ship refuses an order that is not the owner\'s newest words, or goes beyond the list they were shown', () => {
+  const t = listed();
+  t.order('ship all');
+  t.noShip(/no --ready list was printed before/);
+  t.sh(['--ready']);
+  t.noShip(/no --ready list was printed before/); // the list came after the message
+  t.order('ship all');
+  t.gh('f'.repeat(40));
+  t.noShip(/left out, tell the owner: refund PR #12: it has new commits since the list/);
+  t.gh(t.head, { down: true });
+  t.noShip(/refund PR #12: READ FAILED .*no network/);
+  t.gh(t.head, { pull: { state: 'closed', merged: false } });
+  t.noShip(/refund PR #12: closed on GitHub/);
+  t.gh(t.head);
+  t.order('ship all', t.typed('wait'));
+  t.noShip(/"wait"\) is no plain order to ship/);
+  t.order('ship all', ...pressRows('ship now?', 'no', { labels: ['yes', 'no'] }));
+  t.noShip(/answered a question after/);
+  t.order('looks good');
+  t.noShip(/is no plain order to ship/);
+  for (const [args, why] of [[['--ship', 'refund'], /--ship takes no names: .*"refund"/], [['--ship', '--pending'], /--ship takes no names: .*--pending/], [['--ready', 'refund'], /--ready takes nothing else: "refund"/], [['--ready', '--pending'], /--ready takes nothing else: --pending/]]) {
+    const r = t.run(args);
+    assert.deepEqual([r.code, why.test(r.stderr)], [1, true], `${args}: ${r.stderr}`);
+  }
+  t.order('ship refund');
+  const was = t.records().length;
+  for (const how of ['--ready', '--ship']) {
+    const r = run(t.s, [how], AS_WORKER);
+    assert.equal(r.code, 1, `${how} by a worker: ${r.stdout}`);
+    assert.match(r.stderr, /master/, how);
+  }
+  assert.equal(t.records().length, was, 'a worker leaves no line');
+  // Held again after the list was printed.
+  t.again();
+  t.hold();
+  t.order('ship all');
+  t.noShip(/covers none of the ready list \(refund PR #12: not in the list printed/);
+  // Named by the owner, it needs no list, and a new head is the review's to read.
+  t.order('ขึ้น refund เลย');
+  t.gh('f'.repeat(40));
+  assert.match(t.sh(['--ship']).stdout, /1\. refund PR #12/);
+});
+
+test('#1201: any answer but a yes to a question about the work takes the yes back, however the question says it', () => {
+  const t = world();
+  const press = t.yes();
+  for (const [q, said, labels] of [['good to go tonight?', 'no', ['yes', 'no']], ['ขึ้นคืนนี้เลยไหม', 'ไม่', ['ขึ้นเลย', 'ไม่']], ['ขึ้นคืนนี้หรือพรุ่งนี้เช้า?', 'พรุ่งนี้เช้า', ['คืนนี้', 'พรุ่งนี้เช้า']], ['put it out today or Tuesday?', 'Tuesday', ['today', 'Tuesday']]]) {
+    t.say([...press, ...pressRows(`refund (a-1234abcd): ${q}`, said, { labels, timestamp: ago(-10) })]);
+    t.refused(new RegExp(`answered "${said}" to "refund`));
+  }
+});
+
+test('the start line --ship prints runs as printed: the worker starts again as it was, told the held PR\'s branch', () => {
+  const extra = ['--shares', 'CHANGELOG.md', '--check', 'npm run e2e', '--out-of-scope', 'the header'];
+  let was;
+  const t = listed({ thread: [...NO_THREAD, ...extra], move: (x) => (x.v2(), (was = x.w())) });
+  t.git(t.s.repo, 'worktree', 'remove', '--force', t.tree);
+  t.order('ship refund');
+  const out = t.sh(['--ship']).stdout;
+  const line = /start it again: (node .*)/.exec(out)?.[1];
+  assert.ok(line, out);
+  // The launcher it names finds the installed plugin; here that is this tree's own worker.mjs.
+  const r = spawnSync('/bin/sh', ['-c', line.replace(/^node \S+/, () => `'${process.execPath}' '${WORKER}'`)], { cwd: t.s.cwd, encoding: 'utf8', env: t.s.env });
+  assert.equal(r.status, 0, `${line}\n${r.stdout}${r.stderr}`);
+  const now = t.w();
+  for (const k of ['owns', 'shares', 'check', 'outOfScope', 'model', 'thread', 'branch', 'master']) assert.equal(now[k], was[k], k);
+  assert.match(readFileSync(now.brief, 'utf8'), /PR #12 is on the branch feat\/refund-v2/);
+});
+
+test('an order loses to any word of the owner\'s given after it, whichever is recorded last', () => {
+  const t = listed();
+  const order = t.typed('ship refund', ago(60_000));
+  const typed = [t.typed('add refunds', ago(DAY)), order];
+  t.say(typed);
+  const back = (x) => ({ ...x, at: ago(2 * DAY), heldAt: ago(DAY) }); // asked and held before the order
+  t.editRows(back);
+  const deny = answer(t.id, { at: ago(30_000), promptAt: ago(30_000), decision: 'deny', choice: SHIP_HOLD });
+  append(t.s, deny);
+  t.noShip(/refund PR #12: asked or held since that message: the last word on .* is a hold/);
+  // The go reads it the same, were the order recorded all the same.
+  append(t.s, { at: ago(0), worker: 'refund', id: 'ship-00000000', kind: 'ship', decision: 'allow', by: 'owner', via: 'master', master: 'master-sid', repoPath: t.s.repo, github: GH, pr: 12, prompt: 'ship refund', promptAt: order.timestamp });
+  t.again();
+  t.refused(/the last word on .* is a hold/);
+  // Words of theirs to a tool call they turned down after it.
+  t.edit((x) => (x.id === t.id && x.kind === 'question' ? { ...x, at: ago(DAY), promptAt: ago(DAY) } : x));
+  t.end();
+  t.say([...typed, { type: 'user', timestamp: ago(1000), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't9', is_error: true, content: "The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nnot that one, invoice" }] }, toolUseResult: 'User rejected tool use' }]);
+  t.noShip(/said "not that one, invoice" after/);
 });
