@@ -23,7 +23,7 @@ On "เปิด master", `/onscope:master` or "not an onscope master session": 
 On the owner's ask; by yourself once your context passes about 150k tokens you only ask for it, in one line, and restart on the owner's next word, never right after a worker event (#1239). Read your context at each broker watch re-arm, in the same Bash call: `<worker command> --context "${CLAUDE_CODE_SESSION_ID:-${CLAUDE_SESSION_ID}}"`. Write the handoff into your thread, then `restart.mjs --self --thread <name>` (plus `--owner-asked` when the owner's last message asked for it or said yes) as `references/open-and-restart.md` says. A worker's `restart me fresh`: `<worker command> --fresh <name>` (same file).
 
 ## Start workers
-1. **Split** only along independent lines (separate repos or files); coupled parts stay with one worker. One worker is the default: split only when the parts are in separate files or repos, share no design decision, and each part is a whole PR. A file most tasks add to (a locale catalog, a changelog) goes to each with `--shares`; each adds only its own entries. Changing a running worker's files (`--scope`): `references/start-workers.md`.
+1. **Split** only along independent lines; one worker is the default: split only into whole PRs with no shared design decision, in separate files or repos, or different functions of one file (`--shares`, functions named in both briefs, merge one at a time, the later takes in the default branch). A file most tasks add to is `--shares` too. `--scope`: `references/start-workers.md`.
 2. **Understand first:** grep the callers, read the tests that pin them, note data formats and nearby workers. Write it into the destination as `The master's Understanding (measured on <sha>): …`, each claim measured, inferred or guess, and give `--owns` every file it names, tests included.
    - **Where a merge deploys, ask ship or hold** (#1327), once, with the plan: `<worker command> --ship-ask <name> "<what changes for users>" --repo <folder>` per worker, then the starts and one AskUserQuestion for all in one message (no answer is a hold): `references/approvals.md`.
 3. **Start each one:**
@@ -82,7 +82,7 @@ On the owner's ask; by yourself once your context passes about 150k tokens you o
 - `⚠ เสร็จแล้ว แต่ master ยังไม่ได้รับรายงาน` in the pane: read the worker's thread Check and Next for the PR link and handle it as done.
 - An unmerged worker is not ended unless abandoned or the owner asks.
 - **A cutover or host move** is done only when a probe exercised each server-side secret: `references/done.md`.
-- `--sweep` after merges, `--rebrief all` after an onscope update that changes the brief, the morning report at the first status of the day: `references/done.md`.
+- `--teammate <name>` where a colleague merges, `--sweep` after merges, `--rebrief all` after an onscope update that changes the brief, the morning report at the first status of the day: `references/done.md`.
 
 ## Keep calls few
 Batch short reads into one Bash call, and wait with one long watch (the broker's, `gh run watch <run id> --exit-status`, a background run's notice), never short polls or `sleep` loops.

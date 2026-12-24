@@ -60,6 +60,8 @@
 //                                       (#1327): the question whether its PR ships when done or is held; --deploys ship is the go on that yes, with --seen "<why>" for what it shows
 //   node worker.mjs --hold <worker> [<reviewed head>]   the owner said wait: voids its unspent go; with the head: its finished PR goes on the ready list
 //   node worker.mjs --ready   the held PRs as GitHub has them now; one merged or closed there leaves the list
+//   node worker.mjs --teammate <worker>   its finished PR waits on a teammate's merge (#1323): listed, the worker ends, the branch and worktree stay
+//   node worker.mjs --teammates   those PRs, oldest first, with the command that starts a worker again; merged or closed leave the list
 //   node worker.mjs --ship    the owner typed "ship all", "ship these" or "ship <name>" in the master chat: their yes for each of those PRs, and the next steps
 //   node worker.mjs --go <worker> <commit> --tag <tag>   the master's tag go (#1264), on the owner's own release order naming
 //                                       the tag: the broker passes that one tag's push, at that commit, for an hour
@@ -132,6 +134,7 @@ import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MI
 import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, noSince, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, ownersLast, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter, saidByOwner, SHIP, goVoid, sameRepo, sameTask, approves } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { addedLines, askTask, beyondYes, datedBack, holdTask, isAbout, isAnswer, joinTask, laterAnswer, landTask, prsIn, putBack, READY_FILE, startTask, voidRow, wordOn, SHIP_DAYS, SHIP_MS, SHIP_YES, shipOrder, shipQuestion, takesShipBack } from './lib/ship.mjs';
+import { samePr, setTeammateRows, TEAMMATE_FILE, teammateRows, teammateView } from './lib/teammate.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
@@ -464,8 +467,8 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }]]),
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate'].map((k) => [k, { type: 'string' }])
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -565,8 +568,10 @@ for (const k of ['ship-ask', 'hold']) {
   if (extra) fail(`--${k} goes on a run of its own: --${extra} is another command. Nothing was changed`);
 }
 if (o.ready) alone('ready', '--ready takes nothing else');
+if (o.teammates) alone('teammates', '--teammates takes nothing else');
+if (o.teammate !== undefined) alone('teammate', '--teammate takes only the worker name');
 if (o.ship) alone('ship', '--ship takes no names: it reads the owner\'s own typed order');
-const shipCmd = o['ship-ask'] !== undefined || o.hold !== undefined || o.ready || o.ship;
+const shipCmd = o['ship-ask'] !== undefined || o.hold !== undefined || o.ready || o.ship || o.teammate !== undefined || o.teammates;
 if (o.tag !== undefined && o.go === undefined) fail('--tag goes only with --go <worker> <commit>: nothing was changed');
 if (o.send !== undefined && (o.go === undefined || o.tag !== undefined)) fail('--send goes only with --go <worker> <reviewed head> --deploys …: nothing was changed');
 if (o.send !== undefined && (!o.send.trim() || /[<>\p{C}\p{Zl}\p{Zp}]/u.test(o.send))) fail('--send takes the merge rule the go line names, in one line, as in --send "the repo\'s own rule: squash merge": nothing was changed');
@@ -678,7 +683,8 @@ const peersOf = (ws, repoDir, self) => {
 const peersLine = (p) => {
   return p.length ? `**Shared repo:** ${p.map((w) => w.name).join(', ')} ${p.length > 1 ? 'work' : 'works'} in this repo too, so ${SHARED}.` : '';
 };
-const sharesLine = (shares) => (shares ? `**Files you share:** ${shares}. Other workers add to these too: add only your own entries (keys, lines), never edit or remove another's, and on a rebase conflict keep both sides' entries.` : '');
+const LIST_FILE = /\.(json|md|ya?ml|toml|txt|csv|po|arb|xml|strings)$/i;
+const sharesLine = (shares) => (shares ? `**Files you share:** ${shares}. Other workers add to these too: add only your own entries (keys, lines), never edit or remove another's, and on a rebase conflict keep both sides' entries${shares.split(/[\s,]+/).filter(Boolean).every((g) => LIST_FILE.test(g)) ? '' : ". In a code file this is by function instead: edit only the functions your brief names (none named: your own entries), and on a conflict in the other's function take theirs, so no function ends up twice"}.` : '');
 // The line the master sends each earlier worker in the repo, as --rebrief prints its own.
 async function tellPeers(peers, name) {
   peers = peers.filter((w) => w.kind !== 'headless'); // it hears nothing once started
@@ -2363,14 +2369,14 @@ const startOf = (w) => ({
 });
 // The line that starts the worker of a held PR again: the start must stand, so its model is one today's proposal lets it run on.
 // A row that kept no start, or one no line can be made of, is started by hand from what the row says.
-function shipStart(r, sid, repoPath) {
+function shipStart(r, sid, repoPath, kept = 'kept at --ship') {
   const branch = plain(r.branch);
   const destination = `PR #${r.pr} is on the branch ${branch}: work there (git fetch origin, then git switch to it where the worktree is on another). Before any work check that git rev-parse HEAD is the commit of origin/${branch}, the head of the PR; where it is not, git merge --ff-only origin/${branch}, and if that fails stop and report it. Take origin/${plain(r.base)} into it, run its checks, push and report the head; change nothing else`;
   const byHand = `start it by hand (its row keeps no start that can be printed): a worker named ${plain(r.worker)} in ${plain(repoPath)}, told: ${destination}`;
   if (!r.start?.name || !r.start.repoPath) return byHand;
   const w = { ...r.start, model: r.start.model || 'default', master: sid };
   const proposal = proposeTier({ owns: w.owns, shares: w.shares, type: w.type, destination, role: w.role });
-  const why = w.why || 'kept at --ship';
+  const why = w.why || kept;
   if (tierRefusal({ model: w.model, proposal, why })) w.model = proposal.tier;
   return `start it again: node ${WORKER_SH} ${startArgs({ ...w, why: tierRefusal({ model: w.model, proposal }) ? why : w.why }, destination).map(quote).join(' ')}`;
 }
@@ -2402,12 +2408,70 @@ function hold(name, [rev, ...more]) {
     process.exit(0);
   }
   process.stdout.write(`${name}'s PR #${t.pr} is on the ready list (${READY})${was}; ask the owner nothing about it\n`);
+  reportAndEnd(name);
+}
+// --reported, then --end with the worktree kept, each as its own command with its own checks. Ends this run.
+function reportAndEnd(name) {
   for (const step of [['--reported', name], ['--end', name, '--keep-worktree']]) {
     const r = spawnSync(process.execPath, [SELF, ...step], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES });
     process.stdout.write(step[0] === '--end' ? r.stdout ?? '' : '');
     process.stderr.write(r.stderr ?? '');
     if (r.status !== 0) fail(`${step[0]} ${name} failed (${r.error?.message ?? `exit ${r.status}`}): run it by hand`);
   }
+  process.exit(0);
+}
+// --teammate <worker> (#1323): a finished PR a colleague reviews and merges goes on the teammate list and the worker
+// ends. Its branch and worktree stay. Finished: open, no draft, and at the worktree's own HEAD. Only GitHub reads.
+async function teammate(name) {
+  const reg = readRegistry().workers ?? [];
+  const w = reg.find((x) => x.name === name);
+  if (!w) fail(`no worker named ${name}`);
+  const no = (why) => fail(`${name} was not parked: ${why}. Nothing was changed`);
+  const asked = openQuestions(w);
+  if (asked.length) no(`it has an open question, which its end would leave behind: ${asked.map((q) => plain(q.what).slice(0, 120)).join('; ')}`);
+  const live = await liveOf(reg);
+  if (!live.read) no('claude agents --json could not be read, so whether its session is busy cannot be told');
+  const s = live.of(w);
+  if (s && !turnEnded(s, s.status === 'shell' ? runningTasks(s) : undefined)) no(`its session is ${s.status ?? 'running'}, mid-command: run it again once its turn has ended`);
+  let unsaved;
+  try {
+    unsaved = uncommitted(w.worktree);
+  } catch (err) {
+    no(`its worktree's status could not be read (${firstWords(err)})`);
+  }
+  if (unsaved.length) no(`its worktree has uncommitted or untracked files: ${plain(unsaved.slice(0, 3).join(', '))}`);
+  const reopens = reopenAt(w.repoPath, w.worktree);
+  if (reopens.why) no(`its worktree ${w.worktree} ${reopens.why}, so no start would reopen it`);
+  const github = originOf(w.repoPath) ?? no(`${w.repoPath} has no GitHub origin`);
+  const branch = quiet(() => git(['-C', w.worktree, 'branch', '--show-current']), '') || no('its worktree is on no branch');
+  let open;
+  try {
+    open = ghRead(`repos/${github}/pulls?state=open&per_page=100`, { pages: true, deadline: Date.now() + 30_000 }).flat().filter((p) => p.head.ref === branch && p.head.repo?.full_name === p.base.repo.full_name);
+  } catch (err) {
+    no(`GitHub could not be read (${firstWords(err)})`);
+  }
+  if (open.length !== 1) no(open.length ? `${open.length} open PRs are on ${plain(branch)}` : `no open PR is on ${plain(branch)}`);
+  const [p] = open;
+  if (p.draft) no(`PR #${p.number} is a draft, so it is not finished`);
+  const held = ready().find((x) => (x.heldAt || x.ready) && sameTask(x, seenAt(w, { branch, pr: Number(p.number) })));
+  if (held) no(`its task is held for the owner's word (${held.id} on the ready list), and the two lists are not mixed`);
+  if (quiet(() => git(['-C', w.worktree, 'rev-parse', 'HEAD']), '') !== p.head.sha) no(`its worktree is not at the head of PR #${p.number}: push or take in the PR's commits first`);
+  const row = { worker: name, at: new Date().toISOString(), repo: w.repo ?? basename(w.repoPath), repoPath: w.repoPath, github, pr: Number(p.number), branch, base: p.base.ref, title: plain(p.title ?? '').slice(0, 100), opened: p.created_at, start: startOf(w) };
+  setTeammateRows(D, (rows) => [...rows.filter((x) => !samePr(x, row)), row]);
+  process.stdout.write(`${name}'s PR #${row.pr} waits on a teammate (${join(D, TEAMMATE_FILE)}); --teammates lists it\n`);
+  reportAndEnd(name);
+}
+// --teammates: the PRs that wait on a teammate, oldest first. Merged or closed ones leave the list; a failed read keeps its row.
+function teammatesList() {
+  const workers = readRegistry().workers ?? [];
+  const sid = process.env.CLAUDE_CODE_SESSION_ID;
+  const { lines, gone } = teammateView(teammateRows(D), {
+    read: (r) => pullNow(r, true),
+    clean: plain,
+    start: (r) => (workers.some((w) => w.name === r.worker && w.repoPath === r.repoPath) ? `${plain(r.worker)} runs: --wake it to take origin/${plain(r.base)} in, run its checks and push` : shipStart(r, sid, r.repoPath, 'kept at --teammates')),
+  });
+  if (gone.length) setTeammateRows(D, (rows) => rows.filter((x) => !gone.some((g) => samePr(g, x) && g.at === x.at)));
+  process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on a teammate\n');
   process.exit(0);
 }
 // #1201: the numbers of the open PRs on the held rows' branches, kept on the rows once the hold stands, so a branch renamed on GitHub is
@@ -3457,6 +3521,8 @@ try {
   if (o['ship-ask'] !== undefined) shipAsk(o['ship-ask'].trim(), positionals);
   if (o.hold !== undefined) hold(o.hold, positionals);
   if (o.ready) readyList();
+  if (o.teammate !== undefined) await teammate(o.teammate);
+  if (o.teammates) teammatesList();
   if (o.ship) shipOrdered();
   if (o.pending) pendingList();
   if (o['missed-done'] !== undefined) missedDone(o['missed-done'], positionals);
