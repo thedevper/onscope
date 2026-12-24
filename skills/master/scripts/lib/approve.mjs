@@ -646,6 +646,21 @@ const itemsOf = (text) => {
   const head = /^[^:\n]{0,80}\(\d+(?:\/\d+)?\)[^:\n]*:\s*(?=1\.\s)/.exec(text);
   return { head, items: (head ? text.slice(head[0].length) : text).split(' ;; ').map((x) => (head ? x.replace(/^\d+\.\s+/, '') : x).trim()) };
 };
+// #1323: whether the owner's message `p` ({ text, at }, saidByOwner) in the worker's session leaves the yes `r` as it is: whole, the pane's
+// copy of that yes, or one answer on record to another [อนุมัติ] question with no merge word. `answers`: answersOf. Anything else does not.
+const bare = (text) => String(text ?? '').replace(PRESSED, '').trim();
+const yesTexts = (r) => [choiceLabel(r.choice), ...[about(r.what), String(r.what).trim()].map((q) => `${q} → ${choiceLabel(r.choice)}`)];
+export function leavesYes(p, r, answers, byPane) {
+  const text = bare(p.text);
+  if (p.to !== undefined || p.beside !== undefined || text.includes(' ;; ')) return false;
+  if (byPane && yesTexts(r).includes(text)) return true;
+  const t = Date.parse(p.at);
+  return answers.some((a) => (a.what === r.what ? choiceLabel(a.choice ?? '') === choiceLabel(r.choice) : isGate(a.what) && !isMerge(a.what))
+    && (a.press ? t >= Date.parse(a.at) && t - Date.parse(a.at) < RELAY_MS && bare(a.text) === text : a.promptAt === p.at && a.prompt === p.text.slice(0, 200)));
+}
+// #1323: whether a message about a worker or its PR holds any word of no: in doubt it does, and the owner is asked again.
+const NO_WORDS = new RegExp(String.raw`(?<![\w-])(?:no|nope|nah|not|never|${NT})(?![\w-])|ไม่|อย่า|ห้าม|ยัง`, 'i');
+export const saysNo = (text) => isStop(text) || NO_WORDS.test(foldQuotes(String(text)));
 // The owner's answers to worker `name`'s [อนุมัติ] questions, recorded (approvals.jsonl) or pressed (pane-presses.jsonl): a
 // question answered since a yes has left the thread, so only these say its answer was no word on that yes (#1318).
 // pane-deliveries.jsonl names no question, and an answer to a closed [รีวิว] is in no file: that one asks again.
@@ -788,6 +803,47 @@ export function goVoid(go, rows, now = Date.now()) {
   if (noSince(rows, go, at, holds)) return `the go ${go.id} is void: it was put on hold, or the owner was asked about it, after it`;
   if (go.deploys === SHIP && !(now - at < RELAY_MS)) return `the go ${go.id} rests on the owner's early yes and is over an hour old`;
   return '';
+}
+// #1323: the question a merge that deploys is asked with (worker-brief.md), its choices aside.
+export const mergeAsk = (pr, into) => `[อนุมัติ] merge PR #${pr} into ${into} (deploys to live)`;
+// Only that question, for this PR and base, answered by the bare choice alone may outlive its hour: any other word in the question, the
+// choice or what the owner typed may bound the yes, so it is asked again.
+const BARE_YES = /^(?:(?:approve|yes)[\s,]+|(?:อนุมัติ|ใช่|ตกลง)[\s,]*)?(?:squash and merge|merge|squash|เมิร์จ|เมิร์ส)(?:[\s,]*(?:it|please|(?:this )?PR(?:\s*#?\d+)?|#\d+|(?:to|into) (?:production|live|main|master|(?:the )?default branch)|(?:ขึ้น|เข้า)\s*(?:production|live|main|master)|ได้เลย|ได้|เลย|นะ|ครับ|ค่ะ)(?![A-Za-z0-9]))*[.!]*$/i;
+function plainYes(yes, { pr, into }) {
+  const label = choiceLabel(yes.choice ?? '');
+  const ids = label.match(/\d+/g) ?? [];
+  const asked = /^(.*?)\s*\[[^\][]*\|[^\][]*\]$/.exec(String(yes.what).trim())?.[1];
+  return asked === mergeAsk(pr, into) && BARE_YES.test(label) && (!ids.length || (ids.length === 1 && ids[0] === String(pr))) && yesTexts(yes).includes(choiceLabel(bare(yes.prompt)));
+}
+// #1323: the owner's yes to a merge past its hour, for the same reviewed change rebased: { go }, the first go recorded on that very
+// press, whose head is the change the yes was for, or { why } it does not carry over. `at`: when the owner gave it (ms); `to`: { worker,
+// repoPath, github, pr, into } of the new go; `asks`: the questions unanswered or dropped since, { worker, what, at }. The caller compares
+// the two heads and reads the transcripts for a stop. A go is on that press by its yesAt: a question's id is only its text's hash.
+export function yesCarries(rows, yes, at, to, asks = [], now = Date.now()) {
+  if (!(now >= at && now - at < DAY_MS)) return { why: 'it is not from the last 24 hours' };
+  if (!plainYes(yes, to)) return { why: `it is no bare yes to "${mergeAsk(to.pr, to.into)}", so other words may bound it` };
+  const on = rows.filter((r) => r?.kind === GO && r.worker === to.worker && r.deploys === yes.id && Date.parse(r.yesAt) === at);
+  if (!on.length) return { why: 'no go is recorded on it for an earlier head, so nothing shows which change it was for' };
+  const other = on.find((g) => !(sameRepo(g, to) && g.pr === to.pr && g.into === to.into));
+  if (other) return { why: 'it was for another PR, repo or base' };
+  const spent = on.find((g) => rows.some((r) => r?.carried === g.id && r.proof === 'go-merge'));
+  if (spent) return { why: `it is used: the merge on its go ${spent.id} was let through` };
+  const gone = on.map((g) => goVoid({ ...g, at: yes.promptAt ?? yes.at }, rows, now)).find(Boolean);
+  if (gone) return { why: gone };
+  const here = (r) => !r.repoPath || sameRepo(r, to);
+  const worker = new RegExp(`(?<![\\w-])${escape(to.worker)}(?![\\w-])`, 'i');
+  const names = (r) => here(r) && (refsOf(String(r.what ?? '')).prs.includes(String(to.pr)) || (r.worker !== to.worker && worker.test(String(r.what ?? ''))));
+  // A no --approve records is by the master; the broker's own denials (a judge's, a wait that ended) are no word of the owner's.
+  if (noSince(rows, yes, at, (r) => r.via !== 'broker' && (r.worker === to.worker || names(r)))) return { why: 'the owner said no since' };
+  const asksIt = (r) => names(r) || (r.worker === to.worker && isMerge(askedWords(r.what)));
+  const answered = rows.filter((r) => r?.kind === 'question' && r.id !== yes.id && Date.parse(r.promptAt ?? r.at) > at);
+  if (answered.some(asksIt) || asks.some((r) => !(Date.parse(r.at) <= at) && asksIt(r))) return { why: 'the owner was asked about the merge again since: that answer counts' };
+  return { go: on[0] };
+}
+// #1323: whether the owner's last ten answers to merge questions in a repo (`here`) were all yes and no go said so yet (`offer`).
+export function allYes(rows, here) {
+  const last = rows.filter((r) => r?.kind === 'question' && r.repoPath && sameRepo(r, here) && isMerge(askedWords(r.what))).slice(-10);
+  return last.length === 10 && last.every((r) => r.decision === 'allow') && !rows.some((r) => r?.kind === GO && r.offer && sameRepo(r, here));
 }
 // #1201: the base a go's PR has on GitHub now, or a throw. Loaded when asked for: the pane loads this file too, and reads no GitHub.
 export async function baseNow(go) {

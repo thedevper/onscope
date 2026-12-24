@@ -275,6 +275,7 @@ The declaration, in `broker.json` `judge.merges` (none by default, one per repo)
   runs, for a repo with no CI, in plain words with no quote or shell sign (`cd <folder> && ` may stand first), since no
   recorded run could match any other. `additive`: "An additive migration" below. `owner`: globs whose change stays with the owner. `files`: what the pin covers besides
   `package.json`'s scripts and npm's own files.
+- When a repo's last ten merge answers were all yes, the master's `--go` says once that the owner may declare it (#1323); it declares nothing.
 - To declare one the owner asks Claude, who runs `node scripts/lib/judge-merges.mjs --pin '<the object without sha256>'` and
   shows it for the owner's `broker.json`. The pin is a deploy's: after a change of the scripts the owner declares it again.
 
