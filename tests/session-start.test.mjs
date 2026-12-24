@@ -493,7 +493,9 @@ test('#1302: the judge default is told once, never to a worker, a compacted sess
     const m = machine(safety);
     assert.doesNotMatch(m.say({ ONSCOPE_CLAIM: 'demo-worker' }), told, 'a worker');
     assert.doesNotMatch(m.say({}, 'compact'), told, 'a compacted session');
-    const said = m.say();
+    for (const entry of ['sdk-cli', 'sdk-ts', 'sdk-py']) assert.doesNotMatch(m.say({ CLAUDE_CODE_ENTRYPOINT: entry }), told, entry);
+    assert.equal(m.told(), false, 'a headless run does not use up the once-only line');
+    const said = m.say({ CLAUDE_CODE_ENTRYPOINT: 'cli' });
     for (const part of [told, /routine request .* runs at once/, /push of its own branch/, /permanent delete that onscope backed up/, /request that itself names production, new real money or sending/, /what a script does is not seen, .* even one that deploys, spends or sends/, /text a worker writes can fool the judge/, /uses their quota/, /"set approvals back to ask"/]) assert.match(said, part);
     assert.doesNotMatch(m.say(), told, 'once');
   }

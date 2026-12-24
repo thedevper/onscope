@@ -42,6 +42,8 @@ D/
   morning-report.json      `{lastAt}`: when the last morning report was written; the next one starts there (the last day when missing); not moved when the merged, denied or learn read failed. The report's worktree judge runs `git fetch origin` per registered repo, as `worker.mjs --sweep` does
   missed-answers.jsonl     the owner's presses on the pane's re-offer rows, and the broker's use of each allow (Timeout below); 0600
   scope-events.jsonl       one line per `worker.mjs --scope` that changed a worker's `owns` or `shares` after its start (Worker registry below); 0600
+  review-started.json      `{"<owner/repo>#<PR>": "<full head id>"}`: the heads `skills/master/scripts/review-start.mjs` has started a review for (#1323)
+  review-prompts/          `<worker>-<full head id>.md`, the lens agent's prompt per started head; 0600. Line 1 names the PR and its repo, line 2 (`repo-states folders: [<path>…]`) the throwaway folders made for it; the next run removes the file and those folders once the PR is merged, closed or at another head
   worker-numbers.jsonl     one line per worker report the master reads and per `--fresh` restart: the worker's context then and its fresh restarts so far (Worker numbers below, #1048); 0600
   work-ledger.jsonl        one line per `worker.mjs --end`: the ended worker's cost, time and friction (Work ledger below); 0600
   pane-deliveries.jsonl    each answer the master pane delivered into a session as a prompt (safety-confirm reads it); 0600
