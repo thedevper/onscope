@@ -2,10 +2,11 @@
 // which files each holds. Together the parts are the whole suite, and the job "test" passes only when every one passed.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { tempDir } from './helpers.mjs';
 import { repoFiles } from './mods/helpers/roots.mjs';
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..');
@@ -19,8 +20,8 @@ const list = (...args) => {
 // The matrix's two lists: the whole run as one part, and the parts.
 const [whole, parts] = [...yml.matchAll(/'(\["\d+\/\d+"[^']*\])'/g)].map((m) => JSON.parse(m[1]));
 
-test('every test file under tests/ is in the suite; a file in a folder no glob names fails here', () => {
-  const files = repoFiles(ROOT).filter((f) => f.startsWith('tests/'));
+test('every test file under tests/ and evals/reviewer-replay/ is in the suite; a file in a folder no glob names fails here', () => {
+  const files = repoFiles(ROOT).filter((f) => f.startsWith('tests/') || f.startsWith('evals/reviewer-replay/'));
   const suite = list();
   assert.deepEqual(suite.node, files.filter((f) => /\.test\.[cm]?js$/.test(f)).sort());
   assert.deepEqual(suite.mods, files.filter((f) => /\.test\.tsx?$/.test(f)).sort());
@@ -35,6 +36,32 @@ test("the workflow's parts are 1 to n of n, and together hold every file of the 
   assert.deepEqual(held.flatMap((p) => p.node).sort(), suite.node);
   assert.deepEqual(held.flatMap((p) => p.mods).sort(), suite.mods);
   for (const p of held) assert.ok(p.node.length + p.mods.length, 'no empty part');
+});
+
+// What a part really starts, not what --list says: a preload notes each test file's process (and the mod tests' script)
+// and ends it before any test runs.
+test('a part runs every file it lists, and the slowest file runs alone', () => {
+  const dir = tempDir();
+  const preload = join(dir, 'note.mjs');
+  writeFileSync(preload, `import { appendFileSync } from 'node:fs';
+const file = process.argv[1] ?? '';
+if (/\\.test\\.[cm]?js$|[\\\\/]roots\\.mjs$/.test(file)) {
+  appendFileSync(process.env.PART_LOG, file + '\\n');
+  process.exit(0);
+}
+`);
+  assert.deepEqual(list('--part=2/6'), { node: ['tests/qa/web/dry-run.test.mjs'], mods: [] });
+  // Without NODE_TEST_CONTEXT, which would make the inner node --test run no file and exit 0; no heavy-check slot, as
+  // nothing heavy runs.
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  for (const [i, p] of parts.entries()) {
+    const log = join(dir, `part-${i}.log`);
+    const r = spawnSync(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), `--part=${p}`], { cwd: ROOT, encoding: 'utf8', env: { ...env, ONSCOPE_HEAVY_SLOTS: '0', NODE_OPTIONS: `--import=${pathToFileURL(preload)}`, PART_LOG: log } });
+    assert.equal(r.status, 0, `${p}: ${r.stdout.slice(-2000)}${r.stderr.slice(-2000)}`);
+    const ran = readFileSync(log, 'utf8').trim().split('\n').map((f) => relative(ROOT, f).split('\\').join('/')).sort();
+    const { node, mods } = list(`--part=${p}`);
+    assert.deepEqual(ran, mods.length ? ['tests/mods/helpers/roots.mjs'] : node, p);
+  }
 });
 
 test('a part that is not one, or that would run nothing, is refused and never run as something else', () => {
@@ -57,6 +84,23 @@ test("the browser is installed in the part that holds qa-web's dry run, and a li
   assert.deepEqual(go('1/1'), { status: 0, installs: true });
   assert.deepEqual(go('1/1', dry), { status: 0, installs: true });
   assert.deepEqual(go('9/6'), { status: 2, installs: false });
+});
+
+test('each part job tests its own part, and nothing can switch the test step or the gate step off unseen', () => {
+  const steps = (job) => job.split(/^ {6}- /m).slice(1);
+  const part = steps(yml.slice(yml.indexOf('\n  part:\n')));
+  const named = (list, name) => list.filter((s) => s.startsWith(`name: ${name}\n`));
+  const ifs = (s) => [...s.matchAll(/^(?: {8})?if: (.*)$/gm)].map((m) => m[1]);
+  const [run_, ...more] = named(part, 'node and mod tests');
+  assert.deepEqual(more, []);
+  assert.deepEqual(ifs(run_), ["steps.tested.outputs.hit != 'true'"]);
+  assert.match(run_, /^ {8}run: .* npm test -- \$\{FILES:---part=\$PART\}$/m);
+  for (const s of part.filter((s) => /^ {10}PART:/m.test(s))) assert.match(s, /^ {10}PART: \$\{\{ matrix\.part \}\}$/m);
+  assert.match(run_, /^ {10}PART: /m);
+  for (const name of ['validate', 'budgets']) assert.deepEqual(named(part, name).flatMap(ifs), ["steps.tested.outputs.hit != 'true' && strategy.job-index == 0"], name);
+  const gate = steps(/\n {2}test:\n([\s\S]*?)\n {2}part:\n/.exec(yml)[1]);
+  const [passed] = named(gate, 'every part passed');
+  assert.deepEqual(ifs(passed), []);
 });
 
 test('the job "test" runs even when a part did not pass, and passes only on success', () => {

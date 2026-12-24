@@ -21,26 +21,28 @@ const flags = process.argv.slice(2).filter((a) => a.startsWith('-') && !own(a));
 const files = process.argv.slice(2).filter((a) => !a.startsWith('-')).map((f) => resolve(f));
 
 // The suite's one list: the whole run and every part read it, and tests/ci-parts.test.mjs fails when a test file under
-// tests/ is not in it.
-const SUITE = ['tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/product/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/media/*.test.mjs', 'tests/orca-bridge/*.test.mjs', 'tests/mods/helpers/*.test.mjs'];
+// tests/ or evals/reviewer-replay/ is not in it. The other test files under evals/ are an eval's own hidden checks.
+const SUITE = ['tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/product/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/media/*.test.mjs', 'tests/orca-bridge/*.test.mjs', 'tests/mods/helpers/*.test.mjs', 'evals/reviewer-replay/*.test.mjs'];
 const nodeFiles = () => [...new Set(SUITE.flatMap((g) => globSync(g, { cwd: ROOT })))].map((f) => f.split('\\').join('/')).sort();
 
-// Part k of n, { node, mods }. The mod tests, one engine run after another, are part 1. The largest node test file runs
-// alone in part 2: node --test starts files by name, so beside others a long file late in the alphabet starts late and
-// sets the whole run's time. The other files go, largest first, to whichever part from 3 on holds the fewest bytes.
-// Size stands in for time on purpose: a table of measured times would have to be kept by hand (#1323).
+// Part k of n, { node, mods }. The mod tests, one engine run after another, are part 1. The slowest node test file, the
+// qa-web dry run (a real browser, about 4 min in one file on the CI runner), runs alone in part 2. The other files go,
+// largest first, to whichever part from 3 on holds the fewest bytes. Size stands in for time on purpose: a table of
+// measured times would have to be kept by hand (#1323).
+const ALONE = 'tests/qa/web/dry-run.test.mjs';
 function part(k, n) {
   const all = nodeFiles();
   if (n === 1) return { node: all, mods: testFiles() };
   if (k === 1) return { node: [], mods: testFiles() };
-  const sized = all.map((f) => ({ f, size: statSync(join(ROOT, f)).size })).sort((a, b) => b.size - a.size || (a.f < b.f ? -1 : 1));
-  const parts = Array.from({ length: n - 1 }, () => ({ size: 0, files: [] }));
-  for (const [i, { f, size }] of sized.entries()) {
-    const p = i === 0 ? parts[0] : parts.slice(1).reduce((least, x) => (x.size < least.size ? x : least));
+  if (k === 2) return { node: all.filter((f) => f === ALONE), mods: [] };
+  const sized = all.filter((f) => f !== ALONE).map((f) => ({ f, size: statSync(join(ROOT, f)).size })).sort((a, b) => b.size - a.size || (a.f < b.f ? -1 : 1));
+  const parts = Array.from({ length: n - 2 }, () => ({ size: 0, files: [] }));
+  for (const { f, size } of sized) {
+    const p = parts.reduce((least, x) => (x.size < least.size ? x : least));
     p.size += size;
     p.files.push(f);
   }
-  return { node: parts[k - 2].files.sort(), mods: [] };
+  return { node: parts[k - 3].files.sort(), mods: [] };
 }
 const askedPart = process.argv.slice(2).filter((a) => a === '--part' || a.startsWith('--part='));
 const [, k, n] = (/^--part=(\d+)\/(\d+)$/.exec(askedPart[0] ?? '--part=1/1') ?? []).map(Number);
