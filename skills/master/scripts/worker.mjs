@@ -123,7 +123,7 @@ import { bgArgs, claudeCode } from '../../../scripts/harness/claude-code.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
@@ -1511,6 +1511,15 @@ function pressedLines(w, q, last) {
   // A typed answer never went through the pane, so its line says nothing of the pane (the master's review of #1175):
   // the worker's session got it and did not read it with --approved, so the master records it and wakes the worker.
   const said = typed ? `${w.name} ${id} answered ${p.decision}${p.choice ? ` (${word})` : ''}, typed in its own session at ${dayTime(at)}` : `${w.name} ${id} pressed ${word} in the pane at ${dayTime(at)}`;
+  // #1312: a yes the owner took back is told as that, with the words that did it: they may be an ordinary message.
+  if (p.takenBack) {
+    const words = flat(p.text);
+    const back = `${w.name} ${id} had its yes taken back by the owner's "${words.length > 80 ? `${words.slice(0, 79)}…` : words}" at ${dayTime(at)}`;
+    const again = 'tell the owner which words took it back, and ask again if they still want the step';
+    return [Date.now() - at < RELAY_MS
+      ? `${back}, not read by the worker yet; run --approved ${w.name} ${id} to record it (it prints DENIED), then --wake ${w.name}; ${again}: ${q}`
+      : `${back}, over an hour ago and never read by the worker: --wake ${w.name} to tell it the answer; ${again}: ${q}`];
+  }
   // The owner's no is an answer too: recorded within the hour as an allow is, and never asked again after it.
   if (p.decision === 'deny') {
     return [Date.now() - at < RELAY_MS
@@ -2413,6 +2422,8 @@ function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   // #693: a press the pane holds for a busy worker is in no transcript yet; the pane wrote it to pane-presses.jsonl.
   // An answer in the transcript newer than that press (the owner's own words in the worker's session) wins over it.
   const held = heldPress(name, q, since, within);
+  // The hour says whether a press may be used, never whether a stop after it is seen: its copy may land past it.
+  const kept = held ?? heldPress(name, q, since, Infinity);
   const files = sessions.map(transcriptOf).filter(Boolean);
   if (!files.length && !held) return { why: `no transcript of ${name}'s session ${w.session} under ${join(CFG, 'projects')}` };
   const all = files.flatMap((f) => transcriptEntries(f)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
@@ -2436,7 +2447,12 @@ function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   const late = recorded && proof.decision === last.decision && Date.parse(proof.entry.timestamp) <= Date.parse(row.at) + RELAY_MS;
   const said = late || (row && !delivered && proof.decision === decisionOf(row.choice)) ? {} : proof;
   const p = held && !(said.decision && Date.parse(said.entry.timestamp) > Date.parse(held.entry.timestamp)) ? held : said;
-  return p.decision ? { ...p, w, q } : p;
+  // #1312: a stop the owner typed after the held press takes it back, and the pane's copy of that press delivered after
+  // the stop too (the choice, or `<question> → <choice>`). A new press writes a newer row, so it passes; a plain yes typed
+  // after the stop passes unless that copy lands after it, which is a deny (the safe side).
+  const copy = p === held || choiceLabel(p.text ?? '') === kept?.choice || p.text?.includes(' → ');
+  const back = kept?.decision === 'allow' && p.decision === 'allow' && copy ? stopAfter(all, q, kept.entry.timestamp, others) : undefined;
+  return p.decision ? { ...p, ...(back && { choice: undefined, ...back }), w, q } : p;
 }
 // #689: --end marks an ended background worker's thread done (through map.mjs as that session, once its session is
 // stopped or gone) when the worker had reported since the thread's last write, it is in progress or waiting, and

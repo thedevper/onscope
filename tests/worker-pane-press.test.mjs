@@ -5,6 +5,7 @@ import { appendFileSync, chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PANE_PRESSES, pressLine } from '../mods/lib/pane-delivery.mjs';
+import { questionId } from '../skills/master/scripts/lib/approve.mjs';
 import { WORKER, setup, run, listAgents, map, PUSH_Q, approvals, pressed, MERGE_Q, peerSays } from './lib/worker-fixture.mjs';
 
 // #693: the pane holds a press for a busy worker until it is idle, so the worker's session shows nothing yet. The pane
@@ -62,6 +63,74 @@ test('--approved reads a pane press that is not delivered yet from pane-presses.
   b.own([b.reply('busy'), b.prompt('push feat/refund and open the PR? → wait')]);
   appendFileSync(join(t.data, PANE_PRESSES), pressLine({ at: Date.now() + 600_000, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
   assert.equal(run(t, ['--approved', 'refund', b.id]).code, 2, 'a future press line beat the typed answer');
+});
+
+// #1312: the press is only in pane-presses.jsonl (a busy worker), or its copy reaches the session after the stop.
+test('--approved: a stop typed after a press the pane still holds denies it, delivered later or not; a newer press or yes passes (#1312)', () => {
+  const T = Date.now();
+  const ago = (s) => ({ timestamp: new Date(T - s * 1000).toISOString() });
+  const Q = 'push feat/refund and open the PR?';
+  const OTHER = '[อนุมัติ] Stop the old job? [stop it | wait]';
+  // `presses`: seconds ago of each row the pane wrote. The ask is a minute old.
+  for (const [why, presses, said, code, prompt, other = OTHER] of [
+    ['no stop', [40], [], 0],
+    ['a stop after it', [40], [['stop', 30]], 2, 'stop'],
+    ['a stop, then an ordinary message', [40], [['stop', 30], ['on it', 20]], 2, 'stop'],
+    ['an ordinary message that starts as a stop does', [40], [['ไม่เป็นไร', 30]], 2, 'ไม่เป็นไร'],
+    ['its copy delivered after the stop', [40], [['stop', 30], [`${Q} → push`, 20]], 2, 'stop'],
+    ['its bare copy delivered after the stop', [40], [['stop', 30], ['push', 20]], 2, 'stop'],
+    ['a stop before it', [30], [['stop', 40]], 0],
+    ['pressed again after the stop', [40, 20], [['stop', 30]], 0],
+    ['pressed again and delivered', [40, 20], [['stop', 30], [`${Q} → push`, 10]], 0],
+    ['another question\'s press', [40], [['Stop the old job? → stop it', 30]], 0],
+    ['another question\'s press, no question mark at its end', [40], [['Stop the old job → stop it', 30]], 0, undefined, OTHER.replace('?', '')],
+  ]) {
+    const s = setup();
+    const a = pressed(s, { other });
+    a.own([{ ...a.reply('busy'), ...ago(50) }, ...said.map(([text, at]) => a.prompt(text, ago(at)))]);
+    for (const at of presses) appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - at * 1000, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
+    const out = run(s, ['--approved', 'refund', questionId(PUSH_Q)]); // a.id is the first open question's
+    assert.equal(out.code, code, `${why}: ${out.stdout}`);
+    if (prompt) assert.deepEqual(a.records().map((r) => [r.decision, r.prompt, r.choice]), [['deny', prompt, undefined]], why);
+  }
+  // A plain yes typed after the stop, the one question open, is a new yes.
+  const s = setup();
+  const a = pressed(s, { other: null });
+  a.own([a.prompt('stop', ago(30)), { ...a.reply(`waiting on the owner: ${PUSH_Q}`), ...ago(20) }, a.prompt('yes', ago(10))]);
+  appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - 40_000, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
+  assert.equal(run(s, ['--approved', 'refund', a.id]).code, 0);
+});
+
+// Review of #1312: the pane's copy of a press past the hour lands after the stop. The hour decides whether a press may be
+// used, never whether a stop after it is seen. --pending names the owner's words, never a press the pane will send.
+test('--approved and --pending: a stop after a press over an hour old holds when the copy lands late; the line names the owner\'s words (#1312)', () => {
+  const T = Date.now();
+  const at = (min) => ({ timestamp: new Date(T - min * 60e3).toISOString() });
+  const Q = 'push feat/refund and open the PR?';
+  const mid = (text, min) => ({ type: 'attachment', ...at(min), attachment: { type: 'queued_command', prompt: text, ...at(min), origin: { kind: 'human' }, humanTurn: true, commandMode: 'prompt' } });
+  // `press`: minutes ago of the pane's row; `line`: what --pending says of a yes taken back.
+  for (const [why, press, rows, code, line] of [
+    ['the bare copy', 61, (a) => [a.prompt('stop', at(50)), a.prompt('push', at(20))], 2, /"stop" at .*not read by the worker yet; run --approved/],
+    ['the named copy', 61, (a) => [a.prompt('stop', at(50)), a.prompt(`${Q} → push`, at(20))], 2, /"stop" at /],
+    ['the same with no stop', 61, (a) => [a.prompt('push', at(20))], 0],
+    ['the press within the hour', 59, (a) => [a.prompt('stop', at(50)), a.prompt('push', at(20))], 2, /"stop" at /],
+    ['a stop past the hour too', 68, (a) => [a.prompt('stop', at(65)), a.prompt('push', at(20))], 1, /"stop" at .*over an hour ago.*ask again/],
+    ['a stop typed mid-turn', 40, () => [mid('wait, hold off', 30)], 2, /"wait, hold off" at .*ask again/],
+    ['a stop as the pane shapes an answer', 40, (a) => [a.prompt(`${Q} → not now`, at(30))], 2, /→ not now" at /],
+  ]) {
+    const s = setup();
+    const a = pressed(s, { askedAgo: 70 * 60e3 });
+    a.own([{ ...a.reply('busy'), ...at(69) }, ...rows(a)]);
+    appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - press * 60e3, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
+    if (line) {
+      const out = run(s, ['--pending']).stdout.split('\n').find((l) => l.startsWith(`refund ${a.id} `)) ?? '';
+      assert.match(out, line, why);
+      assert.match(out, /had its yes taken back by the owner's/, why);
+      assert.doesNotMatch(out, /pressed|the pane sends it/, why);
+    }
+    const res = run(s, ['--approved', 'refund', a.id]);
+    assert.equal(res.code, code, `${why}: ${res.stdout}`);
+  }
 });
 
 // #685: the worker took an [อนุมัติ] question out of its thread with no record, and it left --pending unseen. It is named

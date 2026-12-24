@@ -439,6 +439,43 @@ test('#1310: a stop typed after a no leaves the no a deny; after a typed yes it 
   for (const stop of stops) assert.equal(pane('yes', stop), undefined, stop);
 });
 
+// #1312: a press, a pressed choice or a typed yes, then the owner's stop, in every order of two to four messages: the
+// yes stands only when no stop came after it, and only the owner's own words are a stop.
+test('#1312: a stop or a no the owner types after any yes takes it back, whatever came between', () => {
+  const q = '[อนุมัติ] run it? [run it | wait]';
+  const other = '[อนุมัติ] Stop the old job? [stop it | wait]';
+  const ts = (i) => new Date(now - 60_000 + i * 1000).toISOString();
+  const typedAt = (text) => (i) => ({ ...typed(text), timestamp: ts(i) });
+  const paneAt = (text) => (i) => ({ ...typed(text), origin: { kind: 'plugin', name: 'onscope', asUser: true }, promptSource: 'system', timestamp: ts(i) });
+  const midAt = (text) => (i) => ({ type: 'attachment', timestamp: ts(i), attachment: { type: 'queued_command', prompt: text, timestamp: ts(i), origin: { kind: 'human' }, humanTurn: true, commandMode: 'prompt' } });
+  const peerAt = (text) => (i) => ({ type: 'user', origin: { kind: 'peer' }, message: { content: text }, timestamp: ts(i) });
+  const yes = { press: typedAt('run it'), delivered: paneAt('run it? → run it'), plain: typedAt('yes') };
+  const stop = { stop: typedAt('stop'), no: typedAt('no'), midTurn: midAt('wait, hold off'), named: typedAt('run it? → not now'), bare: typedAt('wait'), soft: typedAt('ไม่เป็นไร') };
+  const none = { neutral: typedAt('on it'), otherPress: typedAt('Stop the old job? → stop it'), otherDelivered: paneAt('Stop the old job? → wait'), peer: peerAt('stop'), wake: typedAt('Message from your onscope master "m", sent with worker.mjs --wake: go on') };
+  const all = { ...yes, ...stop, ...none };
+  const decide = (keys, others) => {
+    const rows = [{ ...reply('run it?'), timestamp: ts(0) }, ...keys.flatMap((k, i) => [all[k](i * 2 + 1), { ...reply('working'), timestamp: ts(i * 2 + 2) }])];
+    const deliveries = rows.filter((r) => r.origin?.kind === 'plugin').map((r) => ({ at: r.timestamp, worker: 'worker-a', by: 'pane', text: r.message.content }));
+    return paneProof(rows, q, 'worker-a', now, { deliveries, others });
+  };
+  const wrong = [];
+  const walk = (keys, left) => {
+    if (keys.length > 1) for (const others of [[], [other]]) {
+      const [y, z] = [yes, stop].map((set) => keys.findLastIndex((k) => k in set));
+      // A plain yes counts only right after the ask, so a press alone says what must still pass.
+      const press = keys.findLastIndex((k) => k === 'press' || k === 'delivered');
+      const { decision } = decide(keys, others);
+      if (decision === 'allow' ? z > y || y < 0 : press > z) wrong.push(`${keys.join(', ')} (${others.length + 1} open): ${decision}`);
+    }
+    if (left) for (const k of Object.keys(all)) walk([...keys, k], left - 1);
+  };
+  walk([], 4);
+  assert.deepEqual(wrong.slice(0, 10), []);
+  // The issue's own rows: a deny, dated and worded as the stop, so the pane's older row of the press never wins.
+  const { decision, entry, text, choice } = decide(['press', 'neutral', 'stop'], []);
+  assert.deepEqual([decision, entry.timestamp, text, choice], ['deny', ts(5), 'stop', undefined]);
+});
+
 test('#1276: a later no, another command and a person\'s own text that looks like a /compact row still hide the yes', () => {
   assert.equal(proofOf(alone, typed('yes'), summary(), typed('no')).ok, false);
   assert.equal(proofOf(alone, typed('yes'), typed('wait'), summary()).ok, false);

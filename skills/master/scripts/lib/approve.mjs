@@ -594,6 +594,33 @@ const lastAskIs = (reply, q) => {
 // the master's --wake text, typed as the owner's words are) is none.
 const OWNER_STOP = new RegExp(String.raw`^(?:n$|no\b|nope|wait|hold|stop|cancel|don'?t|(?:${NT})\b|not (?:now|yet)|หยุด|พัก|รอ|ยกเลิก|อย่า|ไม่|ยังไม่|ห้าม)`);
 const PANE_MS = 2 * 60 * 1000;
+// One prompt's items as the pane shapes them: one answer, or its header (`คำตอบทุกข้อ (2): `) and numbered items.
+const itemsOf = (text) => {
+  const head = /^[^:\n]{0,80}\(\d+(?:\/\d+)?\)[^:\n]*:\s*(?=1\.\s)/.exec(text);
+  return { head, items: (head ? text.slice(head[0].length) : text).split(' ;; ').map((x) => (head ? x.replace(/^\d+\.\s+/, '') : x).trim()) };
+};
+// #1312: the owner's own prompt (typed, mid-turn or an accepted suggestion; never a peer's, the pane's delivery or a
+// notification) that takes back a yes to `q`: a stop or a no at its start, or as the words after `<q> → `. The yes itself
+// ("stop it") and an answer to another open question ("Stop the old job? → yes") are none. An ordinary message that starts
+// as a stop does ("no problem") counts: a yes in doubt is asked again, never acted on.
+const takesBack = (p, q, others) => {
+  if (!ownerTyped(p.e) && p.e?.origin?.kind !== 'human') return false;
+  const [mine, theirs, first] = [about(q), others.map(about), choicesOf(q)[0]];
+  return itemsOf(p.text).items.some((x) => {
+    const i = x.lastIndexOf(' → ');
+    const left = i < 0 ? undefined : x.slice(0, i).trim();
+    // One answered and closed since is in no list: its words still end as a question, or cut.
+    if (left !== undefined && left !== mine && (theirs.includes(left) || /(?:[?…]|ไหม|มั้ย|หรือเปล่า|รึเปล่า)$/.test(left))) return false;
+    const said = left === mine ? x.slice(i + 3).trim() : x;
+    return choiceLabel(said) !== first && OWNER_STOP.test(plainAnswer(said));
+  });
+};
+// The owner's newest such prompt after `after` (ISO), as paneProof's deny, or undefined: for a press that only the
+// pane's own row shows (worker.mjs pressOf).
+export function stopAfter(all, q, after, others = []) {
+  const p = all.map(promptOf).filter((x) => x && Date.parse(x.at) > Date.parse(after) && takesBack(x, q, others)).at(-1);
+  return p && { decision: 'deny', takenBack: true, entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text };
+}
 // `within`: how old a press may be (the hour by default). Only worker.mjs --pending passes a wider one, to tell the
 // master that a press it can no longer take was made (#1098); it records nothing from it.
 export function paneProof(all, q, name, now = Date.now(), { since, deliveries = [], sessions, others = [], within = RELAY_MS } = {}) {
@@ -604,19 +631,20 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
     && String(d.text ?? '').trim() === p.text && Date.parse(d.at) <= Date.parse(p.at) + 1000 && Date.parse(p.at) - Date.parse(d.at) < PANE_MS);
   const byPane = (e) => e?.origin?.kind === 'plugin' && e.origin.name === 'onscope' && e.origin.asUser === true;
   let stopped = false; // a prompt newer than this one is a stop or a no (a plain yes then "wait"); whoever sent it, it holds
+  let back; // #1312: the owner's newest prompt that takes a yes back, whatever kind of yes it was
   for (let at = all.length - 1; at >= 0; at--) {
     const p = promptOf(all[at]);
     if (!p) continue;
     const t = Date.parse(p.at);
     if (!Number.isFinite(t)) continue;
     if (!(now - t < within) || (since !== undefined && !(t > Date.parse(since)))) break;
-    const later = stopped;
+    const [later, taken] = [stopped, back];
+    if (!back && takesBack(p, q, others)) back = p;
     if (OWNER_STOP.test(plainAnswer(p.text))) stopped = true;
     if (!typedByOwner(p.e) && !(byPane(p.e) && delivered(p))) continue;
     // The pane's own shapes only: one answer, or its header (`คำตอบทุกข้อ (2): `) and numbered items; a message that
     // merely holds such an item (the master's --wake text) is none.
-    const head = /^[^:\n]{0,80}\(\d+(?:\/\d+)?\)[^:\n]*:\s*(?=1\.\s)/.exec(p.text);
-    const items = (head ? p.text.slice(head[0].length) : p.text).split(' ;; ').map((x) => (head ? x.replace(/^\d+\.\s+/, '') : x).trim());
+    const { head, items } = itemsOf(p.text);
     if (items.length > 1 && !head) continue;
     const answer = items.map((x) => {
       const i = x.lastIndexOf(' → ');
@@ -630,10 +658,14 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
     // It answers what Claude's reply just before it asked last (lastAskIs), and a later stop of the owner's takes back a yes, never a no.
     if (!others.length && !choices.includes(choice) && typedByOwner(p.e) && lastAskIs(lastReplyBefore(all, at), q)) {
       const decision = isYes(p.text) || plainAnswer(p.text) === 'อนุมัติ' ? 'allow' : isNo(p.text) ? 'deny' : undefined;
-      if (decision && !(later && decision === 'allow')) return { decision, ...(decision === 'allow' && choices.length ? { choice: choices[0] } : {}), entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text };
+      if (decision && !((later || taken) && decision === 'allow')) return { decision, ...(decision === 'allow' && choices.length ? { choice: choices[0] } : {}), entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text };
     }
     if (!choices.includes(choice) && !/^(?:ไม่ทำ|เก็บไว้ทำทีหลัง):/.test(choice)) continue; // a free-text reply is no press
-    return { decision: choices.length && choice === choices[0] ? 'allow' : 'deny', choice, entry: { timestamp: p.at, promptSource: p.e.promptSource ?? (byPane(p.e) ? 'pane' : undefined) }, text: p.text };
+    const allow = choices.length && choice === choices[0];
+    // #1312: a press taken back is a deny dated at the stop, not "no proof": the pane's own row of the press
+    // (pane-presses.jsonl) would then still count as the yes, and the worker would not be told.
+    if (allow && taken) return { decision: 'deny', takenBack: true, entry: { timestamp: taken.at, promptSource: taken.e.promptSource }, text: taken.text };
+    return { decision: allow ? 'allow' : 'deny', choice, entry: { timestamp: p.at, promptSource: p.e.promptSource ?? (byPane(p.e) ? 'pane' : undefined) }, text: p.text };
   }
   return { why: `no press of the owner's on it in ${name}'s own session${since ? ` since it was asked (${since})` : ''} within the hour` };
 }
