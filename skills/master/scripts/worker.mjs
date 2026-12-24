@@ -56,6 +56,9 @@
 //   node worker.mjs --after-merge <worker>   after a merge on a judged go (#1277): waits for the deploy, reads the health check, rolls back once when red
 //   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|full-control|judged   the master's merge go (#573, #674): the broker passes that worker's next
 //                                       <branch>:main push that fast-forwards origin/main, once
+//   node worker.mjs --ship-ask <worker> "<what changes for users>" [--repo <folder>]   where a merge deploys, before the work
+//                                       (#1327): the question whether its PR ships when done or is held; --deploys ship is the go on that yes, with --seen "<why>" for what it shows
+//   node worker.mjs --hold <worker> [<reviewed head>]   the owner said wait: voids its unspent go; with the head: its finished PR goes on the ready list
 //   node worker.mjs --go <worker> <commit> --tag <tag>   the master's tag go (#1264), on the owner's own release order naming
 //                                       the tag: the broker passes that one tag's push, at that commit, for an hour
 //                                       --send "<merge rule>" (#1278): once the go is recorded, its go line with that rule goes to
@@ -124,8 +127,9 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, DENIAL_FROM, messageNudge, relayOf, reportNudge, startWith, wakeWith } from '../../../scripts/lib/own-texts.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
-import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter } from './lib/approve.mjs';
+import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter, saidByOwner, SHIP, goVoid, sameRepo, sameTask, approves } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
+import { addedLines, askTask, beyondYes, holdTask, isAbout, joinTask, landTask, prsIn, READY_FILE, startTask, voidRow, wordOn, SHIP_DAYS, SHIP_MS, SHIP_YES, shipQuestion, takesShipBack } from './lib/ship.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
@@ -136,7 +140,7 @@ import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mj
 import { configOf, historyOf, judgeMerge } from '../../../scripts/judge.mjs';
 import { canMergePush } from '../../../scripts/lib/merge-push.mjs';
 import { githubRemote } from './lib/remote-host.mjs';
-import { ghRead, GO_MS, JUDGED, mergeOf, recordRun, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
+import { ghRead, GO_MS, JUDGED, mergeOf, readChecks, recordRun, requiredChecks, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
@@ -458,7 +462,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
@@ -554,15 +558,21 @@ if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
 if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185) with --why "<reason>", or --keep-tools "<why>" (#1278)', ['model', 'why', 'keep-tools']);
 if (o['after-merge'] !== undefined) alone('after-merge', '--after-merge takes only the worker name');
+for (const k of ['ship-ask', 'hold']) {
+  const extra = Object.keys(o).find((x) => o[k] !== undefined && o[x] !== undefined && x !== k && !(k === 'ship-ask' && x === 'repo'));
+  if (extra) fail(`--${k} goes on a run of its own: --${extra} is another command. Nothing was changed`);
+}
+const shipCmd = o['ship-ask'] !== undefined || o.hold !== undefined;
 if (o.tag !== undefined && o.go === undefined) fail('--tag goes only with --go <worker> <commit>: nothing was changed');
 if (o.send !== undefined && (o.go === undefined || o.tag !== undefined)) fail('--send goes only with --go <worker> <reviewed head> --deploys …: nothing was changed');
 if (o.send !== undefined && (!o.send.trim() || /[<>\p{C}\p{Zl}\p{Zp}]/u.test(o.send))) fail('--send takes the merge rule the go line names, in one line, as in --send "the repo\'s own rule: squash merge": nothing was changed');
+if (o.seen !== undefined && (o.go === undefined || o.deploys !== SHIP || !o.seen.trim() || /\p{C}/u.test(o.seen) || o.seen.length > 500)) fail('--seen goes only with --go <worker> <reviewed head> --deploys ship, and says in one line of up to 500 characters why each thing it showed is inside what the owner was told: nothing was changed');
 if (o.kind !== undefined && (o.report === undefined || !KINDS.includes(o.kind))) fail(`--kind goes only with --report, and is one of ${KINDS.join(', ')}: nothing was sent`);
 for (const k of ['pr', 'land']) if (o[k] !== undefined) alone(k, `--${k} takes only the worker name`);
 if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
 // #864, the master's review of #903: --go with --scope was dropped (the --scope run exits before --go is read).
 if (o.go !== undefined) {
-  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys' && k !== 'tag' && k !== 'send');
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys' && k !== 'tag' && k !== 'send' && k !== 'seen');
   if (extra.length) fail(`--go takes only the worker, the reviewed head and --deploys: --${extra[0]} goes on a run of its own. Nothing was changed`);
 }
 // The sweep (#476): every Claude Code worktree of the registered repos, the clean, merged, idle ones removed (their
@@ -579,14 +589,14 @@ if (o.sweep || o.deps) {
   process.exit(0);
 }
 // Only --wake, --ask, --approve, --approved, --go, --report and --missed-done take words that are no option's value.
-if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>" and --missed-done <worker> <id> take one`);
+if (positionals.length && !shipCmd && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>" and --missed-done <worker> <id> take one`);
 // #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
 const boxCmds = ['inbox', 'report', 'nudge', 'missed-done'].filter((k) => o[k] !== undefined);
 if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0] && !(k === 'kind' && boxCmds[0] === 'report'));
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'];
+const master = !shipCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -688,7 +698,7 @@ async function tellPeers(peers, name) {
 const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints, if it prints one.`;
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
-  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks|record|off)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks|record|off|ship)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
 
 // Read by --rebrief too, which runs above the start code, so they stand here.
@@ -953,7 +963,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || o.nudge !== undefined || o['respawn-all'] || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.go !== undefined || o.pr !== undefined || o.land !== undefined || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.nudge !== undefined || o['respawn-all'] || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.go !== undefined || o['ship-ask'] !== undefined || o.hold !== undefined || o.pr !== undefined || o.land !== undefined || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
     // as the master's: only the master runs it, as only the master wakes. --pending only reads (the registry, the
     // queue, the threads, all in the data folder), so it runs from any folder and any session: the master in a
@@ -1078,17 +1088,18 @@ const nudgeText = (name, id) => (id
 // #969: why a go line for worker w would carry no go, else null: no go recorded since it started, or its latest one
 // spent by a merge the broker let through (as broker.mjs unspentGo reads them).
 function goLineRefused(w) {
-  const { go, spent, why } = latestGo(w);
-  return why ?? (spent ? `its go ${go.id} was spent on an earlier merge push` : null);
+  const { go, spent, gone, why } = latestGo(w);
+  return why ?? (spent ? `its go ${go.id} was spent on an earlier merge push` : gone || null);
 }
-// The worker's latest go since it started, { go, spent }, or { why } there is none.
+// The worker's latest go since it started, { go, spent, gone } (`gone`: why it carries no merge any more, or ''), or { why } there is none.
 function latestGo(w) {
   const since = startedOk(w) ? Date.parse(w.started) : NaN;
   if (!Number.isFinite(since)) return { why: 'its started in workers.json is not an ISO time, so no go can be dated after it' };
-  const recs = transcriptEntries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === w.name);
+  const all = transcriptEntries(join(D, APPROVALS_FILE));
+  const recs = all.filter((r) => r?.worker === w.name);
   const go = recs.findLast((r) => r.kind === GO && Date.parse(r.at) >= since);
   if (!go || typeof go.id !== 'string') return { why: 'no go is recorded for it since it started' };
-  return { go, spent: recs.some((r) => r.carried === go.id && r.proof === 'go-merge') };
+  return { go, spent: recs.some((r) => r.carried === go.id && r.proof === 'go-merge'), gone: goVoid(go, all) };
 }
 // #1240: what a headless worker (lib/harness-start.mjs) is, for the commands that only a session can follow.
 const headlessLine = (w) => `a headless ${w.harness} worker (${w.state === 'running' && supervisorRuns(w) === false ? 'its supervisor ended with no result' : w.state})`;
@@ -1364,12 +1375,13 @@ function newestOf(reqs) {
 // migration on staging" with no question of it open): D/asks.jsonl, one line each. One is open for an hour, until a decision is recorded for
 // its id after it was asked; the newest ask of an id counts.
 const ASKS_FILE = 'asks.jsonl';
+const SHIP_ASK_MS = 24 * 3_600_000; // #1327: a ship question may be answered through the day, as its worker works
 const USED_FILE = 'approvals-used.jsonl'; // #994: one line per allow a worker read with --approved
 const SCOPE_EVENTS_FILE = 'scope-events.jsonl'; // one line per --scope that changed a worker's owns or shares (#659)
 function asksOf(w) {
   const now = Date.now();
   const mine = new Map(transcriptEntries(join(D, ASKS_FILE)).filter((r) => r?.worker === w.name && typeof r.what === 'string' && r.id === questionId(r.what)).map((r) => [r.id, r]));
-  return [...mine.values()].filter((r) => now - Date.parse(r.at) < RELAY_MS && !(Date.parse(lastDecision(D, w.name, r.id)?.at) >= Date.parse(r.at)));
+  return [...mine.values()].filter((r) => now - Date.parse(r.at) < (r.ship ? SHIP_ASK_MS : RELAY_MS) && !(Date.parse(lastDecision(D, w.name, r.id)?.at) >= Date.parse(r.at)));
 }
 // #1122: when question `id` was last asked: its thread stamp `stamp`, or the master's open --ask of it when that is
 // newer, so a decision (a pane press) from before the master's re-ask is no answer to it. Undefined when neither is known.
@@ -1472,17 +1484,20 @@ function readByWorker(w, id, d) {
 }
 // Calls `fn` on each line of a file, read in 1 MiB chunks, until it returns true; a file that cannot be opened or read
 // (a folder named *.jsonl: EISDIR on the read) has no more lines.
-function eachLine(file, fn) {
+// `strict`: a file that cannot be read throws, for a caller to whom a missed line matters.
+function eachLine(file, fn, strict = false) {
   let fd;
   try {
     fd = openSync(file, 'r');
-  } catch {
+  } catch (err) {
+    if (strict) throw err;
     return;
   }
+  const read = (buf) => readSync(fd, buf, 0, buf.length, null);
   try {
     const buf = Buffer.alloc(1 << 20);
     let rest = Buffer.alloc(0);
-    for (let n; (n = quiet(() => readSync(fd, buf, 0, buf.length, null), 0)) > 0; ) {
+    for (let n; (n = strict ? read(buf) : quiet(() => read(buf), 0)) > 0; ) {
       const chunk = Buffer.concat([rest, buf.subarray(0, n)]);
       let start = 0;
       for (let i; (i = chunk.indexOf(10, start)) !== -1; start = i + 1) if (fn(chunk.toString('utf8', start, i))) return;
@@ -1808,20 +1823,21 @@ function goTarget(w, rev) {
   const holder = trees.find((x) => x.branch === `refs/heads/${ref}` && existsSync(x.path) && realpathSync.native(x.path) !== here);
   if (holder) no(`PR #${pr}'s branch is checked out in ${plain(holder.path)}: --go the worker that holds it`);
   // The guard passes a push to main alone, and a push skips the PR's base unless main is the default branch.
-  if (into !== 'main' || base.repo.default_branch !== 'main') return { head, branch: ref, into, pr, pushes: false, current };
+  if (into !== 'main' || base.repo.default_branch !== 'main') return { head, branch: ref, into, pr, pushes: false, current, github: repo, title: mine[0].title };
   // The push sends the local branch: the PR's own name, or the current one when it holds the head under another name.
   const tip = at('rev-parse', '--verify', '--quiet', `refs/heads/${ref}`);
   const branch = tip ? ref : same(at('rev-parse', 'HEAD'), head, into) ? current : '';
   if (!branch) no(`${w.name}'s clone has no branch ${plain(ref)}, which PR #${pr} is on: have ${w.name} git switch to it, then --go again`);
   if (tip && !same(tip, head, into)) no(`${plain(ref)} in ${w.name}'s clone is at ${short(tip)}, not the tip that was reviewed: it is not ${short(head)} nor a squash of it (new work, or a rebase onto a moved main), so it is a new head: have ${w.name} push it, review it, then --go that`);
   if (!canMergePush(branch)) no(`the guard cannot read the branch name ${plain(branch)} in a push to main: have ${w.name} rename it (letters, digits, . _ / -; not main), then --go again`);
-  return { head, branch, into, pr, pushes: true, current };
+  return { head, branch, into, pr, pushes: true, current, github: repo, title: mine[0].title };
 }
 // #573: --go <worker> <reviewed head> --deploys no|<id>|full-control|judged: the master's merge go, after its review, as the go line is sent. It records a
 // mark the broker spends on the worker's next `git push origin <its branch>:main` that fast-forwards origin/main, once
 // (owner 2026-11-27: no nonce, no hour, no tree match). The head is only recorded, as the commit the master reviewed.
 // #1278: --send "<merge rule>" then sends the go line with that rule, through --wake's own path; a refused go fails before it.
 async function go(name, [rev, ...more]) {
+  const began = new Date().toISOString(); // the go's time: a hold that lands while this reads voids it
   if (!rev || more.length) fail('--go takes the worker and the reviewed head: --go <worker> <commit>');
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   if (!w) fail(`no worker named ${name}`);
@@ -1831,22 +1847,42 @@ async function go(name, [rev, ...more]) {
   const reviewed = r.status === 0 ? r.stdout.trim() : '';
   if (!/^[0-9a-f]{40}$/.test(reviewed)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
   if (o.tag !== undefined) return tagGo(w, reviewed, o.tag);
-  const deploys = o.deploys === JUDGED ? JUDGED : deployYes(name, w, o.deploys);
+  // #1327: the owner was asked before the work, so only their yes ships it: a hold, or no answer, wins over every go that
+  // rests on no word of theirs. The PR is told first: its branch or number may be one they hold, under any worker's name.
+  let told;
+  const target = () => (told ??= goTarget(w, reviewed));
+  const here = { repoPath: w.repoPath, github: originOf(w.repoPath) };
+  const asked = ready().some((x) => sameRepo(x, here)) ? askedOf(w, target()) : [];
+  const held = asked.filter((s) => s.why);
+  const again = (held.length ? held : asked).find((s) => s.x.line); // a hold made by --hold alone has no question to ask again
+  const early = asked.length || o.deploys === SHIP ? shipYes(w, asked, target()) : undefined;
+  if (early?.why && [SHIP, JUDGED, FULL_CONTROL, 'no'].includes(o.deploys)) fail(`no go: ${name} holds for the owner's word: ${plain(early.why)}. Put it on the ready list with --hold ${name} ${reviewed.slice(0, 12)}, which asks nothing. Once they order it live, the way out is ${name}'s [อนุมัติ] question to merge PR #${target().pr ?? '<n>'}, naming that PR alone and pressed after the hold (--deploys <id>)${again ? `, or the same ship question asked again and answered "${SHIP_YES}" (--ship-ask ${name} "${plain(again.x.line)}", then --deploys ${SHIP})` : ''}`);
+  const deploys = [JUDGED, SHIP].includes(o.deploys) ? o.deploys : deployYes(name, w, o.deploys, held.length ? { held, pr: target().pr } : undefined);
   const unproved = geminiUntried(w.worktree, reviewed);
   if (unproved) fail(unproved);
   // #719, #1322: the go line names the reviewed PR's real branch and base, not ones guessed.
-  const { head, branch, into, pr, pushes, current } = goTarget(w, reviewed);
+  const { head, branch, into, pr, pushes, current, github } = target();
+  let hits = [];
+  if (deploys === SHIP) {
+    hits = shipFits(w, early.ship, { head, into, pr, github });
+    if (hits.length) process.stdout.write(`passed on your --seen, each to be inside "${plain(early.ship.line)}": ${plain(hits.join('; '))}\n`);
+    process.stdout.write(`no stop found in the ${early.read} messages and answers of the owner's read since their yes. One in words no rule knows is yours to see: --hold ${name} voids this go until its merge is let through, and it lapses in an hour\n`);
+  }
   // #1134: a worker moved to another branch than the one it was started on: the go names that branch, and the broker
   // lets the merge push of that branch (and of no other) through on it.
   const moved = typeof w.branch === 'string' && w.branch !== branch;
-  const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, ...((moved || pr) && { branch }), into, ...(pr && { pr }), ...(into === 'main' && !pushes && { push: false }), deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
+  const rec = { at: began, worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, ...here, head, ...((moved || pr) && { branch }), into, ...(pr && { pr }), ...(into === 'main' && !pushes && { push: false }), deploys, ...(asked.length && { asks: asked.map((s) => s.x.id) }), ...(deploys === SHIP && { ship: early.ship.id, ...(hits.length && { hits }), ...(o.seen && { seen: o.seen.trim() }) }), by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   // #1278: for --land, once the head itself is on the default branch: where the PR's change starts, as last fetched.
   const mergeBase = quiet(() => git(['-C', w.worktree, 'merge-base', head, pr ? `origin/${into}` : 'origin/HEAD']), undefined);
   if (mergeBase && mergeBase !== head) rec.mergeBase = mergeBase;
   if (deploys === JUDGED) judgedGo(w, head, rec);
   else recordApproval(D, rec);
+  const gone = goVoid(rec, transcriptEntries(join(D, APPROVALS_FILE)));
+  if (gone) fail(`no go: ${gone}`);
+  // One yes, one PR.
+  if (deploys === SHIP) setReady((tasks) => tasks.map((x) => (early.uses.includes(x.id) ? { ...x, sent: { pr, at: rec.at } } : x)));
   const pinned = `gh pr merge ${pr ?? '<n>'} --match-head-commit ${head}`;
-  const onWhat = deploys === FULL_CONTROL ? 'FULL CONTROL' : deploys === JUDGED ? `the approvals judge's go, within ${GO_MS / 60_000} minutes and with exactly these files` : `the owner's yes ${deploys}`;
+  const onWhat = deploys === SHIP ? `the owner's yes to ship it (${early.ship.id})` : deploys === FULL_CONTROL ? 'FULL CONTROL' : deploys === JUDGED ? `the approvals judge's go, within ${GO_MS / 60_000} minutes and with exactly these files` : `the owner's yes ${deploys}`;
   const line = (rule) => `This is your go line: you may ${pushes ? `push to ${into}` : 'merge'} now, and you run it yourself at once. Merge by ${rule}; ${pushes ? `its final push is git push origin ${branch}:${into}, or ${pinned} where the repo merges on GitHub` : `its merge is ${pinned}, into ${into}, and no push to that base`}${deploys === 'no' ? '' : `. It deploys to live on ${onWhat}`}.`;
   const how = o.send !== undefined ? 'The go line goes to its inbox now (--send).' : `Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\nGo line to send (#1128), fill in <RULE> first: "${line("<RULE> (the repo's own merge rule, or onscope's squash-and-fast-forward for onscope itself or a repo with no rule)")}"`;
   process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next ${pushes ? 'git push origin <its branch>:main that fast-forwards origin/main, or one ' : ''}${pinned}, passes without a prompt, once: the go is spent when that ${pushes ? 'push' : 'merge'} is let through, so ${pushes ? 'a push' : 'one'} the remote refuses needs a new --go. ${pr ? `It is for PR #${pr}, ${branch} into ${into}${current === branch ? '' : ` (the worktree is on ${current || 'no branch'} now)`}${head === reviewed ? '' : `, whose head ${head.slice(0, 12)} holds the same files as ${reviewed.slice(0, 12)}`}. ` : `The base ${into} is assumed, as origin's default branch: origin is not on GitHub, so no PR was read. `}Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line${deploys === 'no' ? '' : `, and say it deploys to live on ${onWhat}`}. ${how}${deploys === JUDGED ? ` Once it is merged run ${afterMerge(name)} in the background: it waits for the deploy, reads the health check and rolls back once when it is red.` : ''}${geminiSaid}${skippedRoles(w)}\n`);
@@ -2018,6 +2054,9 @@ function land(name) {
     no(String(err.stderr || err.message).trim().split('\n')[0].slice(0, 300));
   }
   process.stdout.write(`${name}'s merge is ${merged.slice(0, 12)} on ${ref}, with the change of the reviewed head ${go.head.slice(0, 12)}; ${main} is at ${ref}\n${note}`);
+  // #1327: merged, so the ship questions about that branch are over. Any other of its name stays open, and so does one held since the go.
+  const left = setReady((tasks) => landTask(tasks, { repoPath: w.repoPath, github: originOf(w.repoPath), branch: go.branch ?? w.branch, pr: go.pr, at: go.at })).filter((x) => sameTask(x, seenAt(w)));
+  if (left.length) process.stdout.write(`still open under its name, for work not merged: ${left.map((x) => `${x.id} ("${plain(x.line || 'held')}")`).join(', ')}\n`);
   for (const step of ['--reported', '--end']) {
     const r = spawnSync(process.execPath, [SELF, step, name], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES });
     process.stdout.write(step === '--end' ? r.stdout ?? '' : '');
@@ -2058,7 +2097,7 @@ function judgedGo(w, head, rec) {
       if (deny) {
         why = out.missing?.join('; ') ?? deny.error ?? deny.second?.error ?? deny.second?.reason ?? deny.reason;
         denied(deny);
-      } else recordApproval(D, Object.assign(rec, { at: new Date().toISOString(), what, decision: 'allow', by: 'judge', proof: 'approvals-judge', ...out.said, ...out.go }));
+      } else recordApproval(D, Object.assign(rec, { what, decision: 'allow', by: 'judge', proof: 'approvals-judge', ...out.said, ...out.go }));
     });
   } catch (err) {
     no(`its decision could not be recorded (${String(err?.message ?? err).split('\n')[0]})`, out.pr);
@@ -2099,9 +2138,221 @@ function tagGo(w, commit, tag) {
   const order = file ? releaseOrder(transcriptEntries(file), tag) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
   const ask = `[อนุมัติ] push tag ${tag} at ${commit.slice(0, 12)} and publish the release? [push and publish | not yet]`;
   if (!order.ok) fail(`no tag go: ${order.why}. Have ${w.name} ask it instead: ${ask}`);
-  const rec = { at: new Date().toISOString(), worker: w.name, id: `tag-${randomBytes(4).toString('hex')}`, kind: TAG_GO, tag, commit, by: 'master', via: 'master', master: sid, prompt: order.text.slice(0, 200), promptAt: order.entry.timestamp };
+  const rec = { at: new Date().toISOString(), worker: w.name, id: `tag-${randomBytes(4).toString('hex')}`, kind: TAG_GO, repoPath: w.repoPath, github: originOf(w.repoPath), tag, commit, by: 'master', via: 'master', master: sid, prompt: order.text.slice(0, 200), promptAt: order.entry.timestamp };
   recordApproval(D, rec);
   process.stdout.write(`tag go recorded for ${w.name} (${rec.id}): git push origin refs/tags/${tag} runs without a prompt while the tag is at ${commit.slice(0, 12)}, for an hour or until origin has it; a push its pre-push hook refuses may run again. Send it with --wake ${w.name} "This is your tag go: push it now with git push origin refs/tags/${tag}, as its own call, then publish the release."\n`);
+  process.exit(0);
+}
+// #1327: whether a finished PR ships by itself, asked before the work (lib/ship.mjs has the words, and each step of the rows of
+// D/ready.json, one per question, which hold everything known of it). The question is the master's own: --approve master <id> records
+// the answer, with its proof. No file is no row; one that cannot be read is an error, never an empty list.
+const asksShip = (id) => transcriptEntries(join(D, ASKS_FILE)).some((r) => r?.id === id && r.ship);
+const READY = join(D, READY_FILE);
+function ready() {
+  if (!existsSync(READY)) return [];
+  const { tasks } = readJson(READY) ?? {};
+  if (!Array.isArray(tasks)) throw new Error(`${READY} could not be read as the ready list`);
+  return tasks;
+}
+const setReady = (fn) => withLock(READY, () => {
+  const was = ready();
+  const tasks = fn(was);
+  if (was.length || tasks.length) writeJsonAtomic(READY, { version: 1, tasks });
+  return tasks;
+});
+// origin's owner/name on GitHub, in small letters, or undefined: a second registered clone of a repo is that repo (lib/approve.mjs, sameRepo).
+const originOf = (dir) => quiet(() => githubRemote(git(['-C', dir, 'remote', 'get-url', 'origin'])).repo?.toLowerCase(), undefined) || undefined;
+// Where worker `w`'s task is seen now: its repo, its name, its branches (the one it started on, the one checked out, the PR's) and its PR.
+const seenAt = (w, { branch, pr } = {}) => ({ repoPath: w.repoPath, github: originOf(w.repoPath), names: [w.name], branches: [...new Set([w.branch, typeof w.worktree === 'string' && existsSync(w.worktree) ? quiet(() => git(['-C', w.worktree, 'branch', '--show-current']), '') : '', branch].filter(Boolean))], prs: pr === undefined ? [] : [pr], sessions: [w.session] });
+// The newest answer recorded for a row since it was asked: of the whole file, however old.
+function shipAnswer(x) {
+  const file = join(D, APPROVALS_FILE);
+  if (existsSync(file)) quiet(() => readFileSync(file).length, null) ?? fail(`${file} could not be read. Nothing was changed`);
+  let rec;
+  eachLine(file, (l) => {
+    if (!l.includes(x.id)) return;
+    const r = quiet(() => JSON.parse(l), null);
+    if (r?.id === x.id && r.kind === 'question' && Date.parse(r.at) >= Date.parse(x.at)) rec = r;
+  });
+  return rec;
+}
+const wordsOf = (tasks, on) => tasks.filter((x) => sameTask(x, on)).map((x) => ({ x, ...wordOn(x, shipAnswer(x)) })).filter((s) => s.why || s.yes);
+// The questions that rule worker `w`'s PR, each with the owner's word on it. What the look learned (the PR, its branch) is kept.
+const askedOf = (w, target) => ((on) => wordsOf(setReady((tasks) => joinTask(tasks, on)), on))(seenAt(w, target));
+function shipAsk(name, [line, ...more]) {
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name) || name === MASTER_BOX || more.length) fail('--ship-ask takes one worker name and one line: --ship-ask <name> "<what changes for users>" [--repo <folder>, for a worker not started yet]');
+  const said = String(line ?? '').replace(/\s+/g, ' ').trim();
+  if (!said || /[[\]|\p{C}]|;;/u.test(said) || [...said].length > 100) fail('say what changes for users in one line of 1 to 100 characters, with no [ ] | or ;;');
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  if (!w && !o.repo) fail(`no worker named ${name} runs: give --repo <folder>, the repo it will start in`);
+  const repoPath = o.repo ? resolveRepo(o.repo) : w.repoPath;
+  if (w && repoPath !== w.repoPath) fail(`${name} runs in ${w.repoPath}, not ${repoPath}: leave --repo out to ask about it, or --end it first`);
+  const what = shipQuestion(name, basename(repoPath), said);
+  const id = questionId(what);
+  const at = new Date().toISOString();
+  const there = { repoPath, github: originOf(repoPath), names: [name], branches: [] };
+  if (ready().some((x) => x.id === id && !sameRepo(x, there))) fail('another repo of that name has this very question open: say the line in other words');
+  const rows = setReady((tasks) => askTask(tasks, w ? seenAt(w) : there, { id, at, line: said, scope: w && scopeGlobs(w), runs: Boolean(w) }));
+  // Asked now, so no go from before it carries the merge; dated after the row is written, as in hold().
+  withLock(join(D, APPROVALS_FILE), () => recordApproval(D, voidRow(rows.at(-1), { at: new Date().toISOString(), worker: name, asked: true })));
+  appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at, worker: MASTER_BOX, id, what, ship: true, master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
+  process.stdout.write(`${MASTER_BOX} ${id} question ${what}\nask the owner once, with the plan: AskUserQuestion, its question starting "${MASTER_BOX} (${id})", with the options ${choicesOf(what).map((c) => `"${c}"`).join(', ')}; several workers: one call, one question each. On "${SHIP_YES}": node ${WORKER_SH} --approve ${MASTER_BOX} ${id} allow "${SHIP_YES}". On the other: the same with deny. No answer is a hold: ${w ? name : `start ${name} within the hour (it takes this question with it)`}${w ? ' works on' : ''} and do not ask again.${w ? ` Then run --rebrief ${name}, so it raises no merge question of its own.` : ''}\n`);
+  process.exit(0);
+}
+// The ship questions a start takes with it, { live, said }: `said` tells of one that lapsed and of one of the unmerged task before.
+// Written (`keep`) only once the start stands, so one that fails leaves them for the next.
+function takeAsks(w, branches, keep) {
+  const on = { repoPath: w.repoPath, github: originOf(w.repoPath), names: [w.name], branches: branches.filter(Boolean) };
+  let was;
+  const step = (tasks) => startTask((was = tasks), on, { at: new Date().toISOString(), scope: scopeGlobs(w), answered: shipAnswer });
+  const live = wordsOf(keep ? setReady(step) : step(ready()), on).map((s) => s.x);
+  const show = (x) => `${x.id} ("${plain(x.line || 'held')}")`;
+  const carried = live.filter((x) => !was.find((y) => y.id === x.id).waits);
+  const lapsed = step(was).filter((x) => x.lapsed && !was.find((y) => y.id === x.id).lapsed);
+  return { live, said: `${carried.length ? ` It carries the owner's ship question ${carried.map(show).join(', ')} of the unmerged task before it: another task needs its own --ship-ask.` : ''}${lapsed.length ? ` The ship question ${lapsed.map(show).join(', ')} was over an hour old with no answer, so it lapsed: ask again with --ship-ask if its merge deploys.` : ''}` };
+}
+// The brief's line on it: a merge question of the worker's own would ask the owner twice.
+const shipLine = (live) => (live.length ? `- **Ship or hold (#1327):** the owner was asked before the work whether this PR goes live once done (${live.map((x) => x.id).join(', ')}), so this wins over the lines above and RULES "Merge": raise no \`[อนุมัติ]\` to merge it. Report it done; the master sends the go or keeps the PR ready. Raise one only when the master passes on that the go was refused.` : undefined);
+// The owner's live yes to ship worker `w`'s PR with no further question, { ship, uses, read }: the row it rests on, the ids it uses up and
+// how many messages were read for a stop. Or { why } there is none. `asked`: the questions that rule the PR: each needs its own yes,
+// and one that shipped another PR already is no yes for this one.
+function shipYes(w, asked, { pr, branch }) {
+  const no = asked.filter((s) => s.why);
+  if (no.length) return { why: no.map((s) => s.why).join('; ') };
+  const mine = asked.filter((s) => !s.x.sent || s.x.sent.pr === pr);
+  let read = 0;
+  for (const { x, yes } of mine) {
+    const age = Date.now() - Date.parse(yes.promptAt);
+    if (!(age >= -5000 && age < SHIP_MS)) return { why: `the owner's yes ${x.id} is from ${yes.promptAt}, over ${SHIP_DAYS} days old` };
+    const stop = shipStop(w, x, yes, pr);
+    if (stop.why) return stop;
+    read = Math.max(read, stop.read);
+  }
+  const about = mine.filter((s) => s.x.own.includes(branch));
+  const uses = (about.length ? about : mine.slice(-1)).map((s) => s.x);
+  if (uses.length) return { ship: uses.at(-1), uses: uses.map((x) => x.id), read };
+  return o.deploys !== SHIP ? {} : { why: asked.length ? `the owner's yes ${asked[0].x.id} was used for PR #${asked[0].x.sent.pr}, and another PR needs its own question (--ship-ask)` : 'the owner was never asked whether it ships when done (--ship-ask)' };
+}
+// { why } when something the owner typed since the yes takes it back, else { read }, the number of their messages read. Every session in the master's
+// folders and in the worker's is read whole: the master restarts within days, and a tail could miss the stop. One that cannot be
+// read may hold a stop, so it is one.
+function shipStop(w, x, rec, pr) {
+  const since = Date.parse(rec.promptAt);
+  const session = lastLive(lastLiveIds(), w) ?? w.session;
+  const sides = [[rec.master, false], [quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null), false], [w.session, true], [session, true], ...(x.sessions ?? []).map((sid) => [sid, true])].filter(([sid], i) => sid || i !== 1);
+  const files = new Map();
+  for (const [sid, own] of sides) {
+    const at = sid && transcriptOf(sid);
+    if (!at) return { why: `no transcript of ${own ? `${w.name}'s` : "the master's"} session ${sid ?? '(none recorded)'}, so a stop since the owner's yes could not be looked for` };
+    // The worker's own side wins where both sit in one folder: there every word is about it.
+    for (const f of readdirSync(dirname(at)).filter((x) => x.endsWith('.jsonl'))) files.set(join(dirname(at), f), own || files.get(join(dirname(at), f)) || false);
+  }
+  const workers = (readRegistry().workers ?? []).map((x) => x.name);
+  const names = [...new Set([w.name, ...x.names])];
+  // A question that is another's: it starts with another worker's name ("<name> (<id>): …"), names one or a PR, or holds another ship question's id.
+  const rows = ready().filter((y) => y.id !== x.id);
+  const known = [...new Set([...workers, ...rows.flatMap((y) => y.names)])].filter((n) => !names.includes(n));
+  const theirs = (q) => {
+    const lead = /^([a-z0-9][a-z0-9-]{0,39}) \(/.exec(q)?.[1];
+    return (lead !== undefined && lead !== MASTER_BOX && !names.includes(lead)) || known.some((name) => isAbout(q, { name })) || prsIn(q).length > 0 || rows.some((y) => q.includes(y.id));
+  };
+  let said;
+  let read = 0;
+  try {
+    for (const [file, own] of files) {
+      if (statSync(file).mtimeMs < since) continue;
+      eachLine(file, (l) => {
+        if (!/"type":\s*"(?:user|queued_command)"/.test(l)) return false;
+        const e = quiet(() => JSON.parse(l), null);
+        for (const p of saidByOwner(e)) {
+          const mine = (p.to ?? p.beside)?.includes(x.id);
+          // One with no time that can be read may be after the yes, so it counts.
+          // In the call that gave the yes, all but the yes itself counts: a note beside it, or their words to another question.
+          if (Date.parse(p.at) < since || (Date.parse(p.at) === since && (!e.toolUseResult?.answers || (p.asked && mine)))) continue;
+          // An answer counts by the question it answers. A choice pressed on one about another worker, PR or ship question is a word on
+          // that one; pressed on one that names none, it is read like the same words typed.
+          const about = p.to !== undefined && (mine || names.some((name) => isAbout(p.to, { name, pr })));
+          if (p.asked !== undefined && (p.text === SHIP_YES || (!about && theirs(p.asked)))) continue;
+          read++;
+          // About this worker or PR, everything holds but a yes or the question's first choice, as takesBack reads a yes in doubt
+          // (lib/approve.mjs); the words of those two are still read.
+          const yes = approves(p.text, []) || (p.first !== undefined && choiceLabel(p.text) === choiceLabel(p.first));
+          if ((about && !yes) || names.some((name) => takesShipBack(p.text, { name, pr, workers, own: own || about || mine, beside: p.beside !== undefined && mine }))) return (said = p), true;
+        }
+        return false;
+      }, true);
+      if (said) return { why: `the owner ${said.to === undefined ? 'typed' : 'answered'} "${plain(said.text).slice(0, 80)}"${said.to === undefined ? '' : ` to "${plain(said.to).slice(0, 80)}"`} after the yes, which takes it back` };
+    }
+  } catch (err) {
+    return { why: `a transcript could not be read (${firstWords(err)}), so a stop since the owner's yes could not be looked for` };
+  }
+  return { read };
+}
+const firstWords = (err) => plain(String(err?.stderr || err?.message || err).trim().split('\n')[0]).slice(0, 200);
+// The early yes carries this head, or the go fails: green checks, the default branch's newest work in it, and nothing in
+// the diff that the question did not name. What only may be outside it is shown, and passes on the master's --seen.
+function shipFits(w, ship, { head, into, pr, github }) {
+  const ask = (more) => `[อนุมัติ] merge PR #${pr ?? '<n>'} into ${into} (deploys to live)${more} [merge | not yet]`;
+  if (!github) fail(`no go: origin is not on GitHub, so no check of ${head.slice(0, 12)} can be read and the early yes does not carry it: have ${w.name} ask ${ask('')}, and give its id: --deploys <id>`);
+  const at = (...args) => git(['-C', w.worktree, ...args], true, 60_000);
+  let files;
+  let added;
+  let checks;
+  try {
+    at('fetch', '--quiet', 'origin', `+refs/heads/${into}:refs/remotes/origin/${into}`);
+    const base = at('merge-base', head, `origin/${into}`).trim();
+    if (base !== at('rev-parse', `origin/${into}`).trim()) fail(`no go: ${into} moved on since ${head.slice(0, 12)}: have ${w.name} rebase onto origin/${into} and push, review it again unless same-change.mjs says the review stands, then --go the new head`);
+    const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
+    files = at(...diff, '--name-only', '-z', base, head).split('\0').filter(Boolean);
+    added = addedLines(at('-c', 'core.quotePath=false', ...diff, '--no-color', '--src-prefix=a/', '--dst-prefix=b/', '-U0', '--text', base, head));
+    const deadline = Date.now() + 60_000;
+    checks = readChecks(github, head, requiredChecks(github, into, deadline), deadline);
+  } catch (err) {
+    fail(`no go: the change could not be read (${firstWords(err)}): run --go again`);
+  }
+  // A workflow run still queued has no check run yet, and a head no check ran on is not green.
+  const red = [...new Set([...checks.problems, ...checks.states.filter((c) => !['success', 'neutral', 'skipped'].includes(c.state)).map((c) => `${c.name} is ${c.state}`), ...(checks.passed ? [] : ['no check run has passed on it'])])];
+  if (red.length) fail(`no go: the checks are not green on ${head.slice(0, 12)}: ${plain(red.slice(0, 3).join('; '))}`);
+  const { hard, soft } = beyondYes({ files, added, scope: ship.scope, repo: w.repoPath });
+  const why = plain(hard.join('; it '));
+  if (hard.length) fail(`no go: the owner's early yes did not name this: it ${why}. Have ${w.name} ask it in one line, then --go with that id: ${ask(`? It ${why.slice(0, 110)}`)}`);
+  if (soft.length && !o.seen) fail(`no go yet: the owner was told "${plain(ship.line)}". Read these against it: ${plain(soft.join('; '))}. Each inside it: the same --go with --seen "<why each is inside what the owner was told>". One that is not: have ${w.name} ask ${ask('')}`);
+  return soft;
+}
+// --hold <worker>: the owner said wait, in any words: the early yes is off, and so is every go and
+// merge yes from before it. With the reviewed head: its finished PR goes on the ready list and the worker ends. A hold only ever keeps a PR back, so it asks for no proof.
+function hold(name, [rev, ...more]) {
+  if (more.length) fail('--hold takes the worker, and the reviewed head once its PR is finished: --hold <worker> [<reviewed head>]');
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  const rows = ready().filter((x) => x.names.includes(name));
+  if (!w && (rev || !rows.length)) fail(`no worker named ${name}${rows.some((x) => x.ready) ? ': its PR is on the ready list already' : rows.length ? ' runs: leave the head out to hold its task' : ''}`);
+  const t = rev && goTarget(w, quiet(() => git(['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`]), '') || fail(`${rev} is no commit in ${name}'s worktree`));
+  if (t && !t.pr) fail(`${name} has no open PR on GitHub to put on the ready list`);
+  const at = new Date().toISOString();
+  const line = t && { worker: name, at, repo: w.repo ?? basename(w.repoPath), github: t.github, pr: t.pr, branch: t.branch, base: t.into, head: t.head, line: plain(t.title ?? '').slice(0, 100), thread: w.thread };
+  // An ended worker's task is found by its questions, in each repo that has one.
+  const ons = w ? [seenAt(w, t || {})] : [...new Set(rows.map((x) => x.repoPath))].map((repoPath) => ({ repoPath, github: rows.find((x) => x.repoPath === repoPath).github, names: [name], branches: [] }));
+  const tasks = setReady((all) => ons.reduce((list, on) => holdTask(list, on, { id: `s-${randomBytes(4).toString('hex')}`, at, scope: w && scopeGlobs(w), ready: line }), all));
+  const held = tasks.filter((x) => x.heldAt === at);
+  // Dated after the rows are written: a go that read them before is older than this, so void. Under the lock the guard spends a
+  // go in: from here the go is either used already or void.
+  const { go, spent } = withLock(join(D, APPROVALS_FILE), () => {
+    const now = new Date().toISOString();
+    for (const x of held) recordApproval(D, voidRow(x, { at: now, worker: name }));
+    return w ? latestGo(w) : {};
+  });
+  const was = !go ? '' : spent ? `; its go ${go.id} was used already, so that merge may be out: read origin now and tell the owner` : `; its go ${go.id} is void`;
+  if (!t) {
+    process.stdout.write(`${name} is on hold (${held.map((x) => x.id).join(', ')}): nothing ships it before the owner's own word${was}\n`);
+    process.exit(0);
+  }
+  process.stdout.write(`${name}'s PR #${t.pr} is on the ready list (${READY})${was}; ask the owner nothing about it\n`);
+  for (const step of [['--reported', name], ['--end', name, '--keep-worktree']]) {
+    const r = spawnSync(process.execPath, [SELF, ...step], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES });
+    process.stdout.write(step[0] === '--end' ? r.stdout ?? '' : '');
+    process.stderr.write(r.stderr ?? '');
+    if (r.status !== 0) fail(`${step[0]} ${name} failed (${r.error?.message ?? `exit ${r.status}`}): run it by hand`);
+  }
   process.exit(0);
 }
 // #919: a warning, never a refusal: the role skills the worker's brief named (namedRoleSkills) with no row in
@@ -2128,8 +2379,8 @@ function skippedRoles(w) {
 // by --approve), or `full-control` where the production switch for the worktree is FULL CONTROL. No answer (or
 // "unknown") is no go. The master's `no` is trusted: code cannot read every hosting platform (a limit, docs/formats.md).
 const FULL_CONTROL = 'full-control';
-function deployYes(name, w, said) {
-  const how = `--deploys no (read the repo's deploy triggers first: SKILL.md "Does a merge deploy"), --deploys <id> (the owner's yes to ${name}'s [อนุมัติ] merge question, from --pending), --deploys ${JUDGED} (approvals judge, a repo the owner declared) or --deploys ${FULL_CONTROL}`;
+function deployYes(name, w, said, rows) {
+  const how = `--deploys no (read the repo's deploy triggers first: SKILL.md "Does a merge deploy"), --deploys <id> (the owner's yes to ${name}'s [อนุมัติ] merge question, from --pending), --deploys ${SHIP} (the owner's ship when done, asked with --ship-ask), --deploys ${JUDGED} (approvals judge, a repo the owner declared) or --deploys ${FULL_CONTROL}`;
   if (said === undefined || said === '' || said === 'unknown') fail(`no go: say whether merging ${name}'s PR deploys: ${how}. A deploy path nobody can tell is no go until a read settles it (#674)`);
   if (said === 'no') return 'no';
   if (said === FULL_CONTROL) {
@@ -2146,6 +2397,13 @@ function deployYes(name, w, said) {
   // one once, by the thread's stamp): an ask made after the allow is still unanswered, as --approved reads it.
   const since = [...openQuestions(w).filter((x) => questionId(x.what) === said).map((x) => x.at), ...asksOf(w).filter((x) => x.id === said).map((x) => x.at)].map((x) => Date.parse(x ?? '')).filter(Number.isFinite);
   const at = Date.parse(r?.via === 'pane' && r?.promptAt ? r.promptAt : r?.at ?? '');
+  // #1327: a merge yes ships a PR that is held or waits for an answer only when the owner gave it after that, for this very PR.
+  // By when they gave it: --approve may record, after the hold, a yes from before it.
+  const before = r && rows ? rows.held.filter((s) => !(Date.parse(r.promptAt ?? r.at) > s.since)) : [];
+  if (before.length) fail(`no go: ${name} holds for the owner's word: ${plain(before.map((s) => s.why).join('; '))}, and the yes ${said} is from before that: ask the owner again. ${how}`);
+  // For the one PR its question names: one that names two ("merge PR #13 …? PR #12 stays held") is a way out for neither.
+  const named = [...new Set(prsIn(String(r?.what ?? '')))];
+  if (r && rows && rows.pr !== undefined && !(named.length === 1 && named[0] === rows.pr)) fail(`no go: ${name} holds for the owner's word: ${plain(rows.held.map((s) => s.why).join('; '))}, and the question of ${said} ${named.includes(rows.pr) ? `names PR #${named.find((n) => n !== rows.pr)} too` : `does not name PR #${rows.pr}`}: have ${name} ask it with that number and no other. ${how}`);
   if (r && since.some((t) => !(at >= t))) fail(`no go: ${said} is open again for ${name} since ${new Date(Math.max(...since)).toISOString()}, after its last decision (${r.at}): that yes was for an earlier ask. ${how}`);
   const picked = r?.choice ?? choicesOf(r?.what ?? '')[0];
   // #1138: the same merge-yes check --approved reads (mergeYes), so a press it recorded in any language is a go.
@@ -2354,7 +2612,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   recordApproval(D, rec);
   // #1109: the master's own question (its own paid batch): the master asked it and acts on it, so nobody is woken.
   if (name === MASTER_BOX) {
-    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} the master's own ${id} (${q}); recorded in ${join(D, APPROVALS_FILE)}.${allow ? ` Use it within the hour: --worker ${MASTER_BOX} --approval ${id}` : ''}\n`);
+    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} the master's own ${id} (${q}); recorded in ${join(D, APPROVALS_FILE)}.${!allow ? '' : asksShip(id) ? (choiceLabel(choice ?? choices[0] ?? '') === SHIP_YES ? ' Once that worker\'s PR is reviewed and green, its go is --deploys ship, with no further question' : ' That worker\'s PR is held: once reviewed, --hold it with its head') : ` Use it within the hour: --worker ${MASTER_BOX} --approval ${id}`}\n`);
     process.exit(0);
   }
   const asked = unTagged(q);
@@ -2846,6 +3104,8 @@ try {
       const r = p.takenBack ? recordPress(p, w.name, id) : last && !expired(last) ? quiet(() => stillYesOfAsk(w, id, last), last) : undefined;
       if (r?.why) process.stderr.write(`${r.why}\n`);
     }
+    // #1327: before the entry goes, so a failure keeps the worker listed.
+    if (w) setReady((tasks) => joinTask(tasks, seenAt(w)));
     let ended;
     updateRegistry((ws) => ws.filter((w) => (w.name === o.end ? ((ended = w), false) : true)));
     // The work ledger's line (lib/work-ledger.mjs), measured now, before its inbox moves aside, and written once the end
@@ -3030,6 +3290,8 @@ try {
   if (o.inbox !== undefined) await readInbox(o.inbox);
   if (o.report !== undefined) await report(o.report, positionals);
   if (o.approved !== undefined) approvedCheck(o.approved, positionals);
+  if (o['ship-ask'] !== undefined) shipAsk(o['ship-ask'].trim(), positionals);
+  if (o.hold !== undefined) hold(o.hold, positionals);
   if (o.pending) pendingList();
   if (o['missed-done'] !== undefined) missedDone(o['missed-done'], positionals);
   if (o.fresh !== undefined) await fresh(o.fresh);
@@ -3084,6 +3346,7 @@ try {
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
         name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(w.repoPath), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        ship: shipLine(wordsOf(ready(), seenAt(w)).map((s) => s.x)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -3706,7 +3969,13 @@ function recordLine(dir) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo, o.owns);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(repo), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind) };
+  let ship;
+  try {
+    ship = takeAsks({ name: o.name, repoPath: repo, owns: o.owns }, [o.branch, o.onBranch]).live;
+  } catch (err) {
+    refuse(err.message);
+  }
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(repo), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
   fill.asks = kind === 'adopted' ? '' : judgeLine(startForms());
   // Only a background start has its tools turned off (WORKER_SETTINGS); filled here so every brief written has the line.
@@ -4001,8 +4270,9 @@ async function adopt(s) {
     fail(`could not write the brief ${briefFile} (${err.message.split('\n')[0]}): nothing adopted. The worktree ${tree} on branch ${o.branch} was made and is left as it is: adopt again under another --name, or ask the owner to remove it`);
   }
   bound = true;
+  const asks = takeAsks(entry, [o.branch], true);
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}${deps}`);
+  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${base.note}${deps}`);
   process.exit(0);
 }
 
@@ -4114,6 +4384,7 @@ try {
   updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.started === entry.started ? { ...w, session: found.sessionId, worktree: real(found.cwd) } : w)));
   bound = true;
   failNote = '';
+  const asks = takeAsks(entry, [o.branch, o.onBranch], true);
   const marker = markerPath(found.sessionId);
   if (marker) {
     mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
@@ -4121,7 +4392,7 @@ try {
   }
   const linked = o.parent ? linkParent() : '';
   process.stdout.write(`${proposalLine(o.tier)}; started on ${o.model}${o.why ? `, why: ${o.why}` : ''}\n`);
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}${asks.said}\n${reopen || branchThere ? '' : base.note}`);
 } catch (err) {
   try {
     drop();

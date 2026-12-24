@@ -663,7 +663,8 @@ function ownLease(input, worker, re, merge = false, why = {}, goBranch = undefin
 // The worker's latest go, recorded since it started and spent by no merge yet (a go-merge record carrying its id), or
 // null with the reason given to `no`. Read under the approvals lock by goPush and goMerge, which spend it.
 function unspentGo(lib, D, worker, no) {
-  const recs = lib.entries(join(D, lib.APPROVALS_FILE)).filter((r) => r?.worker === worker.name);
+  const all = lib.entries(join(D, lib.APPROVALS_FILE));
+  const recs = all.filter((r) => r?.worker === worker.name);
   // Only a go recorded since this worker started: a name is used again after --end, and an old unspent go
   // (its merge landed another way) must not carry a new worker's push.
   // #717: a `started` missing or not the ISO time worker.mjs writes (a hand-edited entry; Date.parse reads '2026' as
@@ -674,6 +675,9 @@ function unspentGo(lib, D, worker, no) {
   if (!go || typeof go.id !== 'string') return no('no go from the master since you started: ask the master for --go'), null;
   // #717: the go is spent when the merge is let through, so a merge the remote refused needs a new --go.
   if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return no(`the go ${go.id} was spent on an earlier merge push: ask the master for a new --go`), null;
+  // #1327: a hold since the go, or a ship go past its hour.
+  const gone = lib.goVoid(go, all);
+  if (gone) return no(`${gone}: ask the master for a new --go`), null;
   return go;
 }
 const spend = (lib, D, input, worker, go) => lib.record(D, {
@@ -999,6 +1003,8 @@ async function tagPush(input, worker, D, why = {}) {
       const again = existsSync(asks) ? readFileSync(asks, 'utf8').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }) : [];
       if (again.some((r) => r?.worker === worker.name && r.id === yes.id && Date.parse(r.at) > when(yes))) return no(`${yes.id} was asked again after its last answer: wait for the new one`);
     }
+    // #1327: a hold after the owner gave it, as for a merge go.
+    if (lib.goVoid({ ...yes, at: new Date(order(yes)).toISOString() }, lib.entries(file))) return no(`the worker was put on hold after the yes for tag ${tag} (${yes.id}): ${ask}`);
     const now = Date.now();
     if (!(now < (yes.kind === 'question' ? lib.yesEnds(yes) : when(yes) + lib.RELAY_MS)) || when(yes) > now + 5000) return no(`the yes for tag ${tag} (${yes.id}) has ended: ${ask}`);
     const named = asked ? asked.commit : String(yes.commit ?? '');

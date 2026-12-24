@@ -229,7 +229,7 @@ export function requiredChecks(repo, branch, deadline, read = ghRead) {
   ];
 }
 
-// What a commit's checks say: { problems, text, states }, where `states` ([{ name, state }]) adds the workflow runs themselves. `expected`: the required and declared ones, each of which must
+// What a commit's checks say: { problems, text, states, passed }, where `passed` counts the check runs that ended in success and `states` ([{ name, state }]) adds the workflow runs themselves. `expected`: the required and declared ones, each of which must
 // have ended in success; every other one must not be red or still running. Of several runs of one check the newest decides,
 // per workflow and event (a draft's skipped run and the run after it), so a red one of another workflow is never hidden.
 export function readChecks(repo, head, expected, deadline, read = ghRead) {
@@ -242,7 +242,7 @@ export function readChecks(repo, head, expected, deadline, read = ghRead) {
   const newest = new Map();
   for (const r of pages(`commits/${head}/check-runs`, 'check_runs')) {
     const key = JSON.stringify([r.app?.id ?? null, flows.get(r.check_suite?.id) ?? (r.app?.slug === 'github-actions' ? r.check_suite?.id : ''), r.name]);
-    if (!(newest.get(key)?.id > r.id)) newest.set(key, { id: r.id, name: r.name, app: r.app?.id ?? null, state: r.status === 'completed' ? r.conclusion : r.status, trusted: true });
+    if (!(newest.get(key)?.id > r.id)) newest.set(key, { id: r.id, name: r.name, app: r.app?.id ?? null, state: r.status === 'completed' ? r.conclusion : r.status, trusted: true, run: true });
   }
   // A commit status can be posted by any account that may push, a worker's too: only an app's (a bot) is evidence.
   for (const s of pages(`commits/${head}/statuses`)) {
@@ -262,6 +262,7 @@ export function readChecks(repo, head, expected, deadline, read = ghRead) {
   for (const r of all) if (!expected.some((e) => e.name === r.name) && !['success', 'neutral', 'skipped'].includes(r.state)) problems.push(`the check ${r.name} is ${r.state}`);
   return {
     problems: [...new Set(problems)],
+    passed: all.filter((r) => r.run && r.state === 'success').length,
     // A name a user account chose is no fact: it is left out of the words the models are told to trust.
     text: all.filter((r) => r.trusted).map((r) => `${label(r.name)}: ${r.state}`).sort().join(', '),
     states: [...all, ...[...lastRun.values()].map((w) => ({ name: w.name, state: w.status === 'completed' ? w.conclusion : w.status }))].map((r) => ({ name: label(r.name), state: r.state })),

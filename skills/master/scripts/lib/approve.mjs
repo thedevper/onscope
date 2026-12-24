@@ -81,7 +81,7 @@ const isPrompt = (e) => e?.type === 'user' && !isResult(e) && !(e.isMeta === tru
 // Approval-shaped: a yes, or one of these, once every id, the worker's name and the choice are taken out.
 const APPROVE_WORDS = new Set(['อนุมัติ', 'อนุมัติเลย', 'อนุมัติทั้งหมด', 'อนุญาต', 'approve', 'approved', 'approve all', 'allow', 'ทั้งหมด', 'all']);
 const ANY_ID = /\b(?:[0-9]{1,16}-[0-9]{1,10}|a-[0-9a-f]{8})\b/g;
-const approves = (text, drop) => {
+export const approves = (text, drop) => {
   let t = String(text);
   for (const d of drop.filter((x) => String(x).length >= 3)) t = t.split(d).join(' ');
   t = t.replace(ANY_ID, ' ').replace(/[\s,]+/g, ' '); // any id, decided or not
@@ -340,7 +340,10 @@ const WAIT = String.raw`รอ(?!บ(?:นี้|แรก|เดียว|(?:�
 // An exception ("merge all except refund") reads as a stop too: the order names the worker only to leave it out; so do
 // a condition, a deferral, a question and a conflict: none is an order to merge now.
 // #1122: รอ waits, but not inside รอบ when the round is this one or a numbered one (WAIT, the one token mergeYes reads too).
-const STOP = new RegExp(String.raw`\b(?:stop|cancel|hold|wait|no|not|never|${NT}|except|but|without|skip|later|next|after|until|unless|when|if|conflicts?)\b|\?|หยุด|ยกเลิก|พัก|อย่า(?!ง)|ห้าม|${WAIT}|ถ้า|หลัง|ไม่|ยกเว้น|เว้น`, 'i');
+// The words that are a stop by themselves, one list for this and the stop of an early ship yes (ship.mjs, #1327).
+export const STOP_EN = 'stop|cancel|hold|wait|skip';
+export const STOP_TH = 'หยุด|ยกเลิก|พัก|ห้าม';
+const STOP = new RegExp(String.raw`\b(?:${STOP_EN}|no|not|never|${NT}|except|but|without|later|next|after|until|unless|when|if|conflicts?)\b|\?|${STOP_TH}|อย่า(?!ง)|${WAIT}|ถ้า|หลัง|ไม่|ยกเว้น|เว้น`, 'i');
 // #1201: a typed order to merge nothing, or on a later day, is no order to merge now; in any other prompt these words say
 // nothing about a merge, so they are no STOP. The list is not whole: a delay in other words is still read as an order.
 const NOT_NOW = new RegExp([
@@ -514,6 +517,29 @@ export function orderProof(all, name, now = Date.now(), { pr, since } = {}) {
   return { ok: false, why: `no merge order of the owner's own for ${name} in the master chat within the last hour` };
 }
 
+// #1327: the owner's words in a transcript row, [{ text, at }]: typed, mid-turn, an accepted suggestion, or typed in the pane
+// for this worker; their answer to a question (`to`, with its first choice as `first`), typed or a choice they pressed (then `asked`
+// too); what they typed beside one (`beside`), or as the reason they turned a tool call down. Never a peer's, a notification or a
+// text onscope itself puts in.
+const TURNED_DOWN = /^The user doesn't want to [\s\S]*?the user said:\s*([\s\S]+)/;
+export function saidByOwner(x) {
+  if (x?.type === 'user' && isResult(x)) {
+    const { questions, answers, annotations } = x.toolUseResult ?? {};
+    const at = x.timestamp;
+    const labels = (q) => (Array.isArray(questions) ? questions : []).filter((y) => y?.question === q).flatMap((y) => y.options ?? []).map((y) => y?.label);
+    // Several choices of one question come as one text, joined by commas; one part of their own typing makes it their words.
+    const pressed = (q, a) => labels(q).includes(a) || String(a).split(', ').every((y) => labels(q).includes(y));
+    return [
+      ...Object.entries(answers ?? {}).map(([q, a]) => ({ text: String(a), at, to: q, first: labels(q)[0], ...(pressed(q, a) && { asked: q }) })),
+      ...Object.entries(annotations ?? {}).filter(([, n]) => n?.notes).map(([q, n]) => ({ text: String(n.notes), at, beside: q })),
+      ...x.message.content.map((c) => TURNED_DOWN.exec(textOf(c?.content))?.[1]).filter(Boolean).map((text) => ({ text, at })),
+    ];
+  }
+  const p = x && promptOf(x);
+  const e = p?.e;
+  if (!p || !(ownerTyped(e) || e.origin?.kind === 'human' || (e.origin?.kind === 'plugin' && e.origin.name === 'onscope' && e.origin.asUser === true)) || isOwnText(p.text)) return [];
+  return [{ text: p.text, at: p.at }];
+}
 // #1264: the owner's own order to release `tag`, for the master's tag go: the owner's newest prompt, typed within
 // the last hour, must be the order and nothing more, a release verb and this version ("release 1.2.3 now", "ปล่อย v1.2.3
 // เลยครับ"). Whatever the owner said after it ("พักไว้ก่อน", a question, another task) may put it off, so there is no order then;
@@ -714,6 +740,24 @@ export const GO = 'go';
 // #1264: the master's tag go (worker.mjs --go <worker> <commit> --tag <t>), read by scripts/broker.mjs tagPush alone.
 export const TAG_GO = 'tag-go';
 
+// #1327: a go on the owner's early ship yes, and the kind of that yes's other lines here. A `ship` deny is a hold (worker.mjs --hold).
+export const SHIP = 'ship';
+// Whether two of them are the same task: one repo, and a worker name, a branch or a PR number in common. The one test of it, for
+// a ship question's row (ready.json), a hold and a go alike. One repo: the same folder, or the same owner/name of origin on GitHub
+// (`github`), so a second registered clone of it is no way round a hold.
+const meet = (a = [], b = []) => a.some((v) => b.includes(v));
+export const sameRepo = (a, b) => a.repoPath === b.repoPath || (Boolean(a.github) && a.github === b.github);
+export const sameTask = (a, b) => sameRepo(a, b) && (meet(a.names, b.names) || meet(a.branches, b.branches) || meet(a.prs, b.prs));
+// Why a recorded go carries no merge any more, or '': its task was put on hold since, the owner said no since to a ship question it
+// rests on, or it rests on the early ship yes and is over an hour old (a stop typed after it is seen by no code). `rows`: approvals.jsonl.
+export function goVoid(go, rows, now = Date.now()) {
+  const at = Date.parse(go.at);
+  // A question asked since voids a merge go alone: a tag is no part of it.
+  const holds = (r) => (r?.kind === SHIP && !(r.asked && go.kind !== GO) && (go.repoPath ? sameTask(r, { repoPath: go.repoPath, github: go.github, names: [go.worker], branches: [go.branch], prs: [go.pr] }) : r.worker === go.worker || meet(r.names, [go.worker]))) || (go.asks ?? []).includes(r?.id);
+  if (rows.some((r) => r?.decision === 'deny' && Date.parse(r.at) >= at && holds(r))) return `the go ${go.id} is void: it was put on hold, or the owner was asked about it, after it`;
+  if (go.deploys === SHIP && !(now - at < RELAY_MS)) return `the go ${go.id} rests on the owner's early yes and is over an hour old`;
+  return '';
+}
 export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
 }
