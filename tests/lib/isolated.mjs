@@ -2,19 +2,63 @@
 // file against the one mod it tests: tests/mods/helpers/roots.mjs) under the
 // isolation in isolation.mjs, the same one the --import preload gives npm run test:node and single-file runs.
 // Test files named as arguments run alone, in place of the suite (node tests/lib/isolated.mjs tests/x.test.mjs).
+// --part=<k>/<n> runs one part of the suite, as CI does (#1323, .github/workflows/test.yml); with --list it prints that
+// part's files as JSON and runs nothing. With no --part, and with 1/1, it is the whole suite.
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, globSync, readFileSync, statSync } from 'node:fs';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { takeSlot } from '../../scripts/lib/heavy-slot.mjs';
+import { testFiles } from '../mods/helpers/roots.mjs';
 import { isolate } from './isolation.mjs';
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
 // A flag (npm test -- --test-name-pattern=x) goes to node --test; a file argument replaces the suite.
-const flags = process.argv.slice(2).filter((a) => a.startsWith('-'));
+const own = (a) => a === '--list' || a === '--part' || a.startsWith('--part='); // this runner's own flags
+const flags = process.argv.slice(2).filter((a) => a.startsWith('-') && !own(a));
 const files = process.argv.slice(2).filter((a) => !a.startsWith('-')).map((f) => resolve(f));
+
+// The suite's one list: the whole run and every part read it, and tests/ci-parts.test.mjs fails when a test file under
+// tests/ is not in it.
+const SUITE = ['tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/product/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/media/*.test.mjs', 'tests/orca-bridge/*.test.mjs', 'tests/mods/helpers/*.test.mjs'];
+const nodeFiles = () => [...new Set(SUITE.flatMap((g) => globSync(g, { cwd: ROOT })))].map((f) => f.split('\\').join('/')).sort();
+
+// Part k of n, { node, mods }. The mod tests, one engine run after another, are part 1. The largest node test file runs
+// alone in part 2: node --test starts files by name, so beside others a long file late in the alphabet starts late and
+// sets the whole run's time. The other files go, largest first, to whichever part from 3 on holds the fewest bytes.
+// Size stands in for time on purpose: a table of measured times would have to be kept by hand (#1323).
+function part(k, n) {
+  const all = nodeFiles();
+  if (n === 1) return { node: all, mods: testFiles() };
+  if (k === 1) return { node: [], mods: testFiles() };
+  const sized = all.map((f) => ({ f, size: statSync(join(ROOT, f)).size })).sort((a, b) => b.size - a.size || (a.f < b.f ? -1 : 1));
+  const parts = Array.from({ length: n - 1 }, () => ({ size: 0, files: [] }));
+  for (const [i, { f, size }] of sized.entries()) {
+    const p = i === 0 ? parts[0] : parts.slice(1).reduce((least, x) => (x.size < least.size ? x : least));
+    p.size += size;
+    p.files.push(f);
+  }
+  return { node: parts[k - 2].files.sort(), mods: [] };
+}
+const askedPart = process.argv.slice(2).filter((a) => a === '--part' || a.startsWith('--part='));
+const [, k, n] = (/^--part=(\d+)\/(\d+)$/.exec(askedPart[0] ?? '--part=1/1') ?? []).map(Number);
+// Two parts would leave none for the files between the largest and the mod tests.
+if (askedPart.length > 1 || !(k >= 1 && k <= n && n !== 2) || (askedPart.length && files.length)) {
+  process.stderr.write('npm test: one --part=<k>/<n>, k from 1 to n, n 1 or at least 3, and no test file beside it\n');
+  process.exit(2);
+}
+const suite = files.length ? null : part(k, n);
+// node --test with no file would look for tests by itself, and a part that runs nothing must not pass.
+if (suite && !suite.node.length && !suite.mods.length) {
+  process.stderr.write(`npm test: part ${k}/${n} holds no test file\n`);
+  process.exit(2);
+}
+if (process.argv.includes('--list')) {
+  process.stdout.write(`${JSON.stringify(suite ?? { node: files, mods: [] })}\n`);
+  process.exit(0);
+}
 // #481: the whole suite is a heavy check, so it waits for a machine-wide slot (scripts/lib/heavy-slot.mjs); a run of
 // named files does not. Taken before isolate() (the slots live in the real onscope data folder, not the throwaway one)
 // and before the stop handlers below, so a signal while it waits ends this runner at once, holding nothing.
@@ -31,11 +75,8 @@ const summed = () => !tap || (existsSync(tap) && /^# todo \d+\n# duration_ms [\d
 // spec, not TAP (node's default when piped), on stdout: it lists each failing test by name and file:line after the totals, so a
 // cut log (`| tail`) still names it (the TAP above goes to its file only). A TAP run once lost the name of its one failure that way (2026-11-08).
 const steps = files.length
-  ? [[process.execPath, ['--test', '--test-reporter=spec', ...flags, ...files]]]
-  : [[process.execPath, ['--test', '--test-reporter=spec', ...flags, 'tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/product/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/media/*.test.mjs', 'tests/mods/helpers/*.test.mjs']], [process.execPath, ['tests/mods/helpers/roots.mjs']]];
-steps[0][1].splice(0, 2, ...node); // #613: the two literal flags above become node's reporter flags (spec, and TAP to its file)
-// The opt-in orca-bridge plugin's tests, in the whole run's first step (#616).
-if (!files.length) steps[0][1].push('tests/orca-bridge/*.test.mjs');
+  ? [[process.execPath, [...node, ...flags, ...files]]]
+  : [...(suite.node.length ? [[process.execPath, [...node, ...flags, ...suite.node]]] : []), ...(suite.mods.length ? [[process.execPath, ['tests/mods/helpers/roots.mjs']]] : [])];
 
 // #472: stopping the run stops all of it. Each step runs in its own process group, so a SIGINT, SIGTERM, SIGHUP or SIGQUIT
 // to this runner (npm passes its own on) goes to the whole group: node --test and every test file it started. A step that

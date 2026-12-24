@@ -10,9 +10,11 @@ name: test
 # (or --body '"macos-latest"'). A value that is not valid JSON fails every run at its start.
 # A run already queued keeps the runner it was queued for: after a flip, cancel and re-run
 # each queued PR run (gh run cancel <id>, then gh run rerun <id>).
-# The job name stays "test" on both: onscope-merge reads the PR check by that name.
+# The suite runs in parts, one job each (part), and the job "test" passes only when every part did (#1323). Its name stays
+# "test" on every runner: onscope-merge reads the PR check by that name.
 # The self-hosted runner is the owner's own machine and runs as the owner's macOS user, so the
-# job keeps off the owner's files on every runner: every step runs under a throwaway HOME in the
+# jobs keep off the owner's files on every runner: "test" only reads the parts' result and writes
+# one file in the runner's temp folder, and every step of a part runs under a throwaway HOME in the
 # runner's temp folder, Claude Code installs into a job-local npm prefix there with its
 # auto-updater off (put first on PATH, so the owner's own claude is never used or replaced), and
 # the npm cache lives in the runner's work folder. A HOME is not a sandbox (the Keychain and
@@ -68,7 +70,45 @@ permissions:
 # every check passed; a failed or cancelled run records nothing. A push whose tree no PR run
 # recorded, or whose lookup fails, runs the full job.
 jobs:
+  # The one result of the whole suite. always(): without it a failed, cancelled or timed-out part would skip this job, and a
+  # skipped check counts as passing. The rest of the if is the part job's own, so a fork PR and a closed PR skip both.
   test:
+    needs: part
+    if: always() && (github.event_name != 'pull_request' || (github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ${{ inputs.os != 'default' && inputs.os || fromJSON(vars.CI_RUNS_ON || '"macos-latest"') }}
+    timeout-minutes: 5
+    steps:
+      - name: every part passed
+        env:
+          RESULT: ${{ needs.part.result }} # success only when every part ended in success
+        run: |
+          echo "the parts: $RESULT"
+          [ "$RESULT" = success ] || { echo "::error::a part of the suite did not pass ($RESULT): read the part jobs of this run"; exit 1; }
+      # Reached only when every part passed. A fork PR never gets here (skipped above); the
+      # lookup ignores one from another repo anyway.
+      - name: record the tested tree
+        if: github.event_name == 'pull_request'
+        env:
+          tree: ${{ needs.part.outputs.tree }}
+        run: |
+          [ -n "$tree" ] || { echo "::error::no part named the tree it tested"; exit 1; }
+          echo "$tree" > "$RUNNER_TEMP/tested-tree.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: tested-tree-${{ needs.part.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree.txt
+          overwrite: true # a re-run of the same run uploads the same name again
+  part:
+    name: part ${{ matrix.part }}
+    strategy:
+      fail-fast: false # one red part does not hide what the others would say
+      # Which files a part holds: tests/lib/isolated.mjs. A run of named files, and any run on the self-hosted runner (one
+      # machine, which would run the parts in turn and set up again for each), is one part: the whole run.
+      matrix:
+        part: ${{ fromJSON((inputs.files || ((inputs.os || 'default') == 'default' && contains(vars.CI_RUNS_ON, 'self-hosted'))) && '["1/1"]' || '["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]') }}
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }} # the same in every part: one run checks out one commit
     # A fork PR is skipped, not run: with CI_RUNS_ON set its code would run on the owner's Mac. This is
     # a backstop; the boundary is the repo's Actions settings (approval for outside contributors' runs).
     if: github.event_name != 'pull_request' || (github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository)
@@ -190,9 +230,20 @@ jobs:
       # variables instead of the real home's browser cache). On Linux the browser's system libraries come with it.
       # 1.66.0: 1.57.0's browser download hung while extracting on Node 26 until the job's hour ran out (2026-12-11); the
       # step's own limit keeps a hang from costing the whole job again.
-      - if: steps.tested.outputs.hit != 'true'
+      # A part with no test file that reads QA_WEB_TEST_PLAYWRIGHT skips the install (20-30 s, #1323); a list
+      # that cannot be read fails the step.
+      - name: a browser for the tests that need one
+        if: steps.tested.outputs.hit != 'true'
         timeout-minutes: 10
+        env:
+          FILES: ${{ inputs.files }}
+          PART: ${{ matrix.part }}
         run: |
+          if [ -z "$FILES" ]; then
+            held=$(node tests/lib/isolated.mjs --part="$PART" --list)
+            need=$(node -p 'JSON.parse(process.argv[1]).node.some((f) => fs.readFileSync(f, "utf8").includes("QA_WEB_TEST_PLAYWRIGHT"))' "$held")
+            if [ "$need" = false ]; then echo "no test of part $PART needs a browser"; exit 0; fi
+          fi
           prefix="$RUNNER_TEMP/npm-global"
           npm install -g --prefix "$prefix" @playwright/test@1.66.0
           pw="$prefix/lib/node_modules/@playwright/test/node_modules/playwright"
@@ -210,31 +261,20 @@ jobs:
         if: steps.tested.outputs.hit != 'true'
         env:
           FILES: ${{ inputs.files }}
+          PART: ${{ matrix.part }}
         # FILES unquoted on purpose: split into words, which the shell also globs, and each reaches the runner as an
         # argument (a -word as a node --test option). Only someone who can write the repo can start a dispatch.
         # #1208: the run waits for a heavy-check slot in SLOT_CONFIG's queue, as a local npm test does, named files too
         # (a CI run is a whole job either way). Only heavy-slot.mjs reads SLOT_CONFIG: env puts the job's throwaway
         # CLAUDE_CONFIG_DIR back for npm test (the shell expands "$CLAUDE_CONFIG_DIR" before the line's own assignment).
-        run: CLAUDE_CONFIG_DIR="$SLOT_CONFIG" node scripts/lib/heavy-slot.mjs run --label "CI npm test" -- env CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" npm test -- $FILES
+        run: CLAUDE_CONFIG_DIR="$SLOT_CONFIG" node scripts/lib/heavy-slot.mjs run --label "CI npm test" -- env CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" npm test -- ${FILES:---part=$PART}
+      # Once per run, in the first part: the mod tests, the shortest.
       - name: validate
-        if: steps.tested.outputs.hit != 'true'
+        if: steps.tested.outputs.hit != 'true' && strategy.job-index == 0
         run: claude plugin validate . --strict
       - name: budgets
-        if: steps.tested.outputs.hit != 'true'
+        if: steps.tested.outputs.hit != 'true' && strategy.job-index == 0
         run: node scripts/budget-check.mjs
-      # Reached only when every step above passed. A fork PR never gets here (skipped above); the
-      # lookup ignores one from another repo anyway.
-      - name: record the tested tree
-        if: github.event_name == 'pull_request'
-        env:
-          tree: ${{ steps.tree.outputs.tree }}
-        run: echo "$tree" > tested-tree.txt
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'pull_request'
-        with:
-          name: tested-tree-${{ steps.tree.outputs.tree }}
-          path: tested-tree.txt
-          overwrite: true # a re-run of the same run uploads the same name again
       # By its own name, never "$TMPDIR": if the first step failed, TMPDIR is still the owner's.
       - name: remove the job's TMPDIR
         if: always()

@@ -11,6 +11,12 @@ Rules for whoever changes onscope itself. They are not loaded in a user's sessio
 12. **Release is light.** Tag and push; no audit ledgers.
 13. **Credit what we borrow.** Check the license, keep their LICENSE, record source, author and license in `CREDITS.md`, link adapted ideas. No license: ideas only, our own words, still credit.
 
+## Tests on CI
+
+- CI runs the suite in parts, one job each (`part 1/6` and on), and the check `test` passes only when every part did (#1323). `npm test` runs all of it at once; `npm test -- --part=2/6` runs one part, and `--list` beside it prints the part's files.
+- A new test folder goes in the `SUITE` list of `tests/lib/isolated.mjs`, which both read; until then `tests/ci-parts.test.mjs` fails.
+- A run lasts as long as its slowest part. When that is the largest test file, which has a part to itself, more parts do not help: split the file.
+
 ## Rule caps and review dates
 
 - `rules/rules.md` and `rules/master.md` each open with one line, `Every rule below: no incident on record, review YYYY-MM-DD, unless a line names its own incident (#N) or review date.` A rule that has an incident ends with `(#<issue>, review YYYY-MM-DD)`.
