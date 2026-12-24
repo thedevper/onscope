@@ -731,7 +731,11 @@ test('#973: a signal while done-check drains the pipes of an exited check stops 
   const s = setup();
   const mark = join(s.home, 'exited');
   // the check leaves a helper holding its pipes, writes a mark and exits at once: done-check waits up to a second
-  const check = `const cp=require('child_process');cp.spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:'inherit',detached:true}).unref();require('fs').writeFileSync(${JSON.stringify(mark)},'x');process.exit(0)`;
+  const check = `const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:'inherit',detached:true});c.unref();require('fs').writeFileSync(${JSON.stringify(mark)},String(c.pid));process.exit(0)`;
+  const endHelper = () => { // the helper outlives done-check by design: a run of this file alone must not leave it (#468)
+    if (existsSync(mark)) try { process.kill(Number(readFileSync(mark, 'utf8')), 'SIGKILL'); } catch {} // it ended by itself
+    rmSync(mark, { force: true });
+  };
   const stop = async (args, sig) => {
     const k = spawn(process.execPath, [join(ROOT, SCRIPT), ...args, '--', process.execPath, '-e', check], { cwd: s.repo, env: { PATH: process.env.PATH, HOME: s.home }, stdio: ['ignore', 'pipe', 'ignore'] });
     let out = '';
@@ -745,7 +749,7 @@ test('#973: a signal while done-check drains the pipes of an exited check stops 
       return { code, signal, out };
     } finally {
       await endChild(k);
-      rmSync(mark, { force: true });
+      endHelper();
     }
   };
   let r = await stop([], 'SIGTERM');
@@ -753,7 +757,7 @@ test('#973: a signal while done-check drains the pipes of an exited check stops 
   assert.equal(existsSync(s.ledger()), false, 'a stopped run was recorded');
   const base = run(SCRIPT, { args: ['--', process.execPath, '-e', check], env: { HOME: s.home }, cwd: s.repo }); // a mutant needs a recorded baseline
   assert.equal(base.code, 0, base.stderr);
-  rmSync(mark, { force: true });
+  endHelper();
   write(s.repo, 'src.mjs', 'export const x = 2;\n');
   r = await stop(['--mutant', 'x is 2'], 'SIGTERM');
   assert.deepEqual([r.code, r.signal], [null, 'SIGTERM'], 'the mutant run is stopped by the signal too');

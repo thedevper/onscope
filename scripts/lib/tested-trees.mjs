@@ -56,7 +56,15 @@ function lines(file) {
 // when its tree equals one git printed.
 const records = (dir) => lines(ledgerPath(dir)).filter((r) => r && typeof r.command === 'string' && Number.isInteger(r.exit));
 
-// The newest record of this tree and command, or null.
+// #1323: a `done-check.mjs --ci` record, {command, exit: null, tree, head, ci}: CI ran the suite and this machine what CI
+// skipped. No integer exit, so a reader that knows only runs made here (latest, an older onscope) skips the line and never
+// takes it for a pass; one that reads it (newestRun) must ask GitHub first (ci-run.mjs verify).
+const isCi = (r) => r?.exit === null && typeof r.command === 'string' && typeof r.head === 'string' && Number.isInteger(r.ci?.run) && typeof r.ci.repo === 'string' && Array.isArray(r.ci.files) && Array.isArray(r.ci.skipped);
+export const recordCi = (dir, { command, tree, head, ci }) => append(ledgerPath(dir), { command, exit: null, tree, head, ci });
+const allRuns = (dir) => lines(ledgerPath(dir)).filter((r) => isCi(r) || (r && typeof r.command === 'string' && Number.isInteger(r.exit)));
+export const newestRun = (dir, tree, command) => allRuns(dir).filter((r) => r.tree === tree && r.command === command).at(-1) ?? null;
+
+// The newest record of this tree and command run here, or null.
 export const latest = (dir, tree, command) => records(dir).filter((r) => r.tree === tree && r.command === command).at(-1) ?? null;
 
 // One short append of a whole line (whole lines, even with two writers); a last line cut by a crash is ended first, so
@@ -159,9 +167,14 @@ export function checksBlock(dir) {
   const out = ['### Checks', `Head \`${short(head)}\` (tree \`${short(tree)}\`), printed by \`worker.mjs --checks\` from the saved run output; numbers outside this block were typed by hand.`, ''];
   if (!isClean(dir)) out.push('- The worktree has uncommitted or untracked files: what follows covers the committed head only.');
   const runs = new Map();
-  for (const r of records(dir)) if (r.tree === tree) runs.set(r.command, r);
+  for (const r of allRuns(dir)) if (r.tree === tree) runs.set(r.command, r);
   if (!runs.size) out.push(`- ${NO_RUN}: run \`node scripts/done-check.mjs\` on the committed, clean worktree.`);
   for (const r of runs.values()) {
+    if (r.ci) {
+      const { run, parts, pass, ran, skipped } = r.ci;
+      out.push(`- \`${r.command}\` exit 0 by CI run ${run} (${parts} parts, ${pass} pass) and here, for the ${ran + skipped.length} tests CI skipped: ${ran} ran and passed, ${skipped.length} skipped here too${skipped.length ? ` (${skipped.join('; ')})` : ''} (at ${r.time}, on head \`${short(r.head)}\`).`);
+      continue;
+    }
     const n = ['pass', 'fail', 'skipped'].every((k) => Number.isInteger(r[k])) ? `: ${r.pass} pass, ${r.fail} fail${r.cancelled ? `, ${r.cancelled} cancelled` : ''}, ${r.skipped} skipped${r.todo ? `, ${r.todo} todo` : ''}` : ': no test totals in its output';
     out.push(`- \`${r.command.replace(/\s*\n\s*/g, ' ')}\` exit ${r.exit}${n} (at ${r.time}, on head \`${short(r.head)}\`).`);
   }
