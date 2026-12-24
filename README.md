@@ -49,7 +49,7 @@ The full history is in the [release notes](docs/).
 /plugin install onscope@onscope
 ```
 
-Needs Claude Code 2.1.332 or later (the `PreSkillShellCommand` hook). macOS and Linux are supported; CI runs the suite on macOS for every pull request, and on Ubuntu only when run by hand. Windows is not supported.
+Needs Claude Code 2.1.332 or later (the `PreSkillShellCommand` hook). macOS and Linux are supported; CI runs the suite on Ubuntu for every pull request, and on macOS only when run by hand. Windows is not supported.
 
 ## /setup
 
