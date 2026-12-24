@@ -1264,6 +1264,10 @@ async function quietYes(input, worker, D, { key, ref }) {
       const asks = join(D, 'asks.jsonl');
       const asked = existsSync(asks) ? readFileSync(asks, 'utf8').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }) : [];
       if (asked.some((r) => r?.worker === worker.name && r.id === yes.id && Date.parse(r.at) > yesAt)) return false;
+      // #1316: the owner typed something in this session since that takes the yes back: held, and --approved then says
+      // DENIED with their words. No transcript named, or one that cannot be read, throws, so the call is held.
+      readFileSync(input.transcript_path);
+      if (lib.stopAfter(lib.entries(input.transcript_path), yes.what, new Date(yesAt).toISOString(), [], lib.answersOf(D, worker.name))) return false;
       appendLine(file, allowLine(lib, input, worker, { by: 'owner', proof: 'quiet-yes', carried: yes.id, carriedAt: yes.at, ref }));
       return true;
     });

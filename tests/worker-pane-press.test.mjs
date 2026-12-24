@@ -5,8 +5,11 @@ import { appendFileSync, chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PANE_PRESSES, pressLine } from '../mods/lib/pane-delivery.mjs';
+import { LIMIT_WAKE, messageNudge, wakeWith } from '../scripts/lib/own-texts.mjs';
 import { questionId } from '../skills/master/scripts/lib/approve.mjs';
-import { WORKER, setup, run, listAgents, map, PUSH_Q, approvals, pressed, MERGE_Q, peerSays } from './lib/worker-fixture.mjs';
+import { WORKER, setup, run, listAgents, map, PUSH_Q, approvals, pressed, MERGE_Q, peerSays, threadFile } from './lib/worker-fixture.mjs';
+
+const WAKE = wakeWith('onscope-master', messageNudge('m-1-ab', 'onscope-master', 'node /d/bin/worker.mjs --inbox refund'));
 
 // #693: the pane holds a press for a busy worker until it is idle, so the worker's session shows nothing yet. The pane
 // writes the press to pane-presses.jsonl when pressed; --approved reads it at once and records it as the pane's.
@@ -67,15 +70,16 @@ test('--approved reads a pane press that is not delivered yet from pane-presses.
 
 // #1312: the press is only in pane-presses.jsonl (a busy worker), or its copy reaches the session after the stop.
 test('--approved: a stop typed after a press the pane still holds denies it, delivered later or not; a newer press or yes passes (#1312)', () => {
-  const T = Date.now();
-  const ago = (s) => ({ timestamp: new Date(T - s * 1000).toISOString() });
   const Q = 'push feat/refund and open the PR?';
   const OTHER = '[อนุมัติ] Stop the old job? [stop it | wait]';
-  // `presses`: seconds ago of each row the pane wrote. The ask is a minute old.
+  // `presses`: seconds ago of each row the pane wrote. The ask is a minute old, by the clock of its own case: a time
+  // fixed at the test's start fell before the ask once a loaded machine took 20 s to reach a case.
   for (const [why, presses, said, code, prompt, other = OTHER] of [
     ['no stop', [40], [], 0],
     ['a stop after it', [40], [['stop', 30]], 2, 'stop'],
-    ['a stop, then an ordinary message', [40], [['stop', 30], ['on it', 20]], 2, 'stop'],
+    ['a stop, then an ordinary message', [40], [['stop', 30], ['on it', 20]], 2, 'on it'],
+    ['a stop in words no list holds (#1318)', [40], [['please stop', 30]], 2, 'please stop'],
+    ['an ordinary message (#1318)', [40], [['also fix the typo', 30]], 2, 'also fix the typo'],
     ['an ordinary message that starts as a stop does', [40], [['ไม่เป็นไร', 30]], 2, 'ไม่เป็นไร'],
     ['its copy delivered after the stop', [40], [['stop', 30], [`${Q} → push`, 20]], 2, 'stop'],
     ['its bare copy delivered after the stop', [40], [['stop', 30], ['push', 20]], 2, 'stop'],
@@ -87,6 +91,8 @@ test('--approved: a stop typed after a press the pane still holds denies it, del
   ]) {
     const s = setup();
     const a = pressed(s, { other });
+    const T = Date.now();
+    const ago = (x) => ({ timestamp: new Date(T - x * 1000).toISOString() });
     a.own([{ ...a.reply('busy'), ...ago(50) }, ...said.map(([text, at]) => a.prompt(text, ago(at)))]);
     for (const at of presses) appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - at * 1000, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
     const out = run(s, ['--approved', 'refund', questionId(PUSH_Q)]); // a.id is the first open question's
@@ -96,6 +102,8 @@ test('--approved: a stop typed after a press the pane still holds denies it, del
   // A plain yes typed after the stop, the one question open, is a new yes.
   const s = setup();
   const a = pressed(s, { other: null });
+  const T = Date.now();
+  const ago = (x) => ({ timestamp: new Date(T - x * 1000).toISOString() });
   a.own([a.prompt('stop', ago(30)), { ...a.reply(`waiting on the owner: ${PUSH_Q}`), ...ago(20) }, a.prompt('yes', ago(10))]);
   appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - 40_000, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
   assert.equal(run(s, ['--approved', 'refund', a.id]).code, 0);
@@ -114,6 +122,7 @@ test('--approved and --pending: a stop after a press over an hour old holds when
     ['the named copy', 61, (a) => [a.prompt('stop', at(50)), a.prompt(`${Q} → push`, at(20))], 2, /"stop" at /],
     ['the same with no stop', 61, (a) => [a.prompt('push', at(20))], 0],
     ['the press within the hour', 59, (a) => [a.prompt('stop', at(50)), a.prompt('push', at(20))], 2, /"stop" at /],
+    ['no copy delivered at all (#1318)', 61, (a) => [a.prompt('stop', at(50))], 2, /"stop" at .*it prints DENIED/],
     ['a stop past the hour too', 68, (a) => [a.prompt('stop', at(65)), a.prompt('push', at(20))], 1, /"stop" at .*over an hour ago.*ask again/],
     ['a stop typed mid-turn', 40, () => [mid('wait, hold off', 30)], 2, /"wait, hold off" at .*ask again/],
     ['a stop as the pane shapes an answer', 40, (a) => [a.prompt(`${Q} → not now`, at(30))], 2, /→ not now" at /],
@@ -130,6 +139,175 @@ test('--approved and --pending: a stop after a press over an hour old holds when
     }
     const res = run(s, ['--approved', 'refund', a.id]);
     assert.equal(res.code, code, `${why}: ${res.stdout}`);
+  }
+});
+
+// #1316: the allow is recorded already and the step has not run: --approved again and --go --deploys read the session again.
+test('a message typed after a recorded allow takes it back for --approved and --go --deploys; the wake and a yes do not (#1316)', () => {
+  for (const [text, code] of [['stop', 2], ['เดี๋ยวก่อน', 2], ['also fix the typo', 2], ['ok', 0], [WAKE, 0], [LIMIT_WAKE, 0]]) {
+    const s = setup();
+    const a = pressed(s, { question: MERGE_Q, other: null });
+    const T = Date.now(); // by this case's clock, as its ask is (#1321)
+    const ago = (x) => ({ timestamp: new Date(T - x * 1000).toISOString() });
+    const first = [{ ...a.reply('busy'), ...ago(50) }, a.prompt('merge เลย', ago(40))];
+    a.own(first);
+    assert.equal(run(s, ['--approved', 'refund', a.id]).code, 0);
+    a.own([...first, a.prompt(text, ago(1))]);
+    const before = a.records().length;
+    if (code) {
+      const go = run(s, ['--go', 'refund', 'HEAD', '--deploys', a.id]);
+      assert.equal(go.code, 1, text);
+      assert.match(go.stderr, new RegExp(`taken back by the owner's "${text}"`));
+    }
+    const res = run(s, ['--approved', 'refund', a.id]);
+    assert.equal(res.code, code, `${text}: ${res.stdout}`);
+    assert.equal(a.records().length, before + (code ? 1 : 0), `${text}: one deny, recorded once`);
+    if (code) {
+      assert.match(res.stdout, new RegExp(`^DENIED .*\\nThe owner typed "${text}" after the yes.*ask again`));
+      assert.deepEqual([a.records().at(-1).decision, a.records().at(-1).takenBack], ['deny', true]);
+    }
+  }
+});
+
+// #1316: --approved on its own (no --go before it records the deny), in each session the worker had, with the other
+// question open or answered since; and --end for an allow that was recorded.
+test('--approved and --end alone see a recorded allow taken back, in every session of the worker, never by an answer to another question (#1316)', () => {
+  const OTHER = '[อนุมัติ] which region? [eu | us]';
+  for (const [why, text, code, { where = 'own', other = null, answered, end } = {}] of [
+    ['its own session', 'please stop', 2],
+    ['the pane\'s last live session', 'please stop', 2, { where: 'live' }],
+    ['the session that recorded it, the worker moved since', 'please stop', 2, { where: 'before' }],
+    ['an answer to an open question', 'eu', 0, { other: OTHER }],
+    ['the same words with no such question', 'eu', 2],
+    ['an answer to a question closed since', 'eu', 0, { answered: true }],
+    ['--end', 'please stop', 'deny', { end: true }],
+    ['--end, a yes that stands', 'ok', 'allow', { end: true }],
+  ]) {
+    const s = setup();
+    const a = pressed(s, { other });
+    const T = Date.now(); // by this case's clock, as its ask is (#1321)
+    const ago = (x) => ({ timestamp: new Date(T - x * 1000).toISOString() });
+    const id = questionId(PUSH_Q);
+    const first = [{ ...a.reply('busy'), ...ago(50) }, a.prompt('push', ago(40))];
+    a.own(first);
+    assert.equal(run(s, ['--approved', 'refund', id]).code, 0, why);
+    const said = a.prompt(text, ago(1));
+    const beside = (sid) => writeFileSync(join(s.cfg, 'projects', '-w-demo-api--claude-worktrees-refund', `${sid}.jsonl`), `${JSON.stringify(said)}\n`);
+    if (where === 'live') {
+      beside('moved-sid');
+      writeFileSync(join(s.data, 'last-live.json'), JSON.stringify([['refund', [a.w.session, 'moved-sid']]]));
+    } else a.own([...first, said]);
+    if (where === 'before') {
+      const file = join(s.data, 'workers.json');
+      const reg = JSON.parse(readFileSync(file, 'utf8'));
+      reg.workers.find((w) => w.name === 'refund').session = 'new-sid';
+      writeFileSync(file, JSON.stringify(reg));
+    }
+    if (answered) appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - 2000, worker: 'refund', what: OTHER, choice: 'eu', text: 'eu' }));
+    if (end) {
+      listAgents(s, []);
+      assert.equal(run(s, ['--end', 'refund', '--keep-worktree']).code, 0, why);
+      assert.equal(a.records().at(-1).decision, code, why);
+    } else {
+      const res = run(s, ['--approved', 'refund', id]);
+      assert.equal(res.code, code, `${why}: ${res.stdout}`);
+    }
+  }
+});
+
+// Review of #1320: an answer to another question is one whatever its words, and the same words asked again after the allow
+// (a question's id is its text's hash) are a new ask, which no message typed before it answers with a deny.
+test('a recorded allow stands after a no to another question; the same question asked again is never denied by what was typed before it (#1316)', () => {
+  const NAME = '[รีวิว] which name should the page have? [the old one | a new one]';
+  const DELETE = '[อนุมัติ] delete the old page? [delete | no]';
+  const world = (question, yes, said, { other = null, presses = [] } = {}) => {
+    const s = setup();
+    const a = pressed(s, { question, other });
+    // By the clock of this world, as its ask is: one fixed at the test's start fell before the ask on a loaded machine.
+    const T = Date.now();
+    const ago = (x) => ({ timestamp: new Date(T - x * 1000).toISOString() });
+    const id = questionId(question);
+    a.own([{ ...a.reply('busy'), ...ago(50) }, a.prompt(yes, ago(40))]);
+    assert.equal(run(s, ['--approved', 'refund', id]).code, 0);
+    a.own([{ ...a.reply('busy'), ...ago(50) }, a.prompt(yes, ago(40)), ...said.map((t) => a.prompt(t, ago(10)))]);
+    for (const p of presses) appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - 12_000, worker: 'refund', ...p }));
+    return { s, a, id };
+  };
+  for (const [text, o, code] of [
+    ['no', { presses: [{ what: DELETE, choice: 'no', text: 'no' }] }, 0],
+    ['no', { other: DELETE }, 2],
+    // The pane holds a set that answers DELETE: a no typed meanwhile is no late copy of that set.
+    ['no', { other: DELETE, presses: [{ what: DELETE, choice: 'no', text: 'คำตอบทุกข้อ (2): 1. delete the old page? → no ;; 2. which name should the page have? → the old one' }] }, 2],
+    ['which name should the page have? → no change, keep the old one', { other: NAME }, 0],
+    ['which name should the page have? → ไม่ต้องเปลี่ยน ใช้ชื่อเดิม', { other: NAME }, 0],
+    ['which name should the page have? → no change, keep the old one', {}, 2],
+  ]) {
+    const { s, id } = world(PUSH_Q, 'push', [text], o);
+    assert.equal(run(s, ['--approved', 'refund', id]).code, code, `${text} ${JSON.stringify(o)}`);
+  }
+  const again = {
+    'in its thread': (s, a) => writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replaceAll(a.asked, new Date().toISOString())),
+    'by the master': (s, a, id) => writeFileSync(join(s.data, 'asks.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', id, what: MERGE_Q })}\n`),
+  };
+  for (const [how, ask] of Object.entries(again)) for (const act of ['--go', '--end']) {
+    const { s, a, id } = world(MERGE_Q, 'merge เลย', ['also fix the typo']);
+    ask(s, a, id);
+    const before = a.records().length;
+    if (act === '--end') {
+      listAgents(s, []);
+      assert.equal(run(s, ['--end', 'refund', '--keep-worktree']).code, 0);
+    } else {
+      const go = run(s, ['--go', 'refund', 'HEAD', '--deploys', id]);
+      assert.equal(go.code, 1);
+      assert.match(go.stderr, /is open again for refund since/, how);
+    }
+    assert.equal(a.records().length, before, `${act}, asked again ${how}: a deny of an ask the owner has not answered`);
+    if (act === '--go') assert.match(run(s, ['--approved', 'refund', id]).stdout, /^NOT APPROVED: .* was asked again/, how);
+  }
+});
+
+// Review of #1320: --approved on the other question records a bare stop as that question's answer. That record clears
+// nothing: the stop still takes this yes back, pressed or recorded, the pane's set held or delivered.
+test('a bare stop takes a yes back after --approved ran on the other question that offers the word', () => {
+  const A = '[อนุมัติ] push it? [push | not yet]';
+  for (const [other, word] of [['[อนุมัติ] go on? [go | wait]', 'wait'], ['[อนุมัติ] delete it? [delete | no]', 'no']]) {
+    const set = `คำตอบทุกข้อ (2): 1. push it? → push ;; 2. ${other.replace(/^\S+ | \[.*$/g, '')} → ${word}`;
+    for (const shape of ['set held', 'set delivered', 'pressed alone', 'recorded allow']) {
+      const s = setup();
+      const a = pressed(s, { question: A, other });
+      const T = Date.now();
+      const ago = (x) => ({ timestamp: new Date(T - x * 1000).toISOString() });
+      const row = (what, choice, text) => appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - 40_000, worker: 'refund', what, choice, text }));
+      const busy = { ...a.reply('busy'), ...ago(50) };
+      if (shape === 'recorded allow') {
+        a.own([busy, a.prompt('push', ago(40))]);
+        assert.equal(run(s, ['--approved', 'refund', questionId(A)]).code, 0, shape);
+        a.own([busy, a.prompt('push', ago(40)), a.prompt(word, ago(10))]);
+      } else {
+        a.own([busy, ...(shape === 'set delivered' ? [a.prompt(set, ago(35))] : []), a.prompt(word, ago(30))]);
+        if (shape === 'pressed alone') row(A, 'push', 'push');
+        else for (const [what, choice] of [[A, 'push'], [other, word]]) row(what, choice, set);
+      }
+      run(s, ['--approved', 'refund', questionId(other)]);
+      const out = run(s, ['--approved', 'refund', questionId(A)]);
+      assert.equal(out.code, 2, `${word}, ${shape}: ${out.stdout}`);
+    }
+  }
+});
+
+// #1316: --end reads the session before the entry goes: the same question under a new start of the name stays taken back.
+test('--end records a yes the owner took back in that session; one that stands is left as it was (#1316)', () => {
+  for (const [text, want] of [['stop', ['deny']], ['ok', []]]) {
+    const s = setup();
+    const a = pressed(s, { other: null });
+    const T = Date.now(); // by this case's clock, as its ask is (#1321)
+    const ago = (x) => ({ timestamp: new Date(T - x * 1000).toISOString() });
+    a.own([{ ...a.reply('busy'), ...ago(50) }, a.prompt(text, ago(30))]);
+    appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: T - 40_000, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
+    listAgents(s, []);
+    const end = run(s, ['--end', 'refund', '--keep-worktree']);
+    assert.equal(end.code, 0, end.stderr);
+    assert.deepEqual(a.records().map((r) => r.decision), want, text);
   }
 });
 
@@ -299,18 +477,17 @@ test('a plain yes or no the owner types in the worker\'s own session answers its
 });
 
 // Master review of #678: the yes answers the reply's last ask only, a question in full (over the pane's 80-character
-// cut) is matched by its full words, and only an owner prompt that is itself a stop or a no takes a yes back (the
-// master's --wake text, typed as the owner's words are, and an "if you have time" do not).
-test('a typed plain yes answers the reply\'s last ask, by the question\'s full words, and only a real stop takes it back (#676)', () => {
+// cut) is matched by its full words, and the owner's next message takes a yes back (#1318), the master's --wake text,
+// typed as the owner's words are, does not.
+test('a typed plain yes answers the reply\'s last ask, by the question\'s full words, and the owner\'s next message takes it back (#676, #1318)', () => {
   const LONG = '[อนุมัติ] push fix/refund-rounding to origin and open the PR against main, so CI runs the whole suite on it? [push | wait]';
   assert.ok([...LONG].length > 100);
-  const WAKE = 'Message from your onscope master "onscope-master", sent with worker.mjs --wake or --nudge because your session had stopped. This wake is the master\'s, not the owner\'s, and never an approval itself: an approval in your inbox counts only after the check it names:\n\nread your inbox';
   // In order, 5 s apart, all after the question was asked.
   const stamped = (rows) => rows.map((r, i) => ({ ...r, timestamp: new Date(Date.now() - (rows.length - i) * 5000).toISOString() }));
   for (const [why, question, rows, code, want] of [
     ['the question in full, over 80 characters', LONG, (a) => [a.reply(`waiting on the owner: ${LONG}`), a.prompt('yes')], 0, [['allow', 'push']]],
     ['a yes, then the master\'s wake', PUSH_Q, (a) => [a.reply(`waiting on the owner: ${PUSH_Q}`), a.prompt('yes'), a.reply('pushing'), a.prompt(WAKE)], 0, [['allow', 'push']]],
-    ['a yes, then "also look at the logs if you have time"', PUSH_Q, (a) => [a.reply(`waiting on the owner: ${PUSH_Q}`), a.prompt('yes'), a.reply('pushing'), a.prompt('also look at the logs if you have time?')], 0, [['allow', 'push']]],
+    ['a yes, then "also look at the logs if you have time"', PUSH_Q, (a) => [a.reply(`waiting on the owner: ${PUSH_Q}`), a.prompt('yes'), a.reply('pushing'), a.prompt('also look at the logs if you have time?')], 1, []],
     ['a yes on a question whose choice is yes', '[อนุมัติ] deploy the build to staging now? [deploy | yes]', (a) => [a.reply('waiting on the owner: deploy the build to staging now? [deploy | yes]'), a.prompt('yes')], 2, [['deny', 'yes']]],
     ['another ask after the id', PUSH_Q, (a) => [a.reply(`${a.id} waits in the pane. Meanwhile: shall I also delete the old staging database?`), a.prompt('yes')], 1, []],
     ['another [a | b] ask after the question', PUSH_Q, (a) => [a.reply(`${PUSH_Q}\nand the release [tag | skip]`), a.prompt('yes')], 1, []],

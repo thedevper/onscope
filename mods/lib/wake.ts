@@ -3,6 +3,7 @@
 // scripts/lib/wake.mjs, one copy that the pane loads through this file and the master's worker.mjs --wake loads
 // directly (the engine loads a plain .mjs that imports no node modules). Its types are in scripts/lib/wake.d.mts.
 import * as W from '../../scripts/lib/wake.mjs'
+import { PRESSED } from '../../scripts/lib/own-texts.mjs'
 
 import type { Listed, Run, Shell, WakeOptions, WakeOutcome } from '../../scripts/lib/wake.mjs'
 export type { Listed, Run, WakeOptions, WakeOutcome }
@@ -44,8 +45,6 @@ const AT = /^@[^\s:]+[\s:]+/
 // supersedes A)"); never more words.
 const TAIL = /^\s*[.!]?\s*(?:\([^)]*\))?\s*[.!]?$/
 const LABEL = /^(?:ตอบ|answer|Q\d+)\s*:\s*/i
-// The pane's own late send ends with the press time (master-pane.tsx deliverQueued).
-const PRESSED = /\s*\(กดใน master pane เมื่อ [^)]*\)$/
 // The master's --approve relay (scripts/lib/approve.mjs): its last line is "<the [อนุมัติ] question> → <the pick>".
 const RELAYED = /^\[อนุมัติ\].*\s→\s(.+)$/
 

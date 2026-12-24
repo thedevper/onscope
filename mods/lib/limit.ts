@@ -3,13 +3,13 @@
 // synthetic assistant entry in the session's transcript (tests/fixtures/real/usage-limit.ts): `isApiErrorMessage`,
 // `apiError: "usage_limit_reached"`, the reset as epoch seconds in `apiErrorParams.rate_limit_info.resetsAt` (and
 // `quotaLimits.resetsAt`), and its text "You've hit your 5-hour limit · resets 2:40am (Asia/Bangkok)". Only system and
-// bookkeeping lines follow it until the next message. No imports: the pane runs in the engine.
+// bookkeeping lines follow it until the next message. Imports only plain .mjs files: the pane runs in the engine.
 
 // at: the entry's time; resetAt: when the limit resets (epoch ms), undefined when it cannot be read.
 export type LimitStop = { at: number; text: string; resetAt?: number }
 
 // What the pane sends a worker once its limit has reset. It answers nothing: the owner's answers stay as they were.
-export const LIMIT_WAKE = 'the usage limit has reset: continue from where you stopped; an owner answer you got just before stays as it was'
+export { LIMIT_WAKE } from '../../scripts/lib/own-texts.mjs'
 
 // Limit wakes go a few at a time, spaced, never all at once: Orca #56795 reports a host crashing when a resume started
 // many sessions (about 150) in one go. A batch of up to `atOnce` starts once the one before ended and LIMIT_WAKE_GAP_MS

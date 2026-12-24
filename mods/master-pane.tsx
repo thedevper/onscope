@@ -48,6 +48,7 @@ import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, s
 import { PS_TREE, psRows, stallLimitMs } from '../scripts/lib/wake.mjs'
 import { hungStep, isHung, outputsOf, refusedLast, treeCpu } from './lib/stall.mjs'
 import type { WakeOutcome } from './lib/wake'
+import { missedAllowed, missedAskAgain, missedDenied, OPEN_WAKE, pressedMark } from '../scripts/lib/own-texts.mjs'
 import { LIMIT_WAKE, limitStop, limitWakeAtOnce, limitWakeAtOnceOk, limitWakesNow } from './lib/limit'
 import type { LimitStop } from './lib/limit'
 import { checkMark, listThreads, listThreadsChecked, sessionSlug, timedWait, waitingLines } from './lib/threads'
@@ -1118,10 +1119,10 @@ async function answerMissed($: EngineInterface, m: Missed, allow: boolean, drawn
   const call = `${m.id} (${m.what ?? m.tool ?? 'call'})`
   const why = m.quiet ? 'which was held for quiet hours' : 'which timed out while the owner was away'
   const said = !allow
-    ? `The owner denied your call ${call}, ${why}. Do not run it; record it in your thread and carry on.`
+    ? missedDenied(call, why)
     : !m.askOnly
-      ? `The owner allowed your call ${call}, ${why}. Run exactly that call again now, unchanged, within ${REOFFER_MS / 60_000} minutes: it runs once without asking. If that work is already done another way, do not run it: run node ${D}/bin/worker.mjs --missed-done ${m.worker} ${m.id} instead. This allow is sent once.`
-      : `The owner wants your call ${call}, ${why}, asked again. Run that call again now if you still need it: it asks once more in the pane, with the whole call on its card, and the owner answers it.`
+      ? missedAllowed(call, why, REOFFER_MS / 60_000, `node ${D}/bin/worker.mjs --missed-done ${m.worker} ${m.id}`)
+      : missedAskAgain(call, why)
   const { where, agent, found, old, adopted } = await findWorker($, m.worker)
   // #1124: no item ever checks a missed answer's landing after, so its wake is sent only once the worker's transcript
   // shows it (MISSED_CONFIRM_MS, as worker.mjs --wake, #1115); Claude Code's "woke session" words alone were logged
@@ -2075,7 +2076,7 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
       // A kept answer goes with the time it was pressed, so a worker that got another answer meanwhile can order them
       // (#420); an approval goes word for word, as safety-confirm and the worker's approval check match its text.
       // The words are fixed at the first try and kept: a retry after midnight sends, and looks for, the same words.
-      const said = approval ? text : (keys.map(k => answered.get(k)!.said).find(Boolean) ?? `${text} (กดใน master pane เมื่อ ${clockOn(since, await $.clock.now())})`)
+      const said = approval ? text : (keys.map(k => answered.get(k)!.said).find(Boolean) ?? text + pressedMark(clockOn(since, await $.clock.now())))
       if (!approval) for (const k of keys) answered.set(k, { ...answered.get(k)!, said })
       const landed = delivered(tail, { text, at: since }, !approval) ?? (approval ? undefined : delivered(tail, { text: said, at: since }, true))
       if (landed !== undefined) {
@@ -2362,7 +2363,6 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
 // เปิด session on a background worker whose session has ended (no job listed, or listed as ended: an idle worker
 // ends by itself, 2026-11-25, and the press opened nothing): woken as an answer wakes it (stop-then-wake, its saved
 // options and settings kept, lib/wake.ts), then attached as a running one is, so the owner always gets a live session.
-const OPEN_WAKE = 'The owner opened your session from the master pane to watch it. Read your inbox, then carry on with your work; if you wait on nothing, say so in one line.'
 async function wakeToOpen($: EngineInterface, worker: string, at: Where) {
   toast($, `onscope: ${worker} หยุดพักอยู่ กำลังปลุกแล้วเปิดให้ดู`)
   const o = await targetAt($, at)!.send(OPEN_WAKE)

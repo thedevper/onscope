@@ -46,7 +46,8 @@ function reaskWorld() {
   writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-1', session: 'session-worker-1', worktree: WT, started: '2026-11-01T10:00:00+07:00' }] }));
   writeFileSync(join(D, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 1, pollMs: 50, quietHours: `${hm(-60)}-${hm(60)}` }));
   writeFileSync(join(D, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
-  const iso = (ms) => new Date(ms).toISOString();
+  writeFileSync(join(cfg, 'session.jsonl'), ''); // no transcript to read holds the call (#1316)
+  const iso =(ms) => new Date(ms).toISOString();
   const key = callKey('Bash', { command: CMD }, WT);
   const what = `[อนุมัติ] run the read-only check (call ${callRef(key)}) [yes | not yet]`;
   return {
@@ -55,7 +56,7 @@ function reaskWorld() {
     yes: (at, promptAt) => writeFileSync(join(D, 'approvals.jsonl'), `${JSON.stringify({ at: iso(at), worker: 'worker-1', id: 'a-0000cafe', kind: 'question', what, decision: 'allow', choice: 'yes', by: 'owner', via: 'pane', promptAt: iso(promptAt) })}\n`),
     ask: (at) => writeFileSync(join(D, 'asks.jsonl'), `${JSON.stringify({ at: iso(at), worker: 'worker-1', id: 'a-0000cafe', what })}\n`),
     run: () => {
-      const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'session-worker-1', cwd: WT, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command: CMD } });
+      const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'session-worker-1', transcript_path: join(cfg, 'session.jsonl'), cwd: WT, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command: CMD } });
       const r = spawnSync(process.execPath, [BROKER], { env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, TZ: process.env.TZ }, input, encoding: 'utf8', timeout: 20_000 });
       return JSON.parse(r.stdout).hookSpecificOutput.decision.behavior;
     },

@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { DEFAULT_LIMIT } from '../scripts/lib/heavy-slot.mjs';
 import { latest, treeOf } from '../scripts/lib/tested-trees.mjs';
+import { wakeWith } from '../scripts/lib/own-texts.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import * as fx from './lib/worker-fixture.mjs';
 
@@ -27,9 +28,8 @@ test('the brief points at the git skill\'s branch rule instead of carrying its o
 // a message with that wrapper's opening is the master's, never the owner's or an approval (card 2026-11-11, #203).
 test('the brief names the --wake wrapper\'s opening as the master\'s message, never an approval', () => {
   const brief = readBrief();
-  const worker = readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs'), 'utf8');
   const opening = 'Message from your onscope master';
-  assert.match(worker, new RegExp(`const WAKE_FROM = \`${opening} `));
+  assert.ok(wakeWith('m', '').startsWith(`${opening} `));
   assert.match(brief, new RegExp(`starting \`${opening}\`, sent with worker\\.mjs --wake, is the master's message too, never the owner's words or an approval`));
 });
 

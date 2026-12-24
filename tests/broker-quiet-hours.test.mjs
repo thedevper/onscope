@@ -75,10 +75,11 @@ function setup(quietHours, grants = []) {
   writeFileSync(join(D, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 1, pollMs: 50, ...(quietHours !== undefined && { quietHours }) }));
   writeFileSync(join(D, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
   writeFileSync(join(D, 'push-grants.jsonl'), grants.map((r) => `${JSON.stringify(r)}\n`).join(''));
-  return { D, env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg } };
+  writeFileSync(join(cfg, 'session.jsonl'), '');
+  return { D, transcript: join(cfg, 'session.jsonl'), env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg } };
 }
-function broker(s, command, cwd = WT, session = 'session-worker-1') {
-  const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: session, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+function broker(s, command, cwd = WT, session = 'session-worker-1', more = {}) {
+  const input = JSON.stringify({ transcript_path: s.transcript, ...more, hook_event_name: 'PermissionRequest', session_id: session, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
   const t0 = Date.now();
   const r = spawnSync(process.execPath, [BROKER], { env: s.env, input, encoding: 'utf8', timeout: 20_000 });
   return { decision: JSON.parse(r.stdout).hookSpecificOutput.decision, ms: Date.now() - t0, stderr: r.stderr };
@@ -199,6 +200,51 @@ test('#1181: a yes pressed before the call was held, or for a ref this worker wa
   // A changed command is another call, so worker-1's yes does not pass it either.
   press(new Date().toISOString());
   assert.equal(broker(s, 'curl -s https://qa.example.com/x').decision.behavior, 'deny');
+});
+
+// #1316: the owner's words typed in the worker's session after the yes hold the call; so does a transcript that cannot be read.
+test('#1316: a message typed after the yes on a held call holds it; a yes, a peer or none does not', () => {
+  const CMD = 'curl -s https://qa.example.com';
+  const s = setup(`${hm(-60)}-${hm(60)}`);
+  const ref = /\(call (q-[0-9a-f]{12})\)/.exec(broker(s, CMD).decision.message)[1];
+  const at = new Date().toISOString();
+  const file = join(s.D, 'session.jsonl');
+  const say = (text, kind = 'human') => writeFileSync(file, text === undefined ? '' : `${JSON.stringify({ type: 'user', origin: { kind }, promptSource: 'typed', message: { content: text }, timestamp: new Date(Date.parse(at) + 1).toISOString() })}\n`);
+  let also = ''; // more lines of approvals.jsonl, after the yes
+  const decide = (...to) => {
+    const path = to.length ? to[0] : file;
+    writeFileSync(join(s.D, 'approvals.jsonl'), `${JSON.stringify({ at, worker: 'worker-1', id: 'a-0000cafe', kind: 'question', what: `[อนุมัติ] run it (call ${ref}) [yes | no]`, decision: 'allow', choice: 'yes', by: 'owner', via: 'pane', promptAt: at })}\n${also}`);
+    return broker(s, CMD, WT, 'session-worker-1', { transcript_path: path }).decision.behavior;
+  };
+  for (const [text, kind, want] of [['please stop', 'human', 'deny'], ['ขอบคุณ', 'human', 'deny'], ['ok', 'human', 'allow'], ['stop', 'peer', 'allow'], [undefined, undefined, 'allow']]) {
+    say(text, kind);
+    assert.equal(decide(), want, String(text));
+  }
+  for (const path of [join(s.D, 'gone.jsonl'), '', undefined]) assert.equal(decide(path), 'deny', `unreadable: ${path}`);
+  // An answer to another question since: known by its press or its record, whether or not that question is still open.
+  const push = { at: new Date(Date.parse(at) + 1).toISOString(), worker: 'worker-1', what: '[อนุมัติ] push the branch [push | later]', choice: 'push', text: 'push', by: 'pane' };
+  for (const text of ['push', 'push the branch → push']) {
+    say(text);
+    writeFileSync(join(s.D, 'pane-presses.jsonl'), '');
+    assert.equal(decide(), 'deny', `${text}, no such answer`);
+    writeFileSync(join(s.D, 'pane-presses.jsonl'), `${JSON.stringify(push)}\n`);
+    assert.equal(decide(), 'allow', text);
+  }
+  // A bare no to another held call's question, whose choices are this one's.
+  say('no');
+  assert.equal(decide(), 'deny', 'a no to this call');
+  writeFileSync(join(s.D, 'pane-presses.jsonl'), `${JSON.stringify({ ...push, what: '[อนุมัติ] run the other one (call q-0123456789ab) [yes | no]', choice: 'no', text: 'no' })}\n`);
+  assert.equal(decide(), 'allow', 'a no to the other call');
+  // The pane holds that no in a set: the bare no typed meanwhile is the owner's own, not the set's late copy.
+  writeFileSync(join(s.D, 'pane-presses.jsonl'), `${JSON.stringify({ ...push, what: '[อนุมัติ] run the other one (call q-0123456789ab) [yes | no]', choice: 'no', text: 'คำตอบทุกข้อ (2): 1. run the other one (call q-0123456789ab) → no ;; 2. push the branch → push' })}\n`);
+  assert.equal(decide(), 'deny', 'a no typed while the pane holds a set');
+  // --approved ran on the other question and recorded that bare no as its answer: the record clears nothing.
+  const other = { at: new Date(Date.parse(at) + 2).toISOString(), worker: 'worker-1', id: 'a-0000beef', kind: 'question', what: '[อนุมัติ] run the other one (call q-0123456789ab) [yes | no]', decision: 'deny', choice: 'no', by: 'owner', via: 'pane', promptAt: new Date(Date.parse(at) + 1).toISOString() };
+  also = `${JSON.stringify(other)}\n`;
+  for (const presses of ['', readFileSync(join(s.D, 'pane-presses.jsonl'), 'utf8')]) {
+    writeFileSync(join(s.D, 'pane-presses.jsonl'), presses);
+    assert.equal(decide(), 'deny', `a no recorded as the other question's answer${presses ? ', the set held' : ''}`);
+  }
 });
 
 // PR #1188 security review: the ref is 48 bits, so a worker could grind a second call whose ref collides with an

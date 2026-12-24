@@ -7,8 +7,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { isStop, mergeLabel, orderProof, ownerProof, paneProof, pressedProof, pushAsksLine, questionId, releaseOrder } from '../skills/master/scripts/lib/approve.mjs';
+import { answersOf, isStop, mergeLabel, orderProof, ownerProof, paneProof, pressedProof, pushAsksLine, questionId, releaseOrder, stopAfter } from '../skills/master/scripts/lib/approve.mjs';
 import { isNo } from '../scripts/safety-confirm.mjs';
+import { APPROVAL_FROM, LIMIT_WAKE, messageNudge, pressedMark, relayOf, reportNudge, startWith, wakeWith } from '../scripts/lib/own-texts.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
@@ -439,9 +440,9 @@ test('#1310: a stop typed after a no leaves the no a deny; after a typed yes it 
   for (const stop of stops) assert.equal(pane('yes', stop), undefined, stop);
 });
 
-// #1312: a press, a pressed choice or a typed yes, then the owner's stop, in every order of two to four messages: the
-// yes stands only when no stop came after it, and only the owner's own words are a stop.
-test('#1312: a stop or a no the owner types after any yes takes it back, whatever came between', () => {
+// #1312, #1318: a press, a pressed choice or a typed yes, then the owner's own words, in every order of two to four
+// messages: the yes stands only when nothing the owner typed came after it but a yes or an answer to another question.
+test('#1312, #1318: a message the owner types after any yes takes it back, whatever came between', () => {
   const q = '[อนุมัติ] run it? [run it | wait]';
   const other = '[อนุมัติ] Stop the old job? [stop it | wait]';
   const ts = (i) => new Date(now - 60_000 + i * 1000).toISOString();
@@ -450,13 +451,13 @@ test('#1312: a stop or a no the owner types after any yes takes it back, whateve
   const midAt = (text) => (i) => ({ type: 'attachment', timestamp: ts(i), attachment: { type: 'queued_command', prompt: text, timestamp: ts(i), origin: { kind: 'human' }, humanTurn: true, commandMode: 'prompt' } });
   const peerAt = (text) => (i) => ({ type: 'user', origin: { kind: 'peer' }, message: { content: text }, timestamp: ts(i) });
   const yes = { press: typedAt('run it'), delivered: paneAt('run it? → run it'), plain: typedAt('yes') };
-  const stop = { stop: typedAt('stop'), no: typedAt('no'), midTurn: midAt('wait, hold off'), named: typedAt('run it? → not now'), bare: typedAt('wait'), soft: typedAt('ไม่เป็นไร') };
-  const none = { neutral: typedAt('on it'), otherPress: typedAt('Stop the old job? → stop it'), otherDelivered: paneAt('Stop the old job? → wait'), peer: peerAt('stop'), wake: typedAt('Message from your onscope master "m", sent with worker.mjs --wake: go on') };
+  const stop = { stop: typedAt('stop'), no: typedAt('no'), midTurn: midAt('wait, hold off'), named: typedAt('run it? → not now'), bare: typedAt('wait'), soft: typedAt('ไม่เป็นไร'), late: typedAt('please stop'), neutral: typedAt('on it') };
+  const none = { otherPress: typedAt('Stop the old job? → stop it'), otherDelivered: paneAt('Stop the old job? → wait'), peer: peerAt('stop'), wake: typedAt(wakeWith('m', messageNudge('m-1', 'm', 'node w --inbox a'))), limit: typedAt(LIMIT_WAKE) };
   const all = { ...yes, ...stop, ...none };
   const decide = (keys, others) => {
     const rows = [{ ...reply('run it?'), timestamp: ts(0) }, ...keys.flatMap((k, i) => [all[k](i * 2 + 1), { ...reply('working'), timestamp: ts(i * 2 + 2) }])];
     const deliveries = rows.filter((r) => r.origin?.kind === 'plugin').map((r) => ({ at: r.timestamp, worker: 'worker-a', by: 'pane', text: r.message.content }));
-    return paneProof(rows, q, 'worker-a', now, { deliveries, others });
+    return paneProof(rows, q, 'worker-a', now, { deliveries, others, answers: [{ at: ts(0), what: other, choice: 'stop it' }] });
   };
   const wrong = [];
   const walk = (keys, left) => {
@@ -471,9 +472,95 @@ test('#1312: a stop or a no the owner types after any yes takes it back, whateve
   };
   walk([], 4);
   assert.deepEqual(wrong.slice(0, 10), []);
+  // The words of #1318, each after a press: no list holds them. A yes, the choice again and onscope's own texts are none.
+  for (const text of ['please stop', 'ok stop', 'actually no', 'abort', 'never mind', 'pause', 'hang on', 'not that', 'เดี๋ยวก่อน', 'ยังก่อน', 'ขอหยุด', 'ไว้ก่อน', 'ขอบคุณ', 'yes but wait', 'run it? → later', 'later', 'no',
+    'are you sure? → stop, do not run it', 'Your onscope master "m" is wrong, stop', `${LIMIT_WAKE}, and stop`]) {
+    assert.equal(paneProof([yes.press(1), typedAt(text)(2)], q, 'worker-a', now, { others: [other, ...(text === 'later' ? [] : ['when? [now | later | no]'])] }).decision, 'deny', text);
+  }
+  for (const text of ['ok', 'อนุมัติ', 'run it', 'run it? → run it', 'Stop the old job? → stop it', 'eu', 'which region? → eu west, please', 'which region? → no change, keep the old one', 'which region? → ไม่ต้องเปลี่ยน',
+    relayOf(APPROVAL_FROM, at, B, 'node w --approved a', 'x?', 'y'), reportNudge('m', 'node w --inbox a', 'node w --report a', '10:00:00'), startWith('/x.md')]) {
+    assert.equal(paneProof([yes.press(1), typedAt(text)(2)], q, 'worker-a', now, { others: [other, 'which region? [eu | us]'] }).decision, 'allow', text);
+  }
   // The issue's own rows: a deny, dated and worded as the stop, so the pane's older row of the press never wins.
   const { decision, entry, text, choice } = decide(['press', 'neutral', 'stop'], []);
   assert.deepEqual([decision, entry.timestamp, text, choice], ['deny', ts(5), 'stop', undefined]);
+});
+
+// Review of #1320: the second question left the thread, so only its record or press (answersOf) says what its answer was.
+test('#1318: an answer to a question closed since the yes does not take it back; words no such answer explains do', () => {
+  const q = '[อนุมัติ] run it? [run it | wait]';
+  const ts = (s) => new Date(now - 60_000 + s * 1000).toISOString();
+  const say = (text, s) => ({ ...typed(text), timestamp: ts(s) });
+  const Q2 = '[อนุมัติ] push the branch [push | later | wait]';
+  const D = tempDir();
+  const rec = (o) => ({ at: ts(30), worker: 'worker-a', kind: 'question', what: Q2, choice: 'push', by: 'owner', promptAt: ts(20), ...o });
+  const press = (o) => ({ at: ts(15), worker: 'worker-a', what: Q2, choice: 'push', text: 'push', by: 'pane', ...o });
+  const decide = (text, { records = [], presses = [], before = [], ask = q } = {}) => {
+    writeFileSync(join(D, 'approvals.jsonl'), records.map((r) => `${JSON.stringify(r)}\n`).join(''));
+    writeFileSync(join(D, 'pane-presses.jsonl'), presses.map((r) => `${JSON.stringify(r)}\n`).join(''));
+    const rows = [...before, say('run it', 10), say(text, 20)];
+    const answers = answersOf(D, 'worker-a');
+    // Both readers: a yes still in the session (paneProof), and one recorded already (stopAfter).
+    return [paneProof(rows, ask, 'worker-a', now, { answers }).decision, stopAfter(rows, ask, ts(10), [], answers)?.decision ?? 'allow'].join();
+  };
+  const late = pressedMark('10:02');
+  for (const [why, text, files] of [
+    ['its bare choice, pressed only', 'push', { presses: [press()] }],
+    ['named, no question mark at its end', 'push the branch → push', { records: [rec()] }],
+    ['a stop word that is its own choice, named', 'push the branch → wait', { records: [rec({ choice: 'wait' })] }],
+    ['the pane\'s late copy with its time', `push${late}`, { presses: [press()] }],
+    ['this yes again, late', `run it${late}`],
+    ['a set that names it', 'คำตอบทุกข้อ (2): 1. push the branch → push ;; 2. push the branch → later', { presses: [press()] }],
+    ['a set that holds this yes and a question no file names', 'คำตอบทุกข้อ (2): 1. run it? → run it ;; 2. which file → a.txt'],
+  ]) assert.equal(decide(text, files), 'allow,allow', why);
+  // Only the very prompt that is its answer: a stop word that merely could be one still takes the yes back.
+  const NO = '[อนุมัติ] drop the table? [drop | no]';
+  for (const [why, text, files] of [
+    ['a stop to it in words it does not offer', 'push the branch → stop, all of it', { records: [rec()] }],
+    ['its bare no, pressed and recorded, the pane\'s copy come in', 'no', { records: [rec({ what: NO, choice: 'no', decision: 'deny' })], presses: [press({ what: NO, choice: 'no', text: 'no' })] }],
+    ['its bare no, pressed only', 'no', { presses: [press({ what: NO, choice: 'no', text: 'no' })] }],
+  ]) assert.equal(decide(text, files), 'allow,allow', why);
+  assert.equal(decide('wait', { presses: [press({ choice: 'wait', text: 'wait' })] }), 'deny,allow', 'a bare choice both offer, pressed on the other: a yes recorded already stands');
+  // A press is matched by the very text the pane sent: a stop typed while the pane holds a set, or a named answer, is
+  // no late copy of it, before or after the set comes in.
+  const SHIP = '[อนุมัติ] ship it? [ship it | not yet]';
+  const GO_ON = '[อนุมัติ] go on? [go | wait]';
+  const held = (other, choice, texts = [], checked = false) => {
+    const set = `คำตอบทุกข้อ (2): 1. ship it? → ship it ;; 2. ${other.replace(/^\S+ | \[.*$/g, '')} → ${choice}`;
+    const row = { at: ts(10), worker: 'worker-a', by: 'pane', text: set };
+    // `checked`: --approved ran on the other question first and recorded the bare stop as its answer.
+    const at = texts.findIndex((t) => t !== 'set');
+    writeFileSync(join(D, 'approvals.jsonl'), checked ? `${JSON.stringify({ at: ts(40), worker: 'worker-a', kind: 'question', what: other, decision: 'deny', choice, by: 'owner', via: 'pane', promptAt: ts(20 + at) })}\n` : '');
+    writeFileSync(join(D, 'pane-presses.jsonl'), [{ ...row, what: SHIP, choice: 'ship it' }, { ...row, what: other, choice }].map((r) => `${JSON.stringify(r)}\n`).join(''));
+    return stopAfter(texts.map((t, i) => say(t === 'set' ? set : t, 20 + i)), SHIP, ts(10), [other], answersOf(D, 'worker-a'))?.decision ?? 'allow';
+  };
+  assert.equal(held(GO_ON, 'wait'), 'allow', 'nothing typed');
+  assert.equal(held(GO_ON, 'wait', ['set']), 'allow', 'the set alone');
+  assert.equal(held(GO_ON, 'wait', ['wait']), 'deny', 'a stop typed while the set is held');
+  assert.equal(held(NO, 'no', ['no']), 'deny', 'a no typed while the set is held');
+  assert.equal(held(GO_ON, 'wait', ['wait', 'set']), 'deny', 'a stop typed before the held set comes in');
+  assert.equal(held(GO_ON, 'wait', ['set', 'wait']), 'deny', 'a stop typed after the set came in');
+  assert.equal(held(GO_ON, 'wait', ['go on? → wait']), 'allow', 'the other question answered by name is its answer, as before');
+  for (const [other, word] of [[GO_ON, 'wait'], [NO, 'no']]) for (const texts of [[word], ['set', word], [word, 'set']]) {
+    assert.equal(held(other, word, texts, true), 'deny', `${texts.join(', then ')}: --approved on the other question ran first`);
+  }
+  for (const [why, text, files] of [
+    // A record alone clears no bare prompt: --approved on the other question records a bare stop as that one's answer.
+    ['its bare choice, recorded and never pressed', 'push', { records: [rec()] }],
+    ['its bare no, recorded and never pressed', 'no', { records: [rec({ what: NO, choice: 'no', decision: 'deny' })] }],
+    ['a press with no text on file', 'no', { presses: [press({ what: NO, choice: 'no', text: undefined })] }],
+    ['a bare no after its own answer came in by name', 'no', { presses: [press({ at: ts(1), what: NO, choice: 'no', text: 'drop the table? → no' })], before: [say('drop the table? → no', 5)] }],
+    ['a bare no that is not its answer', 'no', { records: [rec({ what: NO, choice: 'no', promptAt: ts(15) })] }],
+    ['a stop beside its own answer', 'คำตอบทุกข้อ (2): 1. push the branch → push ;; 2. stop', { presses: [press()] }],
+    ['no answer known', 'push'],
+    ['a choice it offered and did not get', 'later', { records: [rec({ promptAt: ts(15) })] }],
+    ['another worker\'s answer', 'push', { records: [rec({ worker: 'worker-b' })], presses: [press({ worker: 'worker-b' })] }],
+    ['a press withdrawn', 'push', { presses: [press(), { ...press(), at: ts(16), choice: undefined, withdrawn: true }] }],
+    ['a press whose copy came before the yes', 'push', { presses: [press({ at: ts(1) })], before: [say('push', 5)] }],
+    ['an answer hours old', 'push the branch → push', { records: [rec({ at: new Date(now - 3 * 3600e3).toISOString() })] }],
+    ['a set with this question\'s no', 'คำตอบทุกข้อ (2): 1. run it? → wait ;; 2. push the branch → push', { records: [rec()] }],
+    ['this question\'s other choice, though it reads as a yes', 'yes', { ask: q.replace('wait', 'yes') }],
+  ]) assert.equal(decide(text, files), 'deny,deny', why);
 });
 
 test('#1276: a later no, another command and a person\'s own text that looks like a /compact row still hide the yes', () => {

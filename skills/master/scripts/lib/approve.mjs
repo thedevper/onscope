@@ -18,12 +18,11 @@ import { entries, isNo, isResult, isYes, plainAnswer, textOf, typedByOwner } fro
 import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from './approvals.mjs';
 import { NT, foldQuotes } from '../../../../scripts/lib/not-words.mjs';
 import { LEASE_FLAG, leaseNames } from '../../../../scripts/lib/lease.mjs';
+import { PRESSED, isOwnText } from '../../../../scripts/lib/own-texts.mjs';
 import { APPROVAL, askedWords, choiceLabel, choicesOf, isMerge, mergeLabel, mergeYes, unTagged } from '../../../../scripts/lib/merge-ask.mjs';
 
 export { entries, APPROVALS_FILE, RELAY_MS, WAKE_FAILED, choiceLabel, choicesOf, isMerge, mergeLabel, mergeYes, unTagged };
 const WINDOW_MS = 15 * 60 * 1000; // as long as a safety switch's yes stays good
-export const APPROVAL_FROM = 'Approval from the owner, given in the master chat and recorded by worker.mjs --approve';
-export const DENIAL_FROM = 'Not approved: a no from the master chat, recorded by worker.mjs --approve';
 
 // An [อนุมัติ] question's id: its text's hash, so it stays the same while the worker keeps the question word for word.
 export const questionId = (q) => `a-${createHash('sha256').update(String(q).trim()).digest('hex').slice(0, 8)}`;
@@ -599,31 +598,66 @@ const itemsOf = (text) => {
   const head = /^[^:\n]{0,80}\(\d+(?:\/\d+)?\)[^:\n]*:\s*(?=1\.\s)/.exec(text);
   return { head, items: (head ? text.slice(head[0].length) : text).split(' ;; ').map((x) => (head ? x.replace(/^\d+\.\s+/, '') : x).trim()) };
 };
-// #1312: the owner's own prompt (typed, mid-turn or an accepted suggestion; never a peer's, the pane's delivery or a
-// notification) that takes back a yes to `q`: a stop or a no at its start, or as the words after `<q> → `. The yes itself
-// ("stop it") and an answer to another open question ("Stop the old job? → yes") are none. An ordinary message that starts
-// as a stop does ("no problem") counts: a yes in doubt is asked again, never acted on.
-const takesBack = (p, q, others) => {
-  if (!ownerTyped(p.e) && p.e?.origin?.kind !== 'human') return false;
-  const [mine, theirs, first] = [about(q), others.map(about), choicesOf(q)[0]];
-  return itemsOf(p.text).items.some((x) => {
-    const i = x.lastIndexOf(' → ');
-    const left = i < 0 ? undefined : x.slice(0, i).trim();
-    // One answered and closed since is in no list: its words still end as a question, or cut.
-    if (left !== undefined && left !== mine && (theirs.includes(left) || /(?:[?…]|ไหม|มั้ย|หรือเปล่า|รึเปล่า)$/.test(left))) return false;
-    const said = left === mine ? x.slice(i + 3).trim() : x;
-    return choiceLabel(said) !== first && OWNER_STOP.test(plainAnswer(said));
-  });
+// The owner's answers to worker `name`'s [อนุมัติ] questions, recorded (approvals.jsonl) or pressed (pane-presses.jsonl): a
+// question answered since a yes has left the thread, so only these say its answer was no word on that yes (#1318).
+// pane-deliveries.jsonl names no question, and an answer to a closed [รีวิว] is in no file: that one asks again.
+export const answersOf = (D, name) => [
+  ...entries(join(D, APPROVALS_FILE)).filter((r) => r?.kind === 'question'),
+  ...entries(join(D, 'pane-presses.jsonl')).filter((r, i, rows) => r?.by === 'pane' && !rows.slice(i).some((x) => x?.withdrawn && x.worker === r.worker && x.what === r.what)).map((r) => ({ ...r, press: true })),
+].filter((r) => r.worker === name && typeof r.what === 'string' && Number.isFinite(Date.parse(r.at)));
+// #1312, #1318: which of the prompts in `all` take back a yes to `q`: the owner's own (typed, mid-turn or an accepted
+// suggestion; never a peer's, the pane's delivery or a notification) that is not itself a yes, the pressed choice, an
+// answer to another question or onscope's own text. No list of stop words: one was always a word short ("please stop",
+// "abort", เดี๋ยวก่อน). An ordinary message (ขอบคุณ, a new instruction) counts too: a yes in doubt is asked again, never
+// acted on. `others`: the worker's other open questions; `answers`: answersOf.
+const takesBack = (all, q, others, answers) => {
+  const [mine, choices] = [about(q), choicesOf(q)];
+  const labels = others.flatMap(choicesOf);
+  const prompts = answers.length ? all.map(promptOf).filter(Boolean) : [];
+  const near = (r, t) => Math.abs(t - Date.parse(r.at)) < RELAY_MS;
+  // The prompt a pressed answer came in with: the first after the press that is the very text the pane sent (its
+  // press-time mark aside). Nothing looser: a stop typed while the pane holds a set is no late copy of the set, and a
+  // row with no text on file matches no prompt. A record alone (approvals.jsonl) names no such prompt: --approved on
+  // the other question records a bare stop as that question's answer, and it is a stop here all the same.
+  const holds = (p, r) => typeof r.text === 'string' && r.text.trim() !== '' && p.text.replace(PRESSED, '').trim() === r.text.trim();
+  const answeredAt = new Set(answers.filter((r) => r.press && r.what !== q && r.choice !== undefined)
+    .map((r) => prompts.find((p) => Date.parse(p.at) >= Date.parse(r.at) && near(r, Date.parse(p.at)) && holds(p, r))?.at));
+  return (p) => {
+    if ((!ownerTyped(p.e) && p.e?.origin?.kind !== 'human') || isOwnText(p.text)) return false;
+    const asked = [...others, ...answers.filter((r) => near(r, Date.parse(p.at))).map((r) => r.what)].filter((x) => about(x) !== mine);
+    const { head, items } = itemsOf(p.text.replace(PRESSED, ''));
+    const parts = items.map((x) => {
+      const i = x.lastIndexOf(' → ');
+      return { x, left: i < 0 ? undefined : x.slice(0, i).trim(), right: x.slice(i + 3).trim() };
+    });
+    // The pane's own set of answers that holds this yes: its other items answer the questions they name.
+    const withYes = head && parts.some((a) => a.left === mine && choiceLabel(a.right) === choices[0]);
+    return parts.some(({ x, left, right }) => {
+      const said = left === mine ? right : x;
+      const label = choiceLabel(said);
+      if (label === choices[0]) return false;
+      // This very prompt is the known answer to another question, a bare "no" too.
+      if (left === undefined && items.length === 1 && answeredAt.has(p.at)) return false;
+      if (choices.includes(label)) return true;
+      // An item that names another question answers that one, whatever its words.
+      if (left !== undefined && left !== mine && !labels.includes(label)) return !asked.some((o) => about(o) === left) && !withYes;
+      // A stop holds even where another open question offers that word as a choice ("wait").
+      return OWNER_STOP.test(plainAnswer(said)) || !(approves(said, []) || (left !== mine && labels.includes(label)));
+    });
+  };
 };
+const backBy = (p) => ({ decision: 'deny', takenBack: true, entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text });
 // The owner's newest such prompt after `after` (ISO), as paneProof's deny, or undefined: for a press that only the
-// pane's own row shows (worker.mjs pressOf).
-export function stopAfter(all, q, after, others = []) {
-  const p = all.map(promptOf).filter((x) => x && Date.parse(x.at) > Date.parse(after) && takesBack(x, q, others)).at(-1);
-  return p && { decision: 'deny', takenBack: true, entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text };
+// pane's own row shows (worker.mjs pressOf), and for an allow recorded already (#1316: worker.mjs, broker.mjs quietYes).
+export function stopAfter(all, q, after, others = [], answers = []) {
+  const back = takesBack(all, q, others, answers);
+  const p = all.map(promptOf).filter((x) => x && Date.parse(x.at) > Date.parse(after) && back(x)).at(-1);
+  return p && backBy(p);
 }
 // `within`: how old a press may be (the hour by default). Only worker.mjs --pending passes a wider one, to tell the
 // master that a press it can no longer take was made (#1098); it records nothing from it.
-export function paneProof(all, q, name, now = Date.now(), { since, deliveries = [], sessions, others = [], within = RELAY_MS } = {}) {
+export function paneProof(all, q, name, now = Date.now(), { since, deliveries = [], sessions, others = [], answers = [], within = RELAY_MS } = {}) {
+  const takes = takesBack(all, q, others, answers);
   const choices = choicesOf(q);
   const shared = new Set(others.flatMap(choicesOf));
   const mine = about(q);
@@ -631,6 +665,7 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
     && String(d.text ?? '').trim() === p.text && Date.parse(d.at) <= Date.parse(p.at) + 1000 && Date.parse(p.at) - Date.parse(d.at) < PANE_MS);
   const byPane = (e) => e?.origin?.kind === 'plugin' && e.origin.name === 'onscope' && e.origin.asUser === true;
   let stopped = false; // a prompt newer than this one is a stop or a no (a plain yes then "wait"); whoever sent it, it holds
+  let undone; // #1318: what took back a plain yes, which leaves the question open: named in `why`
   let back; // #1312: the owner's newest prompt that takes a yes back, whatever kind of yes it was
   for (let at = all.length - 1; at >= 0; at--) {
     const p = promptOf(all[at]);
@@ -639,7 +674,7 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
     if (!Number.isFinite(t)) continue;
     if (!(now - t < within) || (since !== undefined && !(t > Date.parse(since)))) break;
     const [later, taken] = [stopped, back];
-    if (!back && takesBack(p, q, others)) back = p;
+    if (!back && takes(p)) back = p;
     if (OWNER_STOP.test(plainAnswer(p.text))) stopped = true;
     if (!typedByOwner(p.e) && !(byPane(p.e) && delivered(p))) continue;
     // The pane's own shapes only: one answer, or its header (`คำตอบทุกข้อ (2): `) and numbered items; a message that
@@ -658,15 +693,17 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
     // It answers what Claude's reply just before it asked last (lastAskIs), and a later stop of the owner's takes back a yes, never a no.
     if (!others.length && !choices.includes(choice) && typedByOwner(p.e) && lastAskIs(lastReplyBefore(all, at), q)) {
       const decision = isYes(p.text) || plainAnswer(p.text) === 'อนุมัติ' ? 'allow' : isNo(p.text) ? 'deny' : undefined;
+      if (decision === 'allow' && taken) undone ??= taken;
       if (decision && !((later || taken) && decision === 'allow')) return { decision, ...(decision === 'allow' && choices.length ? { choice: choices[0] } : {}), entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text };
     }
     if (!choices.includes(choice) && !/^(?:ไม่ทำ|เก็บไว้ทำทีหลัง):/.test(choice)) continue; // a free-text reply is no press
     const allow = choices.length && choice === choices[0];
     // #1312: a press taken back is a deny dated at the stop, not "no proof": the pane's own row of the press
     // (pane-presses.jsonl) would then still count as the yes, and the worker would not be told.
-    if (allow && taken) return { decision: 'deny', takenBack: true, entry: { timestamp: taken.at, promptSource: taken.e.promptSource }, text: taken.text };
+    if (allow && taken) return backBy(taken);
     return { decision: allow ? 'allow' : 'deny', choice, entry: { timestamp: p.at, promptSource: p.e.promptSource ?? (byPane(p.e) ? 'pane' : undefined) }, text: p.text };
   }
+  if (undone) return { why: `the owner's "${undone.text.replace(/\s+/g, ' ').slice(0, 80)}" came after the yes typed in ${name}'s own session and took it back: ask again if the step is still wanted` };
   return { why: `no press of the owner's on it in ${name}'s own session${since ? ` since it was asked (${since})` : ''} within the hour` };
 }
 

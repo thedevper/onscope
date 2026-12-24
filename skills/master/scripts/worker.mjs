@@ -122,8 +122,9 @@ import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/liv
 import { bgArgs, claudeCode } from '../../../scripts/harness/claude-code.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
+import { APPROVAL_FROM, DENIAL_FROM, messageNudge, relayOf, reportNudge, startWith, wakeWith } from '../../../scripts/lib/own-texts.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter } from './lib/approve.mjs';
+import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
@@ -1067,10 +1068,9 @@ const rebindHint = (name) => `If the owner's session runs on under a new id (aft
 // nothing: it wakes a worker the watch named, to read its inbox and send a report it owes.
 const inboxLine = (name) => `node ${WORKER_SH} --inbox ${name}`;
 const reportLine = (name) => `node ${WORKER_SH} --report ${name} "<report>"`;
-const WAKE_FROM = `Message from your onscope master "${MASTER_NAME}", sent with worker.mjs --wake or --nudge because your session had stopped. This wake is the master's, not the owner's, and never an approval itself: an approval in your inbox counts only after the check it names:\n\n`;
 const nudgeText = (name, id) => (id
-  ? `Message ${id} from your onscope master "${MASTER_NAME}" waits in your inbox. Read your inbox now with ${inboxLine(name)} and act on what it holds.`
-  : `Your onscope master "${MASTER_NAME}" asks you to read your inbox first, with ${inboxLine(name)}, and act on what it holds; then, if your PR is open and your report to the master is not sent yet, send it now with ${reportLine(name)}. (nudge ${new Date().toISOString().slice(11, 19)} UTC)`);
+  ? messageNudge(id, MASTER_NAME, inboxLine(name))
+  : reportNudge(MASTER_NAME, inboxLine(name), reportLine(name), new Date().toISOString().slice(11, 19)));
 // #743: Claude Code drops a peer message identical to the sender's previous one, so a nudge with no message id carries
 // its time: two nudges are never the same words.
 // #969: why a go line for worker w would carry no go, else null: no go recorded since it started, or its latest one
@@ -1136,7 +1136,7 @@ async function wakeWorker(name, words, { record = true } = {}) {
   // Ended, still listed: its own id. Not listed: the last live id the pane listed for it while the registry still
   // names the same id (a moved worker stopped since), else the registry's.
   const session = live?.sessionId ?? lastLive(moved, w) ?? w.session;
-  const text = `${WAKE_FROM}${nudge}`;
+  const text = wakeWith(MASTER_NAME, nudge);
   const has = userMessageIn(runFor, configDir(), text);
   const r = await stopAndWake(runFor, claude, session, text, {
     pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -2054,7 +2054,7 @@ function deployYes(name, w, said) {
     return FULL_CONTROL;
   }
   const last = lastDecision(D, name, said);
-  const r = panePressed(name, said, last).rec ?? last;
+  const r = panePressed(name, said, last).rec ?? stillYesOfAsk(w, said, last);
   // An allow from before the question's current ask (the same words asked again for a later PR: a question's id is its
   // text's hash) is no yes for this one; nor is any while that ask is still open.
   // #1122: the master's own --ask of it counts too when the thread holds the same words (openQuestions lists that
@@ -2067,7 +2067,7 @@ function deployYes(name, w, said) {
   if (!r || r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || !mergeYes(r.what, picked)) {
     // #1294: the owner's allow is there, and the question's words or the label they pressed is the cause.
     const unread = !(r?.kind === 'question' && r.decision === 'allow' && r.by === 'owner') ? '' : !mergeYes(r.what) ? ', whose question names no merge' : `, with the choice "${picked}", which is not read as a yes to a merge`;
-    fail(`no go: ${said} is no merge the owner allowed for ${name} (${r ? `its last decision is ${r.decision} by ${r.by}${r.what ? ` on "${String(r.what).slice(0, 80)}"` : ''}${unread}` : 'no decision recorded for it'}): ${how}`);
+    fail(`no go: ${said} is no merge the owner allowed for ${name} (${r ? `its last decision is ${r.decision} by ${r.by}${r.what ? ` on "${String(r.what).slice(0, 80)}"` : ''}${r.takenBack ? `, taken back by the owner's "${String(r.prompt).replace(/\s+/g, ' ').slice(0, 80)}"` : ''}${unread}` : 'no decision recorded for it'}): ${how}`);
   }
   // #864: once the question has left the thread, its allow counts for an hour, as --approved reads one (RELAY_MS): an
   // older yes may be for an earlier PR asked in the same words.
@@ -2274,7 +2274,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   }
   const asked = unTagged(q);
   const pick = choice ?? (allow ? choices[0] || 'อนุมัติ' : 'ไม่อนุมัติ');
-  const text = `${allow ? APPROVAL_FROM : DENIAL_FROM} at ${at}, id ${id} (check it: ${approvedLine(name)} ${id}):\n\n${asked} → ${pick}`;
+  const text = relayOf(allow ? APPROVAL_FROM : DENIAL_FROM, at, id, `${approvedLine(name)} ${id}`, asked, pick);
   try {
     await wakeWorker(name, [text]);
   } catch (err) {
@@ -2307,7 +2307,7 @@ function paneDecided(w, id, q) {
   // one of the question's choices, so a free-text reply is none.
   const deliveries = transcriptEntries(join(D, 'pane-deliveries.jsonl')).filter((d) => d?.by === 'pane' && d.worker === w.name && fresh(d.at));
   const asPrompt = (d) => ({ type: 'user', timestamp: d.at, origin: { kind: 'plugin', name: 'onscope', asUser: true }, message: { content: String(d.text ?? '').trim() } });
-  const sent = paneProof(deliveries.map(asPrompt), q, w.name, Date.now(), { deliveries, others: questionsOf(w).filter((x) => x !== q) });
+  const sent = paneProof(deliveries.map(asPrompt), q, w.name, Date.now(), { deliveries, others: questionsOf(w).filter((x) => x !== q), answers: answersOf(D, w.name) });
   if (!sent.decision) return undefined;
   const r = said(sent, `at ${hhmm(sent.entry.timestamp)}, not in ${w.name}'s session yet`);
   return { ...r, said: `the pane sent the owner's ${r.said}` };
@@ -2378,8 +2378,11 @@ function heldTexts(w) {
 function panePressed(name, id, last) {
   const p = pressOf(name, id, last);
   if (!p.decision) return p;
+  return recordPress(p, name, id);
+}
+function recordPress(p, name, id) {
   const { w, q } = p;
-  const rec = { at: new Date().toISOString(), worker: name, id, kind: 'question', what: q, decision: p.decision, choice: p.choice, by: 'owner', via: 'pane', session: w.session, prompt: p.text.slice(0, 200), promptAt: p.entry.timestamp, promptSource: p.entry.promptSource };
+  const rec = { at: new Date().toISOString(), worker: name, id, kind: 'question', what: q, decision: p.decision, choice: p.choice, by: 'owner', via: 'pane', session: w.session, prompt: p.text.slice(0, 200), promptAt: p.entry.timestamp, promptSource: p.entry.promptSource, ...(p.takenBack && { takenBack: true }) };
   try {
     recordApproval(D, rec);
   } catch (e) {
@@ -2388,6 +2391,27 @@ function panePressed(name, id, last) {
     return { why: `the owner's press (${p.choice ?? p.decision}) is in ${name}'s session, but this session cannot record it (${e.code ?? e.message}): send the master one line asking it to run --approved ${name} ${id}, which records it` };
   }
   return { rec };
+}
+// #1316: the decision `r` recorded for worker `w`, or, when it is the owner's allow on a question and the owner typed a
+// message in the worker's session since that takes it back (approve.mjs takesBack), the deny recorded now in its place.
+// The question may have left the thread (takeOut), so its words are the record's.
+function stillYes(w, id, r) {
+  if (!w || r?.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner') return r;
+  const files = [...new Set([w.session, lastLive(lastLiveIds(), w), r.session].filter(Boolean))].map(transcriptOf).filter(Boolean);
+  const all = files.flatMap((f) => transcriptEntries(f)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
+  const others = heldTexts(w).flatMap((t) => rawLine(t, 'waiting_on_owner').split(' ;; ').map((x) => x.trim())).filter((x) => x && x !== 'null' && x !== r.what);
+  const back = stopAfter(all, r.what, r.via === 'pane' ? r.promptAt : r.at, others, answersOf(D, w.name));
+  if (!back) return r;
+  // One that cannot be recorded is a deny here all the same.
+  return recordPress({ ...back, w, q: r.what }, w.name, id).rec ?? { ...r, decision: 'deny', takenBack: true, prompt: back.text.slice(0, 200) };
+}
+// As stillYes, for an allow of the question's current ask only: one asked again after it (its thread stamp, or the
+// master's --ask) waits for the owner's answer, and a deny recorded now would read as that answer (--approved checks the
+// ask first by itself). waiting_at proves no new ask, so a thread with no stamps is read as before.
+function stillYesOfAsk(w, id, r) {
+  const at = Date.parse((r?.via === 'pane' && r.promptAt) || r?.at);
+  const asked = [...openQuestions(w).filter((x) => questionId(x.what) === id).map((x) => x.stamp), ...asksOf(w).filter((x) => x.id === id).map((x) => x.at)];
+  return asked.some((t) => Date.parse(t) > at) ? r : stillYes(w, id, r);
 }
 // The owner's press on question `id` since it was asked, in the pane's held presses or the worker's own session
 // (paneProof's { decision, choice, entry, text } plus the worker `w` and the question `q`), or { why }. Reads only.
@@ -2428,7 +2452,8 @@ function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   if (!files.length && !held) return { why: `no transcript of ${name}'s session ${w.session} under ${join(CFG, 'projects')}` };
   const all = files.flatMap((f) => transcriptEntries(f)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
   const others = open.filter((x) => x !== q);
-  const proof = files.length ? paneProof(all, q, name, Date.now(), { since, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others, within }) : {};
+  const answers = answersOf(D, name);
+  const proof = files.length ? paneProof(all, q, name, Date.now(), { since, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others, answers, within }) : {};
   // #1159 review: the pane keeps a press for a session that cannot take it yet and delivers it later, so a prompt
   // dated after the expired record may be a press made before it. One with the decision of such a kept press, still
   // not withdrawn, is that old press: no proof of a new one. A kept press was used, so it explains no later prompt,
@@ -2440,7 +2465,7 @@ function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   // Round 4: the record's own press only, the same time and decision (--approved stamps promptAt with the row's time).
   const recorded = row && Date.parse(row.at) === Date.parse(last.promptAt) && decisionOf(row.choice) === last.decision;
   const before = row && !recorded && [...new Set([...files, last.session && transcriptOf(last.session)].filter(Boolean))].flatMap((f) => transcriptEntries(f)).filter((e) => Date.parse(e?.timestamp) <= Date.parse(last.at)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
-  const delivered = row && (recorded || paneProof(before, q, name, Date.parse(last.at), { since: row.at, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions: [...sessions, last.session].filter(Boolean), others, within: Infinity }).decision === decisionOf(row.choice));
+  const delivered = row && (recorded || paneProof(before, q, name, Date.parse(last.at), { since: row.at, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions: [...sessions, last.session].filter(Boolean), others, answers, within: Infinity }).decision === decisionOf(row.choice));
   // Round 4: the pane still delivers a kept press the record took from pane-presses.jsonl once the session is idle,
   // up to LATE_MARGIN_MS before that press's hour (deliverQueued drops one older), and the prompt lands soon after: a
   // prompt of its decision within the hour is that delivery. The window stays the hour: a press after it is new.
@@ -2451,8 +2476,9 @@ function pressOf(name, id, last, { within = RELAY_MS } = {}) {
   // the stop too (the choice, or `<question> → <choice>`). A new press writes a newer row, so it passes; a plain yes typed
   // after the stop passes unless that copy lands after it, which is a deny (the safe side).
   const copy = p === held || choiceLabel(p.text ?? '') === kept?.choice || p.text?.includes(' → ');
-  const back = kept?.decision === 'allow' && p.decision === 'allow' && copy ? stopAfter(all, q, kept.entry.timestamp, others) : undefined;
-  return p.decision ? { ...p, ...(back && { choice: undefined, ...back }), w, q } : p;
+  // #1318: a kept press past the hour with no copy delivered is no answer, but a stop after it is the deny --pending names.
+  const back = kept?.decision === 'allow' && (p.decision === 'allow' ? copy : !p.decision) ? stopAfter(all, q, kept.entry.timestamp, others, answers) : undefined;
+  return p.decision || back ? { ...p, ...(back && { choice: undefined, ...back }), w, q } : p;
 }
 // #689: --end marks an ended background worker's thread done (through map.mjs as that session, once its session is
 // stopped or gone) when the worker had reported since the thread's last write, it is in progress or waiting, and
@@ -2522,11 +2548,11 @@ function approvedCheck(name, [id, ...more]) {
     process.stdout.write(`NOT APPROVED: ${id} was asked again at ${stamp}, after its last decision (${last.at}); do not do the step: wait for the owner's answer to this ask\n`);
     process.exit(1);
   }
-  const r = pressed.rec ?? last;
+  const r = pressed.rec ?? (last && !expired(last) ? stillYes(w, id, last) : last);
   const recent = r && !expired(r);
   const ok = recent && r.decision === 'allow' && r.by === 'owner';
   if (recent && r.decision === 'deny') {
-    process.stdout.write(`DENIED ${JSON.stringify(r)}\n`);
+    process.stdout.write(`DENIED ${JSON.stringify(r)}\n${r.takenBack ? `The owner typed "${String(r.prompt).replace(/\s+/g, ' ').slice(0, 80)}" after the yes, so the yes no longer counts. Do what that message asks; if the step is still wanted, ask again: take ${id} out of waiting_on_owner, then put it back in a second write\n` : ''}`);
     process.exit(2);
   }
   // #994: the allow the worker reads here is used, so --pending never lists it as expired unused. Its own file, since
@@ -2725,6 +2751,15 @@ try {
       const stop = spawnSync(which('claude'), ['stop', job], { encoding: 'utf8', timeout: 15000 });
       for (let i = 0; i < 20 && bgOf(); i++) sleep(250); // gone within a second when measured
       if (bgOf()) fail(`could not stop ${o.end}'s background session (${(stop.stderr || stop.stdout || '').trim().split('\n')[0] || `claude stop exited ${stop.status}`}); it stays in the registry`);
+    }
+    // #1316: a yes the owner took back in this session is recorded as the deny now, while the session can still be read:
+    // a new start under this name that carries the question over reads another transcript.
+    for (const { what } of w ? quiet(() => openQuestions(w), []) : []) {
+      const id = questionId(what);
+      const last = lastDecision(D, w.name, id);
+      const p = quiet(() => pressOf(w.name, id, last), {});
+      const r = p.takenBack ? recordPress(p, w.name, id) : last && !expired(last) ? quiet(() => stillYesOfAsk(w, id, last), last) : undefined;
+      if (r?.why) process.stderr.write(`${r.why}\n`);
     }
     let ended;
     updateRegistry((ws) => ws.filter((w) => (w.name === o.end ? ((ended = w), false) : true)));
@@ -3515,7 +3550,7 @@ function taken(w) {
 
 // The first prompt of a worker, the last argument of its claude --bg, which names its brief.
 function promptFor(brief) {
-  return `Read your onscope worker brief at ${brief} and start.`;
+  return startWith(brief);
 }
 
 function shapeOf(text) {
