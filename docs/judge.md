@@ -241,6 +241,9 @@ An allow needs all of these, read by code (`scripts/lib/judge-deploys.mjs`):
    the declared clone; git's replace refs are never followed); a read that fails or is too slow is a deny.
 2. **Tests.** The worktree is clean and the newest record of `tests` in the tested-trees ledger for HEAD's tree passed. It
    is the tree, not the commit id: the same files under a squashed commit are not tested again, so have no record of their own.
+   A record by CI (`done-check.mjs --ci`) is read again on GitHub each time, and counts only while its run is a full pass and
+   no newer CI run of the head is red. A red run on this machine before it is named in the facts and does not block; one
+   after it does.
 3. **A rollback and a health check**, both declared, whose scripts are there. The code does not run them.
 4. **The scripts the owner declared.** A script changed since is caught by the pin, a hash and not a compare with the
    default branch, since a merge can change a script the owner never saw. It covers `package.json`'s `scripts`,
@@ -286,7 +289,8 @@ that fails is no go, with every reason named, and no model is asked:
    commit status set by a user account proves nothing, since any account that may push can set one: a red one counts, and the
    models are not shown its name among the facts. Where none is required or
    declared, the newest `tests` record of the head's files in the tested-trees ledger must have passed; with no record the refusal
-   gives the exact command that makes one, to run in the clean worktree at the head. The brief of a worker in a repo with `tests`
+   gives the exact command that makes one, to run in the clean worktree at the head. A record by CI is read as for a deploy: again on GitHub, with an older red run here
+   named and no block. The brief of a worker in a repo with `tests`
    names that command from its start, and a `--rebrief` names the one declared by then.
 4. No changed file is on the owner's list: `owner`, the files the pin covers, and the built-in list (migrations, SQL and
    schema files, infrastructure folders, CI, container and hosting config, deploy scripts, `.env` files but `.env.example`, `.sample` and `.template`), in any letter case, and no submodule moved. The refusal names them.

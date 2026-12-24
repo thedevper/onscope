@@ -12,10 +12,12 @@
 //     Exit 2 on a usage error.
 //   node scripts/done-check.mjs [-C <dir>] --ci
 //     The full npm test by GitHub's CI (#1323): waits for the pull request's run of the pushed, clean HEAD (at most
-//     ONSCOPE_CI_WAIT_S seconds, 2700 when unset), runs here only the tests that run skipped, and records the tree as passed
+//     ONSCOPE_CI_WAIT_S seconds, 2700 when unset; a bad value is a usage error), runs here only the tests that run skipped, and records the tree as passed
 //     by that run. Exit 1 when CI or a test here failed, with the failed tests; exit 3, recording nothing, when CI cannot
 //     vouch for this tree (lib/ci-run.mjs says when): then the full run here, with no --ci, is the way on.
-//     A --ci record passes, here and for --tested, only after GitHub is read again for its run, head and tree.
+//     A --ci record passes, here and for --tested, only after GitHub is read again for its run, head and tree, and when no
+//     newer CI run of that head is red. A red run here of the same tree is named beside the pass, not a veto; what the
+//     record says ran here is the worker's own word.
 //   node scripts/done-check.mjs [-C <dir>] --mutant <label> [-- <command…>]
 //     A mutation probe (#821): on a worktree whose only change is one mutant (an edit to tracked files, uncommitted),
 //     runs the command and appends {tree, head, label, diff, exit} to <git common dir>/onscope-mutation-probe, the tree
@@ -26,8 +28,8 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:os';
 import { resolve } from 'node:path';
-import { GATE, endedRun, gateRepo, localRuns, neededHere, readRun, shownHere, testSources, verify } from './lib/ci-run.mjs';
-import { cleanEnv, git, hidesEdits, isClean, ledgerPath, mutantsOf, newestRun, record, recordCi, recordMutant, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
+import { GATE, endedRun, gateRepo, localRuns, neededHere, patient, readRun, shownHere, testSources, unread, verify } from './lib/ci-run.mjs';
+import { ciOnly, cleanEnv, git, hidesEdits, isClean, ledgerPath, mutantsOf, newestRun, record, recordCi, recordMutant, redHere, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
 
 const argv = process.argv.slice(2);
 const dash = argv.indexOf('--');
@@ -52,6 +54,9 @@ if (!cmd.length) usage('no command after --');
 if (o.base && !o.tested) usage('--base needs --tested');
 if (o.mutant !== undefined && (o.tested || !o.mutant.trim())) usage('--mutant needs a label and no --tested');
 if (o.ci && (o.tested || o.mutant !== undefined || cmd.join(' ') !== GATE.command)) usage(`--ci stands for ${GATE.command} alone, with no --tested or --mutant`);
+const waitS = process.env.ONSCOPE_CI_WAIT_S ?? '2700';
+// Past 2147483 s a timer fires at once.
+if (o.ci && !(Number(waitS) > 0 && Number(waitS) <= 2147483)) usage(`ONSCOPE_CI_WAIT_S=${JSON.stringify(waitS)} is not a number of seconds from above 0 to 2147483`);
 const dir = resolve(o.dir ?? '.');
 // The key names the folder too: a check in a subfolder is not the check at the top.
 let prefix = '';
@@ -87,7 +92,7 @@ const proven = async (t) => {
   if (!r?.ci) return r;
   try {
     await verify(dir, r);
-    return { ...r, exit: 0, by: `CI run ${r.ci.run}, read again now; the tests it skipped ran on the worker's machine by its own record` };
+    return { ...r, exit: 0, by: `CI run ${r.ci.run}, read again now; the tests it skipped ran on the worker's machine by its own record${redHere(dir, t, command)}` };
   } catch (e) {
     console.log(`done-check: a record by CI run ${r.ci.run} does not count: ${e.message}.`);
     return null;
@@ -112,7 +117,7 @@ if (o.tested) {
     const bt = tree(o.base);
     const br = await proven(bt);
     if (br?.exit === 0 && releaseOnly(dir, o.base, o.tested)) {
-      console.log(`done-check: tree ${short(t)} differs from ${o.base} (${command} passed on tree ${short(bt)} at ${br.time}) only in version fields and release notes; not run again.`);
+      console.log(`done-check: tree ${short(t)} differs from ${o.base} (${command} passed on tree ${short(bt)} at ${br.time}${br.by ? `; ${br.by}` : ''}) only in version fields and release notes; not run again.`);
       process.exit(0);
     }
   }
@@ -234,21 +239,23 @@ if (o.ci) {
     await end(3);
   };
   if (!t0) await none('the worktree has uncommitted or untracked files, which CI never saw');
-  const asked = process.env.ONSCOPE_CI_WAIT_S, limitS = Number(asked) > 0 ? Number(asked) : 2700;
+  const until = Date.now() + Number(waitS) * 1000, say = (s) => console.log(`done-check: ${s}`);
   const head = git(dir, 'rev-parse', 'HEAD');
-  let repo, ci, need;
+  let repo, ci, need, sources;
   try {
     repo = gateRepo(dir, t0);
-    let refs;
-    try {
-      refs = git(dir, 'ls-remote', '--heads', 'origin');
-    } catch (e) {
-      throw new Error(`cannot read origin (${String(e.stderr || e.message).trim().split('\n')[0]})`);
-    }
+    const refs = await patient(() => {
+      try {
+        return git(dir, 'ls-remote', '--heads', 'origin');
+      } catch (e) {
+        throw unread(`cannot read origin (${String(e.stderr || e.message).trim().split('\n')[0]})`);
+      }
+    }, { until, say });
     if (!refs.split('\n').some((l) => l.startsWith(`${head}\t`))) throw new Error(`head ${short(head)} is not pushed: no branch on origin is at it`);
-    const id = await endedRun(repo, head, { limitS, say: (s) => console.log(`done-check: ${s}`) });
-    ci = await readRun(repo, id, { head, tree: t0 });
-    need = neededHere(testSources(dir, t0), ci.skips);
+    const id = await endedRun(repo, head, { until, say });
+    ci = await patient(() => readRun(repo, id, { head, tree: t0 }), { until, say });
+    sources = testSources(dir, t0);
+    need = neededHere(sources, ci.skips);
   } catch (e) {
     if (!e.failed) await none(e.message);
     console.log(`done-check: ${e.message}; nothing recorded. Its failed tests:\n${e.failed.join('\n')}`);
@@ -265,7 +272,7 @@ if (o.ci) {
   }
   let here;
   try {
-    here = shownHere(ci.skips, need, text);
+    here = shownHere(ci.skips, need, text, sources);
   } catch (e) {
     await none(e.message);
   }
@@ -275,7 +282,7 @@ if (o.ci) {
   } catch (e) {
     await none(`cannot write the ledger ${ledgerPath(dir)} (${e.code ?? e.message})`);
   }
-  console.log(`done-check: ${command} recorded as passed for tree ${short(t0)}: CI run ${ci.run}, and here ${here.ran} of the ${here.ran + here.skipped.length} tests it skipped${here.skipped.length ? `; skipped here too: ${here.skipped.join('; ')}` : ''}.`);
+  console.log(`done-check: ${command} recorded as passed for tree ${short(t0)}: CI run ${ci.run}, and here ${here.ran} of the ${here.ran + here.skipped.length} tests it skipped${here.skipped.length ? `; skipped here too: ${here.skipped.join('; ')}` : ''}${ciOnly(here)}${redHere(dir, t0, command)}.`);
   await end(0);
 }
 const res = await runCheck();

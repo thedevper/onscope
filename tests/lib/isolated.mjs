@@ -25,30 +25,32 @@ const files = process.argv.slice(2).filter((a) => !a.startsWith('-')).map((f) =>
 const SUITE = ['tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/product/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/media/*.test.mjs', 'tests/orca-bridge/*.test.mjs', 'tests/mods/helpers/*.test.mjs', 'evals/reviewer-replay/*.test.mjs'];
 const nodeFiles = () => [...new Set(SUITE.flatMap((g) => globSync(g, { cwd: ROOT })))].map((f) => f.split('\\').join('/')).sort();
 
-// Part k of n, { node, mods }. The mod tests, one engine run after another, are part 1. The slowest node test file, the
-// qa-web dry run (a real browser, about 4 min in one file on the CI runner), runs alone in part 2. The other files go,
-// largest first, to whichever part from 3 on holds the fewest bytes. Size stands in for time on purpose: a table of
+// Part k of n, { node, mods }. The mod tests, one engine run after another, are part 1. The slowest node test files, the
+// qa-web dry run (a real browser, about 4 min in all on the CI runner), run in parts 2 and 3, two files side by side
+// in each: four at once on the runner's four cores slowed each by a fifth. The other files go,
+// largest first, to whichever part from 4 on holds the fewest bytes. Size stands in for time on purpose: a table of
 // measured times would have to be kept by hand (#1323).
-const ALONE = 'tests/qa/web/dry-run.test.mjs';
+const DRY_RUN = /^tests\/qa\/web\/dry-run[\w-]*\.test\.mjs$/;
 function part(k, n) {
   const all = nodeFiles();
   if (n === 1) return { node: all, mods: testFiles() };
   if (k === 1) return { node: [], mods: testFiles() };
-  if (k === 2) return { node: all.filter((f) => f === ALONE), mods: [] };
-  const sized = all.filter((f) => f !== ALONE).map((f) => ({ f, size: statSync(join(ROOT, f)).size })).sort((a, b) => b.size - a.size || (a.f < b.f ? -1 : 1));
-  const parts = Array.from({ length: n - 2 }, () => ({ size: 0, files: [] }));
+  const dry = all.filter((f) => DRY_RUN.test(f)), half = Math.ceil(dry.length / 2);
+  if (k <= 3) return { node: k === 2 ? dry.slice(0, half) : dry.slice(half), mods: [] };
+  const sized = all.filter((f) => !DRY_RUN.test(f)).map((f) => ({ f, size: statSync(join(ROOT, f)).size })).sort((a, b) => b.size - a.size || (a.f < b.f ? -1 : 1));
+  const parts = Array.from({ length: n - 3 }, () => ({ size: 0, files: [] }));
   for (const { f, size } of sized) {
     const p = parts.reduce((least, x) => (x.size < least.size ? x : least));
     p.size += size;
     p.files.push(f);
   }
-  return { node: parts[k - 3].files.sort(), mods: [] };
+  return { node: parts[k - 4].files.sort(), mods: [] };
 }
 const askedPart = process.argv.slice(2).filter((a) => a === '--part' || a.startsWith('--part='));
 const [, k, n] = (/^--part=(\d+)\/(\d+)$/.exec(askedPart[0] ?? '--part=1/1') ?? []).map(Number);
-// Two parts would leave none for the files between the largest and the mod tests.
-if (askedPart.length > 1 || !(k >= 1 && k <= n && n !== 2) || (askedPart.length && files.length)) {
-  process.stderr.write('npm test: one --part=<k>/<n>, k from 1 to n, n 1 or at least 3, and no test file beside it\n');
+// Two or three parts would leave none for the files that are neither mod tests nor the dry run.
+if (askedPart.length > 1 || !(k >= 1 && k <= n && n !== 2 && n !== 3) || (askedPart.length && files.length)) {
+  process.stderr.write('npm test: one --part=<k>/<n>, k from 1 to n, n 1 or at least 4, and no test file beside it\n');
   process.exit(2);
 }
 const suite = files.length ? null : part(k, n);

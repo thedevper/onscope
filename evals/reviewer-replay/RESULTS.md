@@ -2,7 +2,7 @@
 
 Measured 2026-12. Six PR heads, 34 known bugs (`bugs.json`), one row per reviewer and head (`results.json`).
 `node evals/reviewer-replay/score.mjs` prints every table below except "Per head" and "By kind";
-`node --test evals/reviewer-replay/score.test.mjs` tests the scorer (`npm test` does not run it).
+`node --test evals/reviewer-replay/score.test.mjs` tests the scorer (`npm test` runs it too).
 
 ## Answer
 

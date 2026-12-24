@@ -40,7 +40,12 @@ test("the workflow's parts are 1 to n of n, and together hold every file of the 
 
 // What a part really starts, not what --list says: a preload notes each test file's process (and the mod tests' script)
 // and ends it before any test runs.
-test('a part runs every file it lists, and the slowest file runs alone', () => {
+// The qa-web dry run: the test files that import its browser helper. Named in two pieces, as the workflow looks for the
+// import in each test file, this one too.
+const HELPER = 'dry-run-browser.mjs';
+const dryRun = () => list().node.filter((f) => readFileSync(join(ROOT, f), 'utf8').includes(`./${HELPER}`));
+
+test('a part runs every file it lists, and the slowest files, the dry run, have two parts of their own', () => {
   const dir = tempDir();
   const preload = join(dir, 'note.mjs');
   writeFileSync(preload, `import { appendFileSync } from 'node:fs';
@@ -50,7 +55,9 @@ if (/\\.test\\.[cm]?js$|[\\\\/]roots\\.mjs$/.test(file)) {
   process.exit(0);
 }
 `);
-  assert.deepEqual(list('--part=2/6'), { node: ['tests/qa/web/dry-run.test.mjs'], mods: [] });
+  const own = parts.slice(1, 3).map((p) => list(`--part=${p}`));
+  assert.ok(own.every((p) => p.node.length && !p.mods.length));
+  assert.deepEqual(own.flatMap((p) => p.node), dryRun());
   // Without NODE_TEST_CONTEXT, which would make the inner node --test run no file and exit 0; no heavy-check slot, as
   // nothing heavy runs.
   const { NODE_TEST_CONTEXT, ...env } = process.env;
@@ -65,7 +72,7 @@ if (/\\.test\\.[cm]?js$|[\\\\/]roots\\.mjs$/.test(file)) {
 });
 
 test('a part that is not one, or that would run nothing, is refused and never run as something else', () => {
-  for (const args of [['--part=0/6'], ['--part=7/6'], ['--part=1/2'], ['--part=1'], ['--part='], ['--part', '1/6'], ['--part=1/6', '--part=2/6'], ['--part=1/6', 'tests/ci-parts.test.mjs'], ['--part=998/999']]) {
+  for (const args of [['--part=0/6'], ['--part=7/6'], ['--part=1/2'], ['--part=1/3'], ['--part=1'], ['--part='], ['--part', '1/6'], ['--part=1/6', '--part=2/6'], ['--part=1/6', 'tests/ci-parts.test.mjs'], ['--part=998/999']]) {
     const r = run(...args);
     assert.equal(r.status, 2, `${args.join(' ')}: ${r.stdout}${r.stderr}`);
     assert.match(r.stderr, /^npm test: /);
@@ -78,11 +85,14 @@ test("the browser is installed in the part that holds qa-web's dry run, and a li
     const r = spawnSync('bash', ['-e', '-c', `${step}echo installs`], { cwd: ROOT, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, PART, FILES } });
     return { status: r.status, installs: /^installs$/m.test(r.stdout) };
   };
-  const dry = 'tests/qa/web/dry-run.test.mjs';
-  for (const p of parts) if (list(`--part=${p}`).node.includes(dry)) assert.deepEqual(go(p), { status: 0, installs: true }, p);
-  assert.deepEqual(go(parts[0]), { status: 0, installs: false }, 'the mod tests need none');
+  const dry = dryRun();
+  for (const p of parts) assert.deepEqual(go(p), { status: 0, installs: list(`--part=${p}`).node.some((f) => dry.includes(f)) }, p);
+  // A test file that looked for the browser by itself would skip in a part with none.
+  const env = ['QA_WEB_TEST', 'PLAYWRIGHT'].join('_');
+  assert.ok(readFileSync(join(ROOT, 'tests/qa/web', HELPER), 'utf8').includes(`process.env.${env}`));
+  assert.deepEqual(list().node.filter((f) => readFileSync(join(ROOT, f), 'utf8').includes(env)), []);
   assert.deepEqual(go('1/1'), { status: 0, installs: true });
-  assert.deepEqual(go('1/1', dry), { status: 0, installs: true });
+  assert.deepEqual(go('1/1', dry[0]), { status: 0, installs: true });
   assert.deepEqual(go('9/6'), { status: 2, installs: false });
 });
 
@@ -97,6 +107,9 @@ test('each part job tests its own part, and nothing can switch the test step or 
   assert.match(run_, /^ {8}run: .* npm test -- \$\{FILES:---part=\$PART\}$/m);
   for (const s of part.filter((s) => /^ {10}PART:/m.test(s))) assert.match(s, /^ {10}PART: \$\{\{ matrix\.part \}\}$/m);
   assert.match(run_, /^ {10}PART: /m);
+  // A fixed file name here would run that file in every part, and pass.
+  for (const s of part.filter((s) => /^ {10}FILES:/m.test(s))) assert.match(s, /^ {10}FILES: \$\{\{ inputs\.files \}\}$/m);
+  assert.match(run_, /^ {10}FILES: /m);
   for (const name of ['validate', 'budgets']) assert.deepEqual(named(part, name).flatMap(ifs), ["steps.tested.outputs.hit != 'true' && strategy.job-index == 0"], name);
   const gate = steps(/\n {2}test:\n([\s\S]*?)\n {2}part:\n/.exec(yml)[1]);
   const [passed] = named(gate, 'every part passed');

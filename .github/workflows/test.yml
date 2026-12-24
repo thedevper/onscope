@@ -106,7 +106,7 @@ jobs:
       # Which files a part holds: tests/lib/isolated.mjs. A run of named files, and any run on the self-hosted runner (one
       # machine, which would run the parts in turn and set up again for each), is one part: the whole run.
       matrix:
-        part: ${{ fromJSON((inputs.files || ((inputs.os || 'default') == 'default' && contains(vars.CI_RUNS_ON, 'self-hosted'))) && '["1/1"]' || '["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]') }}
+        part: ${{ fromJSON((inputs.files || ((inputs.os || 'default') == 'default' && contains(vars.CI_RUNS_ON, 'self-hosted'))) && '["1/1"]' || '["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]') }}
     outputs:
       tree: ${{ steps.tree.outputs.tree }} # the same in every part: one run checks out one commit
     # A fork PR is skipped, not run: with CI_RUNS_ON set its code would run on the owner's Mac. This is
@@ -225,13 +225,13 @@ jobs:
           case "$(command -v claude)" in "$RUNNER_TEMP"/*) ;; *) echo "claude is not the job-local one: $(command -v claude)"; exit 1 ;; esac
           claude --version
           echo "HOME=$HOME CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR TMPDIR=$TMPDIR"
-      # qa-web's dry run (tests/qa/web/dry-run.test.mjs) skips itself without a Playwright and its Chromium. Both go
+      # qa-web's dry run (tests/qa/web/dry-run*.test.mjs) skips itself without a Playwright and its Chromium. Both go
       # into the job-local prefix and the runner's temp folder, never the owner's home (the test reads these two
       # variables instead of the real home's browser cache). On Linux the browser's system libraries come with it.
       # 1.66.0: 1.57.0's browser download hung while extracting on Node 26 until the job's hour ran out (2026-12-11); the
       # step's own limit keeps a hang from costing the whole job again.
-      # A part with no test file that reads QA_WEB_TEST_PLAYWRIGHT skips the install (20-30 s, #1323); a list
-      # that cannot be read fails the step.
+      # A part with no test file that imports dry-run-browser.mjs, which reads QA_WEB_TEST_PLAYWRIGHT, skips the install
+      # (20-30 s, #1323); a list that cannot be read fails the step.
       - name: a browser for the tests that need one
         if: steps.tested.outputs.hit != 'true'
         timeout-minutes: 10
@@ -241,7 +241,7 @@ jobs:
         run: |
           if [ -z "$FILES" ]; then
             held=$(node tests/lib/isolated.mjs --part="$PART" --list)
-            need=$(node -p 'JSON.parse(process.argv[1]).node.some((f) => fs.readFileSync(f, "utf8").includes("QA_WEB_TEST_PLAYWRIGHT"))' "$held")
+            need=$(node -p 'JSON.parse(process.argv[1]).node.some((f) => fs.readFileSync(f, "utf8").includes("./dry-run-browser.mjs"))' "$held")
             if [ "$need" = false ]; then echo "no test of part $PART needs a browser"; exit 0; fi
           fi
           prefix="$RUNNER_TEMP/npm-global"

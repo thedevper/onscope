@@ -3,16 +3,17 @@
 // gh, curl and claude are fakes first on PATH; the remote is a bare repo on disk.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { outcomeOf, replay } from '../scripts/merge-replay.mjs';
 import { digest } from '../scripts/judge-digest.mjs';
 import { configOf, judgeMerge } from '../scripts/judge.mjs';
 import { withLock } from '../scripts/lib/lock.mjs';
 import { additiveFiles, checkMerges, ghRead, goStop, mergeFacts, ownerFiles, readChecks, requiredChecks, watchGo } from '../scripts/lib/judge-merges.mjs';
 import { pinOf } from '../scripts/lib/judge-deploys.mjs';
-import { record } from '../scripts/lib/tested-trees.mjs';
+import { record, recordCi } from '../scripts/lib/tested-trees.mjs';
 import { entries, record as recordApproval } from '../skills/master/scripts/lib/approve.mjs';
 import { formsOf, judgeForms, judgeLine } from '../skills/master/scripts/lib/judge-asks.mjs';
 import { tempDir } from './helpers.mjs';
@@ -266,7 +267,7 @@ test('merges: with every fact in place the models get them, the PR\'s words apar
   assert.equal(why(setup({ change: { 'db/migrations/1.js': 'x\n', 'src/app.js': 'y\n' } }).facts()), 'the changed files: the owner decides a change of db/migrations/1.js');
 });
 
-test('merges: with no check required or declared, only a passing recorded run of the declared tests counts', () => {
+test('merges: with no check required or declared, only a passing recorded run of the declared tests counts', async () => {
   const s = setup();
   s.gh['repos/acme/shop/branches/main'] = { protected: false, protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } };
   s.gh['repos/acme/shop/rules/branches/main'] = { fail: 'gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)' };
@@ -274,7 +275,7 @@ test('merges: with no check required or declared, only a passing recorded run of
   const d = { ...s.decl, tests: 'npm test' };
   assert.match(why(s.facts()), /declared none/);
   // The refusal's own command makes the record the check then reads, and another command's run makes none.
-  const said = /run exactly: (.*)$/.exec(why(s.facts(d)))[1];
+  const said = /run exactly this .*?: `(.*?)`/.exec(why(s.facts(d)))[1];
   assert.match(said, /^node ".*\/scripts\/done-check\.mjs" -- npm test$/);
   const run = (line) => spawnSync('/bin/sh', ['-c', line], { cwd: s.wt, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined } });
   run(said.replace('npm test', 'npm run test'));
@@ -282,12 +283,24 @@ test('merges: with no check required or declared, only a passing recorded run of
   const out = run(said);
   assert.equal(why(s.facts(d)), '', out.stdout + out.stderr);
   const inSub = { ...s.decl, tests: 'cd src && node app.js' };
-  assert.equal(run(/run exactly: (.*)$/.exec(why(s.facts(inSub)))[1]).status, 0);
+  assert.equal(run(/run exactly this .*?: `(.*?)`/.exec(why(s.facts(inSub)))[1]).status, 0);
   assert.equal(why(s.facts(inSub)), '');
   const ran = (exit) => record(s.wt, { command: 'npm test', exit, tree: git(s.wt, 'rev-parse', 'HEAD^{tree}'), head: s.head });
   ran(1);
   assert.match(why(s.facts(d)), /on this head failed/);
   ran(0);
+  assert.equal(why(s.facts(d)), '');
+  // A --ci record is read through GitHub (tests/judge-deploys.test.mjs has the passing one); this repo has no CI gate, and
+  // the command the refusal names then runs the tests here.
+  recordCi(s.wt, { command: 'npm test', tree: git(s.wt, 'rev-parse', 'HEAD^{tree}'), head: s.head, ci: { repo: 'acme/shop', run: 5, attempt: 1, parts: 1, pass: 1, files: [], ran: 0, skipped: [] } });
+  assert.match(why(s.facts(d)), /^the checks: run exactly this .*: `node .*`: no run of "npm test" is recorded for it; .*CI run 5 does not count: /);
+  // The command arrives whole however long this plugin's own path is: each reason is cut at 300 characters.
+  const deep = join(tempDir(), 'x'.repeat(150));
+  cpSync(resolve('scripts'), join(deep, 'scripts'), { recursive: true });
+  const far = await import(pathToFileURL(join(deep, 'scripts/lib/judge-merges.mjs')).href);
+  const cut = why(withPath(s, () => far.mergeFacts(d, { worktree: s.wt, head: s.head, deadline: Date.now() + 30_000 })));
+  assert.ok(cut.includes(`: \`node "${join(realpathSync(deep), 'scripts/done-check.mjs')}" -- npm test\``), cut);
+  run(/run exactly this .*?: `(.*?)`/.exec(why(s.facts(d)))[1]);
   assert.equal(why(s.facts(d)), '');
   s.gh['repos/acme/shop/rules/branches/main'] = { fail: 'gh: Forbidden (HTTP 403)' };
   s.save();

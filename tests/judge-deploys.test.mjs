@@ -1,12 +1,12 @@
 // docs/judge.md, the production row: which declarations count, which request is one, and each fact the code checks.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { after, test } from 'node:test';
 import { checkDeploys, deployFacts, deployOf, pinOf } from '../scripts/lib/judge-deploys.mjs';
-import { record } from '../scripts/lib/tested-trees.mjs';
+import { record, recordCi } from '../scripts/lib/tested-trees.mjs';
 
 const dirs = [];
 after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -172,4 +172,45 @@ test('deploys: a named or listed file the commit does not hold is a problem', ()
   write(s.main, { 'package.json': JSON.stringify({ scripts: { ...SCRIPTS, build: 'echo', deploy: 'npm run build && bash scripts/deploy.sh' } }) });
   git(s.main, 'commit', '-q', '-am', 'build');
   assert.equal(problems({}), '');
+});
+
+// #1323: done-check --ci records the tree by a CI run, and done-check then runs nothing on that tree: a judge that read
+// only local runs could never be satisfied. gh is a stand-in whose answers are of one green run of the head, or of none.
+test('deploys: a tree recorded by done-check --ci passes when GitHub shows that run green now, and only then', () => {
+  const s = setup();
+  write(s.wt, { '.github/workflows/test.yml': 'name: test\n', 'tests/lib/isolated.mjs': '\n' });
+  git(s.wt, 'add', '.');
+  git(s.wt, 'commit', '-q', '-m', 'ci');
+  git(s.wt, 'push', '-q', 'origin', 'HEAD:main');
+  git(s.main, 'config', 'remote.origin.url', 'https://github.com/acme/app.git');
+  git(s.main, 'config', `url.${s.remote}.insteadOf`, 'https://github.com/acme/app.git');
+  const [head, tree] = [git(s.wt, 'rev-parse', 'HEAD'), git(s.wt, 'rev-parse', 'HEAD^{tree}')];
+  const run = { id: 77, run_attempt: 1, path: '.github/workflows/test.yml', event: 'pull_request', head_sha: head, status: 'completed', conclusion: 'success' };
+  const jobs = [[1, 'part 1/1'], [9, 'test']].map(([id, name]) => ({ id, name, conclusion: 'success' }));
+  const bin = temp();
+  const gh = (conclusion) => {
+    const answers = { 'runs?': { workflow_runs: [{ ...run, conclusion }] }, '/jobs': { total_count: 2, jobs }, '/artifacts': { artifacts: [{ name: `tested-tree-${tree}` }] }, 'runs/77': { ...run, conclusion } };
+    writeFileSync(join(bin, 'gh'), `#!${process.execPath}
+const a = process.argv.slice(2), answers = ${JSON.stringify(answers)};
+console.log(a[0] === 'api' ? JSON.stringify(answers[Object.keys(answers).find((k) => a[1].includes(k))]) : 'part 1/1\\tstep\\t2026-01-02T03:04:05.1Z ℹ tests 1\\npart 1/1\\tstep\\t2026-01-02T03:04:05.1Z ℹ pass 1');
+`);
+    chmodSync(join(bin, 'gh'), 0o755);
+  };
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${path}`;
+  try {
+    gh('success');
+    s.tested(1);
+    recordCi(s.wt, { command: 'npm test', tree, head, ci: { repo: 'acme/app', run: 77, attempt: 1, parts: 1, pass: 1, files: [], ran: 0, skipped: [] } });
+    const f = s.facts();
+    assert.equal(f.missing, undefined);
+    assert.match(f.text, /"npm test" passed on exactly these files .*CI run 77, read again now.*a run here of the same tree failed \(exit 1 at/);
+    assert.equal(s.facts().text, f.text, 'two readings of one state are the same');
+    gh('failure');
+    assert.match(s.facts().missing, /tests \(no run of "npm test" is recorded for commit \w+: run it through done-check\.mjs; .*CI run 77 does not count: /);
+    s.tested(1);
+    assert.match(s.facts().missing, /tests \(the newest .* failed\)/, 'a newer red run here is read first');
+  } finally {
+    process.env.PATH = path;
+  }
 });

@@ -66,6 +66,13 @@ export const newestRun = (dir, tree, command) => allRuns(dir).filter((r) => r.tr
 
 // The newest record of this tree and command run here, or null.
 export const latest = (dir, tree, command) => records(dir).filter((r) => r.tree === tree && r.command === command).at(-1) ?? null;
+// What a --ci record says of tests CI ran and this machine skipped (no browser here, say); '' for none.
+export const ciOnly = ({ ciOnly: names = [] }) => (names.length ? `; ${names.length} test${names.length > 1 ? 's' : ''} CI ran ${names.length > 1 ? 'were' : 'was'} skipped here: ${names.join('; ')}` : '');
+// What a pass by CI says of a red run here of the same tree and command, which it does not take back; '' for none.
+export const redHere = (dir, tree, command) => {
+  const r = latest(dir, tree, command);
+  return r && r.exit !== 0 ? `; a run here of the same tree failed (exit ${r.exit} at ${r.time})` : '';
+};
 
 // One short append of a whole line (whole lines, even with two writers); a last line cut by a crash is ended first, so
 // this record is not glued onto it and lost.
@@ -172,7 +179,7 @@ export function checksBlock(dir) {
   for (const r of runs.values()) {
     if (r.ci) {
       const { run, parts, pass, ran, skipped } = r.ci;
-      out.push(`- \`${r.command}\` exit 0 by CI run ${run} (${parts} parts, ${pass} pass) and here, for the ${ran + skipped.length} tests CI skipped: ${ran} ran and passed, ${skipped.length} skipped here too${skipped.length ? ` (${skipped.join('; ')})` : ''} (at ${r.time}, on head \`${short(r.head)}\`).`);
+      out.push(`- \`${r.command}\` exit 0 by CI run ${run} (${parts} parts, ${pass} pass) and here, for the ${ran + skipped.length} tests CI skipped: ${ran} ran and passed, ${skipped.length} skipped here too${skipped.length ? ` (${skipped.join('; ')})` : ''}${ciOnly(r.ci)}${redHere(dir, tree, r.command)} (at ${r.time}, on head \`${short(r.head)}\`).`);
       continue;
     }
     const n = ['pass', 'fail', 'skipped'].every((k) => Number.isInteger(r[k])) ? `: ${r.pass} pass, ${r.fail} fail${r.cancelled ? `, ${r.cancelled} cancelled` : ''}, ${r.skipped} skipped${r.todo ? `, ${r.todo} todo` : ''}` : ': no test totals in its output';

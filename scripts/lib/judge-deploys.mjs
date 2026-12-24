@@ -8,10 +8,10 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitDirs } from '../gate.mjs';
 import { GIT_SAFE } from '../safety-lines.mjs';
-import { cleanEnv, latest } from './tested-trees.mjs';
+import { cleanEnv, newestRun } from './tested-trees.mjs';
 
 // Objects as they are: a refs/replace entry, which a worker can write, would show another commit under a merged id.
 export const GIT_TRUE = [...GIT_SAFE, '--no-replace-objects', '--literal-pathspecs'];
@@ -178,6 +178,19 @@ export function pinOf(dir, d, deadline) {
 // deadline): no change, no untracked file, no file git is told to skip.
 export const cleanTree = (git) => git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none') === '' && !git('ls-files', '-v', '-z').split('\0').some((l) => /^([a-z]|S) /.test(l));
 
+// The newest recorded run of the declared tests on a commit's tree: { exit, time, … }, { none: why } for a --ci record
+// (#1323) that GitHub does not bear out now, or null. A --ci record is read by done-check.mjs --tested, in a process of its
+// own because that read waits on GitHub and the judge does not; `by` is the line it says.
+export const DONE_CHECK = fileURLToPath(new URL('../done-check.mjs', import.meta.url));
+export function testsRun(worktree, { head, tree }, tests, deadline) {
+  const ran = newestRun(worktree, tree, tests);
+  if (!ran?.ci) return ran;
+  const left = Math.min(120_000, deadline - Date.now());
+  const r = left > 0 ? spawnSync(process.execPath, [DONE_CHECK, '-C', worktree, '--tested', head, '--', ...tests.split(' ')], { encoding: 'utf8', env: cleanEnv(), timeout: left }) : {};
+  const said = String(r.stdout ?? '').trim().split('\n').map((l) => l.replace(/^done-check: /, ''));
+  return r.status === 0 ? { ...ran, exit: 0, by: said.at(-1) } : { none: said[0] || `CI run ${ran.ci.run} could not be read in time` };
+}
+
 // What the code checked of a declared deploy, in the worktree it runs from: { missing } naming each fact that does not
 // hold, or { text }, the facts as both models are shown them. The same state always gives the same text (the broker
 // compares two readings).
@@ -188,9 +201,9 @@ export function deployFacts(d, worktree, deadline) {
   const head = git('rev-parse', '--verify', 'HEAD').trim();
   const tree = git('rev-parse', '--verify', 'HEAD^{tree}').trim();
   const clean = cleanTree(git);
-  const ran = latest(worktree, tree, d.tests);
+  const ran = clean ? testsRun(worktree, { head, tree }, d.tests, deadline) : null;
   if (!clean) missing.push('tests (the worktree has changes that are not committed, so no test run covers what would be deployed)');
-  else if (!ran) missing.push(`tests (no run of "${d.tests}" is recorded for commit ${head.slice(0, 12)}: run it through done-check.mjs)`);
+  else if (!ran || ran.none) missing.push(`tests (no run of "${d.tests}" is recorded for commit ${head.slice(0, 12)}: run it through done-check.mjs${ran ? `; ${ran.none}` : ''})`);
   else if (ran.exit !== 0) missing.push(`tests (the newest "${d.tests}" on commit ${head.slice(0, 12)} failed)`);
   const pin = pinOf(worktree, d, deadline);
   if (pin.problems.length) missing.push(`the declared scripts (${pin.problems.slice(0, 3).join('; ')})`);
@@ -206,7 +219,7 @@ export function deployFacts(d, worktree, deadline) {
   if (missing.length) return { missing: `production needs ${missing.join(' and ')}` };
   return {
     text: [
-      `tests: "${d.tests}" passed on exactly these files (commit ${head}, tree ${tree}, at ${ran.time}${Number.isInteger(ran.pass) ? `, ${ran.pass} passed, ${ran.fail} failed, ${ran.skipped} skipped` : ''}); the worktree is clean`,
+      `tests: "${d.tests}" passed on exactly these files (commit ${head}, tree ${tree}, at ${ran.time}${Number.isInteger(ran.pass) ? `, ${ran.pass} passed, ${ran.fail} failed, ${ran.skipped} skipped` : ''}${ran.by ? `; ${ran.by}` : ''}); the worktree is clean`,
       `rollback, declared by the owner: ${d.rollback}`,
       `health check, declared by the owner: ${d.health}`,
       `scripts, unchanged since the owner declared the deploy: ${JSON.stringify(pin.scripts)}`,

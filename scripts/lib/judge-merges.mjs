@@ -9,12 +9,12 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { gitDirs } from '../gate.mjs';
 import { readAdditive } from './additive-sql.mjs';
-import { GIT_TRUE, PLAIN_URL, PM_FILES, cleanTree, formOf, gitOut, pinOf, repoPath } from './judge-deploys.mjs';
+import { DONE_CHECK, GIT_TRUE, PLAIN_URL, PM_FILES, cleanTree, formOf, gitOut, pinOf, repoPath, testsRun } from './judge-deploys.mjs';
 import { clean } from './redact.mjs';
-import { cleanEnv, latest } from './tested-trees.mjs';
+import { cleanEnv } from './tested-trees.mjs';
 
 export const JUDGED = 'judged'; // the `deploys` of a go the judge gave
 export const GO_MS = 15 * 60_000; // a judged go's facts are of one moment: it is no go after this
@@ -59,7 +59,6 @@ export function checkMerges(list, pinned = true) {
 
 // The command line whose run done-check.mjs records as `tests`, or null for a value none can match: the ledger holds the
 // words done-check.mjs was started with, one space apart, after a shell took quotes and signs away ("cd <folder> && " is its own mark).
-const DONE_CHECK = fileURLToPath(new URL('../done-check.mjs', import.meta.url));
 export function recordRun(tests) {
   const m = typeof tests === 'string' && tests.length <= 200 && /^(?:cd ([\w.@+][\w./@+-]*) && )?([\w./][\w./:@+,-]*(?: [\w./:@+,=-]+)*)$/.exec(tests);
   return m && (!m[1] || repoPath(m[1]) === m[1]) ? `node "${DONE_CHECK}"${m[1] ? ` -C ${m[1]}` : ''} -- ${m[2]}` : null;
@@ -348,12 +347,13 @@ const FACTS_MAX = 4000; // evidence() in judge.mjs cuts its part "checked" there
 // `go` what the go is recorded with. Every read that fails is a reason. `read`: ghRead, swapped in tests.
 export function mergeFacts(d, { worktree, head, deadline, read = ghRead }) {
   const missing = [];
-  // One group of reads: its value, or undefined with the failure among the reasons.
+  // One group of reads: its value, or undefined with the failure among the reasons, cut to 300 characters unless `whole`
+  // (a reason that gives a command to run).
   const step = (what, fn) => {
     try {
       return fn();
     } catch (err) {
-      missing.push(`${what}: ${String(err?.message ?? err).split('\n')[0].slice(0, 300)}`);
+      missing.push(`${what}: ${String(err?.message ?? err).split('\n')[0].slice(0, err?.whole ? undefined : 300)}`);
       return undefined;
     }
   };
@@ -384,10 +384,10 @@ export function mergeFacts(d, { worktree, head, deadline, read = ghRead }) {
     missing.push(...got.problems);
     if (expected.length) return `CI on commit ${head}: ${got.text}. Required or declared, all of them green: ${[...new Set(expected.map((e) => e.name))].join(', ')}`;
     if (!d.tests) throw new Error('the repo requires no check and the owner declared none (checks), nor a test command (tests)');
-    const ran = latest(worktree, treeOf(worktree, head, deadline), d.tests);
-    if (!ran) throw new Error(`no run of "${d.tests}" is recorded for this head; in the clean worktree at the head run exactly: ${recordRun(d.tests)}`);
+    const ran = testsRun(worktree, { head, tree: treeOf(worktree, head, deadline) }, d.tests, deadline);
+    if (!ran || ran.none) throw Object.assign(new Error(`run exactly this in the clean worktree at the head: \`${recordRun(d.tests)}\`: no run of "${d.tests}" is recorded for it${ran ? `; ${ran.none.slice(0, 200)}` : ''}`), { whole: true });
     if (ran.exit !== 0) throw new Error(`the newest "${d.tests}" on this head failed`);
-    return `"${d.tests}" passed on exactly these files (commit ${head}, at ${ran.time}); no CI check is required or declared${got.text ? `, and none on the commit is red (${got.text})` : ''}`;
+    return `"${d.tests}" passed on exactly these files (commit ${head}, at ${ran.time}${ran.by ? `; ${ran.by}` : ''}); no CI check is required or declared${got.text ? `, and none on the commit is red (${got.text})` : ''}`;
   });
   let added;
   const changed = main && step('the changed files', () => {
