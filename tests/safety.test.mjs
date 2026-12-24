@@ -281,11 +281,11 @@ test('every change is logged, and an unchanged value is not a change', () => {
   assert.deepEqual(load(safetyFile).log.map((e) => `${e.from}>${e.to}`), ['ask>off', 'off>ask']);
 });
 
-test('defaults: commit auto, push auto, the rest ask: with no /setup, after either preset, and whatever its record says', () => {
+test('defaults: commit auto, push auto, approvals judge, the rest ask: with no /setup, after either preset, and whatever its record says', () => {
   // Owner, 2026-11-25: push is auto by default for every user, not only the owner preset.
   const { home, env, safetyCli } = sandbox();
   const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
-  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', approvals: 'ask' };
+  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', approvals: 'judge' };
   const lines = () => Object.fromEntries(Object.entries(JSON.parse(safetyCli('show', '--json', '--cwd', home).stdout).lines).map(([l, v]) => [l, v.scope === 'default' && v.value]));
   assert.deepEqual(lines(), want, 'no /setup');
   for (const preset of ['default', 'owner']) {
@@ -1373,7 +1373,7 @@ test('set refuses to overwrite a safety.json that does not parse or has the wron
     assert.equal(readFileSync(safetyFile, 'utf8'), broken, 'the file is left as it was');
     const shown = safetyCli('show', '--cwd', repo);
     assert.equal(shown.code, 0, 'show reads it as empty');
-    assert.match(shown.stdout, /does not parse or has the wrong shape: its switches are not counted, every line is at its default except push, which asks\. Fix or remove the file\.$/m);
+    assert.match(shown.stdout, /does not parse or has the wrong shape: its switches are not counted, every line is at its default except push and approvals, which ask\. Fix or remove the file\.$/m);
     // Push defaults to auto, so a broken file reads push as ask: a push ask it held must not stop asking.
     const lines = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines;
     assert.deepEqual(lines.push, { value: 'ask', scope: 'safety.json (it does not parse)' });
@@ -1939,6 +1939,73 @@ test('the push Note is true on every path: a global set that removes the ask rul
   assert.doesNotMatch(none.safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', none.repo).stdout, /^Note: (this removes|the machine-wide)/m);
 });
 
+// #1302: approvals is judge with no switch stored; a stored one, at any scope, wins, and one that does not count is ask.
+test('#1302: approvals reads judge (default) with no switch, and ask is a tightening that holds over it', () => {
+  const { repo, env, safetyFile, safetyCli } = sandbox();
+  const here = () => {
+    const { value, scope } = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals;
+    return [value, scope];
+  };
+  const text = safetyCli('show', '--cwd', repo).stdout;
+  assert.match(text, /approvals +judge \(default\)\n +no monthly line: .*\n +no send pattern: /);
+  const pre = arm(env, ['approvals', 'ask', '--scope', 'global'], 'test-session-1302');
+  assert.match(pre.stdout, /global: approvals judge → ask/);
+  assert.doesNotMatch(pre.stdout, /confirm approvals/, 'a tightening asks for no yes');
+  assert.match(pre.stdout, /Undo after applying: say "remove the approvals switch for global" \(.* set 'approvals' 'unset' /, 'never a judge switch of the owner\'s own');
+  assert.equal(safetyCli('set', 'approvals', 'ask', '--yes').code, 0);
+  assert.equal(load(safetyFile).switches.global.approvals, 'ask');
+  assert.deepEqual(here(), ['ask', 'global']);
+  assert.match(safetyCli('set', 'approvals', 'ask', '--yes').stdout, /already ask/);
+  const put = (switches, more = {}) => writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log: [], ...more }));
+  put({ 'domain:demo': { approvals: 'ask' } }, { domains: { demo: [realpathSync(repo)] } });
+  assert.deepEqual(here(), ['ask', 'domain:demo']);
+  // One stored anywhere, whatever its value, keeps the default judge off in a folder it does not cover.
+  for (const domains of [{ demo: ['/somewhere/else'] }, { demo: [] }, undefined]) {
+    put({ 'domain:demo': { approvals: 'ask' } }, { domains });
+    assert.deepEqual(here(), ['ask', 'default'], JSON.stringify(domains));
+  }
+  for (const entry of [{ approvals: 'ask' }, { approvals: 'judge' }, { approvals: 'auto' }, { approvals: 'Ask' }, 'ask', null]) {
+    put({ 'repo:/another/repo/.git': entry });
+    assert.deepEqual(here(), ['ask', 'default'], `another repo holds ${JSON.stringify(entry)}`);
+  }
+  put({ 'repo:/another/repo/.git': { push: 'ask' } });
+  assert.deepEqual(here(), ['judge', 'default'], 'a switch on another line is none');
+  // The repo's folder renamed: its ask is stored under the old path.
+  put({ [`repo:${realpathSync(repo)}/.git`]: { approvals: 'ask' } });
+  assert.deepEqual(here(), ['ask', `repo:${realpathSync(repo)}/.git`]);
+  renameSync(repo, `${repo}-new`);
+  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', `${repo}-new`).stdout).lines.approvals.value, 'ask', 'renamed, a repo ask');
+  put({ 'domain:demo': { approvals: 'ask' } }, { domains: { demo: [repo] } });
+  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', `${repo}-new`).stdout).lines.approvals.value, 'ask', 'renamed, a domain ask');
+  renameSync(`${repo}-new`, repo);
+  for (const value of ['judge', 'auto', 'Judge', null]) {
+    put({ global: { approvals: value } });
+    assert.equal(here()[0], 'ask', `${value}, not confirmed`);
+  }
+  put({}, { log: [{ at: 'x', scope: 'default', line: 'approvals', from: 'ask', to: 'judge; money: 50; send: anything', by: 'owner yes', request: 'r' }] });
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /approvals +judge \(default\)\n +no monthly line: .*\n +no send pattern: /, 'a hand-written entry gives the default nothing');
+  writeFileSync(safetyFile, '{ not json');
+  assert.equal(here()[0], 'ask');
+});
+
+test('#1302: removing the last approvals switch needs the owner\'s yes, says it turns the judge on, and does', () => {
+  const { repo, key, env, safetyFile, safetyCli, owner } = sandbox();
+  const shown = () => safetyCli('show', '--cwd', repo).stdout;
+  assert.equal(safetyCli('set', 'approvals', 'ask', '--yes').code, 0);
+  assert.equal(safetyCli('set', 'approvals', 'ask', '--scope', key, '--yes').code, 0);
+  // Not the last: the other still keeps the judge off, and show says why a folder it does not cover asks.
+  assert.match(arm(env, ['approvals', 'unset', '--scope', 'global'], 'test-session-1302b').stdout, /the next scope or the default decides/);
+  assert.equal(owner('approvals', 'unset', '--scope', 'global').code, 0);
+  assert.match(safetyCli('show', '--cwd', dirname(repo)).stdout, /approvals +ask +\(default judge off: an approvals switch is stored, listed below\)/);
+  const last = ['approvals', 'unset', '--scope', key];
+  assert.match(arm(env, last, 'test-session-1302c').stdout, /no other is stored, so approvals becomes judge, the default, everywhere/);
+  assert.equal(safetyCli('set', ...last, '--yes').code, 2, 'no yes: refused');
+  assert.equal(load(safetyFile).switches[key].approvals, 'ask');
+  assert.match(shown(), /approvals +ask +\(repo:/);
+  assert.equal(owner(...last).code, 0);
+  assert.match(shown(), /approvals +judge \(default\)/);
+});
+
 // #766: the approvals line takes ask or auto, and auto may carry an end the owner's yes names.
 test('#766: approvals auto with --until is confirmed with its end, counts until then, and an ended one reads as ask', () => {
   const { repo, env, safetyFile, safetyCli, owner } = sandbox();
@@ -1947,7 +2014,7 @@ test('#766: approvals auto with --until is confirmed with its end, counts until 
   const until = local(new Date(Date.now() + 3 * 3600_000));
   const pre = arm(env, ['approvals', 'auto', '--scope', 'global', '--until', until], 'test-session-766a');
   assert.equal(pre.code, 0, pre.stderr);
-  assert.match(pre.stdout, new RegExp(`global: approvals ask → auto until ${until}`));
+  assert.match(pre.stdout, new RegExp(`global: approvals judge → auto until ${until}`));
   assert.match(pre.stdout, new RegExp(`confirm approvals auto until ${until} global \\(request`), 'the confirm line names the end');
   assert.match(pre.stdout, new RegExp(`Apply it with: .* set 'approvals' 'auto' --scope 'global' --until '${until}' --yes`), 'the printed command carries the end');
   const res = owner('approvals', 'auto', '--scope', 'global', '--until', until);
@@ -1996,13 +2063,13 @@ test('judge: approvals judge is confirmed with its end and send patterns, shown,
   const to = `judge until ${until}; send: ${p1}; send: ${p2}`;
   const pre = arm(env, args, 'test-session-judge-a');
   assert.equal(pre.code, 0, pre.stderr);
-  assert.ok(pre.stdout.includes(`global: approvals ask → ${to}`), pre.stdout);
+  assert.ok(pre.stdout.includes(`global: approvals judge → ${to}`), pre.stdout);
   assert.ok(pre.stdout.includes(`confirm approvals ${to} global (request`), 'the confirm line names the end and every pattern');
   assert.ok(pre.stdout.includes(`set 'approvals' 'judge' --scope 'global' --until '${until}' --send '${p1}' --send '${p2}' --yes`), 'the printed command carries them');
   // Without the owner's yes nothing is written.
   const blind = safetyCli('set', ...args, '--yes');
   assert.equal(blind.code, 2, blind.stdout);
-  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask');
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals, { value: 'judge', scope: 'default' }, 'still the default: no end, no pattern');
   const res = owner(...args);
   assert.equal(res.code, 0, res.stderr);
   const state = load(safetyFile);
@@ -2080,6 +2147,7 @@ test('judge: a lower monthly line does not take in folders added to the domain s
   const judge = (m) => ['approvals', 'judge', '--scope', 'domain:shop-demo', '--money', m];
   const folders = (...list) => writeFileSync(domainFile, `---\nname: shop-demo\nkind: tech\nfolders:\n${list.map((f) => `  - ${f}\n`).join('')}---\n`);
   folders(repo);
+  assert.equal(safetyCli('set', 'approvals', 'ask', '--yes').code, 0); // what holds outside the domain's folders
   assert.equal(owner(...judge('20')).code, 0);
   folders(repo, more);
   const low = safetyCli('set', ...judge('10'), '--yes');

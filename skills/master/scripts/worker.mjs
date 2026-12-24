@@ -1951,7 +1951,8 @@ function judgedGo(w, head, rec) {
   const judgeSwitch = () => {
     const state = readSafety();
     const e = effective(state, 'approvals', scopesFor(w.worktree, {}, state), defaults());
-    return e.value === 'judge' ? JSON.stringify([e.scope, e.until ?? null, judgeOf(state, e.scope)]) : null;
+    // #1302: the default judge carries no declared merge: only a judge switch the owner set gives a go.
+    return e.value === 'judge' && e.scope !== 'default' ? JSON.stringify([e.scope, e.until ?? null, judgeOf(state, e.scope)]) : null;
   };
   const no = (why, pr) => fail(`no go from the judge: ${why}. Way on: ${w.name} raises [อนุมัติ] merge PR #${pr ?? '<n>'} into <default> (deploys to live) [merge | not yet], and the owner's yes is given as --deploys <id>`);
   let before;
@@ -1962,7 +1963,7 @@ function judgedGo(w, head, rec) {
   } catch (err) {
     no(`it did not run (${String(err?.message ?? err).split('\n')[0].slice(0, 300)})`);
   }
-  if (!before) no(`the approvals switch in ${w.worktree} is not judge`);
+  if (!before) no(`the approvals switch in ${w.worktree} is not judge, or is judge only by default, which gives no go`);
   if (out.stop) no(out.stop);
   const what = `merge PR ${out.pr ? `#${out.pr}` : `at ${head.slice(0, 12)}`} (deploys to live)`;
   const denied = (fields) => recordApproval(D, { at: new Date().toISOString(), worker: w.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what, decision: 'deny', via: 'broker', by: 'judge', ...fields, fallback: 'pane' });

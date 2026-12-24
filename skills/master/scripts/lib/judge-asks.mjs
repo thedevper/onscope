@@ -44,7 +44,10 @@ export function judgeFormsFor(repo, readConfig) {
   try {
     const state = readSafety();
     const { value, scope } = effective(state, 'approvals', scopesFor(repo, {}, state), defaults());
-    return value === 'judge' ? judgeForms(configOf(readConfig()), repo, judgeOf(state, scope)) : [];
+    if (value !== 'judge') return [];
+    const config = configOf(readConfig());
+    // #1302: what broker.json declares counts only under a judge switch the owner set, never under the default one.
+    return judgeForms(scope === 'default' ? { ...config, deploys: [], merges: [], spends: [] } : config, repo, judgeOf(state, scope));
   } catch (err) {
     say(`the judge's list could not be read (${String(err?.message ?? err).split('\n')[0].slice(0, 200)}), so every gate stays an [อนุมัติ].`);
     return [];

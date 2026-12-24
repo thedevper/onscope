@@ -166,7 +166,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 > "safety switches" (the owner, via the master's brief, 2026-11-30)
 
 - AC10.1 "show the safety switches" prints the switches in force for the current folder, what the owner has set, and the history.
-- AC10.2 With no switch set, commit and push run without asking, and production, secret-scan and approvals read `ask`.
+- AC10.2 With no switch set, commit and push run without asking, production and secret-scan read `ask`, and approvals reads `judge (default)`; with an approvals switch stored in any scope, a folder it does not cover reads `ask`.
 - AC10.3 "don't ask about push in this repo" first shows a preview with the line, the scope `repo:<path>`, the new value and an undo line, and changes nothing until the owner's yes.
 - AC10.4 A loosening preview shows a `confirm … (request …)` line, and only the owner's very next short yes ("yes", "ok", "ใช่", "ยืนยัน") applies it.
 - AC10.5 Any other message between the preview and the yes clears it: a yes after that changes no switch, and Claude shows the preview again.

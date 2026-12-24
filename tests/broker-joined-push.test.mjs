@@ -35,6 +35,7 @@ function setup({ approvals = () => [], settings, config = {} } = {}) {
   const worker = { name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: wt, thread: 'thread:demo', started: STARTED };
   writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [worker] }));
   writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, ...config }));
+  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: 'ask' } }, log: [] })); // approvals ask, stored: the default is judge (#1302).
   if (settings) writeFileSync(join(cfg, 'settings.json'), JSON.stringify(settings));
   const s = { wt, origin, cfg, data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } };
   yes(s, ...approvals(git(wt, 'rev-parse', 'main')));

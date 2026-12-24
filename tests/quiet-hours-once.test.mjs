@@ -45,7 +45,7 @@ function reaskWorld() {
   };
   writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-1', session: 'session-worker-1', worktree: WT, started: '2026-11-01T10:00:00+07:00' }] }));
   writeFileSync(join(D, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 1, pollMs: 50, quietHours: `${hm(-60)}-${hm(60)}` }));
-  writeFileSync(join(D, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
+  writeFileSync(join(D, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask', approvals: 'ask' } }, log: [] })); // approvals ask, stored: the default is judge (#1302).
   writeFileSync(join(cfg, 'session.jsonl'), ''); // no transcript to read holds the call (#1316)
   const iso =(ms) => new Date(ms).toISOString();
   const key = callKey('Bash', { command: CMD }, WT);

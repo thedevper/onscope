@@ -36,10 +36,12 @@ function setup({ switches, config = {}, grants = [], approvals = [], originHead 
   writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, ...config }));
   writeFileSync(join(data, 'approvals.jsonl'), approvals.map((r) => `${JSON.stringify(r)}\n`).join(''));
   if (grants.length) writeFileSync(join(data, 'push-grants.jsonl'), grants.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  // approvals ask, stored: the default is judge (#1302).
+  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: 'ask' } }, log: [] }));
   if (switches) {
     // Each switch as the owner set it: a log line and its confirmed mark (an unconfirmed value is not the owner's).
     const log = Object.entries(switches).flatMap(([scope, v], n) => Object.entries(v).map(([line, to]) => ({ at: STARTED, scope, line, from: 'ask', to, by: 'owner yes', request: `0123456789abc${String(n).padStart(3, '0')}` })));
-    writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches, log }));
+    writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { ...switches, global: { approvals: 'ask', ...switches.global } }, log }));
     writeFileSync(join(data, 'safety.confirmed.json'), JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request, used: true, usedAt: at })) }));
   }
   return { wt, data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg } };

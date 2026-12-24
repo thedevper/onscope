@@ -37,7 +37,7 @@ function setup(approvals = []) {
   writeFileSync(join(data, 'broker.json'), JSON.stringify(FAST));
   writeFileSync(join(data, 'approvals.jsonl'), approvals.map((r) => `${JSON.stringify(r)}\n`).join(''));
   // Push is auto by default since 2026-11-25; these pushes reach the pane, as under "ask me again before push".
-  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
+  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask', approvals: 'ask' } }, log: [] })); // approvals ask, stored: the default is judge (#1302).
   return { data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg } };
 }
 const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
@@ -276,12 +276,12 @@ function autoPush(s, switches = OWNER_AUTO) {
   writeFileSync(join(s.data, 'setup-state.json'), JSON.stringify({ version: 1, preset: 'owner' }));
   writeFileSync(join(s.env.CLAUDE_CONFIG_DIR, 'settings.json'), JSON.stringify({ autoMode: { allow: [PUSH_ALLOW] } }));
   if (!switches) {
-    rmSync(join(s.data, 'safety.json'), { force: true }); // setup()'s push ask; the default alone
+    writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: 'ask' } }, log: [] })); // no setup()'s push ask: push at its default alone
     return s;
   }
   let n = 0;
   const log = Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'owner yes', request: `0123456789abc${String(n++).padStart(3, '0')}` })));
-  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches, log }));
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { ...switches, global: { approvals: 'ask', ...switches.global } }, log }));
   writeFileSync(join(s.data, 'safety.confirmed.json'), JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request, used: true, usedAt: at })) }));
   return s;
 }

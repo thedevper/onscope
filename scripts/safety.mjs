@@ -52,10 +52,12 @@ export function readSafetyStrict() {
 }
 
 // For readers (show, effective): a missing safety.json counts as empty, every line at its default. An
-// unparseable or wrong-shape one counts as empty too, except push, which reads as ask (effective): push
-// defaults to auto, so a push ask stored in the broken file must not silently stop asking. One that cannot
+// unparseable or wrong-shape one counts as empty too, except push and approvals, which read as ask (effective): they
+// default to auto and judge, so an ask stored in the broken file must not silently stop asking. One that cannot
 // be read (EACCES, EPERM) throws "could not be read (<code>)": it never reads as empty.
 export function readSafety() {
+  // A link whose target is gone (a drive not mounted) reads as missing, but its switches are only out of reach.
+  if (isDanglingLink(safetyPath())) return { ...EMPTY(), broken: true };
   try {
     return readSafetyStrict();
   } catch (err) {
@@ -75,8 +77,9 @@ function readSettings() {
 }
 
 // The value of each line with no switch: commit auto, push auto (for every user since 2026-11-25, owner's
-// order; "ask me again before push" sets push ask), every other line ask. The same for every /setup preset and with no /setup at all.
-export const DEFAULTS = Object.freeze(Object.fromEntries(LINES.map((l) => [l, l === 'commit' || l === 'push' ? 'auto' : 'ask'])));
+// order; "ask me again before push" sets push ask), approvals judge (owner's decision 2026-12-23, #1302; "set approvals
+// back to ask" stores ask), every other line ask. The same for every /setup preset and with no /setup at all.
+export const DEFAULTS = Object.freeze(Object.fromEntries(LINES.map((l) => [l, { commit: 'auto', push: 'auto', approvals: 'judge' }[l] ?? 'ask'])));
 // Callers outside this file still pass settings; the defaults no longer read them.
 export function defaults() {
   return { ...DEFAULTS };
@@ -190,9 +193,10 @@ export function endOf(state, scope, line) {
   return until ? Date.parse(until) : undefined;
 }
 // The owner's send patterns and monthly line (cents, 0 for none) of a scope's approvals judge switch, as its confirmed log entry names them (the caller has
-// already read the switch as judge in force there, through effective()).
+// already read the switch as judge in force there, through effective()). The default judge (scope "default") has neither:
+// nobody confirmed any, so a log entry written by hand under that name counts for nothing.
 export function judgeOf(state, scope) {
-  const to = toOf(lastEntry(state, scope, 'approvals')?.to);
+  const to = scope === 'default' ? undefined : toOf(lastEntry(state, scope, 'approvals')?.to);
   return to?.value === 'judge' ? { money: to.money, send: to.send } : { money: 0, send: [] };
 }
 
@@ -217,9 +221,14 @@ export function counts(state, scope, line, marks) {
   return Boolean(stored && !stored.warning && confirmed(state, scope, line, stored.value, marks ?? readMarks()));
 }
 
+// Whether any scope stores an approvals switch, a malformed one included.
+const anyApprovals = (state) => Object.keys(state.switches).some((s) => storedSwitch(state.switches, s, 'approvals'));
 // The value of a line in the first scope that sets it (confirmed), else the default. A stored value that is
 // not ask, auto or off reads as ask there, with storedSwitch()'s warning for the caller to pass on.
 // marks: read once by the caller (read lazily here, on the first switch that is set, when omitted).
+// #1302: approvals takes its default (judge) only while no approvals switch is stored in any scope. With one stored
+// anywhere, whatever its value, a folder no switch in force covers reads ask: a renamed repo, a worktree moved out of it, an
+// emptied folder list or an ended switch never turns a stored ask into the judge.
 export function effective(state, line, scopes, defs = DEFAULTS, marks) {
   for (const scope of scopes) {
     const stored = storedSwitch(state.switches, scope, line);
@@ -231,7 +240,8 @@ export function effective(state, line, scopes, defs = DEFAULTS, marks) {
       if (Date.now() < end) return { value: stored.value, scope, until: isoLocal(end) };
     }
   }
-  if (state.broken && line === 'push') return { value: 'ask', scope: BROKEN };
+  if (state.broken && (line === 'push' || line === 'approvals')) return { value: 'ask', scope: BROKEN };
+  if (line === 'approvals' && anyApprovals(state)) return { value: 'ask', scope: 'default' };
   return { value: defs[line], scope: 'default' };
 }
 
@@ -402,6 +412,24 @@ export function migrateRmDeny() {
   }, MIGRATE_LOCK_MS), MIGRATE_LOCK_MS);
 }
 
+// #1302: approvals is judge by default since 2026-12-23. The session-start hook runs this: the line for Claude to pass on,
+// once per machine (the marker file, made with wx so two sessions starting together tell it once), and only where the
+// default is what holds: '' with an approvals switch stored in any scope, or a safety.json that does not parse. With no
+// marker written (a data folder it cannot write) it throws, and the next session start tries again.
+const judgeToldPath = () => join(dataDir(), 'judge-default-told.json');
+export function judgeDefaultNotice() {
+  const state = readSafety();
+  if (state.broken || anyApprovals(state)) return '';
+  mkdirSync(dataDir(), { recursive: true });
+  try {
+    writeFileSync(judgeToldPath(), `${JSON.stringify({ at: isoLocal(Date.now()) })}\n`, { flag: 'wx' });
+  } catch (err) {
+    if (err.code === 'EEXIST') return '';
+    throw err;
+  }
+  return `onscope: what changed: the approvals switch is now judge by default (it was ask), for the permission requests of onscope workers. A routine request (such as running tests or a commit) now runs at once with no question; a judge, a model called on the user's own Claude plan (it uses their quota), can allow a worker's plain push of its own branch, and a permanent delete that onscope backed up first. A request that itself names production, new real money or sending to other people still waits for the user, and so does everything the judge does not allow. Its limits: what a script does is not seen, so a script or an npm test or build that the worker runs goes at once, even one that deploys, spends or sends; and text a worker writes can fool the judge; every decision is in approvals.jsonl. To turn it off, the user says "set approvals back to ask". Tell the user all of this plainly, once, in their language.`;
+}
+
 // #738: what set's refusals tell Claude to tell the owner, so a typed-back confirm line (meant as yes) is not retried.
 // `lead`: what Claude does next when a yes can count; a worker never takes a yes, so it gets only who can say it.
 // `typed`: the owner message that ended the request held its confirm line (safety-confirm.mjs typedBack).
@@ -454,7 +482,8 @@ function show(args, tidy) {
     const { value, scope, until } = effective(state, line, scopes, DEFAULTS, marks);
     // #738: the default push auto covers only a worker's own branch; say so, so it is not read as "pushes never ask".
     // The default push is auto (DEFAULTS), so the default scope alone picks the line (#890 3).
-    const what = line === 'push' && scope === 'default' ? 'default: own branch only; set push auto to cover other branches' : scope;
+    // approvals ask from the default scope: a stored switch, in another scope or not in force here, keeps the default judge off (#1302).
+    const what = scope !== 'default' ? scope : line === 'push' ? 'default: own branch only; set push auto to cover other branches' : line === 'approvals' && value === 'ask' ? 'default judge off: an approvals switch is stored, listed below' : scope;
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${what}${until ? `, until ${until.slice(0, 16)}` : ''})`);
     if (line === 'approvals' && value === 'judge') {
       const { money, send } = judgeOf(state, scope);
@@ -477,8 +506,8 @@ function show(args, tidy) {
     });
   });
   for (const w of warnings) console.log(w);
-  if (state.broken) console.log(`${safetyPath()} does not parse or has the wrong shape: its switches are not counted, every line is at its default except push, which asks. Fix or remove the file.`);
-  if (marksError && set.length) console.log(`The owner's yes marks cannot be read: ${marksError}. Until that file is fixed, every auto or off switch counts as unconfirmed, so its line is at the next scope or its default; the switches themselves are kept.`);
+  if (state.broken) console.log(`${safetyPath()} does not parse or has the wrong shape: its switches are not counted, every line is at its default except push and approvals, which ask. Fix or remove the file.`);
+  if (marksError && set.length) console.log(`The owner's yes marks cannot be read: ${marksError}. Until that file is fixed, every auto or off switch counts as unconfirmed, so its line is at the next scope or its default (approvals: at ask); the switches themselves are kept.`);
   console.log(set.length ? `Set by the owner:\n${set.join('\n')}` : 'Nothing set by the owner: every line is at its default.');
   if (state.log.length) {
     console.log('History (newest last):');
@@ -620,7 +649,8 @@ function setUnlocked(args, write, key) {
   // another scope's switch with no end is undone by removal too: a copy of it would outlive a later change there (#949 4).
   // Only the default is written back as a value (set refuses a safety.json that does not parse, so no BROKEN scope here).
   const fallback = fromScope === 'default'; // no scope's switch: the value itself goes back
-  const back = !unset && fromScope !== scope && (from === value || fromUntil || !fallback) ? UNSET : from;
+  // The default judge goes back by removal too: a judge switch the owner set would also count what broker.json declares (#1302).
+  const back = !unset && fromScope !== scope && (from === value || fromUntil || !fallback || from === 'judge') ? UNSET : from;
   // A timed auto goes back with its end, never as a plain auto that would not end.
   const backUntil = back === from ? fromUntil?.slice(0, 16) : undefined;
   // A judge goes back with its monthly line and send patterns: they are part of what the owner confirmed.
@@ -669,7 +699,7 @@ function setUnlocked(args, write, key) {
     const oldText = seen ? JSON.stringify(settings, null, 2) : '';
     const newText = JSON.stringify(after, null, 2);
     const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
-    console.log(`${scope}: ${line} ${from} → ${to}${unset ? ` (this scope's ${line} switch is removed; the next scope or the default decides)` : ''} (in ${safetyPath()})`);
+    console.log(`${scope}: ${line} ${from} → ${to}${unset ? ` (this scope's ${line} switch is removed; ${line === 'approvals' && !anyApprovals(next) ? 'no other is stored, so approvals becomes judge, the default, everywhere' : 'the next scope or the default decides'})` : ''} (in ${safetyPath()})`);
     if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
     if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);

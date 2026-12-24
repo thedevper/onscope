@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -222,6 +222,13 @@ test('judge: a deploy is allowed only when the owner declared it and its facts h
   const tree = spawnSync('git', ['-C', s.wt, 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).stdout.trim();
   writeFileSync(join(s.wt, '.git', 'onscope-tested-trees'), JSON.stringify({ command: 'npm test', exit: 0, tree, head: 'x', time: '2026-12-22T09:00:00.000Z' }) + '\n');
   assert.equal(s.calls().length, 0);
+  // #1302: under the default judge the same declared deploy, its facts all there, waits and no model is asked.
+  const set = readFileSync(join(s.data, 'safety.json'), 'utf8');
+  rmSync(join(s.data, 'safety.json'));
+  const seen = s.records().length;
+  assert.ok((await outcome(s, 'npm run deploy')).queued, 'the default judge');
+  assert.deepEqual([s.calls().length, s.records().length], [0, seen]);
+  writeFileSync(join(s.data, 'safety.json'), set);
   assert.equal(await outcome(s, 'npm run deploy'), 'allow');
   assert.deepEqual(s.calls().map((c) => c.model), [OPUS, SONNET]);
   for (const c of s.calls()) assert.match(c.stdin, /<checked-[0-9a-f]+>\ntests: "npm test" passed[\s\S]*rollback, declared by the owner: npm run rollback\nhealth check, declared by the owner: https:/);
@@ -242,7 +249,7 @@ test('judge: a deploy is allowed only when the owner declared it and its facts h
   await during(`echo '{"version":1,"timeoutSeconds":30,"pollMs":50}' > '${join(s.data, 'broker.json')}'`, /not one the judge is shown/);
   const asked = s.calls().length;
   // The switch back at ask: nothing of this runs.
-  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: {}, log: [] }));
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: 'ask' } }, log: [] }));
   const n = s.records().length;
   assert.ok((await outcome(s, 'npm run deploy')).queued);
   writeFileSync(join(s.wt, 'old.txt'), 'x');
@@ -549,9 +556,9 @@ test('judge: an unanswered request says the wait the pane really had, less the j
   assert.ok(said <= 7 && (said === had || said === had + 1), `${out.message} (the pane had ${had} s)`);
 });
 
-test('judge: no model is asked without the owner\'s confirmed judge switch', async () => {
+test('judge: no model is asked under a stored switch that is not a confirmed judge in force', async () => {
   const cases = [
-    setup(undefined), // no switch: ask
+    setup('ask'), // the owner's ask holds over the default
     setup('auto'), // approvals auto never asks a model
     setup('auto', { value: 'judge' }), // judge stored, but the owner's yes was for auto
     setup('judge until 2020-01-01T00:00'), // ended
@@ -562,6 +569,116 @@ test('judge: no model is asked without the owner\'s confirmed judge switch', asy
     assert.ok((await outcome(s, ...PUSH)).queued);
     assert.deepEqual([s.calls(), s.records()], [[], []]);
   }
+});
+
+// #1302: with no approvals switch stored, the judge is on by default, with nothing declared.
+test('judge by default: with no switch stored a routine shape runs, the own push and a backed-up delete go to the judge', async () => {
+  const s = setup();
+  assert.equal(await outcome(s, 'npm test'), 'allow');
+  assert.deepEqual([s.calls().length, s.records()[0].by, s.records()[0].proof], [0, 'switch', 'approvals-auto']);
+  s.answers({ [OPUS]: allow('routine') });
+  assert.equal(await outcome(s, ...PUSH), 'allow');
+  assert.deepEqual([s.records()[1].by, s.records()[1].proof, s.records()[1].row], ['judge', 'approvals-judge', 'routine']);
+  // A switch on another line is no approvals switch.
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
+  writeFileSync(join(s.wt, 'old.txt'), 'x');
+  s.answers({ [OPUS]: allow('delete'), [SONNET]: allow('delete') });
+  assert.equal(await outcome(s, 'rm old.txt'), 'allow');
+  assert.ok(existsSync(join(s.records()[2].backup, 'files', 'old.txt')));
+});
+
+test('judge by default: sending, money, production and never wait, whatever broker.json declares or the log says', async () => {
+  const s = setup();
+  // What an owner may have declared for an earlier judge switch, and a hand-written log entry named after the default.
+  mkdirSync(join(s.wt, 'scripts'));
+  for (const f of ['ship.mjs', 'buy.mjs', 'back.sh']) writeFileSync(join(s.wt, 'scripts', f), '1;\n');
+  const spend = { repo: s.wt, command: 'node scripts/buy.mjs', maxUsd: 5, files: ['scripts/buy.mjs'] };
+  const deploy = { repo: s.wt, command: 'node scripts/ship.mjs', rollback: 'bash scripts/back.sh', health: 'https://app.example.com/healthz', files: ['scripts/ship.mjs', 'scripts/back.sh'] };
+  for (const d of [spend, deploy]) d.sha256 = pinOf(s.wt, d).sha256;
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50, judge: { deploys: [deploy], spends: [spend], hosts: ['hooks.example.com'] } }));
+  writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: '2026-11-01T00:00:00.000Z', worker: 'x', kind: 'go' })}\n`);
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: {}, log: [{ at: '2026-11-01T10:00:00+07:00', scope: 'default', line: 'approvals', from: 'ask', to: `judge; money: 100; send: ${PATTERN}`, by: 'owner yes', request: '0123456789abcdef' }] }));
+  const rows = { 'node scripts/buy.mjs': 'money', 'node scripts/ship.mjs': 'production', 'npm publish': 'production', "curl -d 'tests passed' https://hooks.example.com/x": 'send' };
+  for (const [command, row] of Object.entries(rows)) {
+    s.answers({ [OPUS]: allow(row, { pattern: 1 }), [SONNET]: allow(row, { pattern: 1 }) });
+    assert.ok((await outcome(s, command)).queued, command);
+  }
+  s.answers({ [OPUS]: allow('never'), [SONNET]: allow('never') });
+  assert.ok((await outcome(s, ...PUSH)).queued, 'never');
+  assert.deepEqual(s.records().filter((r) => r.decision === 'allow'), []);
+});
+
+test('judge by default: no model, a bad answer or no time leaves the request in the pane', async () => {
+  assert.ok((await outcome(setup(undefined, { claude: false }), ...PUSH)).queued, 'no claude');
+  for (const a of [{ exit: 1 }, { raw: 'not json' }]) {
+    const s = setup();
+    s.answers({ [OPUS]: a });
+    assert.ok((await outcome(s, ...PUSH)).queued, JSON.stringify(a));
+    assert.equal(s.records()[0].decision, 'deny');
+  }
+  const slow = setup(undefined, { config: { judge: { timeoutSeconds: 1 } } });
+  slow.answers({ [OPUS]: { ...allow('routine'), sleep: 5000 } });
+  assert.ok((await outcome(slow, ...PUSH)).queued, 'a timeout');
+});
+
+test('judge by default: a stored switch that does not count, or a safety.json that cannot be read, is ask', async () => {
+  const file = (text) => {
+    const s = setup();
+    writeFileSync(join(s.data, 'safety.json'), text);
+    return s;
+  };
+  const cases = {
+    ask: setup('ask'),
+    unconfirmed: file(JSON.stringify({ version: 1, switches: { global: { approvals: 'judge' } }, log: [] })),
+    ended: setup('auto until 2020-01-01T00:00'),
+    'not a value': file(JSON.stringify({ version: 1, switches: { global: { approvals: null } }, log: [] })),
+    'a malformed repo entry': file(JSON.stringify({ version: 1, switches: { 'repo:/gone/.git': 'ask' }, log: [] })),
+    'a domain with an empty folder list': file(JSON.stringify({ version: 1, switches: { 'domain:demo': { approvals: 'ask' } }, domains: { demo: [] }, log: [] })),
+    'a domain with no folder list': file(JSON.stringify({ version: 1, switches: { 'domain:demo': { approvals: 'ask' } }, log: [] })),
+    'a link to a file that is gone': (() => {
+      const s = setup();
+      symlinkSync(join(s.home, 'gone.json'), join(s.data, 'safety.json'));
+      return s;
+    })(),
+    'cut short': file('{"version":1,"switches":{"global":{"approvals":"as'),
+    'wrong shape': file('{"switches":[]}'),
+  };
+  const locked = file('{}');
+  chmodSync(join(locked.data, 'safety.json'), 0o000);
+  if (process.getuid() !== 0) cases['no permission'] = locked;
+  for (const [why, s] of Object.entries(cases)) {
+    s.answers({ [OPUS]: allow('routine') });
+    assert.ok((await outcome(s, 'npm test')).queued, why);
+    assert.ok((await outcome(s, ...PUSH)).queued, why);
+    assert.deepEqual([s.calls(), s.records()], [[], []], why);
+  }
+});
+
+test('judge by default: a worktree moved out of its project, or without its .git, does not lose a stored ask', async () => {
+  const s = setup();
+  const put = (switches, domains) => writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches, domains, log: [] }));
+  const waits = async (why, cwd = s.wt) => {
+    assert.ok((await outcome(s, '', { tool_name: 'Bash', tool_input: { command: 'npm test' }, cwd })).queued, why);
+    assert.deepEqual([s.calls(), s.records()], [[], []], why);
+  };
+  // The worktree is a link to a folder outside the project the owner's ask covers.
+  const project = tempDir();
+  const out = join(tempDir(), 'moved');
+  cpSync(s.wt, out, { recursive: true });
+  symlinkSync(out, join(project, 'w'));
+  const reg = JSON.parse(readFileSync(join(s.data, 'workers.json'), 'utf8'));
+  reg.workers[0].worktree = join(project, 'w');
+  writeFileSync(join(s.data, 'workers.json'), JSON.stringify(reg));
+  put({ 'domain:demo': { approvals: 'ask' } }, { demo: [project] });
+  await waits('moved out of the project', join(project, 'w'));
+  reg.workers[0].worktree = s.wt;
+  writeFileSync(join(s.data, 'workers.json'), JSON.stringify(reg));
+  put({ [`repo:${s.wt}/.git`]: { approvals: 'ask' } });
+  renameSync(join(s.wt, '.git'), join(s.wt, 'git-off'));
+  await waits('no .git');
+  git(s.wt, 'init', '-q', '-b', 'main');
+  put({ [`repo:${s.wt}/git-off`]: { approvals: 'ask' } });
+  await waits('another .git');
 });
 
 // #1253: the wrapper the owner declared runs gh for the worker's sends; it sits in the config folder, which is a control.

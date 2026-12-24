@@ -1,12 +1,28 @@
 # The approvals judge
 
-`approvals judge` is a third value of the approvals switch (after `ask` and `auto`). While it is on, a worker's
+`approvals judge` is a value of the approvals switch (beside `ask` and `auto`), and its default since 2026-12-23. While it is on, a worker's
 permission request that `approvals auto` would leave waiting in the master pane goes first to a judge: a model on
 another call, which sees the request and its evidence and allows it or not by the owner's gate table below. Every
 decision is logged. A request the judge does not allow, and every judge failure, waits in the pane as it does today.
 
-The owner turns it on through the safety skill ("let the judge approve workers" → `approvals judge`), with the same
-preview, confirm line and yes as any loosening. Nothing changes until then.
+**The default (#1302).** A machine with no approvals switch stored in any scope runs with the judge on; `safety show` prints
+`judge (default)`, and a session start tells the user once (`judge-default-told.json` in the data folder records it).
+- **What it allows:** a routine request runs at once with no model, as under `auto`; the judge can allow the plain push of
+  the worker's own branch and a permanent delete the broker backed up.
+- **What still waits in the pane:** a request that itself names production, new real money or sending to other people.
+  What a script does is not seen: `node <file>`, `npm test` or `npm run build` in the worktree is a routine shape and runs
+  at once, even when the script deploys, spends or sends ("What a script does" below). The default carries no
+  send pattern, no monthly line and no declared deploy, merge or spend: what `broker.json` declares counts only under a
+  judge switch the owner set ("let the judge approve workers" → `approvals judge`, with the same preview, confirm line
+  and yes as any loosening). The `never` row stays never.
+- **Any stored switch ends the default.** It holds only while no approvals switch is stored in any scope. With one stored
+  anywhere, whatever its value, a folder that no switch in force covers reads `ask`: another repo, a repo that was
+  renamed, a switch that is unconfirmed, malformed or has ended. So does a `safety.json` that cannot be read. To have the
+  judge in those folders too, set `approvals judge` for them or globally. A `safety.json` that is gone holds no switch,
+  so the default applies: losing the file loses a stored `ask`.
+- **Off:** "set approvals back to ask" stores `ask`, which needs no confirm line. Removing the last approvals switch ("remove
+  the approvals switch") brings the default judge back.
+- **Its limits:** what a worker writes can fool the judge, and each call uses the user's own plan quota. Every decision is in `approvals.jsonl`.
 
 ## The gate table (the owner's words, 2026-12-21)
 
@@ -33,7 +49,7 @@ row that is the worker's own plain push; a review, a restart, a scope widening o
 In `scripts/broker.mjs` `serve()`, after every allow path of today (re-offer, own push, go, grant, approvals auto, the
 owner's recorded yes on a held call), `judged()` runs these steps; the code of steps 3 to 8 is `scripts/judge.mjs` (step 3's reader is `scripts/gate.mjs`):
 
-1. **Switch.** The approvals switch in force at the worker's worktree is `judge` (confirmed by the owner, not ended).
+1. **Switch.** The approvals switch in force at the worker's worktree is `judge`: confirmed by the owner and not ended, or the default.
    Otherwise nothing here runs.
 2. **Routine shapes.** A request `scripts/gate.mjs` reads as one of its listed routine shapes is allowed at once, as
    under `approvals auto` (by switch, proof `approvals-auto`). No model is called.
@@ -588,5 +604,5 @@ ride the owner's yes mark, and a request that names those files never reaches th
 - **What a script does.** As under `approvals auto`, a file the worker wrote and then runs is not read.
 - **Requests that never ask.** The broker sees only what Claude Code would ask about.
 
-**Fail closed.** No switch, an ended switch, an unknown value, a missing `claude`, a timeout, an answer that does not
+**Fail closed.** `ask`, an unconfirmed or ended switch, an unknown value, a missing `claude`, a timeout, an answer that does not
 parse, a record that cannot be written: each leaves the request in the pane.

@@ -73,7 +73,7 @@ function setup(quietHours, grants = []) {
   mkdirSync(D, { recursive: true });
   writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-1', session: 'session-worker-1', worktree: WT, started: STARTED }] }));
   writeFileSync(join(D, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 1, pollMs: 50, ...(quietHours !== undefined && { quietHours }) }));
-  writeFileSync(join(D, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
+  writeFileSync(join(D, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask', approvals: 'ask' } }, log: [] })); // approvals ask, stored: the default is judge (#1302).
   writeFileSync(join(D, 'push-grants.jsonl'), grants.map((r) => `${JSON.stringify(r)}\n`).join(''));
   writeFileSync(join(cfg, 'session.jsonl'), '');
   return { D, transcript: join(cfg, 'session.jsonl'), env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg } };

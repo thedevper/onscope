@@ -249,7 +249,8 @@ test('a worker starts from its own settings file: no sandbox block, every push a
   // No sandbox key at all (the worker sandbox is gone, owner 2026-11-27): the owner's own sandbox settings, if any, apply.
   assert.equal(settings.sandbox, undefined);
   // #561: every git push raises a request, so the broker gets it (it allows one the push switch lets run).
-  assert.deepEqual(settings.permissions, { ask: ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)','Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)'] });
+  // #1302: with no approvals switch stored the default judge holds, so git clean asks too: the one call it takes over.
+  assert.deepEqual(settings.permissions, { ask: ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)','Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)', 'Bash(git clean *)', 'Bash(git -C * clean *)'] });
   assert.deepEqual(Object.keys(settings.hooks), ['Stop'], 'the ask guard only: no peer guard, no denial log');
   // #562: the Stop hook runs D's copy of the ask guard, by bare node.
   assert.equal(settings.hooks.Stop[0].hooks[0].command.endsWith(`onscope-ask-guard '${join(D, 'ask-guard.mjs')}'`), true, settings.hooks.Stop[0].hooks[0].command);

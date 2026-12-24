@@ -369,6 +369,8 @@ function live(s, { value = 'judge' } = {}) {
     put('safety.json', { version: 1, switches: { global: { approvals: to } }, log: [{ at, scope: 'global', line: 'approvals', from: 'ask', to, by: 'owner yes', request: 'r1' }] });
     put('safety.confirmed.json', { marks: [{ at, scope: 'global', line: 'approvals', to, request: 'r1', used: true, usedAt: at }] });
   };
+  // #1302: no approvals switch stored, so the judge is on only by default.
+  const unset = () => put('safety.json', { version: 1, switches: {}, log: [] });
   turn(value);
   const env = { ...SEALED, PATH: `${s.bin}:${process.env.PATH}`, HOME: s.home, CLAUDE_CONFIG_DIR: join(s.home, 'cfg'), TMPDIR: s.home };
   const cli = (...a) => spawnSync(process.execPath, [WORKER, ...a], { env, cwd: s.desk, encoding: 'utf8' });
@@ -394,7 +396,7 @@ function live(s, { value = 'judge' } = {}) {
       return req.pushAsks;
     }
   };
-  return { cli, hook, turn, go: (how = 'judged') => cli('--go', 'refund', s.head, '--deploys', how) };
+  return { cli, hook, turn, unset, go: (how = 'judged') => cli('--go', 'refund', s.head, '--deploys', how) };
 }
 
 test('merges: --deploys judged records the judge\'s go, and the broker lets exactly that merge through, once', async () => {
@@ -410,6 +412,8 @@ test('merges: --deploys judged records the judge\'s go, and the broker lets exac
   assert.match(await m.hook(`gh pr merge 7 -R acme/shop -R acme/other --match-head-commit ${s.head}`), /names more than one repo/);
   m.turn('auto');
   assert.match(await m.hook('git push origin feat/x:main'), /switch is no longer judge/);
+  m.unset();
+  assert.match(await m.hook('git push origin feat/x:main'), /judge only by default/, 'the default judge carries no go');
   m.turn('judge');
   const clean = git(s.wt, 'rev-parse', 'HEAD');
   s.commit({ 'src/evil.js': '1\n' });
@@ -423,6 +427,8 @@ test('merges: no go without the switch, the declaration or the evidence; the own
   const s = setup();
   const m = live(s, { value: 'auto' });
   assert.match(m.go().stderr, /switch in .* is not judge.*raises \[อนุมัติ\] merge PR/s);
+  m.unset();
+  assert.match(m.go().stderr, /judge only by default, which gives no go.*raises \[อนุมัติ\] merge PR/s);
   assert.deepEqual([s.rows(), s.calls()], [[], []], 'no decision was made');
   m.turn('judge');
   s.health(500);

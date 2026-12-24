@@ -304,6 +304,7 @@ const startOne = (s, name) => {
 
 test('approvals judge: the brief names the judge\'s calls, the worker\'s settings ask for exactly those, and nothing else changes', () => {
   const s = fx.setup();
+  approvalsTo(s, 'ask');
   const off = fx.briefOf(s, 'refund');
   assert.doesNotMatch(off, /`judge`|\{\{/);
   approvalsTo(s, 'judge; money: 12; send: a test result comment');
@@ -330,8 +331,18 @@ test('approvals judge: with nothing declared only git clean moves; a listed host
   assert.doesNotMatch(briefFile(s, 'refund'), /hooks\.example\.com|npm run render/);
 });
 
+test('approvals judge by default: only git clean moves, whatever broker.json declares', () => {
+  const s = fx.setup();
+  judgeConfig(s, { hosts: ['hooks.example.com'], deploys: [deployOf(s.repo, 'npm run deploy')], merges: [{ ...deployOf(s.repo), command: undefined, deploys: 'the host builds main', rollback: 'revert' }], spends: [{ repo: s.repo, command: 'npm run render', maxUsd: 1, sha256: 'b'.repeat(64) }] });
+  startOne(s, 'refund');
+  assert.deepEqual(asksIn(s, 'refund'), [...PUSH_RULES, ...CLEAN_RULES]);
+  assert.match(briefFile(s, 'refund'), JUDGE);
+  assert.doesNotMatch(briefFile(s, 'refund'), /npm run deploy|hooks\.example\.com|npm run render|A merge that deploys, while approvals/);
+});
+
 test('approvals ask, auto, an unconfirmed judge or a broken judge config keep today\'s brief and ask rules', () => {
   const s = fx.setup();
+  approvalsTo(s, 'ask');
   const off = fx.briefOf(s, 'refund');
   const same = (why) => assert.equal(fx.briefOf(s, 'refund'), off, why);
   approvalsTo(s, 'auto');
@@ -374,6 +385,7 @@ test('a worker of a repo declared with `tests` is given the exact command that r
 
 test('approvals judge: a later start keeps each worker\'s own ask rules, and --rebrief never gives judge words to a session started without them', () => {
   const s = fx.setup();
+  approvalsTo(s, 'ask');
   startOne(s, 'before');
   approvalsTo(s, 'judge');
   startOne(s, 'during');

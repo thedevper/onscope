@@ -16,6 +16,7 @@ function setup({ config, workers } = {}) {
   mkdirSync(data, { recursive: true });
   const reg = workers ?? { version: 1, workers: [{ name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: '/w', thread: 'thread:demo', started: '2026-11-01T10:00:00+07:00' }] };
   writeFileSync(join(data, 'workers.json'), typeof reg === 'string' ? reg : JSON.stringify(reg));
+  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: 'ask' } }, log: [] })); // approvals ask, stored: the default is judge (#1302).
   if (config !== undefined) writeFileSync(join(data, 'broker.json'), typeof config === 'string' ? config : JSON.stringify(config));
   return { home, data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: cfg } };
 }
@@ -525,7 +526,7 @@ test('#782: a chained own push with any step that passes no rule of its own stil
 });
 
 // #766: the owner's approvals auto switch: a routine request is allowed at once and recorded, a gate request still
-// waits in the pane, and with no switch (ask) every request waits.
+// waits in the pane, and with the stored ask of setup() every request waits.
 function approvalsSetup(to) {
   const s = chainSetup();
   // The gate reads a package script from the worktree's package.json.
@@ -572,7 +573,7 @@ test('#766: a push ownPush refuses is not allowed by approvals auto', async () =
   gitT(s.wt, 'config', 'push.default', 'upstream');
   assert.equal(await chainOutcome(s, 'git push origin HEAD'), 'queued');
 });
-test('#766: with no approvals switch, an unconfirmed one, or one whose end has passed, a routine request waits', async () => {
+test('#766: with approvals ask, an unconfirmed switch, or one whose end has passed, a routine request waits', async () => {
   for (const s of [approvalsSetup(), approvalsSetup('auto until 2020-01-01T00:00')]) assert.equal(await chainOutcome(s, 'npm test'), 'queued');
   const s = approvalsSetup('auto');
   rmSync(join(s.data, 'safety.confirmed.json'));

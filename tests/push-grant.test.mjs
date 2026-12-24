@@ -43,7 +43,7 @@ function setup({ grants = [], workers } = {}) {
   writeFileSync(join(data, 'approvals.jsonl'), '');
   writeFileSync(join(data, 'master-session.json'), JSON.stringify({ sessionId: MASTER }));
   // Push asks, so no push runs by the switch and only a grant can let one through.
-  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
+  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask', approvals: 'ask' } }, log: [] })); // approvals ask, stored: the default is judge (#1302).
   writeFileSync(join(data, 'push-grants.jsonl'), grants.map((r) => `${JSON.stringify(r)}\n`).join(''));
   const env = { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg };
   return { data, cfg, queue: join(data, 'queue'), env, transcript: join(cfg, 'projects', '-master', `${MASTER}.jsonl`) };

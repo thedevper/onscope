@@ -186,6 +186,7 @@ test('the head fits the session: a worker goes on with its brief, an adopted or 
 
 test('two starts with the same memory print the same block, facts in a fixed order', () => {
   const { start } = twoDomains();
+  start(); // the first start ever also tells of the judge default, once (#1302)
   const first = start();
   assert.equal(start(), first);
   const order = ['bound fact first', 'bound fact a', 'bound fact b'].map((t) => first.indexOf(t));
@@ -471,6 +472,38 @@ test('the push ask migration reads the record again under its locks: /setup run 
   assert.ok(w.settings().permissions.ask.includes(PUSH_ASK), 'the rule is /setup\'s now');
 });
 
+// #1302: approvals became judge by default: each machine is told once, and only where that default holds.
+test('#1302: the judge default is told once, never to a worker, a compacted session or a machine with an approvals switch', () => {
+  const machine = (safety) => {
+    const home = tempDir();
+    const data = join(home, '.claude', 'onscope');
+    if (safety) {
+      mkdirSync(data, { recursive: true });
+      writeFileSync(join(data, 'safety.json'), typeof safety === 'string' ? safety : JSON.stringify({ version: 1, log: [], switches: safety }));
+    }
+    const say = (env = {}, source = 'startup') => {
+      const r = run('scripts/session-start.mjs', { env: { HOME: home, ...env }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 'test-session' }) });
+      check(r);
+      return JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+    };
+    return { say, told: () => existsSync(join(data, 'judge-default-told.json')) };
+  };
+  const told = /approvals switch is now judge by default/;
+  for (const safety of [undefined, { global: { push: 'ask' } }]) {
+    const m = machine(safety);
+    assert.doesNotMatch(m.say({ ONSCOPE_CLAIM: 'demo-worker' }), told, 'a worker');
+    assert.doesNotMatch(m.say({}, 'compact'), told, 'a compacted session');
+    const said = m.say();
+    for (const part of [told, /routine request .* runs at once/, /push of its own branch/, /permanent delete that onscope backed up/, /request that itself names production, new real money or sending/, /what a script does is not seen, .* even one that deploys, spends or sends/, /text a worker writes can fool the judge/, /uses their quota/, /"set approvals back to ask"/]) assert.match(said, part);
+    assert.doesNotMatch(m.say(), told, 'once');
+  }
+  for (const safety of [{ global: { approvals: 'ask' } }, { 'repo:/w/demo/.git': { approvals: 'auto' } }, { global: 'ask' }, '{ not json']) {
+    const m = machine(safety);
+    assert.doesNotMatch(m.say(), told, JSON.stringify(safety));
+    assert.equal(m.told(), false, 'nothing recorded: it is told if that switch goes');
+  }
+});
+
 // #702: the rm-trash mod is gone; an install whose /setup ran before it gets the Bash(rm *) deny rule /setup now writes.
 const RM_DENY = 'Bash(rm *)';
 
@@ -537,6 +570,7 @@ test('a machine with no /setup record is told no rm deny rule holds, and how to 
 test('a session whose record does not hold the push ask rule never loads safety.mjs for it', () => {
   const preload = { NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'log-safety-load.mjs')}` };
   const none = oldDefault({ ours: false });
+  writeFileSync(join(none.cfg, 'onscope', 'judge-default-told.json'), '{}'); // told already (#1302)
   const res = none.raw({ env: preload });
   check(res);
   assert.doesNotMatch(res.stderr, /safety\.mjs loaded/);

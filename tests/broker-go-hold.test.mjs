@@ -37,6 +37,7 @@ function setup({ approvals = [], others = [], defaultBranch = 'main' } = {}) {
   const workers = [{ name: 'worker-1', session: SESSION, worktree: wt, thread: 'thread:demo', branch: 'fix/demo', started }, ...others];
   writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers }));
   writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 30, pollMs: 50 }));
+  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: 'ask' } }, log: [] })); // approvals ask, stored: the default is judge (#1302).
   writeFileSync(join(data, 'approvals.jsonl'), approvals.map((r) => `${JSON.stringify(r)}\n`).join(''));
   return { wt, data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg } };
 }

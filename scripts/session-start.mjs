@@ -211,7 +211,13 @@ let noSetup = '';
 try {
   if (!process.env.ONSCOPE_CLAIM && !existsSync(setupStatePath()) && !rmDenied(input.cwd)) noSetup = `onscope: /setup has not run on this machine, so no Bash(rm *) deny rule holds and a plain rm deletes outright. Move user files to the Trash: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`). If the user asks about onscope's safety lines, offer /setup.\n\n`;
 } catch {}
-let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${noSetup}${rules}`;
+// #1302: approvals is judge by default: told once per machine (safety.mjs judgeDefaultNotice), ahead of the rules as above,
+// and not in a worker or a compacted session, where the line would never reach the owner.
+let judgeNote = '';
+try {
+  if (input.source !== 'compact' && !process.env.ONSCOPE_CLAIM && !existsSync(join(dataDir(), 'judge-default-told.json'))) judgeNote = (await import('./safety.mjs')).judgeDefaultNotice();
+} catch {}
+let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${noSetup}${judgeNote && `${judgeNote}\n\n`}${rules}`;
 try {
   const memory = resume(input);
   if (memory) context += `\n\n${memory}`;

@@ -689,7 +689,9 @@ async function judgedStop(lib, input, worker, D, sent) {
   const go = unspentGo(lib, D, worker, () => {});
   let why = '';
   if (go?.deploys === JUDGED) {
-    why = (await approvalsHere(input, worker))?.value === 'judge' ? goStop(go, { worktree: worker.worktree, sent, merges: () => configOf(judgeCfg(D)).merges, deadline: Date.now() + 20_000 }) : `the approvals switch is no longer judge, so the judged go ${go.id} carries no merge: ask the master for a new --go`;
+    const a = await approvalsHere(input, worker);
+    // #1302: the default judge gives no go, so it carries none that an earlier switch gave.
+    why = a?.value === 'judge' && a.scope !== 'default' ? goStop(go, { worktree: worker.worktree, sent, merges: () => configOf(judgeCfg(D)).merges, deadline: Date.now() + 20_000 }) : `the approvals switch is no longer judge, or is judge only by default, so the judged go ${go.id} carries no merge: ask the master for a new --go`;
   }
   return (now) => (now.deploys !== JUDGED ? '' : now.id === go?.id ? why : `the go changed to ${now.id} meanwhile: run the merge again`);
 }
@@ -1060,19 +1062,17 @@ async function ofDeclared(input, D) {
   const { deploys, spends } = configOf(judgeCfg(D));
   return namesDeclared(input, [...deploys, ...spends]);
 }
-// The approvals switch in force at the worker's worktree and the gate the request hits there, or undefined when no
-// scope holds an auto or judge switch or the worker has no worktree.
+// The approvals switch in force at the worker's worktree (#1302: judge, scope "default", with none stored) and the gate
+// the request hits there, or undefined when it is ask or the worker has no worktree.
 async function approvalsHere(input, worker) {
-  const { defaults, effective, readSafety, scopesFor } = await import('./safety.mjs');
-  const state = readSafety();
-  // No approvals switch anywhere (the default ask): no git reads for the scopes.
-  if (!Object.values(state.switches ?? {}).some((v) => v?.approvals === 'auto' || v?.approvals === 'judge')) return undefined;
   // The worktree is what the gate reads as inside; without one there is nothing to read the request against.
   if (typeof worker.worktree !== 'string' || !worker.worktree) return undefined;
-  const { gateOf } = await import('./gate.mjs');
-  const gate = gateOf({ ...input, root: worker.worktree });
+  const { defaults, effective, readSafety, scopesFor } = await import('./safety.mjs');
+  const state = readSafety();
   const { value, scope } = effective(state, 'approvals', scopesFor(worker.worktree, {}, state), defaults());
-  return { state, gate, value, scope };
+  if (value === 'ask') return undefined;
+  const { gateOf } = await import('./gate.mjs');
+  return { state, gate: gateOf({ ...input, root: worker.worktree }), value, scope };
 }
 
 const WRAPPER = 'the gh wrapper changed while the judge was asked';
@@ -1100,6 +1100,8 @@ async function judged(call, worker, D, { held, asks, deadline }) {
     input = lib.unwrapped(call, config.ghWrapper);
     if (input !== call) a.gate = `sending to other people, through the gh wrapper the owner declared and pinned (${config.ghWrapper.path})`;
     const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: config.deploys, spends: config.spends });
+    // #1302: a declaration counts only under a judge switch the owner set, never under the default one.
+    if (a.scope === 'default' && (seen.deploy || seen.spend)) seen.stop = 'a declared deploy or spend needs an approvals judge switch the owner set, and this one is the default';
     if (seen.stop) {
       process.stderr.write(`onscope broker: the judge was not asked (${seen.stop})\n`);
       return false;

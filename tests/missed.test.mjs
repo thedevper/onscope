@@ -21,6 +21,7 @@ function setup() {
   writeFileSync(join(D, 'pane-events.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), kind: 'poll.alive', master: MASTER })}\n`);
   writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-1', session: 'session-worker-1', worktree: home, started: '2026-11-01T10:00:00+07:00' }] }));
   writeFileSync(join(D, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 1, pollMs: 50 }));
+  writeFileSync(join(D, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: 'ask' } }, log: [] })); // approvals ask, stored: the default is judge (#1302).
   const env = { HOME: home, CLAUDE_CONFIG_DIR: config, ONSCOPE_MASTER: 'set' };
   const prompt = (session = MASTER) => run('skills/master/scripts/pane-watch.mjs', { env, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, prompt: 'status' }) });
   return { D, env, prompt };
