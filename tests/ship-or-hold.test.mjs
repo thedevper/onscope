@@ -5,8 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { addedLines, askTask, beyondYes, holdTask, isAnswer, joinTask, landTask, laterAnswer, voidRow, SHIP_HOLD, SHIP_YES, startTask, takesShipBack, wordOn } from '../skills/master/scripts/lib/ship.mjs';
-import { goVoid, sameTask, saidByOwner } from '../skills/master/scripts/lib/approve.mjs';
+import { addedLines, askTask, beyondYes, holdTask, isAnswer, joinTask, landTask, laterAnswer, putBack, voidRow, SHIP_HOLD, SHIP_YES, startTask, takesShipBack, wordOn } from '../skills/master/scripts/lib/ship.mjs';
+import { goVoid, laterTagAnswer, sameTask, saidByOwner } from '../skills/master/scripts/lib/approve.mjs';
 import { ROOT } from './helpers.mjs';
 import { adopt, AS_WORKER, listAgents, NO_THREAD, ownSession, pressRows, run, setup, threadFile, WORKER, workers } from './lib/worker-fixture.mjs';
 
@@ -166,8 +166,8 @@ function world({ line = 'a customer can ask for a refund', ask = true, start: be
   t.start = (name = 'refund') => sh(['--repo', s.repo, '--name', name, ...NO_THREAD]);
   // What the broker answers the worker's merge call; one it does not allow waits in the pane, here for a second.
   writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.data, 'broker.json'), 'utf8')), timeoutSeconds: 1, pollMs: 50 }));
-  t.merge = (head = t.head) => {
-    const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'broker.mjs')], { env: s.env, encoding: 'utf8', timeout: 60_000, input: JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: w().session, cwd: tree, tool_name: 'Bash', tool_input: { command: `gh pr merge 12 --match-head-commit ${head}` } }) });
+  t.merge = (head = t.head, command = `gh pr merge 12 --match-head-commit ${head}`) => {
+    const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'broker.mjs')], { env: s.env, encoding: 'utf8', timeout: 60_000, input: JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: w().session, cwd: tree, tool_name: 'Bash', tool_input: { command } }) });
     return /"behavior":\s*"allow"/.test(r.stdout) ? 'allow' : r.stdout;
   };
   t.edit = (fn) => writeFileSync(join(s.data, 'approvals.jsonl'), t.records().map((r) => `${JSON.stringify(fn(r))}\n`).join(''));
@@ -1182,4 +1182,208 @@ test('an order loses to any word of the owner\'s given after it, whichever is re
   t.end();
   t.say([...typed, { type: 'user', timestamp: ago(1000), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't9', is_error: true, content: "The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nnot that one, invoice" }] }, toolUseResult: 'User rejected tool use' }]);
   t.noShip(/said "not that one, invoice" after/);
+});
+
+// #1201, the leftovers of the merge go and the ship order.
+test('#1201: a go carries its own PR alone, into the base it was given for', () => {
+  const t = world({ ask: false });
+  assert.equal(t.go('no').code, 0);
+  const pin = `--match-head-commit ${t.head}`;
+  for (const [command, why] of [
+    [`gh pr merge 13 ${pin}`, /is for PR #12/],
+    [`gh pr merge https://github.com/${GH}/pull/13 ${pin}`, /is for PR #12/],
+    [`gh pr merge feat/other ${pin}`, /is for PR #12/],
+    [`gh pr merge 12 -R acme/other ${pin}`, /is for PR #12 of acme\/demo-api/],
+    [`gh api -X PUT repos/${GH}/pulls/13/merge -f sha=${t.head}`, /is for PR #12/],
+    [`gh pr merge 12 -R https://github.com/acme/other ${pin}`, /is for PR #12 of acme/],
+    [`gh pr merge --squash #12 ${pin}`, /a comment to the shell/], // it would merge the current branch's PR, with no pin
+  ]) assert.match(t.merge(t.head, command), why, command);
+  t.gh(t.head, { pull: { state: 'open', base: { ref: 'develop' } } });
+  assert.match(t.merge(), /PR #12 goes into develop now, not main/);
+  t.gh(t.head, { down: true });
+  assert.match(t.merge(), /base of PR #12 could not be read/);
+  t.gh(t.head);
+  assert.equal(t.merge(t.head, `gh pr merge 12 -R https://github.com/${GH}.git ${pin}`), 'allow', 'none of those spent the go');
+  assert.notEqual(t.merge(), 'allow');
+});
+
+test('#1201: a yes another go took while this one was read ships nothing more', () => {
+  const t = world();
+  t.yes();
+  const gh = join(t.s.bin, 'gh');
+  const file = join(t.s.data, 'ready.json');
+  const taken = join(t.s.home, 'taken.json');
+  writeFileSync(taken, JSON.stringify({ version: 1, tasks: t.rows().map((x) => ({ ...x, sent: { pr: 11, at: ago(0) } })) }));
+  writeFileSync(gh, readFileSync(gh, 'utf8').replace('#!/bin/sh\n', `#!/bin/sh\ncase "$*" in *"/check-runs"*) cp "${taken}" "${file}";; esac\n`));
+  t.refused(/the owner's yes .* was used for PR #11 while this go was read/);
+  assert.equal(t.rows()[0].sent.pr, 11);
+});
+
+test('#1201: a no recorded later wins though the clock stepped back', () => {
+  const t = world();
+  t.yes();
+  const later = (r) => (r.id === t.id && r.kind === 'question' ? { ...r, at: ago(-600_000), promptAt: ago(-1000) } : r);
+  t.edit(later);
+  append(t.s, answer(t.id, { at: ago(3 * DAY), promptAt: undefined, decision: 'deny', choice: SHIP_HOLD }));
+  t.refused(/the last word on .* is a hold/);
+  // The same for a hold, whose line is dated before the yes.
+  const h = world();
+  h.yes();
+  h.edit((r) => (r.id === h.id && r.kind === 'question' ? { ...r, promptAt: ago(-4000) } : r));
+  h.sh(['--hold', 'refund']);
+  h.refused(/holds for the owner's word: .*hold/);
+  const x = { id: 'a-1', names: ['refund'], repoPath: '/r' };
+  const go = { id: 'go-1', kind: 'go', worker: 'refund', repoPath: '/r', at: ago(1000) };
+  const hold = voidRow(x, { at: ago(DAY), worker: 'refund' });
+  assert.match(goVoid(go, [go, hold]), /is void/);
+  assert.equal(goVoid(go, [hold, go]), '', 'one from before it');
+});
+
+test('#1201: --ship prints every PR it can, a row with no start by hand, and the check of HEAD', () => {
+  const t = listed();
+  t.order('ship refund');
+  assert.match(t.sh(['--ship']).stdout, /'--destination=[^']*check that git rev-parse HEAD is the commit of origin\/feat\/refund/);
+  const [row] = t.rows();
+  t.editRows((x) => ({ ...x, ready: { ...x.ready, start: undefined } }));
+  const out = t.sh(['--ship']).stdout;
+  assert.match(out, /1\. refund PR #12 of .*start it by hand.*feat\/refund/);
+  assert.ok(out.includes(t.s.repo), out);
+  // A row that cannot be read is left out before its yes is recorded, and the next one still ships.
+  const bad = { ...row, id: 'a-00000bad', names: ['broken'], branches: ['feat/broken'], own: ['feat/broken'], prs: [], ready: { ...row.ready, worker: 'broken', head: undefined, branch: 'feat/broken' } };
+  writeFileSync(join(t.s.data, 'ready.json'), JSON.stringify({ version: 1, tasks: [bad, { ...row, prs: [12] }] }));
+  t.order('ship broken, refund');
+  const was = t.orders().length;
+  const two = t.sh(['--ship']).stdout;
+  assert.match(two, /left out, tell the owner: broken PR #12: .*could not be read/);
+  assert.match(two, /1\. refund PR #12/);
+  assert.equal(t.orders().length, was + 1);
+  writeFileSync(join(t.s.data, 'ready.json'), JSON.stringify({ version: 1, tasks: [{ ...bad, ready: { ...bad.ready, at: { toString: 1 } } }, row] }));
+  assert.match(t.sh(['--ready']).stdout, /broken PR #12.*READ FAILED[^\n]*\nrefund PR #12 .*checks green/);
+});
+
+test('#1201: a lost ready.json is no empty list while hold lines stand', () => {
+  const t = world({ ask: false });
+  t.sh(['--hold', 'refund']);
+  renameSync(join(t.s.data, 'ready.json'), join(t.s.home, 'lost.json'));
+  for (const args of [['--go', 'refund', t.head, '--deploys', 'no'], ['--ready'], ['--ship']]) {
+    const r = t.run(args);
+    assert.equal(r.code, 1, args[0]);
+    assert.match(r.stderr, /ready\.json is gone/, args[0]);
+  }
+  assert.equal(t.gos().length, 0);
+});
+
+test('#1201: a hold keeps the PR\'s number, so a renamed branch is still held', () => {
+  const t = world({ ask: false });
+  t.end();
+  t.start();
+  t.sayOwn([]);
+  t.sh(['--hold', 'refund']);
+  assert.deepEqual(t.rows()[0].prs, [12]);
+  t.end();
+  t.git(t.tree, 'branch', '-m', 'feat/renamed');
+  t.git(t.tree, 'switch', '-q', '--detach');
+  t.gh(t.head, { ref: 'feat/renamed' });
+  t.start('other');
+  for (const how of ['no', 'judged']) t.refused(/holds for the owner's word: .*hold/, how, t.head, 'other');
+  // GitHub down: the hold stands, and says what it does not know.
+  t.gh(t.head, { down: true });
+  assert.match(t.sh(['--hold', 'other']).stdout, /other is on hold .*PR's number could not be read/);
+});
+
+test('#1201: a held PR merged by hand takes its hold with it, seen by --ready or --land', () => {
+  const t = listed();
+  const merged = (at) => t.gh(t.head, { pull: { state: 'closed', merged: true, merged_at: at } });
+  const rows = t.rows();
+  merged(ago(DAY));
+  assert.match(t.sh(['--ready']).stdout, /merged on GitHub: off the list now, its hold stays/);
+  assert.ok(t.rows()[0].heldAt, 'held after that merge: it is about the next PR');
+  writeFileSync(join(t.s.data, 'ready.json'), JSON.stringify({ version: 1, tasks: rows }));
+  merged(ago(-1000));
+  assert.match(t.sh(['--ready']).stdout, /merged on GitHub: off the list now, and its hold with it/);
+  assert.deepEqual(t.rows(), []);
+  const l = world({ ask: false });
+  assert.equal(l.go('no').code, 0);
+  l.sh(['--hold', 'refund']);
+  while (Date.now() < Date.parse(l.rows()[0].heldAt) + 1100);
+  l.git(l.tree, 'commit', '-q', '--amend', '--no-edit');
+  l.git(l.tree, 'push', '-q', l.bare, 'HEAD:main');
+  l.sh(['--land', 'refund']);
+  assert.deepEqual(l.rows(), []);
+  // A merge the guard saw is dated by its go: the commit's own date is the worker's to write.
+  const d = world({ ask: false });
+  assert.equal(d.go('no').code, 0);
+  assert.equal(d.merge(), 'allow');
+  const future = spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD^', '-m', 'x'], { cwd: d.tree, encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: ago(-DAY) } }).stdout.trim();
+  d.git(d.tree, 'push', '-q', d.bare, `${future}:main`);
+  d.sh(['--hold', 'refund']);
+  assert.match(d.sh(['--land', 'refund']).stdout, /still open under its name/);
+});
+
+test('#1201: a held PR merged into another base than its own keeps its hold', () => {
+  const t = listed();
+  t.gh(t.head, { pull: { state: 'closed', merged: true, merged_at: ago(-1000), base: { ref: 'staging' } } });
+  assert.match(t.sh(['--ready']).stdout, /merged into staging on GitHub: off the list now, its hold stays/);
+  t.gh(t.head);
+  t.again();
+  t.refused(/holds for the owner's word/, 'no');
+});
+
+test('#1201: a merge yes on a line before the hold is from before it, whatever its time says', () => {
+  const t = world({ ask: false });
+  const what = 'merge PR #12 into main (deploys to live)?';
+  const id = /refund (a-[0-9a-f]{8}) question/.exec(t.sh(['--ask', 'refund', what, 'merge', 'not yet']).stdout)[1];
+  const yes = (ms) => ({ at: ago(ms), worker: 'refund', id, kind: 'question', what: `[อนุมัติ] ${what} [merge | not yet]`, decision: 'allow', choice: 'merge', by: 'owner', via: 'pane', promptAt: ago(ms) });
+  append(t.s, yes(-3000));
+  t.sh(['--hold', 'refund']);
+  while (Date.now() < Date.parse(t.records().find((r) => r.id === id).at) + 5); // the clock has caught up with the yes
+  t.refused(/is a hold.*and the yes .* is from before that/, id);
+  append(t.s, yes(0));
+  assert.equal(t.go(id).code, 0, 'one recorded after the hold ships it');
+});
+
+test('#1201: an order dated after now ships nothing: a hold since may be dated before it', () => {
+  const t = listed();
+  t.say([t.typed('add refunds', ago(DAY)), t.typed('ship refund', ago(-60_000))]);
+  t.sh(['--hold', 'refund']);
+  t.noShip(/the clock was set back/);
+});
+
+test('#1201: a tag answer recorded later as a no ends a yes dated ahead of it', () => {
+  const a = { decision: 'allow', at: ago(-4000) };
+  const no = { decision: 'deny', at: ago(0) };
+  const when = (r) => Date.parse(r.at);
+  assert.equal([a, no].reduce(laterTagAnswer(when), undefined), no);
+  assert.equal([no, a].reduce(laterTagAnswer(when), undefined), a);
+});
+
+test('#1201: a ready.json put back from a backup gets the holds recorded since as held', () => {
+  const t = world({ ask: false });
+  const file = join(t.s.data, 'ready.json');
+  t.sh(['--ship-ask', 'invoice', 'an invoice is sent by mail', '--repo', t.s.repo]);
+  const backup = readFileSync(file);
+  t.sh(['--hold', 'refund']);
+  writeFileSync(file, backup);
+  const r = t.run(['--go', 'refund', t.head, '--deploys', 'no']);
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stderr, /is older than .*refund/);
+  assert.match(r.stderr, /holds for the owner's word: .*hold/);
+  assert.equal(t.rows().filter((x) => x.heldAt).length, 1, 'and kept');
+  // A row held in the backup, let out and held again since: the later hold counts, and it is said.
+  const x = { id: 'a-1', heldAt: ago(3 * DAY) };
+  const line = (ms, over) => ({ ...voidRow({ id: 'a-1', names: ['refund'], repoPath: '/r' }, { at: ago(ms), worker: 'refund' }), ...over });
+  const put = (rows, lines) => ((g) => [g.tasks.map((y) => y.heldAt), g.back.length])(putBack(rows, lines, ago(3 * DAY)));
+  const late = line(DAY);
+  assert.deepEqual(put([x], [late]), [[late.at], 1]);
+  assert.deepEqual(put([x], [line(4 * DAY)]), [[x.heldAt], 0], 'a line from before the file was written');
+  assert.equal(putBack([x], [line(3 * DAY - 100)], ago(3 * DAY)).back.length, 0, 'the line the file was written with');
+  assert.equal(putBack([{ id: 'a-1' }], [line(DAY, { asked: true })], ago(3 * DAY)).back.length, 0, 'asked again, and there');
+  assert.equal(putBack([], [late], undefined).back.length, 0, 'a file that cannot tell');
+  // A row taken away in the ordinary way does not come back.
+  t.gh(t.head);
+  const l = listed();
+  l.gh(l.head, { pull: { state: 'closed', merged: true, merged_at: ago(-1000) } });
+  l.sh(['--ready']);
+  const again = l.run(['--ready']);
+  assert.deepEqual([again.stdout, again.stderr], ['nothing is held for production\n', '']);
 });

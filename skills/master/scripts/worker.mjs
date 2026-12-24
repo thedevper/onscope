@@ -129,9 +129,9 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, DENIAL_FROM, messageNudge, relayOf, reportNudge, startWith, wakeWith } from '../../../scripts/lib/own-texts.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
-import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, ownersLast, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter, saidByOwner, SHIP, goVoid, sameRepo, sameTask, approves } from './lib/approve.mjs';
+import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, noSince, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, ownersLast, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter, saidByOwner, SHIP, goVoid, sameRepo, sameTask, approves } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
-import { addedLines, askTask, beyondYes, holdTask, isAbout, isAnswer, joinTask, laterAnswer, landTask, prsIn, READY_FILE, startTask, voidRow, wordOn, SHIP_DAYS, SHIP_MS, SHIP_YES, shipOrder, shipQuestion, takesShipBack } from './lib/ship.mjs';
+import { addedLines, askTask, beyondYes, datedBack, holdTask, isAbout, isAnswer, joinTask, laterAnswer, landTask, prsIn, putBack, READY_FILE, startTask, voidRow, wordOn, SHIP_DAYS, SHIP_MS, SHIP_YES, shipOrder, shipQuestion, takesShipBack } from './lib/ship.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
@@ -1882,12 +1882,19 @@ async function go(name, [rev, ...more]) {
   // #1278: for --land, once the head itself is on the default branch: where the PR's change starts, as last fetched.
   const mergeBase = quiet(() => git(['-C', w.worktree, 'merge-base', head, pr ? `origin/${into}` : 'origin/HEAD']), undefined);
   if (mergeBase && mergeBase !== head) rec.mergeBase = mergeBase;
+  // One yes, one PR: marked under the lock before the go is recorded, so of two gos read in the same moment the second finds it used (#1201).
+  let used = '';
+  if (deploys === SHIP) setReady((tasks) => {
+    const now = (x) => tasks.find((y) => y.id === x.id);
+    const lost = asked.map((s) => s.x).find((x) => early.uses.includes(x.id) && (!now(x) || (now(x).sent?.pr !== x.sent?.pr && now(x).sent?.pr !== pr)));
+    if (lost) used = `the owner's yes ${lost.id} was ${now(lost)?.sent ? `used for PR #${now(lost).sent.pr}` : 'closed'} while this go was read: run --go again`;
+    return used ? tasks : tasks.map((x) => (early.uses.includes(x.id) ? { ...x, sent: { pr, at: rec.at } } : x));
+  });
+  if (used) fail(`no go: ${used}`);
   if (deploys === JUDGED) judgedGo(w, head, rec);
   else recordApproval(D, rec);
   const gone = goVoid(rec, transcriptEntries(join(D, APPROVALS_FILE)));
   if (gone) fail(`no go: ${gone}`);
-  // One yes, one PR.
-  if (deploys === SHIP) setReady((tasks) => tasks.map((x) => (early.uses.includes(x.id) ? { ...x, sent: { pr, at: rec.at } } : x)));
   const pinned = `gh pr merge ${pr ?? '<n>'} --match-head-commit ${head}`;
   const onWhat = deploys === SHIP ? `the owner's yes to ship it (${early.ship.id})` : deploys === FULL_CONTROL ? 'FULL CONTROL' : deploys === JUDGED ? `the approvals judge's go, within ${GO_MS / 60_000} minutes and with exactly these files` : `the owner's yes ${deploys}`;
   const line = (rule) => `This is your go line: you may ${pushes ? `push to ${into}` : 'merge'} now, and you run it yourself at once. Merge by ${rule}; ${pushes ? `its final push is git push origin ${branch}:${into}, or ${pinned} where the repo merges on GitHub` : `its merge is ${pinned}, into ${into}, and no push to that base`}${deploys === 'no' ? '' : `. It deploys to live on ${onWhat}`}.`;
@@ -1995,6 +2002,9 @@ function land(name) {
   let main;
   let ref;
   let merged;
+  // The merge's time, for a hold set before it. The commit's own date is read only for a merge the guard did not see (by hand, by a
+  // script): the worker can write that date, and on a merge it did see nothing was held between the go and it.
+  let when = go.at;
   let note = '';
   try {
     main = mainTree(w.repoPath ?? w.worktree);
@@ -2031,6 +2041,7 @@ function land(name) {
       merged = same.find((c) => !others(c).length);
       if (!merged) no(`${names(others(same[0]))} landed before its merge ${same[0].slice(0, 12)} and the reviewed head never held it, so this merge may have undone it: tell the owner, and have ${name} send the fix`);
     }
+    if (!spent) when = new Date(Math.max(Date.parse(go.at), 1000 * Number(at('log', '-1', '--format=%ct', merged)))).toISOString();
     const after = (...paths) => git(['-C', main, '--literal-pathspecs', 'log', '--first-parent', '--format=%h %s', `${merged}..${ref}`, ...paths]).split('\n').filter(Boolean);
     const touched = after('--', ...files);
     if (touched.length) no(`later commit${touched.length > 1 ? 's change' : ' changes'} its files on ${ref}: ${names(touched)}: read them first`);
@@ -2061,8 +2072,8 @@ function land(name) {
     no(String(err.stderr || err.message).trim().split('\n')[0].slice(0, 300));
   }
   process.stdout.write(`${name}'s merge is ${merged.slice(0, 12)} on ${ref}, with the change of the reviewed head ${go.head.slice(0, 12)}; ${main} is at ${ref}\n${note}`);
-  // #1327: merged, so the ship questions about that branch are over. Any other of its name stays open, and so does one held since the go.
-  const left = setReady((tasks) => landTask(tasks, { repoPath: w.repoPath, github: originOf(w.repoPath), branch: go.branch ?? w.branch, pr: go.pr, at: go.at })).filter((x) => sameTask(x, seenAt(w)));
+  // #1327: merged, so the ship questions about that branch are over. Any other of its name stays open, and so does one held since the merge.
+  const left = setReady((tasks) => landTask(tasks, { repoPath: w.repoPath, github: originOf(w.repoPath), branch: go.branch ?? w.branch, pr: go.pr, at: go.at, merged: when })).filter((x) => sameTask(x, seenAt(w)));
   if (left.length) process.stdout.write(`still open under its name, for work not merged: ${left.map((x) => `${x.id} ("${plain(x.line || 'held')}")`).join(', ')}\n`);
   for (const step of ['--reported', '--end']) {
     const r = spawnSync(process.execPath, [SELF, step, name], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES });
@@ -2156,15 +2167,31 @@ function tagGo(w, commit, tag) {
 const asksShip = (id) => transcriptEntries(join(D, ASKS_FILE)).some((r) => r?.id === id && r.ship);
 const READY = join(D, READY_FILE);
 function ready() {
-  if (!existsSync(READY)) return [];
-  const { tasks } = readJson(READY) ?? {};
+  // #1201: the file is written before any hold's line and never removed, so a line without it is a list that was lost.
+  const lines = [];
+  eachLine(join(D, APPROVALS_FILE), (l) => {
+    const r = l.includes(`"${SHIP}"`) && quiet(() => JSON.parse(l), null);
+    if (r?.kind === SHIP && r.decision === 'deny') lines.push(r);
+  });
+  if (!existsSync(READY)) {
+    const held = lines.at(-1);
+    if (held) throw new Error(`${READY} is gone, and ${APPROVALS_FILE} holds PRs kept for the owner's word (the last: ${held.worker}, ${held.id}). Put it back from a backup; with none, ask the owner which PRs still wait, write {"version":1,"tasks":[]} there, and --hold each one's worker, started again where it has ended`);
+    return [];
+  }
+  const { tasks, written } = readJson(READY) ?? {};
   if (!Array.isArray(tasks)) throw new Error(`${READY} could not be read as the ready list`);
-  return tasks;
+  const got = putBack(tasks, lines, written);
+  if (got.back.length && !toldBack) {
+    toldBack = true;
+    process.stderr.write(`${READY} is older than ${got.back.length} hold or ask line${got.back.length > 1 ? 's' : ''} of ${APPROVALS_FILE} (put back from a backup?), so each counts as held: ${plain(got.back.map((r) => `${r.worker} ${r.id} (${r.at})`).join(', '))}\n`);
+  }
+  return got.tasks;
 }
+let toldBack = false;
 const setReady = (fn) => withLock(READY, () => {
   const was = ready();
   const tasks = fn(was);
-  if (was.length || tasks.length) writeJsonAtomic(READY, { version: 1, tasks });
+  if (was.length || tasks.length) writeJsonAtomic(READY, { version: 1, written: new Date().toISOString(), tasks });
   return tasks;
 });
 // origin's owner/name on GitHub, in small letters, or undefined: a second registered clone of a repo is that repo (lib/approve.mjs, sameRepo).
@@ -2179,7 +2206,7 @@ function shipAnswer(x, pr) {
   eachLine(file, (l) => {
     if (!l.includes(x.id) && !l.includes('"allow"')) return;
     const r = quiet(() => JSON.parse(l), null);
-    if (isAnswer(r, x, pr)) rec = laterAnswer(rec, r);
+    if (isAnswer(r, x, pr) || datedBack(r, x, rec)) rec = laterAnswer(rec, r);
   });
   return rec;
 }
@@ -2230,7 +2257,8 @@ function shipYes(w, asked, { pr, branch }) {
   let read = 0;
   for (const { x, yes } of mine) {
     const age = Date.now() - Date.parse(yes.promptAt);
-    if (!(age >= -5000 && age < SHIP_MS)) return { why: `the owner's yes ${x.id} is from ${yes.promptAt}, over ${SHIP_DAYS} days old` };
+    if (!(age < SHIP_MS)) return { why: `the owner's yes ${x.id} is from ${yes.promptAt}, over ${SHIP_DAYS} days old` };
+    if (age < 0) return { why: `the owner's yes ${x.id} is dated ${yes.promptAt}, after now: the clock was set back, so a hold since it may read as older` };
     const stop = shipStop(w, x, yes, pr);
     if (stop.why) return stop;
     read = Math.max(read, stop.read);
@@ -2334,13 +2362,17 @@ const startOf = (w) => ({
   type: /^(feat|fix|hotfix|release|chore)\//.exec(w.branch ?? '')?.[1],
 });
 // The line that starts the worker of a held PR again: the start must stand, so its model is one today's proposal lets it run on.
-function shipStart(r, sid) {
-  const destination = `PR #${r.pr} is on the branch ${plain(r.branch)}: work there (git fetch origin, then git switch to it where the worktree is on another). Take origin/${plain(r.base)} into it, run its checks, push and report the head; change nothing else`;
+// A row that kept no start, or one no line can be made of, is started by hand from what the row says.
+function shipStart(r, sid, repoPath) {
+  const branch = plain(r.branch);
+  const destination = `PR #${r.pr} is on the branch ${branch}: work there (git fetch origin, then git switch to it where the worktree is on another). Before any work check that git rev-parse HEAD is the commit of origin/${branch}, the head of the PR; where it is not, git merge --ff-only origin/${branch}, and if that fails stop and report it. Take origin/${plain(r.base)} into it, run its checks, push and report the head; change nothing else`;
+  const byHand = `start it by hand (its row keeps no start that can be printed): a worker named ${plain(r.worker)} in ${plain(repoPath)}, told: ${destination}`;
+  if (!r.start?.name || !r.start.repoPath) return byHand;
   const w = { ...r.start, model: r.start.model || 'default', master: sid };
   const proposal = proposeTier({ owns: w.owns, shares: w.shares, type: w.type, destination, role: w.role });
   const why = w.why || 'kept at --ship';
   if (tierRefusal({ model: w.model, proposal, why })) w.model = proposal.tier;
-  return `node ${WORKER_SH} ${startArgs({ ...w, why: tierRefusal({ model: w.model, proposal }) ? why : w.why }, destination).map(quote).join(' ')}`;
+  return `start it again: node ${WORKER_SH} ${startArgs({ ...w, why: tierRefusal({ model: w.model, proposal }) ? why : w.why }, destination).map(quote).join(' ')}`;
 }
 // --hold <worker>: the owner said wait, in any words: the early yes is off, and so is every go and
 // merge yes from before it. With the reviewed head: its finished PR goes on the ready list and the worker ends. A hold only ever keeps a PR back, so it asks for no proof.
@@ -2366,7 +2398,7 @@ function hold(name, [rev, ...more]) {
   });
   const was = !go ? '' : spent ? `; its go ${go.id} was used already, so that merge may be out: read origin now and tell the owner` : `; its go ${go.id} is void`;
   if (!t) {
-    process.stdout.write(`${name} is on hold (${held.map((x) => x.id).join(', ')}): nothing ships it before the owner's own word${was}\n`);
+    process.stdout.write(`${name} is on hold (${held.map((x) => x.id).join(', ')}): nothing ships it before the owner's own word${was}${keepPrs(held)}\n`);
     process.exit(0);
   }
   process.stdout.write(`${name}'s PR #${t.pr} is on the ready list (${READY})${was}; ask the owner nothing about it\n`);
@@ -2378,6 +2410,21 @@ function hold(name, [rev, ...more]) {
   }
   process.exit(0);
 }
+// #1201: the numbers of the open PRs on the held rows' branches, kept on the rows once the hold stands, so a branch renamed on GitHub is
+// still found by its PR. What could not be read is said; the hold never waits for it.
+function keepPrs(held) {
+  try {
+    const found = new Map();
+    for (const github of new Set(held.map((x) => x.github).filter(Boolean))) {
+      const open = ghRead(`repos/${github}/pulls?state=open&per_page=100`, { pages: true, deadline: Date.now() + 15_000 }).flat().filter((p) => p.head.repo?.full_name === p.base.repo.full_name);
+      for (const x of held.filter((y) => y.github === github)) found.set(x.id, open.filter((p) => x.branches.includes(p.head.ref)).map((p) => Number(p.number)));
+    }
+    setReady((tasks) => tasks.map((x) => (found.get(x.id)?.length ? { ...x, prs: [...new Set([...x.prs, ...found.get(x.id)])] } : x)));
+    return '';
+  } catch (err) {
+    return `. Its PR's number could not be read (${firstWords(err)}), so a branch renamed from here on is not found: run --hold again`;
+  }
+}
 // A held PR as GitHub has it now. `settled`: asked again while GitHub works out whether it merges cleanly (`mergeable` is null till then).
 function pullNow({ github, pr }, settled = false) {
   for (let i = 0; ; i++) {
@@ -2387,18 +2434,23 @@ function pullNow({ github, pr }, settled = false) {
     sleep(1500);
   }
 }
-// --ready: the held PRs as GitHub has them now. One merged or closed there leaves the list (its hold stays); one that could not be read
+// --ready: the held PRs as GitHub has them now. One merged or closed there leaves the list, and a merge takes the hold from before it
+// along (landTask); one that could not be read
 // stays, and says so. What was printed goes to approvals.jsonl (kind `ready`), so --ship can tell what the owner had been shown.
 function readyList() {
   const [gone, shown] = [[], []];
   const lines = ready().filter((x) => x.ready).map((x) => {
     const r = x.ready;
-    const lead = `${plain(r.worker)} PR #${r.pr} https://github.com/${r.github}/pull/${r.pr} | ${plain(r.repo)} | ${plain(r.line) || '(no line)'} | waits since ${dayTime(r.at)}`;
+    let lead = `${plain(r.worker)} PR #${r.pr}`;
     try {
+      lead += ` https://github.com/${r.github}/pull/${r.pr} | ${plain(r.repo)} | ${plain(r.line) || '(no line)'} | waits since ${dayTime(r.at)}`;
       const p = pullNow(r, true);
       if (p.state !== 'open') {
-        gone.push(x);
-        return `${lead} | ${p.merged ? 'merged' : 'closed'} on GitHub: off the list now`;
+        // Merged into another base, it is not live by the merge it was held for. With no time of the merge the hold may be from after it.
+        const over = p.merged && p.base?.ref === r.base && Number.isFinite(Date.parse(p.merged_at)) ? { repoPath: x.repoPath, github: r.github, branch: r.branch, pr: r.pr, at: r.at, merged: p.merged_at } : undefined;
+        gone.push({ ...x, over });
+        const stays = !over || landTask([x], over).length > 0;
+        return `${lead} | ${p.merged ? `merged${p.base?.ref === r.base ? '' : ` into ${plain(p.base?.ref)}`}` : 'closed'} on GitHub: off the list now, ${stays ? 'its hold stays' : 'and its hold with it'}`;
       }
       shown.push({ id: x.id, pr: r.pr, head: p.head.sha });
       const base = plain(p.base.ref);
@@ -2415,7 +2467,7 @@ function readyList() {
       return `${lead} | READ FAILED: ${firstWords(err)}`;
     }
   });
-  if (gone.length) setReady((tasks) => tasks.map((x) => (gone.some((g) => g.id === x.id && g.ready.pr === x.ready?.pr && g.ready.at === x.ready.at) ? { ...x, ready: undefined } : x)));
+  if (gone.length) setReady((tasks) => gone.filter((g) => g.over).reduce((list, g) => landTask(list, g.over), tasks).map((x) => (gone.some((g) => g.id === x.id && g.ready.pr === x.ready?.pr && g.ready.at === x.ready.at) ? { ...x, ready: undefined } : x)));
   recordApproval(D, { at: new Date().toISOString(), kind: 'ready', by: 'master', via: 'master', rows: shown });
   process.stdout.write(lines.length ? `${lines.join('\n')}\nShow the owner each one by its name and PR number. Once they type "ship all", "ship these" or "ship <name>", run --ship\n` : 'nothing is held for production\n');
   process.exit(0);
@@ -2429,8 +2481,11 @@ function shipOrdered() {
   const tasks = ready();
   const got = said.why ? said : shipOrder(said.text, { rows: tasks.filter((x) => x.ready), reply: said.reply, shown: transcriptEntries(join(D, APPROVALS_FILE)).findLast((r) => r?.kind === 'ready' && Date.parse(r.at) < Date.parse(said.at)) });
   if (got.why) fail(`nothing ships: ${plain(got.why)}. The owner's words that do: "ship all" or "ship these" after a --ready list, "ship <name>", "ship #<PR>", and nothing more`);
+  // #1201: the order has no line in the file to compare a hold's with, so one dated after now is no order.
+  if (Date.parse(said.at) > Date.now()) fail(`nothing ships: the owner's message is dated ${said.at}, after now: the clock was set back, so a hold since it may read as older. Have them order again`);
   const left = [...got.left];
-  const steps = got.picks.flatMap(({ x, head }) => {
+  // Each step is made before its yes is recorded, so a row that cannot be read leaves no yes behind, and stops no other.
+  const stepOf = ({ x, head }) => {
     const r = x.ready;
     const tag = `${r.worker} PR #${r.pr}`;
     const rec = { at: new Date().toISOString(), worker: r.worker, id: `ship-${randomBytes(4).toString('hex')}`, kind: SHIP, decision: 'allow', by: 'owner', via: 'master', master: sid, repoPath: x.repoPath, github: r.github, pr: r.pr, prompt: said.text.slice(0, 200), promptAt: said.at };
@@ -2444,10 +2499,18 @@ function shipOrdered() {
       why = `READ FAILED (${firstWords(err)}): run --ship again`;
     }
     if (why) return left.push(`${tag}: ${why}`), [];
-    recordApproval(D, rec);
     const start = (readRegistry().workers ?? []).some((w) => w.name === r.worker && w.repoPath === x.repoPath) ? `it runs: --wake it to take origin/${plain(r.base)} in, run its checks, push and report the head`
-      : `start it again: ${shipStart(r, sid)}`;
-    return [`${tag} of ${plain(r.repo)}, branch ${plain(r.branch)}: ${start}\n   A diff changed since ${r.head.slice(0, 12)} is reviewed again (same-change.mjs), then --go ${r.worker} <reviewed head> --deploys ${SHIP}, and --land ${r.worker} once merged`];
+      : shipStart(r, sid, x.repoPath);
+    const step = `${tag} of ${plain(r.repo)}, branch ${plain(r.branch)}: ${start}\n   A diff changed since ${r.head.slice(0, 12)} is reviewed again (same-change.mjs), then --go ${r.worker} <reviewed head> --deploys ${SHIP}, and --land ${r.worker} once merged`;
+    recordApproval(D, rec);
+    return [step];
+  };
+  const steps = got.picks.flatMap((pick) => {
+    try {
+      return stepOf(pick);
+    } catch (err) {
+      return left.push(`${pick.x.ready.worker} PR #${pick.x.ready.pr}: its row on the ready list could not be read (${firstWords(err)})`), [];
+    }
   });
   if (left.length) process.stdout.write(`left out, tell the owner: ${plain(left.join('; '))}\n`);
   if (!steps.length) fail('nothing ships');
@@ -2498,7 +2561,9 @@ function deployYes(name, w, said, rows) {
   const at = Date.parse(r?.via === 'pane' && r?.promptAt ? r.promptAt : r?.at ?? '');
   // #1327: a merge yes ships a PR that is held or waits for an answer only when the owner gave it after that, for this very PR.
   // By when they gave it: --approve may record, after the hold, a yes from before it.
-  const before = r && rows ? rows.held.filter((s) => !(Date.parse(r.promptAt ?? r.at) > s.since)) : [];
+  const given = Date.parse(r?.promptAt ?? r?.at);
+  const lines = rows ? transcriptEntries(join(D, APPROVALS_FILE)) : [];
+  const before = r && rows ? rows.held.filter((s) => !(given > s.since) || given > Date.now() || noSince(lines, r, given, (l) => l.id === s.x.id && (l.kind === SHIP || l.kind === 'question'))) : [];
   if (before.length) fail(`no go: ${name} holds for the owner's word: ${plain(before.map((s) => s.why).join('; '))}, and the yes ${said} is from before that: ask the owner again. ${how}`);
   // For the one PR its question names: one that names two ("merge PR #13 …? PR #12 stays held") is a way out for neither.
   const named = [...new Set(prsIn(String(r?.what ?? '')))];

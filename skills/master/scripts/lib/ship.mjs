@@ -45,11 +45,27 @@ export function holdTask(tasks, on, { id, at, scope, ready }) {
   all = all.map((x) => (x === to ? { ...x, ready: { ...ready, line: x.line || ready.line } } : x));
   return all.map((x) => (x.id !== to.id && sameRepo(x, on) && x.ready?.pr === ready.pr ? { ...x, ready: undefined } : x));
 }
-// Merged, on the go of `at`: the questions about that branch are over; any other stays, whatever its name. So does one asked or held
-// since that go: it is about what came after it, the branch's next PR.
-export const landTask = (tasks, { branch, pr, at, ...on }) => tasks.flatMap((x) => {
+// #1201: the rows of a ready.json last written at `written`, with every hold or ask line of approvals.jsonl from after that (`lines`, voidRow)
+// put back as a hold: the file is written before the line, so one that is older came from a backup. { tasks, back: the lines put back }.
+export function putBack(tasks, lines, written) {
+  const back = [];
+  const all = [...tasks];
+  for (const r of lines.filter((l) => Date.parse(l.at) > Date.parse(written))) {
+    const i = all.findIndex((x) => x.id === r.id);
+    if (i >= 0 && (r.asked || Date.parse(all[i].heldAt) >= Date.parse(r.at))) continue;
+    // Written with this very line, a moment before it: the hold is there, and nothing was lost.
+    if (!(i >= 0 && Date.parse(r.at) - Date.parse(all[i].heldAt) < 5000)) back.push(r);
+    const row = i >= 0 ? all[i] : { id: r.id, at: r.at, line: '', repoPath: r.repoPath, github: r.github, names: r.names ?? [r.worker], branches: r.branches ?? [], prs: r.prs ?? [], own: r.branches ?? [] };
+    all.splice(i >= 0 ? i : all.length, 1, { ...row, heldAt: r.at });
+  }
+  return { tasks: all, back };
+}
+// Merged, on the go of `at`: the questions about that branch are over; any other stays, whatever its name. So does one asked since that
+// go, or held since the merge (`merged`, where it is known: the owner may merge a held PR by hand): it is about what came after it, the
+// branch's next PR. An `s-` row was never asked: its `at` is its first hold's.
+export const landTask = (tasks, { branch, pr, at, merged = at, ...on }) => tasks.flatMap((x) => {
   if (!sameRepo(x, on)) return [x];
-  const since = [x.at, x.heldAt].some((t) => Date.parse(t) >= Date.parse(at));
+  const since = (!x.id.startsWith('s-') && Date.parse(x.at) >= Date.parse(at)) || Date.parse(x.heldAt) >= Date.parse(merged);
   const own = since ? x.own : x.own.filter((b) => b !== branch);
   if (!since && ((own.length < x.own.length && !own.length && !x.waits) || (pr !== undefined && x.sent?.pr === pr && !(Date.parse(x.heldAt) >= Date.parse(x.sent.at))))) return [];
   return [{ ...x, own, ...(pr !== undefined && x.ready?.pr === pr && { ready: undefined }) }];
@@ -59,10 +75,16 @@ export const voidRow = (x, { at, worker, asked }) => ({ at, worker, id: x.id, ki
 // Whether line `r` of approvals.jsonl answers row `x` for PR `pr`: an answer to its question, or the owner's order to ship that very PR
 // (--ship), which speaks for every row that rules the PR and for no other PR.
 export const isAnswer = (r, x, pr) => Date.parse(r?.at) >= Date.parse(x.at) && ((r.kind === 'question' && r.id === x.id) || (r.kind === SHIP && r.decision === 'allow' && pr !== undefined && r.pr === pr && sameRepo(r, x)));
-// The later of two answers to a row, by when the owner gave a yes and by when a no was recorded: a yes recorded after a no, from words
-// typed before it, is not the later one. A no wins a tie.
+// The later of two answers to a row, `b` the one recorded later, by when the owner gave a yes and by when a no was recorded: a yes
+// recorded after a no, from words typed before it, is not the later one. A no recorded later always is, whatever the clock says
+// (#1201), and then counts from the later of the two times. A no wins a tie.
 const saidAt = (r) => Date.parse((r.decision === 'allow' && r.promptAt) || r.at);
-export const laterAnswer = (a, b) => (!a || saidAt(b) > saidAt(a) || (saidAt(b) === saidAt(a) && a.decision === 'allow') ? b : a);
+export const laterAnswer = (a, b) => {
+  if (a && b.decision !== 'allow') return saidAt(a) > saidAt(b) ? { ...b, at: new Date(saidAt(a)).toISOString() } : b;
+  return !a || saidAt(b) > saidAt(a) ? b : a;
+};
+// A no or a hold on row `x` recorded after its yes `rec` but dated before it: the clock was set back, so isAnswer or heldAt would miss it.
+export const datedBack = (r, x, rec) => rec?.decision === 'allow' && r?.decision === 'deny' && r.id === x.id && (r.kind === 'question' || (r.kind === SHIP && !r.asked)) && Date.parse(r.at) <= saidAt(rec);
 // What the owner last said on a row, `rec` the newest answer to it since it was asked (isAnswer, laterAnswer): { yes: rec }, { why, since } while it is held
 // or unanswered (`since`: only a word of theirs after it counts), or {} once it lapsed.
 export function wordOn(x, rec) {
@@ -79,7 +101,7 @@ export function wordOn(x, rec) {
 }
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const names = (text, name) => new RegExp(`(?<![\\w-])${escape(name)}(?![\\w-])`, 'i').test(text);
+const names = (text, name) => new RegExp(`(?<![\\w-])${escape(String(name))}(?![\\w-])`, 'i').test(text);
 export const prsIn = (text) => [...text.matchAll(/(?:\bPR\s*#?|#)(\d{1,6})(?![\w-])/gi)].map((m) => Number(m[1]));
 
 // A yes given days ago must outlive ordinary messages and still fall to a stop, so a stop is told clause by clause. When

@@ -469,3 +469,25 @@ test('#867 6, 7: migrateRmDeny leaves a machine with no record, a checked record
     else process.env.CLAUDE_CONFIG_DIR = saved;
   }
 });
+
+test('#1201: a safety.json that is gone while the yes marks stand reads approvals as ask, until the owner sets it again', () => {
+  const { repo, env, safetyFile, safetyCli } = sandbox();
+  const marks = join(safetyFile, '..', 'safety.confirmed.json');
+  const here = () => JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value;
+  const mark = { request: 'r1', scope: 'global', line: 'approvals', to: 'auto', at: '2026-12-01T10:00:00+07:00' };
+  mkdirSync(join(safetyFile, '..'), { recursive: true });
+  writeFileSync(marks, JSON.stringify({ marks: [mark] }));
+  assert.equal(here(), 'judge', 'a yes never used stored no switch');
+  writeFileSync(marks, JSON.stringify({ marks: [{ ...mark, used: true, usedAt: mark.at }] }));
+  assert.equal(here(), 'ask');
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /approvals +ask .*safety\.json is gone/);
+  // Another line set since writes the file anew, with no word on approvals.
+  arm(env, ['commit', 'ask', '--scope', 'global'], 'test-session-1201');
+  assert.equal(safetyCli('set', 'commit', 'ask', '--yes').code, 0);
+  assert.equal(here(), 'ask');
+  assert.equal(safetyCli('set', 'approvals', 'ask', '--yes').code, 0);
+  assert.equal(load(safetyFile).lost, undefined);
+  writeFileSync(marks, 'not json');
+  renameSync(safetyFile, safetyFile + '.gone');
+  assert.equal(here(), 'ask', 'marks that cannot be read may hold one');
+});

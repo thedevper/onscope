@@ -689,16 +689,26 @@ const spend = (lib, D, input, worker, go) => lib.record(D, {
 // judge here, and goStop's own checks (its age, the exact files or pull request, the default branch as origin has it now).
 // Read before the approvals lock (it asks the remote); the function returned says why the go read under the lock does not
 // carry the merge, or ''. Any other go is ''.
+// #1201: GitHub's own merge goes into the base the PR has now, and its pin is the head alone, so any go that names the PR's base is
+// held to it: one read, on a merge call alone. A push to main (`sent.rev`) names its base itself and reads nothing.
 async function judgedStop(lib, input, worker, D, sent) {
   const { JUDGED, configOf, goStop } = await import('./judge.mjs');
   const go = unspentGo(lib, D, worker, () => {});
   let why = '';
+  if (go && go.deploys !== JUDGED && go.pr !== undefined && sent.pr === go.pr && go.into !== undefined && go.github) {
+    try {
+      const into = await lib.baseNow(go);
+      if (into !== go.into) why = `PR #${go.pr} goes into ${into} now, not ${go.into}, which the go ${go.id} is for: ask the master for a new --go`;
+    } catch (err) {
+      why = `the base of PR #${go.pr} could not be read (${String(err?.message ?? err).split('\n')[0].slice(0, 200)}): run the merge again`;
+    }
+  }
   if (go?.deploys === JUDGED) {
     const a = await approvalsHere(input, worker);
     // #1302: the default judge gives no go, so it carries none that an earlier switch gave.
     why = a?.value === 'judge' && a.scope !== 'default' ? goStop(go, { worktree: worker.worktree, sent, merges: () => configOf(judgeCfg(D)).merges, deadline: Date.now() + 20_000 }) : `the approvals switch is no longer judge, or is judge only by default, so the judged go ${go.id} carries no merge: ask the master for a new --go`;
   }
-  return (now) => (now.deploys !== JUDGED ? '' : now.id === go?.id ? why : `the go changed to ${now.id} meanwhile: run the merge again`);
+  return (now) => (now.id === go?.id ? why : now.deploys !== JUDGED && sent.pr === undefined ? '' : `the go changed to ${now.id} meanwhile: run the merge again`);
 }
 
 // #995: a GitHub-side merge by a worker (gh pr merge, gh api …/pulls/<n>/merge, raised by the worker settings' ask
@@ -716,6 +726,8 @@ async function goMerge(input, worker, D, why = {}) {
   // gh api calls that name no merge path are not this rule's (the ask rules raise only merge paths).
   if (api && !words.some((w) => /pulls\/.*\/merge/.test(w))) return false;
   const no = (text) => ((why.text = text), (why.by = 'go'), false);
+  // #1201: the shell drops it and all after it, the pin too, and gh then merges the current branch's PR.
+  if (words.some((w) => w.startsWith('#'))) return no('a word that starts with # is a comment to the shell: name the PR by its number alone. It is no go merge, and no press in the pane runs it');
   // Read as gh reads it, on an allowlist (master review of #1005): each option a go merge takes, with its value when
   // it takes one, written `--name value` or `--name=value`, so a merge path or the pin flag given as another option's
   // value is neither. Any other option (--auto, --bogus, --help, -H, --input …) or a short option with its value in
@@ -751,12 +763,17 @@ async function goMerge(input, worker, D, why = {}) {
   try {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
-    const stop = await judgedStop(lib, input, worker, D, api ? { pr: Number(positional[0].split('/').at(-2)), repo: positional[0].replace(/^\/?repos\//, '').split('/').slice(0, 2).join('/') } : { pr: Number(positional[0].replace(/^#/, '')), repo: named(/^(?:-R|--repo)$/)[0]?.[1] });
+    // The PR the call names, by number or by its address; a branch name tells none (NaN), so a go for a PR does not carry it.
+    const at = (api ? /^\/?repos\/([\w.-]+\/[\w.-]+)\/pulls\/(\d+)\/merge$/ : /^(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/)?(\d+)$/).exec(positional[0]);
+    const sent = { pr: Number(at?.[2]), repo: at?.[1] ?? named(/^(?:-R|--repo)$/)[0]?.[1]?.replace(/^(?:https:\/\/)?github\.com\//, '').replace(/\.git$/, '') }; // as gh reads it: [HOST/]OWNER/REPO or its URL
+    const stop = await judgedStop(lib, input, worker, D, sent);
     return withLock(join(D, lib.APPROVALS_FILE), () => {
       const go = unspentGo(lib, D, worker, no);
       if (!go) return false;
       const judgedNo = stop(go);
       if (judgedNo) return no(judgedNo);
+      // #1201: two PRs can stand at one head, so the pin alone does not say which one the go is for. An older go names no PR.
+      if (go.pr !== undefined && (sent.pr !== go.pr || (sent.repo && go.github && sent.repo.toLowerCase() !== go.github.toLowerCase()))) return no(`the go ${go.id} is for PR #${go.pr}${go.github ? ` of ${go.github}` : ''}: name that PR by its number, or ask the master for a go for this one`);
       if (go.head !== pinned[0]) return no(`the go ${go.id} is for ${String(go.head ?? 'no head').slice(0, 12)}, not ${pinned[0].slice(0, 12)}: ask the master for a go at the PR's head`);
       spend(lib, D, input, worker, go);
       return true;
@@ -994,7 +1011,7 @@ async function tagPush(input, worker, D, why = {}) {
     const said = (r) => (r.kind === lib.TAG_GO ? r.tag === tag : (r.kind === 'question' || (r.kind === 'request' && r.decision === 'deny' && r.by !== 'judge')) && names.test(r.what));
     const order = (r) => (r.kind === lib.TAG_GO && r.promptAt ? Date.parse(r.promptAt) : when(r));
     const yes = lib.entries(file).filter((r) => r?.worker === worker.name && when(r) >= since && said(r))
-      .reduce((a, b) => (a && order(a) > order(b) ? a : b), undefined);
+      .reduce(lib.laterTagAnswer(order), undefined);
     if (!yes) return no(`no yes names tag ${tag}: ${ask}`);
     const asked = lib.tagYes(yes);
     if (yes.kind !== lib.TAG_GO) {

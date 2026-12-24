@@ -39,12 +39,20 @@ const PROD_SOFT_DENY = PRESETS.default['autoMode.soft_deny'].find((r) => /produc
 export const safetyPath = () => join(dataDir(), 'safety.json');
 
 const EMPTY = () => ({ version: 1, switches: {}, log: [] });
+// #1201: a missing safety.json beside a yes mark that a stored switch took was lost, an ask in it too, so approvals is not at its
+// default judge (effective). Marks that cannot be read may hold one. Not seen: a file that held `ask` alone,
+// since a tightening needs no yes and leaves no mark. `lost` is written along by a set of another line, until
+// approvals itself is set.
+const NONE = () => {
+  const { marks, error } = marksRead();
+  return { ...EMPTY(), ...((error || marks.some((m) => m?.used === true && m.usedAt)) && { lost: true }) };
+};
 // For set: a missing safety.json is empty, but one that cannot be read, does not parse or has the wrong
 // shape throws (codes EACCES, EPERM, EPARSE, ESHAPE), because the write that follows would replace it
 // and wipe every switch and the log.
 export function readSafetyStrict() {
   const s = readJsonStrict(safetyPath());
-  if (s === undefined) return EMPTY();
+  if (s === undefined) return NONE();
   if (!s || typeof s !== 'object' || !s.switches || typeof s.switches !== 'object' || Array.isArray(s.switches) || !Array.isArray(s.log)) {
     throw Object.assign(new Error(`${safetyPath()} has the wrong shape (it must hold "switches" and "log")`), { code: 'ESHAPE' });
   }
@@ -241,7 +249,7 @@ export function effective(state, line, scopes, defs = DEFAULTS, marks) {
     }
   }
   if (state.broken && (line === 'push' || line === 'approvals')) return { value: 'ask', scope: BROKEN };
-  if (line === 'approvals' && anyApprovals(state)) return { value: 'ask', scope: 'default' };
+  if (line === 'approvals' && (state.lost || anyApprovals(state))) return { value: 'ask', scope: 'default' };
   return { value: defs[line], scope: 'default' };
 }
 
@@ -419,7 +427,7 @@ export function migrateRmDeny() {
 const judgeToldPath = () => join(dataDir(), 'judge-default-told.json');
 export function judgeDefaultNotice() {
   const state = readSafety();
-  if (state.broken || anyApprovals(state)) return '';
+  if (state.broken || state.lost || anyApprovals(state)) return '';
   mkdirSync(dataDir(), { recursive: true });
   try {
     writeFileSync(judgeToldPath(), `${JSON.stringify({ at: isoLocal(Date.now()) })}\n`, { flag: 'wx' });
@@ -483,7 +491,7 @@ function show(args, tidy) {
     // #738: the default push auto covers only a worker's own branch; say so, so it is not read as "pushes never ask".
     // The default push is auto (DEFAULTS), so the default scope alone picks the line (#890 3).
     // approvals ask from the default scope: a stored switch, in another scope or not in force here, keeps the default judge off (#1302).
-    const what = scope !== 'default' ? scope : line === 'push' ? 'default: own branch only; set push auto to cover other branches' : line === 'approvals' && value === 'ask' ? 'default judge off: an approvals switch is stored, listed below' : scope;
+    const what = scope !== 'default' ? scope : line === 'push' ? 'default: own branch only; set push auto to cover other branches' : line === 'approvals' && value === 'ask' ? (anyApprovals(state) ? 'default judge off: an approvals switch is stored, listed below' : 'default judge off: safety.json is gone or was written anew without the switches the owner confirmed; set approvals again') : scope;
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${what}${until ? `, until ${until.slice(0, 16)}` : ''})`);
     if (line === 'approvals' && value === 'judge') {
       const { money, send } = judgeOf(state, scope);
@@ -610,6 +618,7 @@ function setUnlocked(args, write, key) {
   const { marks } = read;
   const { value: from, until: fromUntil, scope: fromScope } = effective(state, line, [scope, 'global'], DEFAULTS, marks);
   const own = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}); // a broken entry is replaced, not spread
+  if (line === 'approvals') delete next.lost;
   if (!unset) next.switches[scope] = { ...own(next.switches[scope]), [line]: value };
   else {
     const { [line]: _, ...rest } = own(next.switches[scope]);

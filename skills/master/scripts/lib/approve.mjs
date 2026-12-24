@@ -521,7 +521,8 @@ export function orderProof(all, name, now = Date.now(), { pr, since } = {}) {
 // for this worker; their answer to a question (`to`, with its first choice as `first`), typed or a choice they pressed (then `asked`
 // too); what they typed beside one (`beside`), or as the reason they turned a tool call down. Never a peer's, a notification or a
 // text onscope itself puts in.
-const TURNED_DOWN = /^The user doesn't want to [\s\S]*?the user said:\s*([\s\S]+)/;
+const REFUSED = "The user doesn't want to "; // how Claude Code starts the result of a call the user turned down, with words or none
+const TURNED_DOWN = new RegExp(`^${REFUSED}[\\s\\S]*?the user said:\\s*([\\s\\S]+)`);
 export function saidByOwner(x) {
   if (x?.type === 'user' && isResult(x)) {
     const { questions, answers, annotations } = x.toolUseResult ?? {};
@@ -550,29 +551,33 @@ export function releaseOrder(all, tag, now = Date.now()) {
   const version = `v?${escape(tag.replace(/^v(?=\d)/, ''))}`;
   const order = new RegExp(`^(?:(?:ok|okay|yes|please|go ahead and|โอเค|ช่วย),? *)?(?:release|publish|ship|ปล่อย|ออก|รีลีส) *(?:(?:version|tag|release|เวอร์ชัน|เวอร์ชั่น) *)?${version}(?:[ ,]*(?:now|please|เลย|ได้เลย|ครับ|ค่ะ|คะ|นะ))*[.!]?$`, 'i');
   const { p, off, old, typed } = newestPrompt(all, now);
-  if (off) return { ok: false, why: `the owner answered a question after the prompt "${p.text.slice(0, 80)}", which may put a release off` };
+  if (off) return { ok: false, why: `the owner ${off} after the prompt "${p.text.slice(0, 80)}", which may put a release off` };
   if (old) return { ok: false, why: `no release order of the owner's own that names ${tag} in the master chat within the last hour` };
   if (!typed || !order.test(p.text)) return { ok: false, why: `the owner's latest prompt ("${p.text.slice(0, 80)}") is no plain order to release ${tag}` };
   return { ok: true, entry: { ...p.e, timestamp: p.at }, text: p.text };
 }
-// The owner's newest prompt `p` in the master chat (at `at`), and what keeps it from being an order: `off`, `old`, not `typed`.
+// The owner's newest prompt `p` in the master chat (at `at`), and what keeps it from being an order: `off` (what they did after it),
+// `old`, not `typed`. The one reader of it, for a release order and a ship order alike.
 function newestPrompt(all, now) {
   // A person's prompt that was not typed (an accepted suggestion) is no order, but it does come after one.
   const at = all.findLastIndex((x) => { const q = promptOf(x); return q && (ownerTyped(q.e) || q.e.origin?.kind === 'human'); });
   const p = at < 0 ? undefined : promptOf(all[at]);
-  // So does an answer pressed on a question of the master's own ("CI is red, release anyway?").
-  const off = Boolean(p) && all.slice(at + 1).some((e) => e?.type === 'user' && isResult(e) && e.toolUseResult?.answers);
+  // So does an answer pressed on a question of the master's own ("CI is red, release anyway?"), and any other word of theirs: sent
+  // through the pane, typed as the reason they turned a tool call down, or the turning down alone.
+  const after = p ? all.slice(at + 1) : [];
+  const results = after.filter((e) => e?.type === 'user' && isResult(e));
+  const more = after.flatMap(saidByOwner)[0];
+  const off = results.some((e) => e.toolUseResult?.answers) ? 'answered a question'
+    : more ? `said "${more.text.slice(0, 80)}"`
+      : results.some((e) => e.message.content.some((c) => textOf(c?.content).startsWith(REFUSED))) ? 'turned a tool call down' : '';
   return { p, at, off, old: !p || !(now - Date.parse(p.at) < RELAY_MS), typed: Boolean(p) && ownerTyped(p.e) };
 }
 // #1327: the owner's newest typed message, for worker.mjs --ship, by the same proof: { text, at, reply } with the master's text just
 // before it, or { why }. Whether it is an order to ship is shipOrder's to say (lib/ship.mjs).
 export function ownersLast(all, now = Date.now()) {
   const { p, at, off, old, typed } = newestPrompt(all, now);
-  if (off) return { why: `the owner answered a question after typing "${p.text.slice(0, 80)}", which may put it off` };
+  if (off) return { why: `the owner ${off} after typing "${p.text.slice(0, 80)}", which may put it off` };
   if (old || !typed) return { why: 'the newest message in the master chat is not one the owner typed within the last hour' };
-  // Any other word of theirs after it too: sent through the pane, or typed as the reason they turned a tool call down.
-  const more = all.slice(at + 1).flatMap(saidByOwner)[0];
-  if (more) return { why: `the owner said "${more.text.slice(0, 80)}" after typing "${p.text.slice(0, 80)}", which may put it off` };
   return { text: p.text, at: p.at, reply: lastReplyBefore(all, at, Date.parse(p.at)) };
 }
 // The pushes a merge makes, and no other: one plain `git push` to origin of a branch or `<branch>:<branch>`, with at
@@ -765,15 +770,29 @@ export const SHIP = 'ship';
 const meet = (a = [], b = []) => a.some((v) => b.includes(v));
 export const sameRepo = (a, b) => a.repoPath === b.repoPath || (Boolean(a.github) && a.github === b.github);
 export const sameTask = (a, b) => sameRepo(a, b) && (meet(a.names, b.names) || meet(a.branches, b.branches) || meet(a.prs, b.prs));
+// #1201: whether a no that `holds` picks came after `yes` (given at `at`), in the rows of approvals.jsonl: dated at or after it, or on a
+// later line, since the clock may have been set back in between. The one test of it for a go, a merge yes and a tag yes; the answers
+// to a ship question go through laterAnswer and datedBack (lib/ship.mjs), by the same rule.
+export const noSince = (rows, yes, at, holds) => {
+  const line = rows.findLastIndex((r) => r?.id === yes.id && r.kind === yes.kind && r.decision !== 'deny');
+  return rows.some((r, i) => r?.decision === 'deny' && (Date.parse(r.at) >= at || (line >= 0 && i > line)) && holds(r));
+};
+// The later of two answers about a tag, `b` on the later line, `when` each was given: a no there always is.
+export const laterTagAnswer = (when) => (a, b) => (a && b.decision !== 'deny' && when(a) > when(b) ? a : b);
 // Why a recorded go carries no merge any more, or '': its task was put on hold since, the owner said no since to a ship question it
 // rests on, or it rests on the early ship yes and is over an hour old (a stop typed after it is seen by no code). `rows`: approvals.jsonl.
 export function goVoid(go, rows, now = Date.now()) {
   const at = Date.parse(go.at);
   // A question asked since voids a merge go alone: a tag is no part of it.
   const holds = (r) => (r?.kind === SHIP && !(r.asked && go.kind !== GO) && (go.repoPath ? sameTask(r, { repoPath: go.repoPath, github: go.github, names: [go.worker], branches: [go.branch], prs: [go.pr] }) : r.worker === go.worker || meet(r.names, [go.worker]))) || (go.asks ?? []).includes(r?.id);
-  if (rows.some((r) => r?.decision === 'deny' && Date.parse(r.at) >= at && holds(r))) return `the go ${go.id} is void: it was put on hold, or the owner was asked about it, after it`;
+  if (noSince(rows, go, at, holds)) return `the go ${go.id} is void: it was put on hold, or the owner was asked about it, after it`;
   if (go.deploys === SHIP && !(now - at < RELAY_MS)) return `the go ${go.id} rests on the owner's early yes and is over an hour old`;
   return '';
+}
+// #1201: the base a go's PR has on GitHub now, or a throw. Loaded when asked for: the pane loads this file too, and reads no GitHub.
+export async function baseNow(go) {
+  const { ghRead } = await import('../../../../scripts/lib/judge-merges.mjs');
+  return ghRead(`repos/${go.github}/pulls/${go.pr}`, { deadline: Date.now() + 20_000 })?.base?.ref;
 }
 export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });

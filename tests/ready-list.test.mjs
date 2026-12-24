@@ -2,7 +2,7 @@
 // themselves, --ready and --ship, run on real git in ship-or-hold.test.mjs.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ownersLast } from '../skills/master/scripts/lib/approve.mjs';
+import { ownersLast, releaseOrder } from '../skills/master/scripts/lib/approve.mjs';
 import { isAnswer, laterAnswer, shipOrder, wordOn } from '../skills/master/scripts/lib/ship.mjs';
 
 const MIN = 60_000;
@@ -78,4 +78,29 @@ test('an order answers every row of its own PR and repo, and no other', () => {
   for (const [l, r] of [[no, order], [order, no]]) assert.equal(laterAnswer(l, r), no);
   assert.equal(laterAnswer({ ...no, at: ago(3 * MIN) }, order), order);
   for (const [why, r, y, pr] of [['another PR', order, x, 13], ['no PR told', order, x, undefined], ['another repo', order, { ...x, repoPath: '/z', github: 'acme/z' }, 12], ['a hold', { ...order, decision: 'deny' }, x, 12], ['asked since', order, { ...x, at: ago(0) }, 12], ['a go', { ...order, kind: 'go' }, x, 12], ['a line with no PR', { ...order, pr: undefined }, x, undefined]]) assert.equal(isAnswer(r, y, pr), false, why);
+});
+
+test('#1201: a tool call turned down, or words through the pane, put off an order to ship and one to release alike', () => {
+  const human = (text, ms, o = {}) => ({ type: 'user', origin: { kind: 'human' }, promptSource: 'typed', message: { role: 'user', content: text }, timestamp: ago(ms), ...o });
+  const result = (content, o = {}) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content, ...o }] }, timestamp: ago(MIN) });
+  const refused = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). ";
+  const after = {
+    'with words': result(refused + 'To tell you how to proceed, the user said:\nnot now'),
+    'with none': result(refused + 'STOP what you are doing and wait for the user to tell you how to proceed.'),
+    'through the pane': human('not now', MIN, { origin: { kind: 'plugin', name: 'onscope', asUser: true }, promptSource: undefined }),
+  };
+  const both = (...rows) => [ownersLast([human('ship all', 5 * MIN), ...rows]).text !== undefined, releaseOrder([human('release 1.2.3', 5 * MIN), ...rows], 'v1.2.3').ok];
+  for (const [how, row] of Object.entries(after)) assert.deepEqual(both(row), [false, false], how);
+  assert.deepEqual(both(), [true, true]);
+  assert.deepEqual(both(result('Exit code 1')), [true, true], 'a call that failed by itself');
+  assert.equal(releaseOrder([after['with none'], human('release 1.2.3', 0)], 'v1.2.3').ok, true, 'before the order');
+});
+
+test('#1201: of two answers a no later in the file wins, and a yes must be said after every no before it', () => {
+  const yes = (ms) => ({ decision: 'allow', at: ago(ms), promptAt: ago(ms) });
+  const no = (ms) => ({ decision: 'deny', at: ago(ms) });
+  const last = (...rows) => rows.reduce(laterAnswer, undefined).decision;
+  assert.equal(last(yes(MIN), no(9 * MIN)), 'deny');
+  assert.equal(last(no(2 * MIN), no(9 * MIN), yes(5 * MIN)), 'deny', 'the first no still counts');
+  assert.equal(last(yes(9 * MIN), no(5 * MIN), yes(MIN)), 'allow');
 });
