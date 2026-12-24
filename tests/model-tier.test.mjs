@@ -32,6 +32,33 @@ test('a riskiest row is proposed from the destination or from an owned code file
   }
 });
 
+// #1335: --owns and --shares are split by spaces and commas, as worker.mjs reads them elsewhere.
+test('a space or comma separated list is read file by file', () => {
+  const risky = 'scripts/kill-guard.mjs';
+  for (const sep of [' ', ',', ', ', '\n']) {
+    for (const files of [[risky, 'src/list.ts'], ['src/list.ts', risky], [risky, 'README.md'], ['README.md', risky], ['docs/a.md', risky, 'README.md']]) {
+      const owns = files.join(sep);
+      const p = proposeTier({ owns, destination: 'a tidier message' });
+      assert.equal(p.risky, true, JSON.stringify(owns));
+      assert.ok(p.reasons.includes(`guards: owns ${risky}`), p.reasons.join('; '));
+    }
+    // One doc in the list does not make the code beside it docs only.
+    assert.equal(tier({ owns: ['src/list.ts', 'README.md'].join(sep) }), 'sonnet', JSON.stringify(sep));
+    assert.equal(tier({ owns: 'docs/**', shares: ['src/list.ts', 'README.md'].join(sep) }), 'sonnet', JSON.stringify(sep));
+    assert.equal(tier({ owns: ['docs/**', 'README.md'].join(sep) }), 'haiku', JSON.stringify(sep));
+  }
+  // Prose is no file name, in brackets or not (lib/globs.mjs pathy, as the scope guard reads owns); a path inside a
+  // note is one, and so is a bracketed folder.
+  assert.equal(tier({ owns: 'src/list/** (no auth changes)' }), 'sonnet');
+  assert.equal(tier({ owns: 'src/list.ts no money changes' }), 'sonnet');
+  for (const owns of ['src/list.ts (and also scripts/kill-guard.mjs too)', 'src/list.ts (legacy scripts/kill-guard.mjs app/(shop)/x.ts']) {
+    const p = proposeTier({ owns, destination: 'a tidier message' });
+    assert.equal(p.risky, true, owns);
+    assert.ok(p.reasons.includes('guards: owns scripts/kill-guard.mjs'), p.reasons.join('; '));
+  }
+  assert.match(proposalLine(proposeTier({ owns: 'app/(shop)/payments/** src/list/**' })), /owns app\/\(shop\)\/payments\/\*\*/);
+});
+
 test('a near word, an asset, a UI file, a test or a doc is no risk', () => {
   for (const destination of [
     'the lockfile is refreshed', 'count the tokens of a session',

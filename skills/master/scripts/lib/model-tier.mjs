@@ -4,6 +4,7 @@
 // task on owned risky files from running on a weak one; does not stop a wrong --why (the work ledger shows that later).
 
 import { familyOf } from '../../../../scripts/lib/model.mjs';
+import { globsOf } from './globs.mjs';
 
 export const TIERS = ['haiku', 'sonnet', 'opus', 'fable'];
 // A model's tier from any name `--model` takes (an alias, `claude-3-opus-…`, a Bedrock id or ARN, a Vertex id), else
@@ -67,7 +68,8 @@ export const RISKY_ROWS = [
   },
 ];
 
-const list = (globs) => (Array.isArray(globs) ? globs : String(globs ?? '').split(',')).map((g) => String(g).trim()).filter(Boolean);
+// A string is read as the scope guard reads it: split by spaces and commas, prose left out (lib/globs.mjs).
+const list = (globs) => (Array.isArray(globs) ? globs : globsOf(String(globs ?? '')).split(' ')).map((g) => String(g).trim()).filter(Boolean);
 // A file a risk is read from: not a test, not Markdown (a doc about approvals is no approval check), no asset or lockfile.
 const isCode = (g) => !/(?:^|\/)tests?\/|\.test\.|\.(?:md|svg|png|jpe?g|gif|webp|ico|s?css|woff2?)$|(?:^|\/)package-lock\.json$/i.test(g);
 // A Markdown or plain doc that nobody runs: skills, rules, agents, commands and hooks are behaviour Claude reads.
