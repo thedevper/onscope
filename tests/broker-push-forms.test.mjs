@@ -75,6 +75,16 @@ async function outcome(s, command, { wait = false, cwd = s.wt } = {}) {
 }
 const records = (s) => (existsSync(join(s.data, 'approvals.jsonl')) ? readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
+// #1201: a line of a list below whose every part needs nobody: the split text at once, where the others wait for the owner.
+const SPLIT_NOW = /^This call did not run, and the owner was not asked\. This line joins your own push with other steps/;
+const splits = new Set();
+const split = (c) => (splits.add(c), c);
+async function waitsOrSplits(s, c) {
+  const { queued, deny } = await outcome(s, c);
+  if (splits.has(c)) assert.match(String(deny), SPLIT_NOW, c);
+  else assert.ok(queued, c);
+}
+
 // #738: `safety show` prints the default as `push auto (default: own branch only; set push auto to cover other branches)`, and the worker's own branch, in every form git
 // takes for it, runs unasked under it (as under every other switch value, owner 2026-11-27).
 const OWN_FORMS = [
@@ -280,12 +290,12 @@ test('#808: reads after the own push: each refused shape goes to the owner', asy
   for (const c of [
     `${own}; git -C a\\ status push origin main`, // a backslash, nothing else refused
     `${own}; git -C a\u00a0status push origin main`, // a blank the shell does not split on, nothing else refused
-    `${own}; git log | tail -12345`, // five digits
-    `${own}; git log | tail -3 x`, // tail with a file after the count
-    `${own}; git log | head -n 3 x`,
+    split(`${own}; git log | tail -12345`), // five digits
+    split(`${own}; git log | tail -3 x`), // tail with a file after the count
+    split(`${own}; git log | head -n 3 x`),
     `${own} |& tail -3`, // |& is no plain pipe of the push
     `${own}; git log "x`, // a quote left open queues, never a deny
-  ]) assert.ok((await outcome(s, c)).queued, c);
+  ]) await waitsOrSplits(s, c);
   assert.deepEqual(records(s), []);
 });
 
@@ -342,20 +352,20 @@ test('#876: any other step before the own push, or add and commit before another
     `git add a.mjs && git commit -m "x" && git push origin main`, // the default branch
     `git add a.mjs && git commit -m "x" && git push origin feat/a`, // another branch
     `git add a.mjs && git commit -m "x" && git push origin +fix/demo`, // a force
-    `git add a.mjs && git switch feat/a && ${own}`, // a switch changes what HEAD names
+    split(`git add a.mjs && git switch feat/a && ${own}`), // a switch changes what HEAD names
     `git add a.mjs && git commit -m "x" || ${own}`,
-    `git add -A && ${own}`, // more than the named files
-    `git add . && ${own}`,
-    `git add ./ && git commit -m "x" && ${own}`, // the folder itself, spelled another way (code-review of 8b3881a)
-    `git add ./. && git commit -m "x" && ${own}`,
-    `git add src/ && git commit -m "x" && ${own}`,
-    `git add a.mjs && git commit -m "x" && cd ${s.wt} && ${own}`, // the push in another folder than the commit
-    `git add -- a.mjs && ${own}`,
-    `git add ../other/a.mjs && ${own}`,
-    `git add ${s.wt}/a.mjs && ${own}`,
-    `git add .git/config && ${own}`,
+    split(`git add -A && ${own}`), // more than the named files
+    split(`git add . && ${own}`),
+    split(`git add ./ && git commit -m "x" && ${own}`), // the folder itself, spelled another way (code-review of 8b3881a)
+    split(`git add ./. && git commit -m "x" && ${own}`),
+    split(`git add src/ && git commit -m "x" && ${own}`),
+    split(`git add a.mjs && git commit -m "x" && cd ${s.wt} && ${own}`), // the push in another folder than the commit
+    split(`git add -- a.mjs && ${own}`),
+    split(`git add ../other/a.mjs && ${own}`),
+    split(`git add ${s.wt}/a.mjs && ${own}`),
+    split(`git add .git/config && ${own}`),
     `git commit -am "x" && ${own} && git push origin main`,
-    `git commit -a && ${own}`, // no message: an editor would open
+    split(`git commit -a && ${own}`), // no message: an editor would open
     `git commit -qa -F tmp/msg && ${own}`,
     `git commit -aS -m "x" && ${own}`, // a letter outside a and q
     `git commit -an -m "x" && ${own}`,
@@ -364,7 +374,7 @@ test('#876: any other step before the own push, or add and commit before another
     `git commit -anm "x" && ${own}`,
     `git commit -asm "x" && ${own}`,
     `git commit -qnm "x" && ${own}`,
-    `git commit -am "x" --amend && ${own}`,
+    split(`git commit -am "x" --amend && ${own}`),
     `git commit -a --no-verify -m "x" && ${own}`,
     `git commit -am "$(date)" && ${own}`,
     `git commit -am "x" -a=y && ${own}`,
@@ -383,27 +393,27 @@ test('#876: any other step before the own push, or add and commit before another
     `git fetch origin +a:b && ${own}`,
     `git fetch --all && ${own}`,
     `git fetch -q origin || ${own}`,
-    `git fetch -q origin | tail -1; ${own}`,
+    split(`git fetch -q origin | tail -1; ${own}`),
     `cd ${s.wt} && git fetch -q; ${own}`, // a failed cd would run the fetch elsewhere
-    `git fetch -q origin; ${own}; sleep 1`,
+    split(`git fetch -q origin; ${own}; sleep 1`),
     `git fetch -q origin; ${own} && gh run list`,
-    `git commit -s -m "x" && ${own}`,
+    split(`git commit -s -m "x" && ${own}`),
     `git commit --git-dir=x -m "x" && ${own}`,
     `git --git-dir=x commit -m "x" && ${own}`,
     `git -C x commit -m "x" && ${own}`,
-    `git add a.mjs | tail -1 && ${own}`,
+    split(`git add a.mjs | tail -1 && ${own}`),
     `git add -f .env && ${own}`,
     `git add $(ls) && ${own}`,
     `git add *.mjs && ${own}`,
-    `git add a.mjs > tmp/x && ${own}`,
+    split(`git add a.mjs > tmp/x && ${own}`),
     `git commit -m "$(rm -rf tmp)" && ${own}`,
     `git commit -m "\`rm -rf tmp\`" && ${own}`,
     `git commit -m "a\\" && rm -rf tmp && echo \\"" && ${own}`,
     `git commit -m "x" --no-verify && ${own}`,
-    `git commit --amend -m "x" && ${own}`,
+    split(`git commit --amend -m "x" && ${own}`),
     `git commit -m "x" -c core.hooksPath=tmp && ${own}`,
-    `git commit -F tmp/msg && ${own}`,
-    `git commit -q && ${own}`, // no message: an editor would open
+    split(`git commit -F tmp/msg && ${own}`),
+    split(`git commit -q && ${own}`), // no message: an editor would open
     `git -c core.hooksPath=tmp commit -m "x" && ${own}`,
     `GIT_DIR=x git commit -m "x" && ${own}`,
     `rm -rf tmp && git add a.mjs && ${own}`,
@@ -415,11 +425,11 @@ test('#876: any other step before the own push, or add and commit before another
     `git add a.mjs && git commit -m "x" && git tag v1 && ${own}`,
     `git add a.mjs && git commit -m "x" && git log --output=tmp/x && ${own}`,
     `git add a.mjs && git commit -m "x" && git diff -otmp/x && ${own}`,
-    `git add a.mjs && git commit -m "x" && git log > tmp/x && ${own}`,
+    split(`git add a.mjs && git commit -m "x" && git log > tmp/x && ${own}`),
     `git add a.mjs && git commit -m "x" && git log "$(rm -rf tmp)" && ${own}`,
     `git add a.mjs && git commit -m "x" && git log | sh && ${own}`,
     `cd tmp; git add a.mjs && git commit -m "x" && ${own}`, // a relative cd (CDPATH)
-  ]) assert.ok((await outcome(s, c)).queued, c);
+  ]) await waitsOrSplits(s, c);
   // From a folder outside the worktree (the owner's checkout), a commit there and a push named into the worktree.
   const away = tempDir();
   git(away, 'init', '-q', '-b', 'main');
@@ -568,12 +578,12 @@ test('#1074: the own push alone with -u and | tail runs; chained, it asks and th
   const chained = [
     ['git push origin fix/demo 2>&1 | tail -3; (timeout 1500 node scripts/done-check.mjs -- npm test > tmp/check.log 2>&1; echo exit $?) | tail -3', 'git push origin fix/demo'],
     ['git push -u origin fix/demo 2>&1 | tail -3; sed -n 1,40p ~/.claude/gh-accounts.md | head -20', 'git push -u origin fix/demo'],
-    [`cd ${s.wt}; sleep 20; git push origin fix/demo 2>&1 | tail -4; git log -1 --format=%h`, 'git push origin fix/demo'],
+    [split(`cd ${s.wt}; sleep 20; git push origin fix/demo 2>&1 | tail -4; git log -1 --format=%h`), 'git push origin fix/demo'],
     ['trash bin/__pycache__; git push -u origin fix/demo 2>&1 | tail -2', 'git push -u origin fix/demo'],
     ['git push origin fix/demo 2>&1 | tail -2; gh pr list --head fix/demo --json number -q .[0].number', 'git push origin fix/demo'],
     ['git push --set-upstream origin fix/demo; npm publish', 'git push --set-upstream origin fix/demo'],
   ];
-  for (const [c] of chained) assert.ok((await outcome(s, c)).queued, c);
+  for (const [c] of chained) await waitsOrSplits(s, c);
   for (const [c, push] of chained) {
     const { deny } = await outcome(s, c, { wait: true });
     assert.ok(deny.includes('This line joins your own push with other steps'), `${c}: ${deny}`);

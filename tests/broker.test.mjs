@@ -480,7 +480,6 @@ test('#782: a chained own push with any step that passes no rule of its own stil
     `${own}; git push origin main`,
     `${own}; git rev-parse HEAD && git push origin main`,
     `${own} && node scripts/x.mjs`,
-    `${own}; git log -1 > tmp/x`,
     `${own}; git log $(rm -rf tmp)`,
     `${own}; git log -1 \`rm -rf tmp\``,
     `${own}; git log -po tmp/x`,
@@ -522,6 +521,7 @@ test('#782: a chained own push with any step that passes no rule of its own stil
     'git push origin main; git rev-parse HEAD',
     'git push origin fix/other; git rev-parse HEAD',
   ]) assert.equal(await chainOutcome(s, c), 'queued', c);
+  assert.equal(await chainOutcome(s, `${own}; git log -1 > tmp/x`), 'deny'); // #1201: told to split at once
   assert.equal(existsSync(join(s.data, 'approvals.jsonl')) ? readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim() : '', '');
 });
 
@@ -628,7 +628,7 @@ test('#1011: an own push chained with other steps waits, the push alone runs, an
     const d = decisionOf(await start(s.env, chainInput(s, c)).done);
     assert.equal(d.behavior, 'deny', c);
     assert.match(d.message, /No answer from the owner within 1 s, so this call did not run\./, c);
-    assert.ok(d.message.includes('This line joins your own push with other steps, so it waited for the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.'), `${c}: ${d.message}`);
+    assert.ok(d.message.includes('This line joins your own push with other steps, so as one line it needs the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.'), `${c}: ${d.message}`);
     assert.doesNotMatch(d.message, /Do not run it again unasked/, c);
   }
   // No hint where splitting would not make it run: no push, another branch's push, a push in a form the step match reads

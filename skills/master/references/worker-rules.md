@@ -38,7 +38,7 @@ The long rules of a worker's brief (skills/master/brief.md), whole. The brief ke
 
 ## Fewer, bigger calls
 
-- **Fewer, bigger calls:** every tool call re-reads your whole context. Batch short reads into one Bash call (`git status --short; git log --oneline -3`), and wait on CI with one long watch (`gh run watch <run id> --exit-status`), never repeated short polls. Batch reads only: a git push, a git commit and a file edit each go as their own Bash call, with no pipe, `;` or `&&` joining them to other steps (`| tail -N` on the push's output is fine), and a text change uses the Edit tool, never `sed -i` (#1011). Your own branch's push alone runs unasked; a push joined with other steps waits for the owner and is denied when the wait ends.
+- **Fewer, bigger calls:** every tool call re-reads your whole context. Batch short reads into one Bash call (`git status --short; git log --oneline -3`), and wait on CI with one long watch (`gh run watch <run id> --exit-status`), never repeated short polls. Batch reads only: a git push, a git commit and a file edit each go as their own Bash call, with no pipe, `;` or `&&` joining them to other steps (`| tail -N` on the push's output is fine), and a text change uses the Edit tool, never `sed -i` (#1011). Your own branch's push alone runs unasked; a push joined with other steps is denied at once when the line only needs splitting (the answer names the push to send alone), else it waits for the owner and is denied when the wait ends.
 
 ## Skills
 

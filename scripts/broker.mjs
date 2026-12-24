@@ -18,7 +18,7 @@
 //   plugin has one hooks.json and no switch for one hook. With no master or worker it exits at once: measured
 //   2026-11-06 (node 22, median of 30 runs) 30 ms per permission dialog against 23 ms for bare node, no
 //   output. It moves to the master plugin's hooks.json in card D2 step 2.
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
 import { isAbsolute, join, resolve, sep } from 'node:path';
@@ -244,9 +244,10 @@ const BARE = /^git push(?: (?:-q|--quiet))*((?: 2>&1)?(?: \| tail -(?:n )?\d{1,4
 // each of which can add an option or a file the reader did not see.
 const plainPart = (text) => !/[<>\\*?{}[\]$\x60!()#&]/.test(text.replace(/ 2>&1(?= |$)/g, '').replace(/'[^']*'|"[^"$\x60\\!]*"/g, '_'));
 // #1201: a read that names no file (cat, grep x, wc -l) reads the call's own stdin, and tail -f never ends: the push would hang.
+const follows = ([prog, ...a]) => prog === 'tail' && a.some((x) => /^-[a-zA-Z0-9]*[fF]|^--(?:follow|retry)/.test(x));
 function neverEnds([prog, ...a]) {
   if (!/^(?:cat|head|tail|wc|grep|rg)$/.test(prog)) return false;
-  if (prog === 'tail' && a.some((x) => /^-[a-zA-Z0-9]*[fF]|^--(?:follow|retry)/.test(x))) return true;
+  if (follows([prog, ...a])) return true;
   const search = /^(?:grep|rg)$/.test(prog);
   const valued = search ? /^(?:-[a-zA-Z]*[ABCmef]|--(?:regexp|file|max-count|context))$/ : /^(?:-[a-zA-Z]*[nc]|--(?:lines|bytes))$/;
   let pattern = search; // the first plain word is the pattern, unless -e or -f gives it
@@ -358,9 +359,10 @@ function bareOwn(worktree) {
 }
 // The done-check: npm test (or npm run test, lint or build), node --test on plain words, a role's scripts/check.mjs, or one of
 // them run by onscope's done-check.mjs and heavy-slot.mjs, each script a real file of the worktree, of this onscope or of an
-// installed plugin. Whatever command stands after their `--` must be one of these too, so neither carries another.
+// installed plugin. Whatever command stands after their `--` must be one of these too, so neither carries another. `mutant`: also
+// done-check.mjs --mutant <label>, answered 'mutant' (needsNobody; no line with one runs unasked).
 const CHECK_WORDS = /^((?:[\w./:@%+,~-][\w./:@%+,~=-]*|"[^"$\x60\\!]*"|'[^']*')(?: (?:[\w./:@%+,~-][\w./:@%+,~=-]*|"[^"$\x60\\!]*"|'[^']*'))*)(?: >>? ?(?:(?<q>"?)\$CLAUDE_JOB_DIR\/tmp\/[\w-][\w.-]*\k<q>|(?<to>[\w./-]+)))?(?: 2>&1)?$/;
-function isCheck(line, words, out, folders, within) {
+function isCheck(line, words, out, folders, within, mutant = false) {
   const m = CHECK_WORDS.exec(line);
   if (!m || out.length > 1 || (m.groups.to && m.groups.to !== '/dev/null' && !within(m.groups.to))) return false;
   const plugins = join(configDir(), 'plugins');
@@ -373,19 +375,24 @@ function isCheck(line, words, out, folders, within) {
     const r = real(p);
     return Boolean(r) && (within(p) || [plugins, fileURLToPath(new URL('..', import.meta.url))].some((d) => inside(r, d)));
   };
+  let probe = false; // --mutant is done-check.mjs's own option here, not a word of another check
   const check = (w, wrap) => {
     if (w[0] === 'npm') return /^npm (?:test|run (?:test|lint|build))$/.test(w.join(' '));
     if (w[0] !== 'node' || !w[1]) return false;
     if (w[1] === '--test') return w.slice(2).every((x) => /^[\w./][\w./-]*$/.test(x) && within(x));
     if (script(w[1], 'scripts/check.mjs')) return w.slice(2).every((x) => /^[\w./=-]+$/.test(x));
-    if (wrap < 1 && script(w[1], 'scripts/done-check.mjs')) return w.length === 2 || (w[2] === '--' && check(w.slice(3), 1));
+    if (wrap < 1 && script(w[1], 'scripts/done-check.mjs')) {
+      probe = mutant && w[2] === '--mutant' && Boolean(w[3]);
+      const rest = w.slice(probe ? 4 : 2);
+      return !rest.length || (rest[0] === '--' && check(rest.slice(1), 1));
+    }
     if (wrap < 0 && script(w[1], 'scripts/lib/heavy-slot.mjs') && w[2] === 'run') {
       const rest = w.slice(w[3] === '--label' ? 5 : 3);
       return rest[0] === '--' && check(rest.slice(1), 0);
     }
     return false;
   };
-  return check(words, -1);
+  return check(words, -1) && (probe ? 'mutant' : true);
 }
 // The first of `texts` an ask rule of the owner's settings (user, then the worktree's project files) may name: a Bash rule is
 // read by its words before the first *, so a wide rule only sends more lines to the owner. A file that cannot be read throws.
@@ -535,9 +542,10 @@ const RERUN = (by) => (by && by !== 'line' ? ' Once the master has done what the
 // #1011: a line that joins the worker's own push with other steps (a commit, a sed, a check) waits, though the push
 // alone runs unasked (ownPush) and the other steps raise no request without it (measured: the push ask rule raised all
 // three incident lines). So the deny says to split it, instead of sending the worker to the master.
-const SPLIT = 'This line joins your own push with other steps, so it waited for the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.';
+const SPLIT = 'This line joins your own push with other steps, so as one line it needs the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.';
 // #1074: the deny names the push call to send, word for word, so the worker resends it alone instead of rebuilding it.
-const unansweredSplit = (secs, alone) => `No answer from the owner within ${secs} s, so this call did not run. ${SPLIT} Run each step that came before the push first, then send the push as its own Bash call, word for word: ${alone.map((c) => `\`${c} 2>&1 | tail -3\``).join(', then ')}.`;
+const unansweredSplit = (secs, alone) => `No answer from the owner within ${secs} s, so this call did not run. ${splitText(alone)}`;
+const splitText = (alone) => `${SPLIT} Run each step that came before the push first, then send the push as its own Bash call, word for word: ${alone.map((c) => `\`${c} 2>&1 | tail -3\``).join(', then ')}.`;
 // The pushes of `input`, each as its own call (output cut taken off), when it is a line of more than one step whose
 // every git push, taken as its own call, ownPush runs, else false: as many
 // pushes as gitActions finds (a push in a form the word match reads past, such as git -c or GIT_DIR=… git, gives no
@@ -559,6 +567,65 @@ async function splitPush(input, worker) {
     const alone = pushes.map((st) => command.slice(st.start, st.end).trim());
     for (const c of alone) if (!(await ownPush({ ...input, tool_input: { ...input.tool_input, command: c } }, worker))) return false;
     return alone.map((c) => c.replace(/ 2>&1$/, ''));
+  } catch {
+    return false;
+  }
+}
+// #1201: whether every step of a line splitPush would split, but its pushes, is known to need nobody, so the split is the whole
+// answer and the owner is never asked. An allowlist: a step not on it (a delete, a send, a deploy, a script, an ask rule's or a
+// declared command, anything unread) keeps the line waiting. It allows nothing: the line is denied either way.
+const FILTER = /^(?:grep|head|tail|wc|cut)$/;
+const PUT_BACK = /^git checkout(?: -q)? --((?: [\w./@+,%-]+)+)$/;
+async function needsNobody(input, worker) {
+  try {
+    const command = String(input.tool_input?.command ?? '');
+    const { shellWords } = await import('./shell-words.mjs');
+    const { gateOf, insideTree } = await import('./gate.mjs');
+    const steps = shellWords(command);
+    const cwd = resolve(String(input.cwd || '.'));
+    const others = [];
+    let moved = false; // as in joinedPush: a fetch or a check before the push may refresh what a bare lease compares against
+    let mutant = false; // a mutant probe came first: the worktree's only change is the mutant, so putting its file back loses no work
+    for (const [i, s] of steps.entries()) {
+      const sep = i ? command.slice(steps[i - 1].end, s.start).trim() : '';
+      if (s.depth || s.here || !/^(?:;|&&|\|)?$/.test(sep)) return false;
+      const words = s.w.map((x) => x.t);
+      const text = command.slice(s.start, s.end).trim();
+      if (words[0] === 'git' && (words[1] === 'push' || (words[1] === '-C' && words[3] === 'push'))) { // splitPush read it
+        if (moved && /--force-with-lease(?!=)/.test(text)) return false; // it would be a plain force: never advised
+        continue;
+      }
+      others.push(text);
+      if (s.w.some((x) => x.assign)) return false;
+      const plain = !s.w.some((x) => x.dyn || x.sub || x.glob || x.br) && s.out.every((o) => o.t === '/dev/null') && !/<|>&(?!\d)/.test(s.raw);
+      if (sep === '|' ? follows(words) : neverEnds(words)) return false; // alone it would still hang: the wait names it
+      if (sep === '|' && plain && FILTER.test(words[0])) continue;
+      if (/^git fetch(?: -q| --quiet)* origin$/.test(text)) {
+        moved = true;
+        continue;
+      }
+      if (ECHO.test(text) || /^sleep \d+$/.test(text)) continue;
+      const add = ADD.exec(`${text} && `);
+      if (COMMIT.exec(`${text} && `)?.[0] === `${text} && ` || (add?.[0] === `${text} && ` && !add[1].trim().split(' ').some(badPath))) continue;
+      // Each step is read in the call's own folder, so a cd may only go there.
+      if (words[0] === 'cd') {
+        if (plain && words.length === 2 && isAbsolute(words[1]) && real(words[1]) === real(cwd)) continue;
+        return false;
+      }
+      const checks = isCheck(text, words, s.out, [cwd], (p) => insideTree(p, cwd, worker.worktree), true);
+      if (checks) {
+        moved = true;
+        mutant ||= checks === 'mutant';
+        continue;
+      }
+      // Named files only: a folder, or a path that is no regular file, may hold more than the mutant.
+      const back = mutant && PUT_BACK.exec(text);
+      if (back && back[1].trim().split(' ').every((p) => !badPath(p) && lstatSync(resolve(cwd, p), { throwIfNoEntry: false })?.isFile())) continue;
+      if (words[0] === 'node' || gateOf({ tool_name: 'Bash', tool_input: { command: text }, cwd, root: worker.worktree })) return false;
+      if (/^p?npm$/.test(words[0])) moved = true;
+    }
+    if (!/^[\s;]*$/.test(command.slice(steps.at(-1).end))) return false;
+    return !askedBySettings(worker.worktree, others) && !(await ofDeclared(input, dataDir()));
   } catch {
     return false;
   }
@@ -1363,6 +1430,11 @@ async function serve(input, worker, D) {
   const call1181 = !why.text && !held ? await heldRef(input) : undefined;
   const ref = call1181?.ref;
   if (call1181 && (await quietYes(input, worker, D, call1181))) answer('allow');
+  // #1201: a line that waits only because it is not split needs no yes: told at once, never judged or queued.
+  if (!held && (!why.text || why.by === 'line')) {
+    const alone = await splitPush(input, worker);
+    if (alone && (await needsNobody(input, worker))) answer('deny', `This call did not run, and the owner was not asked. ${splitText(alone)}`);
+  }
   const queue = join(D, 'queue');
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);

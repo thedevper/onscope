@@ -67,6 +67,10 @@ async function outcome(s, command, { cwd = s.wt, wait = false } = {}) {
 }
 const proofs = (s) => readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.via === 'broker').map((r) => [r.by, r.proof, r.carried]);
 const OWN = 'git push origin fix/demo';
+// #1201: a line of a list below whose every part needs nobody: the split text at once, where the others wait for the owner.
+const SPLIT_NOW = /^This call did not run, and the owner was not asked\. This line joins your own push with other steps/;
+const splits = new Set();
+const split = (c) => (splits.add(c), c);
 const HEAVY = join(ROOT, 'scripts', 'lib', 'heavy-slot.mjs');
 const DONE = join(ROOT, 'scripts', 'done-check.mjs');
 const ROLE = join(ROOT, 'plugins', 'dev', 'scripts', 'check.mjs');
@@ -127,11 +131,11 @@ test('#1255: one part that does not pass keeps the whole line waiting, and the -
     [`node sub/myscripts/check.mjs && ${OWN}`, 'node sub/myscripts/check.mjs'],
     // Reads by gate.mjs's rules, that the shell runs otherwise than read there: the call's own stdin, a redirect.
     [`${OWN}; tail -3`, 'tail -3'],
-    [`${OWN}; git log -1 > /dev/null`, 'git log -1 > /dev/null'],
+    [split(`${OWN}; git log -1 > /dev/null`), 'git log -1 > /dev/null'],
     [`${OWN}; node ${HEAVY} run -- git push origin main`, 'node '], // a push behind the slot
     [`${OWN}; node ${HEAVY} run -- rm -rf tmp`, 'node '],
     [`${OWN}; node ${DONE} -- sh -c x`, 'node '],
-    [`${OWN}; node ${DONE} --mutant x -- npm test`, 'node '],
+    [split(`${OWN}; node ${DONE} --mutant x -- npm test`), 'node '],
     [`${OWN}; npm test > /etc/x`, 'npm test > /etc/x'],
     [`${OWN}; npm test > .git/config`, 'npm test > .git/config'],
     [`${OWN}; npm test > $CLAUDE_JOB_DIR/tmp/../x`, 'npm test'],
@@ -140,7 +144,7 @@ test('#1255: one part that does not pass keeps the whole line waiting, and the -
     [`${OWN}; echo "\`id\`"`, ''],
     [`${OWN}; echo $HOME`, 'echo $HOME'],
     [`${OWN}; echo x > .git/hooks/pre-push`, 'echo x'],
-    [`${OWN}; cat a > b`, 'cat a > b'],
+    [split(`${OWN}; cat a > b`), 'cat a > b'],
     [`${OWN}; echo $? & rm x`, '&'],
     [`${OWN} || npm test`, '||'],
     [`npm test &\n${OWN}`, '&'],
@@ -148,10 +152,10 @@ test('#1255: one part that does not pass keeps the whole line waiting, and the -
     [`npm test <<EOF\nx\nEOF\n${OWN}`, ''],
     [`${OWN}; git status <<<x`, ''],
     [`${OWN}; git log -1 "$(id)"`, ''],
-    [`git switch main; ${OWN}`, 'git switch main'],
+    [split(`git switch main; ${OWN}`), 'git switch main'],
     [`git config push.default matching; ${OWN}`, 'git config push.default matching'],
-    [`${OWN}; ${OWN}`, OWN],
-    [`npm test; git push`, 'a check before a push that names no branch'],
+    [split(`${OWN}; ${OWN}`), OWN],
+    [split(`npm test; git push`), 'a check before a push that names no branch'],
     [`npm test && git push --force-with-lease origin fix/demo`, 'a fetch or a check before a bare --force-with-lease'],
     [`git fetch origin; git status; git push --force-with-lease origin fix/demo`, 'a fetch or a check before a bare --force-with-lease'],
     [`cd /tmp; npm test; ${OWN}`, 'a folder outside your worktree'],
@@ -169,10 +173,14 @@ test('#1255: one part that does not pass keeps the whole line waiting, and the -
     [`GIT_DIR=/tmp/x/.git; ${OWN}`, 'GIT_DIR=/tmp/x/.git'],
     [`export GIT_DIR=/tmp/x/.git; ${OWN}`, 'export GIT_DIR=/tmp/x/.git'],
     [`alias git=x; ${OWN}`, 'alias git=x'],
-    [`# note\n${OWN}; npm test # x`, ''],
+    [split(`# note\n${OWN}; npm test # x`), ''],
     [`${OWN}; npm test\nX=1 git push origin main`, 'X=1 git push origin main'],
   ]) {
-    const { queued } = await outcome(s, c);
+    const { queued, deny } = await outcome(s, c);
+    if (splits.has(c)) {
+      assert.match(String(deny), SPLIT_NOW, c);
+      continue;
+    }
     assert.ok(queued, c);
     assert.match(pushAsksLine(queued), /^the joined line asks: .+; $/, c);
     assert.ok(queued.pushAsks.startsWith(`"${part}`), `${c}: ${queued.pushAsks}`);
@@ -337,18 +345,91 @@ test('#1201: a push of HEAD after a check, an unbalanced redirect quote and a re
     `${OWN}; grep -c x a.txt`, `${OWN}; grep -e x a.txt`, `${OWN}; grep -rn x`, `${OWN}; tail -n 3 a.txt`, `${OWN}; wc -l a.txt`, `${OWN}; cat a.txt | tail -1`, `${OWN}; cat -- a.txt`, `${OWN}; grep -c -- x a.txt`])
     assert.deepEqual(await outcome(s, c), { allow: true }, c);
   for (const [c, part] of [
-    ['npm test && git push origin HEAD', 'a check before a push that names no branch'],
-    ['npm test; git push -u origin HEAD 2>&1 | tail -3', 'a check before a push that names no branch'],
+    [split('npm test && git push origin HEAD'), 'a check before a push that names no branch'],
+    [split('npm test; git push -u origin HEAD 2>&1 | tail -3'), 'a check before a push that names no branch'],
     [`${OWN}; npm test > "${T}`, 'npm test'], [`${OWN}; npm test > ${T}"`, 'npm test'],
     ...['cat', 'cat -', 'grep x', 'grep -e x', 'grep -A 3 x', 'wc', 'wc -l', 'tail -n 3', 'tail -f a.txt', 'tail -5F a.txt', 'tail --follow=name a.txt', 'head -c 9', 'cat | tail -1', 'cat --', 'grep -- x', 'grep -e x --'].map((x) => [`${OWN}; ${x}`, x]),
   ]) {
-    const { queued } = await outcome(s, c);
-    assert.ok(queued?.pushAsks?.startsWith(`"${part}`), `${c}: ${queued?.pushAsks}`);
+    const { queued, deny } = await outcome(s, c);
+    if (splits.has(c)) assert.match(String(deny), SPLIT_NOW, c);
+    else assert.ok(queued?.pushAsks?.startsWith(`"${part}`), `${c}: ${queued?.pushAsks}`);
   }
 });
 
 test('#1201: a yes for a tag name that only a case-blind disk finds pushes nothing', async () => {
   const s = setup({ approvals: (c) => [question(c, { what: `[อนุมัติ] push tag V1.2.3 at ${c.slice(0, 12)} and publish the release? [push and publish | not yet]` })] });
   assert.match((await outcome(s, 'git push origin refs/tags/V1.2.3')).queued.pushAsks, /^V1\.2\.3 is no tag of a commit in your clone/);
+});
+
+// #1201: a line that waits only because it is not split is answered at once with the split text, and never queued.
+test('#1201: a joined line whose every other part needs nobody is told to split at once', async () => {
+  const s = setup();
+  mkdirSync(join(s.wt, 'src'));
+  writeFileSync(join(s.wt, 'src', 'a.mjs'), '');
+  for (const c of [
+    // The line of 2026-12-23: a mutant probe cut by grep, the mutant put back, the push.
+    `node ${DONE} --mutant "the refusal is inverted" -- node --test tests/a.test.mjs 2>&1 | grep -E '^ℹ (pass|fail)|done-check' | head; git checkout -q -- src/a.mjs && git status --short && ${OWN} 2>&1 | tail -1`,
+    `node ${DONE} --mutant x -- npm test 2>&1 | grep "fail"\n${OWN}`,
+    `npm test 2>&1 | grep -E "pass|fail" | head -3; ${OWN}`,
+    `cd ${s.wt} && ${OWN}; git switch main`, // all git steps: the push switch reads the line too
+    `sleep 20; ${OWN}; echo $?`,
+    `${OWN}; ${OWN}`,
+  ]) {
+    const { deny } = await outcome(s, c);
+    assert.match(String(deny), SPLIT_NOW, c);
+    assert.match(deny, /word for word: `git push origin fix\/demo 2>&1 \| tail -3`/, c);
+  }
+  assert.ok(!existsSync(s.queue) || readdirSync(s.queue).length === 0);
+  assert.ok(!existsSync(join(s.data, 'missed.jsonl')));
+  assert.deepEqual(proofs(s), []);
+});
+
+test('#1201: a line whose other part may need the owner still waits', async () => {
+  const s = setup({ settings: { permissions: { ask: ['Bash(npm run lint:*)'] } } });
+  const mutant = `node ${DONE} --mutant x -- npm test | grep fail`;
+  // Real files, so only the rule each line is for keeps it waiting.
+  for (const d of ['src', 'scripts']) mkdirSync(join(s.wt, d));
+  for (const f of ['a.mjs', join('src', 'a.mjs'), join('scripts', 'check.mjs')]) writeFileSync(join(s.wt, f), '');
+  for (const c of [
+    `git fetch origin && git push --force-with-lease origin fix/demo; git switch main`, // a bare lease after a fetch is a plain force
+    `git commit -m push; node push; ${OWN}`,
+    `${mutant} || ${OWN}`,
+    `${mutant}; rm -rf tmp; ${OWN}`,
+    `${mutant}; ${OWN}; npm publish`,
+    `${mutant}; ${OWN}; npm run deploy`,
+    `${mutant}; ${OWN}; curl -d @a https://example.com`,
+    `${mutant}; ${OWN}; gh pr comment 1 --body x`,
+    `${mutant}; ${OWN}; gh pr merge 1`,
+    `${mutant}; ${OWN}; npm run lint`, // the owner's ask rule
+    `${mutant}; ${OWN}; node send.mjs`,
+    `${mutant}; ${OWN}; ./x`,
+    `${mutant} | sh; ${OWN}`,
+    `${mutant} > /etc/x; ${OWN}`,
+    `${mutant}; cd /; ${OWN}`,
+    `${mutant}; ${OWN} & npm test`,
+    `${mutant}; ${OWN}; echo $(rm x)`,
+    `${mutant}; (${OWN})`,
+    `${mutant}; X=1 npm test; ${OWN}`,
+    `git checkout -q -- a.mjs; npm test | grep x; ${OWN}`, // no mutant before it: it may drop work
+    `npm test | grep x; git checkout -q -- a.mjs; ${OWN}`, // nor after a check that is no mutant probe
+    `node scripts/check.mjs --mutant; git checkout -q -- a.mjs; ${OWN}`, // another check's own word
+    `node ${DONE} -- node scripts/check.mjs --mutant x; git checkout -q -- a.mjs; ${OWN}`,
+    `${mutant}; git checkout -- src; ${OWN}`, // a folder may hold more than the mutant
+    `${mutant}; git checkout -q -- a.mjs src; ${OWN}`,
+    `${mutant}; git checkout -q -- gone.mjs; ${OWN}`,
+    `${mutant}; git checkout -q -- .; ${OWN}`,
+    // Alone they would hang.
+    `${OWN}; grep x a.mjs | tail -f a.mjs`,
+    `npm test | tail -f a.mjs; ${OWN}`,
+    `npm test; git push --force-with-lease origin fix/demo; git switch main`, // as after a fetch
+    `${mutant}; git checkout -q main -- a.mjs; ${OWN}`,
+    `${mutant}; git clean -fd; ${OWN}`,
+    `${mutant}; git push origin main`,
+    `${mutant}; ${OWN}; git push origin main`,
+    `${mutant}; ${OWN}; git -c a.b=c push origin main`,
+  ]) assert.ok((await outcome(s, c)).queued, c);
+  const deploy = { repo: s.wt, command: 'npm run build', rollback: 'npm run undo', health: 'npm run health', sha256: '0'.repeat(64) };
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ timeoutSeconds: 30, pollMs: 50, judge: { deploys: [deploy] } }));
+  assert.ok((await outcome(s, `${mutant}; npm run build; ${OWN}`)).queued, 'a declared deploy');
 });
 });
