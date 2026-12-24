@@ -1,7 +1,7 @@
 // The master pane's reader of the broker queue (docs/formats.md, Broker queue): one request file
 // parsed and checked, and whether the request is destructive. Reads only; this file never writes.
 // A request that does not parse, or that misses a field, is an error the pane shows with Deny only.
-import { bare, INTERP, segments } from '../safety-guard'
+import { bare, INTERP, readings, type segments } from '../safety-guard'
 import { base } from '../../scripts/delete-match.mjs'
 import { absDir } from './paths'
 
@@ -123,7 +123,7 @@ export function destructive(req: Request, clone: string | undefined, tmp?: strin
   for (const [re, why] of RAW) if (re.test(command)) return why
   let cmds: ReturnType<typeof segments>
   try {
-    cmds = segments(command)
+    cmds = readings(command).flat() // each command is judged alone, behind onscope's own runners too (#1315)
   } catch {
     return 'อ่านคำสั่งไม่ได้'
   }

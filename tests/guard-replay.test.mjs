@@ -209,6 +209,7 @@ test("modCheck runs safety-guard as the mod does: a plain rm runs as Claude Code
   assert.match(found[0].reason, /writes an onscope switch file/);
   // #830: a folder tree deleted by an interpreter's inline code.
   assert.deepEqual(kinds(`python3 -c "import shutil; shutil.rmtree('/tmp/example/x')"`), ['safety-guard block']);
+  assert.deepEqual(kinds(`node scripts/done-check.mjs -- python3 -c "import shutil; shutil.rmtree('/tmp/example/x')"`), ['safety-guard block']); // #1315
 });
 
 test('the CLI counts real guard answers, exits 0 with no stopper and writes nothing to the config folder', () => {

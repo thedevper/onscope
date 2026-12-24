@@ -3,7 +3,7 @@
 // longer read here: Claude Code's own rm approval and /setup's Bash(rm *) deny rule hold it (#702).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { interpDelete, segments, switchDeny } from '../scripts/delete-match.mjs';
+import { interpDelete, readings, segments, switchDeny } from '../scripts/delete-match.mjs';
 
 // mods/lib/requests.ts reads each segment's program name: a pattern read as a command would look like an rm to it.
 test('a case pattern is no segment; the command in its arm is', () => {
@@ -359,4 +359,86 @@ test('an expansion in an unquoted here-document, and a script the line itself wr
     `${doc('', ' > a.log')}\nenv -S 'sh a.log'`,
   ])
     assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+});
+
+// #1315: heavy-slot.mjs run and done-check.mjs run the command after their --, so it is read as if it stood alone. The
+// matcher read it as the runner script's own data and let every shape through.
+const JS = "require('fs').rmSync('/tmp/example/x', {recursive: true})";
+const SWITCH = '~/.claude/onscope/safety' + '.json';
+const SLOT = 'node /p/onscope/scripts/lib/heavy-slot.mjs run';
+const CHECK = 'node scripts/done-check.mjs';
+const RUNNERS = [`${SLOT} --`, `${SLOT} --label t --`, `${SLOT} --label "a b" --low-wait 5 --`, `${CHECK} --`, `${SLOT} --label t -- ${CHECK} --`,
+  `node "$P/scripts/lib/heavy-slot.mjs" run --`, `node --no-warnings scripts/done-check.mjs --`, `./scripts/done-check.mjs --`, `node \\\n  scripts/done-check.mjs \\\n  --`,
+  `A=1 timeout 60 ${CHECK} --`, `node -- scripts/done-check.mjs --`,
+  // By base name, however the path is spelled.
+  'node done-check.mjs --', 'node heavy-slot.mjs run --', './done-check.mjs --', 'node scripts//done-check.mjs --', 'node scripts/lib/../done-check.mjs --', 'node scripts/Done-Check.MJS --',
+  // By a variable.
+  'node "$S" run --', '"$S" --', 'node "$S" run --label t --',
+  // Behind node's own options.
+  'node -r ./x.js scripts/done-check.mjs --', 'node --import ./x.js scripts/done-check.mjs --', 'node --import=./x.js scripts/done-check.mjs --', 'node --loader ./x.js scripts/done-check.mjs --',
+  // A label that is -- itself, or holds a substitution.
+  `${SLOT} --label -- --`, `${SLOT} --label -- --low-wait 5 --`, `${SLOT} --label "$(date)" --`];
+const DELETES = [`node -e "${JS}"`, `timeout 5 node -e "${JS}"`, `sh -c 'node -e "${JS.replaceAll("'", '')}"'`, `node <<'EOF'\n${JS}\nEOF`,
+  `python3 -c "import shutil; shutil.rmtree('x')" | tail -3`, `env -S'python3 -c "import shutil; shutil.rmtree(1)"'`];
+
+test("a command behind onscope's own runners is read like the command alone", () => {
+  for (const r of RUNNERS) {
+    for (const cmd of [...DELETES.map((d) => `${r} ${d}`), `cd /tmp/example && ${r} ${DELETES[0]}`, `git status\n${r} ${DELETES[0]}`, `sh -c '${CHECK} -- python3 -c "shutil.rmtree(1)"'`, ...(r.includes('$(') ? [] : [`echo "${JS}" | ${r} node`])]) // a substitution's own command stands between the echo and node
+      assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+    for (const cmd of [`${r} cp /dev/null ${SWITCH}`, `${r} sh -c 'cp /dev/null ${SWITCH}'`])
+      assert.match(switchDeny(cmd)?.deny ?? '', /onscope switch file/, cmd);
+  }
+  // Inside each string the shell or env opens, and a label that is -- behind a runner with one -- only.
+  const inner = `${CHECK} -- python3 -c "shutil.rmtree(1)"`;
+  for (const cmd of [`eval '${inner}'`, `bash <<'EOF'\n${inner}\nEOF`, `echo '${inner}' | sh`, `env -S'${inner}'`, `${CHECK} -- sh -c '${SLOT} --label -- -- python3 -c "shutil.rmtree(1)"'`])
+    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+  // Which word is the runner is a guess, so the words after a later -- count too, whatever stands before it.
+  assert.match(interpDelete(`node other.mjs scripts/done-check.mjs -- node -e "${JS}"`)?.deny ?? '', /deletes a folder tree/);
+});
+
+test('an everyday command behind a runner, or one that only names a runner, is not refused', () => {
+  const everyday = ['npm test', 'node --test tests/rmtree.test.mjs', 'node x.mjs --note "rm -rf build is risky"', `node -e "console.log('rm -rf is risky')"`, `cat ${SWITCH}`,
+    'git diff main -- scripts/delete-match.mjs', 'git log --oneline -- node_modules', 'grep -rn "rm -rf" -- scripts', `git commit -m "fix: node -e with rm -rf x -- read behind heavy-slot.mjs" -- scripts/x.mjs`, 'npm run lint -- --fix'];
+  const named = ['node other.mjs -- node -e "fs.rmSync(p, {recursive: true})"', `${CHECK} --note "rm -rf x"`, `${SLOT} --`, 'cat scripts/done-check.mjs -- x', 'git log -- scripts/done-check.mjs',
+    'grep -rn done-check.mjs -- scripts', 'git diff "$BASE" -- scripts/delete-match.mjs', 'git diff "$BASE" -- node -e "rm -rf x"'];
+  for (const cmd of [...named, ...RUNNERS.flatMap((r) => everyday.map((e) => `${r} ${e}`))])
+    assert.equal(switchDeny(cmd) ?? interpDelete(cmd), undefined, cmd);
+});
+
+// The review of PR #1324: read only in place of the plain reading, a wrong guess about the runner hid a delete that was
+// refused before. The plain reading of a line is the one it has when the runner is a script of any other name
+// and no word has an expansion, which may name a runner too.
+test('a line that names a runner is never judged weaker than its plain reading', () => {
+  const plain = (cmd) => cmd.replace(/(?:done-check|heavy-slot)\.mjs/gi, 'other.mjs').replace(/\$(?:[SP]\b|\(date\))/g, 'other');
+  const denied = (cmd) => !!(switchDeny(cmd) ?? interpDelete(cmd));
+  const doc = (cmd) => `${cmd} <<'EOF'\nimport shutil; shutil.rmtree("/tmp/example/x")\nEOF`;
+  const floor = [
+    `echo "${JS}" | node --no-warnings /dev/stdin scripts/done-check.mjs -- true`,
+    `node --no-warnings /dev/stdin scripts/done-check.mjs -- true <<'EOF'\n${JS}\nEOF`,
+    doc('python3 -u /dev/stdin scripts/done-check.mjs -- true'),
+    ...['--require', '-r', '--import'].map((o) => `node ${o} scripts/done-check.mjs -e "${JS}" -- true`),
+    `node -p scripts/done-check.mjs -e "${JS}" -- true`,
+    `python3 -W scripts/done-check.mjs -c "import shutil; shutil.rmtree('x')" -- true`,
+    `perl -I scripts/done-check.mjs -e 'rmtree("x")' -- true`,
+    `node -e "${JS}" scripts/done-check.mjs -- true`,
+    `echo "${JS}" | node - scripts/done-check.mjs -- true`,
+    ...['uv run python -', 'npx tsx -', 'mise exec -- node -'].map((c) => doc(`${CHECK} -- ${c}`)),
+    `echo "rm -rf /tmp/example/x" | ${SLOT} -- node x.mjs | sh`,
+    `echo "${JS}" | NODE_OPTIONS=--inspect ${SLOT} -- node x.mjs`,
+  ];
+  for (const cmd of floor) {
+    assert.ok(denied(plain(cmd)), `plain: ${cmd}`);
+    assert.ok(denied(cmd), cmd);
+  }
+  for (const cmd of [...floor, ...DELETES, `cp /dev/null ${SWITCH}`, 'npm test'].flatMap((c) => [c, ...RUNNERS.map((r) => `${r} ${c}`)])) {
+    assert.ok(denied(cmd) >= denied(plain(cmd)), cmd);
+    assert.deepEqual(readings(cmd)[0], segments(cmd), cmd);
+  }
+});
+
+// #1315: a sample string handed to a function may be run by it (parse could be execSync), so it stays refused, and the
+// refusal says how to run such a probe.
+test('a sample delete string handed to a function stays refused, with the way to run the probe', () => {
+  for (const code of ['console.log(parse("rm -rf /tmp/example/x"))', 'for (const s of ["rm -rf /tmp/example/x"]) f(s)', 'console.log(parse("fs.rmSync(p,{recursive:true})"))'])
+    assert.match(interpDelete(`node -e '${code}'`)?.deny ?? '', /only sample text.*script file/, code);
 });

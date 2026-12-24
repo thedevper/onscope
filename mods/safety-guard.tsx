@@ -16,11 +16,11 @@
 // out of Bash.
 import type { EngineInterface, Register } from 'claude-code'
 
-import { bare, base, commands, interpDelete, segments, switchDeny } from '../scripts/delete-match.mjs'
+import { bare, base, commands, interpDelete, readings, segments, switchDeny } from '../scripts/delete-match.mjs'
 import { dataDir } from './lib/paths'
 
 // The matcher lives in scripts/delete-match.mjs; mods/lib/requests.ts still reads these from here.
-export { bare, INTERP, segments } from '../scripts/delete-match.mjs'
+export { bare, INTERP, readings, segments } from '../scripts/delete-match.mjs'
 
 // The files Edit and Write may not touch in the data folder: safety.json, its side files, the
 // worker registry (a session listed there never confirms a switch; the contract in docs/formats.md,
@@ -75,10 +75,13 @@ const NESTED = /^(-p|--print|-c|--continue|-r|--resume|--session-id|--fork-sessi
 // bunx or pnpm dlx.
 const CLAUDE = (t: string) => /^claude(-code)?$/.test(base(t)) || /(^|\/)claude\/versions\/[^/]+$/.test(t) || /^@anthropic-ai\/claude-code(@[^/]*)?$/.test(t)
 // 'bypass' for a nested claude that skips permissions, 'nested' for one that carries a prompt into
-// a session (-p, --continue, --resume), else undefined.
+// a session (-p, --continue, --resume), else undefined. The strictest answer of the line's readings (#1315).
 export function nestedClaude(command: string): 'bypass' | 'nested' | undefined {
+  const found = readings(command).map(nestedIn)
+  return found.includes('bypass') ? 'bypass' : found.find(Boolean)
+}
+function nestedIn(cs: ReturnType<typeof segments>): 'bypass' | 'nested' | undefined {
   let found: 'nested' | undefined
-  const cs = segments(command)
   const skips = (args: string[]) => args.some((a, j) => /^--(allow-)?dangerously-skip-permissions$/.test(a) || /^--permission-mode=bypassPermissions$/.test(a) || (a === '--permission-mode' && args[j + 1] === 'bypassPermissions'))
   // A program word built from $ may be claude: a skip flag anywhere on its line counts.
   const dyn = (x?: Word) => Boolean(x && (x.dyn || x.t.includes('{}')))

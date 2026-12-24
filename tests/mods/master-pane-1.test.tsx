@@ -231,6 +231,13 @@ test('the classifier leaves plain work inside the clone alone', () => {
     return r
   }
   expect(destructive(req({ input: { command: 'npm test' } }), CLONE)).toBeUndefined()
+  // #1315: a command behind onscope's own runner is judged as main judged the line, and as the command alone too.
+  for (const runner of ['node scripts/done-check.mjs --', 'node /p/scripts/lib/heavy-slot.mjs run --label t --']) {
+    for (const command of ['npx tsx -e "1"', 'uv run python -c "1"', 'docker run img python -c "1"', 'psql -c "UPDATE t SET a = 1"', 'node --eval=1 -e 1']) expect(`${command}: ${destructive(req({ input: { command: `${runner} ${command}` } }), CLONE)}`).toBe(`${command}: รันโค้ด inline`)
+    expect(destructive(req({ input: { command: `${runner} cp a.txt /etc/x` } }), CLONE)).toBe('เขียนนอก clone ของ worker')
+    for (const command of ['npm test', 'node --test tests/a.test.mjs', 'git diff main -- handlers/refunds.go']) expect(destructive(req({ input: { command: `${runner} ${command}` } }), CLONE)).toBeUndefined()
+  }
+  expect(destructive(req({ input: { command: 'node scripts/lib/heavy-slot.mjs run --label "$(date)" -- npm test' } }), CLONE)).toBeDefined()
   expect(destructive(req({ input: { command: 'go test ./... > out.txt' } }), CLONE)).toBeUndefined()
   expect(destructive(req({ tool: 'Edit', input: { file_path: `${CLONE}/handlers/refunds.go` } }), CLONE)).toBeUndefined()
   expect(destructive(req({ tool: 'Edit', input: { file_path: 'handlers/refunds.go' } }), CLONE)).toBeUndefined()

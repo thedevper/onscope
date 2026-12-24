@@ -76,30 +76,54 @@ export function bare(words, whole = '', wrapped = false) {
   }
 }
 
+// onscope's own two runners, heavy-slot.mjs run [options] -- and done-check.mjs [options] --, run the words after their --
+// as a command (#1315). A command may be one when it has a word of that base name in any case, or a word with an expansion
+// ("$S") as its program or an interpreter's argument. Options are not parsed: c read as the words after its nth -- (its
+// last one when it has fewer), and `dashes`, how many it has. A guess, so only ever read beside the plain reading.
+const RUNNER = /^(?:heavy-slot|done-check)\.mjs$/i
+const behind = (c, n) => {
+  const { w } = bare(c.w)
+  if (!w.some(x => RUNNER.test(base(x.t))) && !w[0]?.dyn && !(INTERP.test(base(w[0]?.t ?? '')) && w.some(x => x.dyn))) return c
+  const dashes = [...w.keys()].filter(j => w[j].t === '--')
+  return dashes.length ? { ...c, w: w.slice(dashes[Math.min(n, dashes.length) - 1] + 1), dashes: dashes.length } : c
+}
+// Every reading of a line a check must judge, the strictest answer winning: first segments() as it is, a runner's words its
+// own data, then one whole reading for each -- of a runner. Apart, never one merged list, as interpDelete reads a
+// command's neighbours. Not read: a runner behind a shell function, an alias or a link of another name, or one whose -- is
+// in a variable too (SLOT="node … --"; $SLOT cmd).
+export function readings(command) {
+  const out = [segments(command)]
+  for (let n = 1; ; n++) {
+    const all = segments(command, 0, n)
+    if (!all.some(c => c.dashes >= n)) return out
+    out.push(all)
+  }
+}
+
 // The commands a line runs, with the strings of sh/bash -c, eval, and here-strings or here-documents
 // fed to a shell opened up as commands of their own (xargs and the other wrappers come off in
 // bare), each with the `line` it was read from: for the switch-file check below and the mod's nested-claude and
-// safety.mjs checks.
-export function segments(command, depth = 0) {
+// safety.mjs checks. With n, a command behind onscope's own runner is read in its place (behind); see readings.
+export function segments(command, depth = 0, n = 0) {
   const out = []
-  const cs = commands(command)
+  const cs = n ? commands(command).map(c => behind(c, n)) : commands(command)
   for (const [i, c] of cs.entries()) {
     out.push({ ...c, line: command })
     if (depth > 4) continue
     const { w, inner } = bare(c.w)
-    if (inner && inner !== c.raw) out.push(...segments(inner, depth + 1)) // env -S 'python3 -c …'
+    if (inner && inner !== c.raw) out.push(...segments(inner, depth + 1, n)) // env -S 'python3 -c …'
     const name = base(w[0]?.t ?? '')
     const k = w.findIndex((x, j) => j > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
     // The -c string comes after any option words (sh -c -- 'x'); with no -c, a shell reads an echo or printf piped into
     // it (echo 'x' | sh). Code review of the 2026-11-26 trim: both wrote a switch file.
     const script = k > 0 ? w.slice(k + 1).find(x => x.dyn || !/^(--?|[-+][a-zA-Z]+)$/.test(x.t)) : undefined
-    if (SHELLS.test(name) && script) out.push(...segments(script.t, depth + 1))
+    if (SHELLS.test(name) && script) out.push(...segments(script.t, depth + 1, n))
     const up = cs[i - 1]
     if (SHELLS.test(name) && k < 0 && c.piped && up && /^(echo|printf)$/.test(base(up.w[0]?.t ?? ''))) {
-      out.push(...segments(up.w.slice(1).filter(x => !/^-[neE]+$/.test(x.t)).map(x => x.t).join(' '), depth + 1))
+      out.push(...segments(up.w.slice(1).filter(x => !/^-[neE]+$/.test(x.t)).map(x => x.t).join(' '), depth + 1, n))
     }
-    if (name === 'eval') out.push(...segments(w.slice(1).map(x => x.t).join(' '), depth + 1))
-    if (SHELLS.test(name) && c.here && c.body) out.push(...segments(c.body, depth + 1))
+    if (name === 'eval') out.push(...segments(w.slice(1).map(x => x.t).join(' '), depth + 1, n))
+    if (SHELLS.test(name) && c.here && c.body) out.push(...segments(c.body, depth + 1, n))
   }
   return out
 }
@@ -134,7 +158,7 @@ const SWITCH_DENY = { deny: 'onscope: this command writes an onscope switch file
 // The deny for a Bash write to a switch file, read inside sh -c, eval and shell here-documents too (security review: sh -c
 // 'cp /dev/null …/onscope/safety.json' ran once those were no longer opened), or undefined.
 export function switchDeny(command) {
-  return /onscope/i.test(command) && segments(command).some(c => switchWrite(c, c.line)) ? SWITCH_DENY : undefined
+  return /onscope/i.test(command) && readings(command).flat().some(c => switchWrite(c, c.line)) ? SWITCH_DENY : undefined
 }
 
 // #830: a folder tree deleted by an interpreter's inline code, which neither Claude Code's rm approval nor a deny rule on
@@ -146,7 +170,8 @@ export function switchDeny(command) {
 // and shell here-documents. A script file's own arguments are its data, not code (node x.mjs --note "… rm -rf …", #867),
 // and so is its stdin (runsFile, #1244).
 // Threat model: a careless delete written in the command itself. A script file that deletes, and code built at run time
-// from pieces, are not read.
+// from pieces, are not read. A sample string handed to a function stays a delete (#1315): parse("rm -rf x") may run it,
+// and the function's code is not on the line, so the refusal names the way out, a script file.
 const NEST = String.raw`(?:[^()]|\((?:[^()]|\([^()]*\))*\))*` // a call's text, two calls deep: path.join(…), require('os').tmpdir()
 const TREE_DELETE = [
   /(?<![\w/-])(rmtree|remove_tree|rm_rf|rm_r|remove_dir|remove_entry(?:_secure)?|dir_delete)\s*[("'$\s[%*:@]/, // a call, with or without parentheses (FileUtils.rm_rf [a, b], rm_rf x, remove_tree @x), not a file name or path (tests/rmtree.test.mjs, docs/remove_dir)
@@ -233,7 +258,13 @@ const outputRuns = (all, i, command) => {
   return false
 }
 export function interpDelete(command) {
-  const all = segments(command)
+  for (const all of readings(command)) {
+    const deny = treeDelete(all, command)
+    if (deny) return deny
+  }
+  return undefined
+}
+function treeDelete(all, command) {
   for (const [i, c] of all.entries()) {
     const w = bare(c.w).w
     const name = base(w[0]?.t ?? '')
@@ -248,7 +279,7 @@ export function interpDelete(command) {
     const next = all[i + 1]
     const shown = c.out.length || c.inSub || (next?.piped && next.line === c.line) ? (t) => t : unprinted
     const hit = texts.find(t => deletes(shown(t))) ?? (deletes(shown(texts.join('\n'))) ? texts.join(' ') : undefined)
-    if (hit) return { deny: `onscope: this command deletes a folder tree through ${name}'s inline code (${hit.trim().replace(/\s+/g, ' ').slice(0, 120)}), which no rm approval sees, so it did not run and nothing was deleted. Move what should go to the Trash instead: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`) (#830).` }
+    if (hit) return { deny: `onscope: this command deletes a folder tree through ${name}'s inline code (${hit.trim().replace(/\s+/g, ' ').slice(0, 120)}), which no rm approval sees, so it did not run and nothing was deleted. Move what should go to the Trash instead: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`) (#830). If the delete is only sample text for a probe, put the probe in a script file and run that file.` }
   }
   return undefined
 }

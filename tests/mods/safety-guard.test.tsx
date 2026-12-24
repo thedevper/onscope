@@ -83,6 +83,8 @@ test('a folder tree deleted by an interpreter\'s inline code is denied; a single
     `node -e "require('child_process').execSync('rm -rf /tmp/example/victim')"`,
     `python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/tmp/example/victim')\nEOF`,
     `sh -c "ruby -e 'require %q(fileutils); FileUtils.rm_rf(%q(/tmp/example/victim))'"`,
+    // #1315: behind onscope's own runner.
+    `node /p/scripts/lib/heavy-slot.mjs run --label t -- node -e "require('fs').rmSync('/tmp/example/victim', { recursive: true })"`,
   ]
   for (const command of tree) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('deletes a folder tree')
   expect([...ran]).toEqual([])
@@ -304,6 +306,10 @@ test('every spelling of a nested claude is denied while a switch change waits; b
 test('a nested claude that skips permissions is denied even with nothing waiting', async ($, on) => {
   const ran = world(on)
   for (const command of ['claude --dangerously-skip-permissions "fix it"', 'claude --permission-mode bypassPermissions', 'claude --permission-mode=bypassPermissions -p x', 'npx @anthropic-ai/claude-code --dangerously-skip-permissions']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  // #1315: behind onscope's own runner, read both as main read it (a program word with a $) and as the command alone.
+  for (const command of ['"$P/scripts/done-check.mjs" -- claude --dangerously-skip-permissions', '"$P/scripts/done-check.mjs" --dangerously-skip-permissions -- ls', 'node scripts/done-check.mjs -- "$C" --dangerously-skip-permissions', 'cd scripts/lib && node heavy-slot.mjs run -- $C --permission-mode bypassPermissions']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])

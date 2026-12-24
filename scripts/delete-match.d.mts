@@ -25,11 +25,13 @@ export interface Command {
 }
 export interface Segment extends Command {
   line: string
+  dashes?: number
 }
 export declare const INTERP: RegExp
 export declare const base: (s: string) => string
 export declare function commands(line: string): Command[]
 export declare function bare(words: Word[], whole?: string, wrapped?: boolean): { w: Word[]; wrapped: boolean; inner?: string }
-export declare function segments(command: string, depth?: number): Segment[]
+export declare function segments(command: string, depth?: number, n?: number): Segment[]
+export declare function readings(command: string): Segment[][]
 export declare function switchDeny(command: string): { deny: string } | undefined
 export declare function interpDelete(command: string): { deny: string } | undefined
