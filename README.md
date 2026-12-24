@@ -77,7 +77,7 @@ At the end of a code change the `review` skill runs the bundled reviewers and on
 
 onscope ships only its own skills. Others are offered by `/setup` and the recommend skill, installed from their own source and only after your yes. The full list is in [docs/recommended.md](docs/recommended.md).
 
-How long your yes to a merge counts, and when you are asked again: [docs/approvals.md](docs/approvals.md).
+How long your yes to a merge counts, and when you are asked again: [docs/approvals.md](docs/approvals.md). Where a merge deploys, the master asks before the work whether the finished PR ships when done or waits for your word.
 
 ## Development
 
