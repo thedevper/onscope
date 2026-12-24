@@ -134,7 +134,9 @@ import { CREDENTIAL_SHAPES, stripPrivate } from '../../../scripts/lib/redact.mjs
 import { defaults, effective, judgeOf, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mjs';
 import { configOf, historyOf, judgeMerge } from '../../../scripts/judge.mjs';
-import { GO_MS, JUDGED, mergeOf, recordRun, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
+import { canMergePush } from '../../../scripts/lib/merge-push.mjs';
+import { githubRemote } from './lib/remote-host.mjs';
+import { ghRead, GO_MS, JUDGED, mergeOf, recordRun, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
@@ -1731,6 +1733,90 @@ function goneWhy(name, id) {
   if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} is no longer in the queue: its wait ended at ${hhmm(asked + wait)} with no answer, so it was denied and did not run. ${name} asks the master in its thread for it; run --pending for the ids now`;
   return `${name} has no open request or [อนุมัติ] question ${id} (decided in the pane, or reworded): run --pending for the ids now`;
 }
+// #1322: where a go at `rev` merges: { head, branch, into, pr, pushes, current }, or a refusal that names the next step: a
+// go never names a branch or base nobody proved, nor a push the guard holds. On GitHub it is the open PR whose head `rev` is,
+// never the branch the worktree happens to be on; off GitHub the current branch into origin's default branch, assumed.
+// `head` is the PR's own head: another commit than `rev` only when a squash left the same files under it.
+function goTarget(w, rev) {
+  const no = (why) => fail(`no go: ${why}`);
+  const at = (...args) => quiet(() => git(['-C', w.worktree, ...args]), '');
+  // One change: the same commit, or a squash of it, which has its files and starts from the same commit of the base. Equal
+  // files on a base that moved would take the base's newer work out.
+  const both = (a, b, read) => ((x) => x !== '' && x === read(b))(read(a));
+  const same = (a, b, into) => a === b || (both(a, b, (c) => at('rev-parse', '--verify', '--quiet', `${c}^{tree}`)) && both(a, b, (c) => at('merge-base', c, `origin/${into}`)));
+  const short = (sha) => plain(sha).slice(0, 12);
+  const current = at('branch', '--show-current');
+  // Where a fetch from origin and a push to it go, as git resolves them with the owner's whole config (insteadOf, pushurl).
+  let urls = [];
+  if (at('config', '--get-regexp', '^remote\\.origin\\.')) {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+    try {
+      urls = [[], ['--push', '--all']].flatMap((o) => git(['-C', w.worktree, 'remote', 'get-url', ...o, 'origin'], false, 10_000, env).split('\n'));
+    } catch (err) {
+      no(`origin's URL could not be read (${plain(err.message)}): fix it, then --go again`);
+    }
+  }
+  const remotes = urls.map(githubRemote);
+  const unknown = remotes.find((r) => r.unknown)?.unknown;
+  const repo = remotes.find((r) => r.repo)?.repo;
+  if (unknown) no(`the remote's host ${plain(unknown)} could not be told, or names no owner/repo: set origin to a github.com URL (https://github.com/<owner>/<repo>.git), or merge it by hand`);
+  if (repo && remotes.some((r) => r.repo?.toLowerCase() !== repo.toLowerCase())) no('origin\'s fetch and push URLs do not name the same GitHub repo: make them one (git remote set-url [--push] origin <url>), then --go again');
+  if (!repo) {
+    if (!current) no(`${w.name}'s worktree is on no branch (detached HEAD), so there is no branch to name: have ${w.name} git switch to it, then --go again`);
+    let base;
+    try {
+      base = defaultBase(w.worktree);
+    } catch (err) {
+      no(plain(err.message));
+    }
+    if (base.failed) no(`origin's default branch could not be told, since git fetch origin failed (${plain(base.failed)}): fix that, then --go again`);
+    if (base.note) no('origin names no default branch this clone has: point origin\'s HEAD at main (git symbolic-ref HEAD refs/heads/main in the bare repo), git fetch origin, then --go again');
+    const into = base.ref.replace(/^origin\//, '');
+    if (into !== 'main') no(`origin's default branch is ${plain(into)}, and the guard passes a push to main alone: the owner merges this one`);
+    if (!same(at('rev-parse', 'HEAD'), rev, into)) no(`${short(rev)} is not the tip of ${plain(current)}, which ${w.name}'s worktree is on, nor a squash of it: review its new head, then --go that`);
+    if (!canMergePush(current)) no(`the guard cannot read the branch name ${plain(current)} in a push to main: have ${w.name} rename it (letters, digits, . _ / -; not main), then --go again`);
+    return { head: rev, branch: current, into, pushes: true, current };
+  }
+  let prs;
+  try {
+    prs = ghRead(`repos/${repo}/pulls?state=open&per_page=100`, { pages: true }).flat();
+    // Told by the PR's own base repo: GitHub answers a renamed repo's old name under the new one.
+    for (const p of prs) p.own = p.head.repo?.full_name === p.base.repo.full_name;
+  } catch (err) {
+    const why = plain(err.message).slice(0, 200);
+    no(`${why.startsWith('GitHub could not be read') ? why : `GitHub could not be read (${why})`}: run --go again`);
+  }
+  const mine = prs.filter((p) => p.own && p.head.sha === rev);
+  // A squash of the current branch, pushed or not: the same files under another commit.
+  if (!mine.length) mine.push(...prs.filter((p) => p.own && current && p.head.ref === current && same(p.head.sha, rev, p.base.ref)));
+  if (mine.length > 1) no(`${mine.length} open PRs are at ${short(rev)}: ${mine.map((p) => `#${Number(p.number)} ${plain(p.head.ref)} into ${plain(p.base.ref)}`).join(', ')}. Close the ones that are not to be merged, then --go again`);
+  if (!mine.length) {
+    const fork = prs.find((p) => p.head.sha === rev);
+    if (fork) no(`PR #${Number(fork.number)} at ${short(rev)} is a fork's (${plain(fork.head.repo?.full_name ?? 'a deleted repo')}), whose branch no worker here can push: the owner merges it on GitHub`);
+    const moved = prs.find((p) => p.own && current && p.head.ref === current);
+    if (moved) no(`PR #${Number(moved.number)} of ${plain(current)} is at ${short(moved.head.sha)}, which is not ${short(rev)} nor a squash of it: push the reviewed head, or review the new one, then --go again`);
+    no(`no open PR at ${short(rev)}: have ${w.name} push the branch and open it, then --go again`);
+  }
+  const [{ number, head: { ref, sha: head }, base }] = mine;
+  const into = base.ref;
+  const pr = Number(number);
+  if (!/^(?!-)[\w./@#+-]+$/.test(into)) no(`PR #${pr} has a base name no go line can carry: ${plain(into)}`);
+  // The main clone's checkout counts too; worktreeList leaves it out.
+  const main = quiet(() => mainTree(w.worktree), '');
+  const trees = main ? [{ path: main, branch: quiet(() => git(['-C', main, 'symbolic-ref', '-q', 'HEAD']), '') }, ...worktreeList(main)] : [];
+  const here = realpathSync.native(w.worktree);
+  const holder = trees.find((x) => x.branch === `refs/heads/${ref}` && existsSync(x.path) && realpathSync.native(x.path) !== here);
+  if (holder) no(`PR #${pr}'s branch is checked out in ${plain(holder.path)}: --go the worker that holds it`);
+  // The guard passes a push to main alone, and a push skips the PR's base unless main is the default branch.
+  if (into !== 'main' || base.repo.default_branch !== 'main') return { head, branch: ref, into, pr, pushes: false, current };
+  // The push sends the local branch: the PR's own name, or the current one when it holds the head under another name.
+  const tip = at('rev-parse', '--verify', '--quiet', `refs/heads/${ref}`);
+  const branch = tip ? ref : same(at('rev-parse', 'HEAD'), head, into) ? current : '';
+  if (!branch) no(`${w.name}'s clone has no branch ${plain(ref)}, which PR #${pr} is on: have ${w.name} git switch to it, then --go again`);
+  if (tip && !same(tip, head, into)) no(`${plain(ref)} in ${w.name}'s clone is at ${short(tip)}, not the tip that was reviewed: it is not ${short(head)} nor a squash of it (new work, or a rebase onto a moved main), so it is a new head: have ${w.name} push it, review it, then --go that`);
+  if (!canMergePush(branch)) no(`the guard cannot read the branch name ${plain(branch)} in a push to main: have ${w.name} rename it (letters, digits, . _ / -; not main), then --go again`);
+  return { head, branch, into, pr, pushes: true, current };
+}
 // #573: --go <worker> <reviewed head> --deploys no|<id>|full-control|judged: the master's merge go, after its review, as the go line is sent. It records a
 // mark the broker spends on the worker's next `git push origin <its branch>:main` that fast-forwards origin/main, once
 // (owner 2026-11-27: no nonce, no hour, no tree match). The head is only recorded, as the commit the master reviewed.
@@ -1742,30 +1828,28 @@ async function go(name, [rev, ...more]) {
   if (w.kind === 'headless') fail(`no go: ${name} is ${headlessLine(w)}, which cannot merge or be sent a go line. Its branch ${w.branch} is pushed after a clean run: open the PR and merge it from another worker`);
   if (!w.worktree || !existsSync(w.worktree)) fail(`${name} has no worktree to read ${rev} in`);
   const r = spawnSync('git', ['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { encoding: 'utf8', timeout: 10_000 });
-  const head = r.status === 0 ? r.stdout.trim() : '';
-  if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
-  if (o.tag !== undefined) return tagGo(w, head, o.tag);
+  const reviewed = r.status === 0 ? r.stdout.trim() : '';
+  if (!/^[0-9a-f]{40}$/.test(reviewed)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
+  if (o.tag !== undefined) return tagGo(w, reviewed, o.tag);
   const deploys = o.deploys === JUDGED ? JUDGED : deployYes(name, w, o.deploys);
-  const unproved = geminiUntried(w.worktree, head);
+  const unproved = geminiUntried(w.worktree, reviewed);
   if (unproved) fail(unproved);
-  // #719: the go line names the branch the worker really works on, not one guessed from the PR's type.
-  const b = spawnSync('git', ['-C', w.worktree, 'branch', '--show-current'], { encoding: 'utf8', timeout: 10_000 });
-  const branch = b.status === 0 ? b.stdout.trim() : '';
-  if (o.send !== undefined && !branch) fail(`no go: ${name}'s worktree is on no branch (detached HEAD), so --send has no branch to name: run --go without --send`);
+  // #719, #1322: the go line names the reviewed PR's real branch and base, not ones guessed.
+  const { head, branch, into, pr, pushes, current } = goTarget(w, reviewed);
   // #1134: a worker moved to another branch than the one it was started on: the go names that branch, and the broker
   // lets the merge push of that branch (and of no other) through on it.
-  const moved = branch && typeof w.branch === 'string' && w.branch !== branch;
-  const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, ...(moved && { branch }), deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
+  const moved = typeof w.branch === 'string' && w.branch !== branch;
+  const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, ...((moved || pr) && { branch }), into, ...(pr && { pr }), ...(into === 'main' && !pushes && { push: false }), deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   // #1278: for --land, once the head itself is on the default branch: where the PR's change starts, as last fetched.
-  const mergeBase = quiet(() => git(['-C', w.worktree, 'merge-base', head, 'origin/HEAD']), undefined);
+  const mergeBase = quiet(() => git(['-C', w.worktree, 'merge-base', head, pr ? `origin/${into}` : 'origin/HEAD']), undefined);
   if (mergeBase && mergeBase !== head) rec.mergeBase = mergeBase;
   if (deploys === JUDGED) judgedGo(w, head, rec);
   else recordApproval(D, rec);
-  const pushTo = branch ? `git push origin ${branch}:main` : 'git push origin <your branch>:main';
+  const pinned = `gh pr merge ${pr ?? '<n>'} --match-head-commit ${head}`;
   const onWhat = deploys === FULL_CONTROL ? 'FULL CONTROL' : deploys === JUDGED ? `the approvals judge's go, within ${GO_MS / 60_000} minutes and with exactly these files` : `the owner's yes ${deploys}`;
-  const line = (rule) => `This is your go line: you may push to main now, and you run it yourself at once. Merge by ${rule}; its final push is ${pushTo}, or gh pr merge <n> --match-head-commit ${head} where the repo merges on GitHub${deploys === 'no' ? '' : `. It deploys to live on ${onWhat}`}.`;
+  const line = (rule) => `This is your go line: you may ${pushes ? `push to ${into}` : 'merge'} now, and you run it yourself at once. Merge by ${rule}; ${pushes ? `its final push is git push origin ${branch}:${into}, or ${pinned} where the repo merges on GitHub` : `its merge is ${pinned}, into ${into}, and no push to that base`}${deploys === 'no' ? '' : `. It deploys to live on ${onWhat}`}.`;
   const how = o.send !== undefined ? 'The go line goes to its inbox now (--send).' : `Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\nGo line to send (#1128), fill in <RULE> first: "${line("<RULE> (the repo's own merge rule, or onscope's squash-and-fast-forward for onscope itself or a repo with no rule)")}"`;
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main, or one gh pr merge <n> --match-head-commit ${head}, passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${onWhat}`}. ${how}${deploys === JUDGED ? ` Once it is merged run ${afterMerge(name)} in the background: it waits for the deploy, reads the health check and rolls back once when it is red.` : ''}${geminiSaid}${skippedRoles(w)}\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next ${pushes ? 'git push origin <its branch>:main that fast-forwards origin/main, or one ' : ''}${pinned}, passes without a prompt, once: the go is spent when that ${pushes ? 'push' : 'merge'} is let through, so ${pushes ? 'a push' : 'one'} the remote refuses needs a new --go. ${pr ? `It is for PR #${pr}, ${branch} into ${into}${current === branch ? '' : ` (the worktree is on ${current || 'no branch'} now)`}${head === reviewed ? '' : `, whose head ${head.slice(0, 12)} holds the same files as ${reviewed.slice(0, 12)}`}. ` : `The base ${into} is assumed, as origin's default branch: origin is not on GitHub, so no PR was read. `}Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line${deploys === 'no' ? '' : `, and say it deploys to live on ${onWhat}`}. ${how}${deploys === JUDGED ? ` Once it is merged run ${afterMerge(name)} in the background: it waits for the deploy, reads the health check and rolls back once when it is red.` : ''}${geminiSaid}${skippedRoles(w)}\n`);
   if (o.send !== undefined) await wakeWorker(name, [line(o.send.trim())]); // exits: 0 woken, 3 with the nudge to send
   process.exit(0);
 }

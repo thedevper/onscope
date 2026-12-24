@@ -257,7 +257,10 @@ test('--go says whether the merge deploys: no, the owner\'s allowed merge questi
   const no = run(s, ['--go', 'refund', head, '--deploys', 'no']);
   assert.match(no.stdout, /Its branch is chore\/refund \(not feat\/refund, the one it was started on: the go is recorded for chore\/refund alone\): name that one in the go line\. Send refund/);
   git('switch', '-q', '--detach');
-  assert.match(run(s, ['--go', 'refund', head, '--deploys', 'no']).stdout, /on no branch now \(detached HEAD\)/);
+  // #1322: off GitHub only the branch could name what merges, so a detached worktree gets no go.
+  const detached = run(s, ['--go', 'refund', head, '--deploys', 'no']);
+  assert.equal(detached.code, 1, detached.stdout);
+  assert.match(detached.stderr, /on no branch \(detached HEAD\)/);
 });
 
 test('--approve allow on an adopted or running worker\'s question prints the exact message for SendMessage', () => {

@@ -396,7 +396,13 @@ function live(s, { value = 'judge' } = {}) {
       return req.pushAsks;
     }
   };
-  return { cli, hook, turn, unset, go: (how = 'judged') => cli('--go', 'refund', s.head, '--deploys', how) };
+  // #1322: --go reads the open PR at the head it is given.
+  const go = (how = 'judged') => {
+    s.gh['repos/acme/shop/pulls'] = [{ number: 7, head: { ref: 'feat/x', sha: s.head, repo: { full_name: 'acme/shop' } }, base: { ref: 'main', repo: { full_name: 'acme/shop', default_branch: 'main' } } }];
+    s.save();
+    return cli('--go', 'refund', s.head, '--deploys', how);
+  };
+  return { cli, hook, turn, unset, go };
 }
 
 test('merges: --deploys judged records the judge\'s go, and the broker lets exactly that merge through, once', async () => {

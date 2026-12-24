@@ -25,6 +25,7 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { LEASE_FLAG, leaseNames } from './lib/lease.mjs';
+import { BRANCH, RESERVED } from './lib/merge-push.mjs';
 import { homedir } from 'node:os';
 import { configDir, dataDir, settingsPath } from './lib/paths.mjs';
 import { quote } from './lib/quote.mjs';
@@ -518,7 +519,7 @@ export async function pushRunsBySwitch(input, worker, why = {}, refused = {}) {
 export function pushedBranch(input, worktree, re = PUSH) {
   if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return undefined;
   const { cwd, branch, start } = pushOf(String(input.tool_input?.command ?? ''), String(input.cwd ?? ''), re) ?? {};
-  if (!branch || /^(?:main|master|HEAD)$|^(?:refs|heads|tags|remotes)\//.test(branch)) return undefined;
+  if (!branch || RESERVED.test(branch)) return undefined;
   if (!inside(cwd, worktree) || (start !== undefined && !inside(start, worktree))) return undefined;
   const has = (ref) => spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', ref], { stdio: 'ignore', timeout: 5000 }).status === 0;
   return has(`refs/heads/${branch}`) && !has(`refs/tags/${branch}`) ? branch : undefined;
@@ -840,7 +841,7 @@ const HELD = (what) => `${what} is a merge, and a merge runs only on the master'
 // when the worker's latest go has carried no merge push yet and the push is a fast-forward of the clone's origin/main
 // (what stops a stale main being overwritten). Owner 2026-11-27: no nonce, no hour, no tree match against the
 // reviewed head.
-const MERGE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin (?<b>(?!-)[\w./-]+):main${CUT}`);
+const MERGE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin (?<b>${BRANCH}):main${CUT}`);
 async function goPush(input, worker, D, why = {}) {
   const no = (text) => ((why.text = text), (why.by = 'go'), false);
   // #942: the reason ownLease refused the branch (not the one checked out, not the one started on, the clone's config)
@@ -874,6 +875,10 @@ async function goPush(input, worker, D, why = {}) {
       const judgedNo = stop(go);
       if (judgedNo) return no(judgedNo);
       if (named(go) && named(go) !== branch) return no(`the go ${go.id} is for branch ${named(go)}, not ${branch}: push that branch, or ask the master for a go naming ${branch}`);
+      // #1322: a go says the base it merges into, and `push: false` where main is not GitHub's default branch, so its line
+      // names no push; one from before that has no such field. The tip is not compared: a squash or rebase after the go
+      // rightly pushes another commit than the reviewed head.
+      if (go.push === false || (go.into !== undefined && go.into !== 'main')) return no(`the go ${go.id} ${go.push === false ? 'carries no push, only its PR\'s merge' : go.into ? `merges into ${go.into}, not main` : 'names no base'}: run gh pr merge ${Number(go.pr) || '<n>'} --match-head-commit ${go.head}, or ask the master for a new --go`);
       // #1122: the own-branch check again with this go: one recorded with no branch since the read above never carries
       // the branch only the earlier go named.
       // Its own reason when it has one (HEAD moved, a git read that failed), as the read above says it (#942: no `by`).
