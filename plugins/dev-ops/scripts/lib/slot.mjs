@@ -30,7 +30,8 @@ function library() {
 }
 
 // Waits for a slot and holds it until this process ends. A library that fails (a bad ONSCOPE_HEAVY_SLOTS, an install
-// that does not load) never costs the check its result: it runs without a slot and says why.
+// that does not load) never costs the check its result: it runs without a slot and says why. The one
+// exception: with almost no free memory left the library ends this process (exit 75, one line), and the check never runs.
 export async function takeSlot(label, cwd) {
   const without = (why) => process.stderr.write(`${label}: runs without a heavy-check slot (${why})\n`);
   const lib = library();

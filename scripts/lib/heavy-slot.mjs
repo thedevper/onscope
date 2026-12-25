@@ -15,6 +15,8 @@
 // 0 turns it off; `heavy-slot.mjs floor <n>` sets it), and not within SETTLE_MS of the newest holder's start, whose
 // memory is not in yet (two jobs started together would both pass the check). A job with no holder ahead to wait for
 // runs after LOW_WAIT_MS of low memory and says so, so another app's memory never holds the queue shut for good.
+// Under the hard minimum (#1343: ONSCOPE_HEAVY_MIN, else 5 percent; 0, a floor of 0 or the queue off turns it off) it never runs:
+// a review's timed-out test runs left their workers alive, and a start at 0% free took the whole Mac down.
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, freemem, totalmem } from 'node:os';
@@ -32,8 +34,11 @@ const STALE_WAIT_MS = 30_000; // 15 missed polls at the default 2 s
 export const slotFile = () => join(dataDir(), 'heavy-slots.json');
 
 export const DEFAULT_FLOOR = 15; // percent free; the frozen Mac of #1133 was at 8
+export const DEFAULT_MIN = 5; // percent free, under which nothing starts
+const REFUSED = 75; // EX_TEMPFAIL: try again later
 const SETTLE_MS = 20_000;
 const LOW_WAIT_MS = 10 * 60_000;
+const GRACE_MS = 10_000; // from a SIGTERM to a SIGKILL; onscope's npm test takes 5 s to end its own groups
 
 const validLimit = (v) => /^\d+$/.test(String(v)) && Number(v) <= MAX_LIMIT;
 const validFloor = (v) => /^\d+$/.test(String(v)) && Number(v) <= 100;
@@ -99,6 +104,17 @@ function floorOf(st, file) {
   return st.floor === undefined ? { n: DEFAULT_FLOOR, from: 'default' } : { n: st.floor, from: file };
 }
 
+// The hard minimum in force: ONSCOPE_HEAVY_MIN, else the default. Not in the file: an older onscope on the same machine
+// writes the file back without a key it does not know. A bad value is the default and said so, never a throw: a role
+// plugin's slot.mjs catches one and runs its check with no memory check at all.
+function minimum(say) {
+  const env = process.env.ONSCOPE_HEAVY_MIN;
+  if (env === undefined || env === '') return DEFAULT_MIN;
+  if (validFloor(env)) return Number(env);
+  say(`ONSCOPE_HEAVY_MIN must be a whole percent from 0 to 100; got "${env}", so the default ${DEFAULT_MIN} is used`);
+  return DEFAULT_MIN;
+}
+
 const ago = (since) => (Number.isFinite(Date.parse(since)) ? `${Math.max(0, Math.round((Date.now() - Date.parse(since)) / 60000))} min` : '? min');
 const who = (e) => `pid ${e.pid} ${e.label ?? '?'} in ${e.cwd ?? '?'}, ${ago(e.since)}`;
 
@@ -106,6 +122,9 @@ const who = (e) => `pid ${e.pid} ${e.label ?? '?'} in ${e.cwd ?? '?'}, ${ago(e.s
 // starts and again whenever the holders change. Returns release, which is safe to call more than once.
 // A holder puts its slot file in ONSCOPE_HEAVY_SLOT_HELD, so a check it runs (a role check whose test step is a suite
 // that takes a slot too) runs inside the parent's slot instead of waiting on it forever.
+// Memory still under the hard minimum when the wait runs out ends this process (exit 75) after one line. Not a throw: a
+// role plugin's slot.mjs, older installs included, catches one and runs its check without a slot. A caller with
+// something to clean up does it on 'exit'.
 // `freePct`, `settleMs` and `lowWaitMs` are the memory reading and the waits above, for a test to set.
 export async function takeSlot({
   label, cwd = process.cwd(), say = (l) => process.stderr.write(`${l}\n`), pollMs = 2000,
@@ -114,11 +133,13 @@ export async function takeSlot({
   const file = slotFile();
   if (process.env.ONSCOPE_HEAVY_SLOT_HELD === file) return () => {};
   const me = { id: randomUUID(), pid: process.pid, start: '', label: String(label), cwd, since: new Date().toISOString() };
+  const min = minimum(say);
   let lowSince = null; // when this one, first in line with no holder, began to wait on low memory
   // Why a slot this one's count allows is still held back: the newest holder has not settled, or memory is low.
   const memoryHold = (st, pos) => {
-    const floor = floorOf(st, file).n;
-    if (floor === 0) return null;
+    const set = floorOf(st, file).n;
+    if (set === 0) return null;
+    const floor = Math.max(set, min);
     const newest = Math.max(0, ...st.holders.map((e) => Date.parse(e.since) || 0));
     if (Date.now() - newest < settleMs) return { why: 'settle', text: "waits for the newest job's memory to settle" };
     const pct = readFree();
@@ -130,6 +151,7 @@ export async function takeSlot({
     }
     lowSince ??= Date.now();
     if (Date.now() - lowSince < lowWaitMs) return hold;
+    if (pct < min) return { why: 'refused', text: `free memory is ${pct}%, under the ${min}% minimum` };
     return { why: 'forced', text: `free memory still ${pct}%, under the ${floor}% floor, with no other heavy job running` };
   };
   // One look under the lock: join the queue (or refresh this waiter's place) and take a slot when it is this one's turn.
@@ -149,6 +171,7 @@ export async function takeSlot({
     if (!hold) lowSince = null;
     const forced = hold?.why === 'forced' ? hold : null;
     if (forced) hold = null;
+    if (hold?.why === 'refused') st.waiting.splice(pos, 1);
     const granted = pos < limit - st.holders.length && !hold;
     if (granted) {
       st.waiting.splice(pos, 1);
@@ -189,6 +212,10 @@ export async function takeSlot({
         }
       };
     }
+    if (r.hold?.why === 'refused') {
+      say(`heavy-check slot refused: ${r.hold.text}; ${label} does not run. Leftover processes of an earlier run may hold the memory: end them, then run it again`);
+      process.exit(REFUSED);
+    }
     const line = `heavy-check slots: ${r.st.holders.length} of ${r.limit} in use (${r.st.holders.map(who).join('; ')}); ${r.pos} ahead of you; ${label} ${r.hold?.text ?? 'waits'}`;
     const key = r.st.holders.map((e) => e.id).join() + `|${r.pos}|${r.hold?.why ?? ''}`;
     if (key !== told) say(line);
@@ -206,7 +233,7 @@ export function describe() {
   for (const e of st.waiting) lines.push(`  waiting: ${who(e)}`);
   const floor = floorOf(st, file);
   const pct = freePct();
-  lines.push(`  free memory floor: ${floor.n}% (${floor.from}), now ${pct === null ? 'unknown' : `${pct}%`} free`);
+  lines.push(`  free memory floor: ${floor.n}% (${floor.from}), now ${pct === null ? 'unknown' : `${pct}%`} free; hard minimum ${minimum((l) => lines.push(`  ${l}`))}%`);
   return lines.join('\n');
 }
 
@@ -226,8 +253,14 @@ const USAGE = 'usage: heavy-slot.mjs [limit <n> | floor <percent> | run [--label
 
 // `run [--label <text>] [--low-wait <minutes>] -- <command> [args…]`: waits for a slot (--low-wait: LOW_WAIT_MS for this
 // run, for a caller whose own time limit is shorter), runs the command (no shell) with this process's
-// input and output, and exits with its code (128 + the signal's number when a signal ended it). A signal sent to this
-// process goes on to the command. The slot frees when the command ends, or when this process dies.
+// input and output, and exits with its code (128 + the signal's number when a signal ended it). The slot frees when the
+// command ends, or when this process dies.
+// #1343: the command runs in its own process group, and the group ends with it: a signal sent to this process goes to the
+// whole group, and what is still in the group after the grace, or once the command exited, is killed. So a caller's
+// timeout leaves no worker pool alive. A SIGKILL to this process, or to its group, cannot be caught, so a guard outside
+// both waits on a pipe only this process holds, and kills the command's group once the pipe closes. Not covered: a
+// process that left the group.
+// The group has no controlling terminal: Ctrl-C reaches it through this process; opening /dev/tty in it fails.
 async function run(args) {
   let label;
   let low;
@@ -236,15 +269,50 @@ async function run(args) {
   if (args[0] !== '--' || args.length < 2 || (label !== undefined && !label) || (low !== undefined && !/^[1-9]\d*$/.test(low))) throw new Error(USAGE);
   const cmd = args.slice(1);
   const release = await takeSlot({ label: label ?? cmd.join(' ').slice(0, 80), ...(low && { lowWaitMs: Number(low) * 60_000 }) });
-  const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit' });
-  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => child.kill(sig));
+  const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', detached: true });
+  // Started after the command, which so never inherits the pipe, and with none of the caller's output to hold open.
+  // `kill -s KILL`, not `-KILL`: dash, Linux's /bin/sh, takes no `--` after the short form and killed nothing.
+  const guard = child.pid && spawn('/bin/sh', ['-c', 'read -r x; kill -s KILL -- "-$1"', `heavy-slot-guard-${process.pid}`, String(child.pid)], { stdio: ['pipe', 'ignore', 'ignore'], detached: true });
+  guard?.on('error', (e) => process.stderr.write(`heavy-slot: no guard (${e.message}): a SIGKILL to this run would leave its command running\n`));
+  let exited = false;
+  // Signals the group; false once it is gone. A group's id is not given out again while a member lives, so after the
+  // command exited a live process with its pid means the group ended and the id is another's: leave it alone.
+  const group = (sig) => {
+    if (!child.pid || (exited && alive(child.pid))) return false;
+    try {
+      return process.kill(-child.pid, sig);
+    } catch {
+      return false; // no member left
+    }
+  };
+  let killer;
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']) {
+    process.on(sig, () => {
+      group(sig);
+      killer ??= setTimeout(() => group('SIGKILL'), GRACE_MS);
+    });
+  }
   const code = await new Promise((res) => {
     child.on('error', (e) => {
       process.stderr.write(`heavy-slot: ${cmd[0]} did not start: ${e.message}\n`);
       res(127);
     });
-    child.on('exit', (c, sig) => res(c ?? 128 + (constants.signals[sig] ?? 0)));
+    child.on('exit', (c, sig) => {
+      exited = true;
+      res(c ?? 128 + (constants.signals[sig] ?? 0));
+    });
   });
+  clearTimeout(killer);
+  if (group('SIGTERM')) {
+    const until = Date.now() + GRACE_MS;
+    let left = true;
+    while (left && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 50));
+      left = group(0);
+    }
+    if (left) group('SIGKILL');
+  }
+  guard?.kill('SIGKILL'); // before the pipe closes: the group has ended, and its id may be given out again
   release();
   process.exit(code);
 }

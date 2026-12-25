@@ -39,8 +39,8 @@ process.stdin.on('data', () => { release(); console.log('released'); process.exi
   };
   const cli = (...args) => spawnSync(process.execPath, [LIB, ...args], { env, encoding: 'utf8' });
   // `heavy-slot.mjs run …` as a worker starts it, left running; its output gathers in .out.
-  const run = (args, extra = {}) => {
-    const k = spawn(process.execPath, [LIB, 'run', ...args], { env: { ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const run = (args, extra = {}, opts = {}) => {
+    const k = spawn(process.execPath, [LIB, 'run', ...args], { env: { ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'], ...opts });
     k.out = '';
     k.stdout.on('data', (d) => (k.out += d));
     k.stderr.on('data', (d) => (k.out += d));
@@ -326,4 +326,150 @@ test('AC13.5 a job alone in the queue that waited out the low-memory limit runs 
   await until(() => /b waits for free memory/.test(b.out), 'b waits on memory');
   await wait(600);
   assert.ok(!held(b), 'b waits on: a heavy job of ours holds memory, and its end frees it');
+});
+
+// #1343: a review lens's mutation runs timed out one after the other; each left its worker pool alive, free memory fell
+// to 0% and the slot tool still started the next run ("runs now"), until the Mac rebooted.
+
+test('AC13.7 under the hard minimum a job never starts: it waits, then ends with one line that says why', async (t) => {
+  const m = machine(t);
+  const on = { ONSCOPE_HEAVY_FLOOR: '15' };
+  const a = m.check('a', on, 'freePct: () => 4, lowWaitMs: 1000');
+  const ended = new Promise((res) => a.on('exit', res));
+  await until(() => /a waits for free memory \(4% free, floor 15%\)/.test(a.out), 'a waits first');
+  assert.equal(await ended, 75, a.out);
+  assert.match(a.out, /^heavy-check slot refused: free memory is 4%, under the 5% minimum; a does not run\. Leftover processes .*$/m);
+  assert.ok(!held(a), a.out);
+  const st = JSON.parse(readFileSync(m.file, 'utf8'));
+  assert.deepEqual([st.holders, st.waiting], [[], []], 'it left the queue');
+  // At the minimum the forced start stays, an unreadable value holds nothing back, and a floor under the minimum does not lower it.
+  const at = m.check('at', on, 'freePct: () => 5, lowWaitMs: 300, settleMs: 0');
+  await until(() => held(at), 'at runs at exactly the minimum');
+  at.stdin.write('release\n');
+  await until(() => /released/.test(at.out), 'at released');
+  const blind = m.check('blind', on, 'freePct: () => null, settleMs: 0');
+  await until(() => held(blind), 'blind runs');
+  blind.stdin.write('release\n');
+  await until(() => /released/.test(blind.out), 'blind released');
+  const low = m.check('low', { ONSCOPE_HEAVY_FLOOR: '2' }, 'freePct: () => 3, lowWaitMs: 300, settleMs: 0');
+  await until(() => low.exitCode !== null, 'low ends');
+  assert.equal(low.exitCode, 75, low.out);
+});
+
+test('AC13.7 `run` under the minimum (here 100, on the real reading) exits 75 and its command never starts', async (t) => {
+  const m = machine(t);
+  const fast = 'const now = Date.now.bind(Date), from = now(); Date.now = () => from + (now() - from) * 60;';
+  const env = { ONSCOPE_HEAVY_FLOOR: '100', ONSCOPE_HEAVY_MIN: '100', NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(fast)}` };
+  const r = m.run(['--label', 'lens', '--low-wait', '1', '--', '/bin/echo', 'ran'], env);
+  assert.equal(await r.done, 75, r.out);
+  assert.match(r.out, /slot refused: free memory is \d+%, under the 100% minimum; lens does not run/);
+  assert.doesNotMatch(r.out, /^ran$/m);
+});
+
+test('AC13.7 a bad ONSCOPE_HEAVY_MIN is said and reads as 5, and a role check under it still never starts', async (t) => {
+  const m = machine(t);
+  // The real reading faked at 3% (macOS asks sysctl, Linux os.freemem), and a clock 600 times as fast for the 10 min wait.
+  const fake = `import cp from 'node:child_process'; import os from 'node:os'; import { syncBuiltinESMExports } from 'node:module';
+const real = cp.spawnSync; cp.spawnSync = (c, ...a) => (c === '/usr/sbin/sysctl' ? { status: 0, stdout: '3\\n' } : real(c, ...a));
+os.freemem = () => os.totalmem() * 0.03; syncBuiltinESMExports();
+const now = Date.now.bind(Date), from = now(); Date.now = () => from + (now() - from) * 600;`;
+  const env = { ...m.env, ONSCOPE_HEAVY_FLOOR: '15', ONSCOPE_HEAVY_MIN: '5%', NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(fake)}` };
+  const role = `const m = await import(${JSON.stringify(join(ROOT, 'plugins/dev/scripts/lib/slot.mjs'))}); await m.takeSlot('dev check', '/w'); console.log('check runs');`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', role], { env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r.status, 75, r.stdout + r.stderr);
+  assert.equal(r.stderr.match(/^ONSCOPE_HEAVY_MIN must be a whole percent from 0 to 100; got "5%", so the default 5 is used$/gm)?.length, 1, r.stderr);
+  assert.match(r.stderr, /free memory is 3%, under the 5% minimum; dev check does not run/);
+  assert.doesNotMatch(r.stdout, /check runs/);
+  assert.match(spawnSync(process.execPath, [LIB], { env, encoding: 'utf8' }).stdout, /hard minimum 5%/);
+});
+
+// A command that starts three children, prints their pids, then does `then`. `kid` is what each child runs.
+const POOL = (then, kid = 'setInterval(() => {}, 1000)') => `const { spawn } = require('child_process');
+const kids = [1, 2, 3].map(() => spawn(process.execPath, ['-e', ${JSON.stringify(kid)} + ';console.log(1)'], { stdio: ['ignore', 'pipe', 'ignore'] }));
+Promise.all(kids.map((k) => new Promise((r) => k.stdout.once('data', r)))).then(() => {
+  console.log('pool ' + [process.pid, ...kids.map((k) => k.pid)].join(' ') + ' .');
+  ${then}
+});`;
+const poolOf = (out) => (/pool ([\d ]+) \./.exec(out)?.[1] ?? '').split(' ').filter(Boolean).map(Number);
+// `run` over a pool; what the pool leaves is ended after the test, or its open pipes would hold this file.
+function runPool(t, m, args, extra, opts) {
+  const r = m.run(args, extra, opts);
+  t.after(() => poolOf(r.out).filter(alive).forEach((p) => process.kill(p, 'SIGKILL')));
+  return r;
+}
+// The guard processes of the run with this pid.
+const guards = (pid) => spawnSync('ps', ['-A', '-ww', '-o', 'command='], { encoding: 'utf8' }).stdout.split('\n').filter((l) => l.includes(`heavy-slot-guard-${pid} `));
+// The pool's processes still alive.
+function survivors(out) {
+  const pids = poolOf(out);
+  assert.equal(pids.length, 4, out);
+  return pids.filter(alive);
+}
+
+test('AC13.8 a caller whose spawnSync times out over `run` leaves no worker pool alive', (t) => {
+  const m = machine(t);
+  const r = spawnSync(process.execPath, [LIB, 'run', '--', process.execPath, '-e', POOL('setInterval(() => {}, 1000);')], { env: m.env, encoding: 'utf8', timeout: 4000 });
+  assert.equal(r.error?.code, 'ETIMEDOUT');
+  t.after(() => poolOf(r.stdout).filter(alive).forEach((p) => process.kill(p, 'SIGKILL')));
+  assert.deepEqual(survivors(r.stdout), []);
+  assert.deepEqual(JSON.parse(readFileSync(m.file, 'utf8')).holders, [], 'the slot is free');
+});
+
+test('AC13.8 `run` ends what its command left running when the command exits, and keeps its exit code', async (t) => {
+  const m = machine(t);
+  for (const code of [0, 3]) {
+    const r = runPool(t, m, ['--', process.execPath, '-e', POOL(`process.exit(${code});`)]);
+    assert.equal(await r.done, code, r.out);
+    assert.deepEqual(survivors(r.out), []);
+  }
+});
+
+test('AC13.8 a SIGINT, SIGTERM, SIGHUP or SIGQUIT to `run` ends the whole pool', async (t) => {
+  const m = machine(t);
+  for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1], ['SIGQUIT', 3]]) {
+    const r = runPool(t, m, ['--', process.execPath, '-e', POOL('setInterval(() => {}, 1000);')]);
+    await until(() => poolOf(r.out).length, 'the pool runs');
+    r.kill(sig);
+    assert.equal(await r.done, 128 + n, `${sig}: ${r.out}`);
+    assert.deepEqual(survivors(r.out), [], sig);
+  }
+});
+
+// Ends that no handler sees, and what ignores SIGTERM. Each waits out the grace or a kill, so they run at the same time.
+const IDLE = 'setInterval(() => {}, 1000)';
+const DEAF = `process.on('SIGTERM', () => {}); ${IDLE}`;
+const NESTED = [process.execPath, LIB, 'run', '--'];
+const ENDS = [
+  { name: 'a command and children that ignore SIGTERM are killed', end: (r) => r.kill('SIGTERM'), pool: POOL(`${DEAF};`, DEAF), code: 137 },
+  { name: 'a leftover that ignores SIGTERM is killed after a normal exit, which keeps its code', pool: POOL('process.exit(0);', DEAF), code: 0 },
+  { name: 'a run inside a run, SIGTERM ignored', pre: NESTED, end: (r) => r.kill('SIGTERM'), pool: POOL(`${DEAF};`, DEAF), code: 137 },
+  { name: 'a run inside a run, SIGTERM ignored, with the queue off', pre: NESTED, end: (r) => r.kill('SIGTERM'), pool: POOL(`${DEAF};`, DEAF), code: 137, extra: { ONSCOPE_HEAVY_SLOTS: '0' } },
+  { name: 'a SIGKILL to the run alone', end: (r) => r.kill('SIGKILL'), pool: POOL(`${IDLE};`), code: null },
+  { name: 'a SIGKILL to the whole group the run is in, as combine.mjs ends its check', own: true, end: (r) => process.kill(-r.pid, 'SIGKILL'), pool: POOL(`${IDLE};`), code: null },
+  { name: 'a SIGKILL to a run around a run', pre: NESTED, end: (r) => r.kill('SIGKILL'), pool: POOL(`${IDLE};`), code: null },
+];
+nodeTest('AC13.8 nothing is left alive, however the run ends', { timeout: 60_000, concurrency: true }, (t) => Promise.all(ENDS.map((c) => t.test(c.name, async (t) => {
+  const m = machine(t);
+  const r = runPool(t, m, ['--', ...(c.pre ?? []), process.execPath, '-e', c.pool], c.extra, { detached: Boolean(c.own) });
+  await until(() => poolOf(r.out).length, 'the pool runs');
+  c.end?.(r);
+  assert.equal(await r.done, c.code, r.out);
+  // A guard acts once its run is gone, so just after it.
+  await until(() => !survivors(r.out).length, 'the pool ended', 5000);
+  await until(() => !guards(r.pid).length, 'no guard left', 5000);
+}))));
+
+test('AC13.8 the guard is there while the command runs, holds no output of the caller, and is gone after every end', async (t) => {
+  const m = machine(t);
+  const live = runPool(t, m, ['--', process.execPath, '-e', POOL(`${IDLE};`)]);
+  await until(() => poolOf(live.out).length, 'the pool runs');
+  assert.equal(guards(live.pid).length, 1);
+  live.kill('SIGTERM');
+  await live.done;
+  assert.deepEqual(guards(live.pid), [], 'after a signal');
+  for (const [cmd, code] of [['process.exit(0)', 0], ['process.exit(3)', 3], [null, 127]]) {
+    const r = m.run(['--', ...(cmd ? [process.execPath, '-e', cmd] : ['/no/such/command'])]);
+    assert.equal(await r.done, code, r.out);
+    assert.deepEqual(guards(r.pid), [], `after exit ${code}`);
+  }
 });

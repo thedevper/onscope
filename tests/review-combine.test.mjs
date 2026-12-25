@@ -311,6 +311,21 @@ test('a killed run stops its check and removes its folder', async () => {
   assert.ok(!existsSync(later), 'the check outlived the run');
 });
 
+test('a run refused for low memory (#1343) runs no check and removes its folder', () => {
+  const w = world();
+  w.pr(1, { 'one.txt': '1\n' });
+  w.pr(2, { 'two.txt': '2\n' });
+  const ran = join(w.root, 'ran');
+  // A minimum of 100% refuses on the real reading; a clock 600 times as fast makes the ten-minute wait a second.
+  const fast = 'const now = Date.now.bind(Date), from = now(); Date.now = () => from + (now() - from) * 600;';
+  Object.assign(w.runEnv, { ONSCOPE_HEAVY_FLOOR: '100', ONSCOPE_HEAVY_MIN: '100', NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(fast)}` });
+  const r = w.run('--check', `touch ${ran}`, '1', '2');
+  assert.equal(r.status, 75, r.out);
+  assert.match(r.out, /slot refused: .*combine check does not run/);
+  assert.ok(!existsSync(ran));
+  assert.deepEqual(readdirSync(w.temp), []);
+});
+
 test('a check that writes inside installed packages leaves the clone as it was', () => {
   const w = world({ 'a.txt': 'a\n', '.gitignore': 'node_modules/\n' });
   w.pr(1, { 'one.txt': '1\n' });

@@ -2,7 +2,8 @@
 // a throwaway clone, and runs the repo's check once.
 //   node combine.mjs -C <clone> --check '<command>' [--find] [--allow-fork] <PR number|branch on origin> <…> [<…>]
 // The command runs through `sh -c`, inside one heavy-check slot (scripts/lib/heavy-slot.mjs).
-// Exit 0 green, 1 red, 3 a merge conflict (no check run), 2 a failed read or a list that cannot be checked: never green.
+// Exit 0 green, 1 red, 3 a merge conflict (no check run), 2 a failed read or a list that cannot be checked, 75 too little
+// free memory to start the check (heavy-slot.mjs): never green.
 // The clone's refs, index and worktrees are only read. The throwaway clone has no remote once the heads are fetched, has
 // hooks off and is removed on every way out (a run killed with SIGKILL leaves it). The clone's ignored node_modules
 // folders are copied into it, copy-on-write where the volume can, so what a check writes there stays in the copy; a link
@@ -379,6 +380,7 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.exit(128 + constants.signals[sig]);
   });
 }
+process.on('exit', remove); // takeSlot ends the process itself when memory is under its hard minimum (#1343)
 let code = 2;
 try {
   code = await main();
