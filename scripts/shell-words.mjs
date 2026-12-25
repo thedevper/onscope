@@ -75,7 +75,7 @@ export const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') 
 export const WIN = globalThis.process?.platform === 'win32'
 export const MAYBE_WIN = WIN || !globalThis.process
 export const progName = (t) => {
-  const name = t.replace(/\/+$/, '').split(WIN ? /[\\/]/ : '/').at(-1)
+  const name = t.replace(/\/+$/, '').split(MAYBE_WIN ? /[\\/]/ : '/').at(-1)
   if (!MAYBE_WIN) return name
   const bare = name.replace(/\.(exe|com|cmd|bat)$/i, '')
   return WIN || bare !== name ? bare.toLowerCase() : name

@@ -45,8 +45,11 @@ test('on Windows with no node a PowerShell command is refused', () => {
 test('with no stand-in, Windows answers and any other system says nothing', () => {
   const win = process.platform === 'win32';
   for (const event of ['PreToolUse', 'PreSkillShellCommand']) {
-    const r = run(event, 'default', { env: win ? { OS: 'Windows_NT' } : {} });
-    assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.stdout !== '', win, event);
+    // The second names a tool, so the wrapper starts node on every system.
+    for (const command of ['Get-ChildItem', 'pkill x']) {
+      const r = run(event, 'default', { command, env: win ? { OS: 'Windows_NT' } : {} });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout !== '', win, `${event} ${command}`);
+    }
   }
 });

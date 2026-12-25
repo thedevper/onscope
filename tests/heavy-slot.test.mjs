@@ -540,3 +540,28 @@ test('AC13.8 the guard is there while the command runs and is gone after every e
     assert.deepEqual(guards(r.pid), [], `after exit ${code}`);
   }
 });
+
+// The start gate's reading (skills/master/scripts/lib/start-gate.mjs), with the machine's figures given.
+test('startRoom: free memory and CPU load each hold a start back with their figures, a failed read holds nothing back and says so', (t) => {
+  const m = machine(t);
+  const ask = (opts, env = {}) => {
+    const code = `const m = await import(${JSON.stringify(LIB)}); console.log(JSON.stringify([m.startRoom({ cores: 8, load: 1, freePct: () => 60, ${opts} }), Math.ceil(m.SESSION_BYTES * 100 / (await import('node:os')).totalmem())]));`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { ...m.env, ONSCOPE_HEAVY_FLOOR: '15', ...env }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  assert.deepEqual(ask('')[0], { short: [], notes: [] });
+  const [low, one] = ask('freePct: () => 15');
+  assert.deepEqual(low.short, [`free memory is 15%, and a start needs ${15 + one}% (floor 15%)`], 'at the floor there is no room for one more session');
+  // The starts of the last minute are not in the reading yet, so each asks for its own room on top.
+  assert.equal(ask(`freePct: () => ${15 + one}`)[0].short.length, 0);
+  assert.match(ask(`freePct: () => ${15 + one}, recent: 9`)[0].short[0], /9 other starts in the last minute/);
+  assert.equal(ask('load: 12')[0].short.length, 0);
+  assert.deepEqual(ask('load: 12.1')[0].short, ['CPU load is 12.1 on 8 cores, over 12.0']);
+  assert.equal(ask('load: 12.1, freePct: () => 1')[0].short.length, 2);
+  assert.deepEqual(ask('freePct: () => null, load: NaN')[0], { short: [], notes: ['free memory could not be read, so it held nothing back', 'the CPU load could not be read, so it held nothing back'] });
+  assert.equal(ask('load: 99, freePct: () => 1', { ONSCOPE_HEAVY_SLOTS: '0' })[0].short.length, 0, 'the queue off turns the gate off');
+  assert.match(ask('load: 99, freePct: () => 1', { ONSCOPE_HEAVY_FLOOR: '0' })[0].short.join(), /^CPU load/);
+  assert.match(ask('load: 99, freePct: () => 1', { ONSCOPE_START_LOAD: '0' })[0].short.join(), /^free memory/);
+  assert.match(ask('load: 99', { ONSCOPE_START_LOAD: 'x' })[0].notes.join(), /ONSCOPE_START_LOAD must be a number, 0 or more; got "x", so the default 1\.5 is used/);
+});

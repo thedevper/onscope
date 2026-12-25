@@ -53,9 +53,27 @@ const progName = (t) => programOf(t).toLowerCase();
 const WIN_SHELLS = 'powershell|pwsh|cmd|wmic|tskill|start';
 const WIN_SHELL = new RegExp(`^(${WIN_SHELLS})$`);
 const NAMES_WIN_SHELL = new RegExp(`\\b(${WIN_SHELLS})\\b`, 'i');
-// powershell -EncodedCommand (any start of the name, -ec too) hands it a script nobody can read here.
-const ENCODED = /\s[-/](?:ec|e(?:n[a-z]*)?)(?=[\s:]|$)/i;
-const winKills = (s) => /taskkill|tskill|stop-process|\bspps\b|\bkill\b|\bterminate\b/i.test(s) || (/\bwmic\b/i.test(s) && /\bdelete\b/i.test(s));
+// powershell -EncodedCommand (any start of the name, -ec too) hands it a script nobody can read here. Only its own options
+// count, up to -Command, -File or the first plain word: what follows is the script's (-c Get-Content x -Encoding UTF8).
+// A switch takes no value; any other option takes the next word.
+const PS_SWITCH = /^(?:no[a-z]*|sta|mta|l|login|i|interactive|h|help|\?)$/;
+function encoded(words) {
+  for (let i = 0; i < words.length; i++) {
+    const [, o, attached] = /^(?:--?|\/)([a-z?]+)(:.*)?$/i.exec(words[i]) ?? [];
+    if (!o) return false;
+    const n = o.toLowerCase();
+    if (n === 'ec' || 'encodedcommand'.startsWith(n)) return true;
+    if ('command'.startsWith(n) || 'file'.startsWith(n)) return false;
+    if (!PS_SWITCH.test(n) && !attached) i++;
+  }
+  return false;
+}
+// The words that end a process, each a word of its own or a method (.Kill()): not a part of a file name, a script's name or
+// a URL (npm run kill-port, scripts/kill-port.ps1, http://localhost:3000/kill). taskkill and kill.exe may have a path.
+const ENDS = String.raw`(?=$|[\s;|&(){}"'\x60,])`;
+const WIN_KILLS = new RegExp(String.raw`(?:^|[\s;|&(){}"'\x60])(?:(?:[^\s;|&(){}"'\x60]*/)?(?:taskkill|tskill|kill(?=\.exe))(?:\.exe)?|stop-process|spps|kill|terminate)${ENDS}|\.\s*(?:kill|terminate)\s*\(`, 'i');
+const WMIC_DELETE = new RegExp(String.raw`\sdelete${ENDS}`, 'i');
+const winKills = (s) => WIN_KILLS.test(s.replace(/\\/g, '/')) || (/\bwmic\b/i.test(s) && WMIC_DELETE.test(s));
 const isClaude = (comm) => /(^|\/)claude( |$)/i.test(comm) || /\/claude\/versions\//.test(comm);
 // Linux keeps 15 characters of a name and no path, so a claude started by its versions path is named 2.1.x there: its
 // executable (readable for the user's own processes) is read too, a native install's versions/<v> or npm's claude.exe,
@@ -458,7 +476,8 @@ export function killCommands(line, named = mentions(line)) {
     // A loop's or case's words are text, its commands come after; a closing word runs nothing; break and continue neither.
     if (/^(for|select|case|break|continue)$/.test(name) || CLOSES.test(name)) continue;
     // Its script may also come from a pipe, a here-document or a file: then a kill word anywhere on the line counts.
-    if (WIN && WIN_SHELL.test(name) && (winKills(unquote(fed ? line : raw)) || (/^(powershell|pwsh)$/.test(name) && ENCODED.test(unquote(raw))))) out.push(unreadable(raw));
+    const words = w.map((x) => x.t);
+    if (WIN && WIN_SHELL.test(name) && ([words.join(' '), raw, ...(fed ? [line, unquote(line)] : [])].some(winKills) || name === 'tskill' || (/^(powershell|pwsh)$/.test(name) && encoded(words.slice(1))))) out.push({ ...unreadable(raw), win: true });
     else if (name === 'pkill' || name === 'killall' || (WIN && name === 'taskkill')) {
       out.push(w.slice(1).some(expands) ? unreadable(raw) : { prog: name, args: w.slice(1).map((x) => x.t) });
     } else if (isShell(name)) {
@@ -569,8 +588,11 @@ export function check(command) {
 // check's answer with the fixed id of the check that fired (rule), for the guard log: { why: '' } when none did.
 export function checkWhy(command) {
   const plain = unquote(command);
-  if (!mentions(command) && !(WIN && NAMES_WIN_SHELL.test(plain) && (winKills(plain) || ENCODED.test(plain)))) return { why: '' };
+  const winKill = (s) => winKills(s) || winKills(unquote(s));
+  if (!mentions(command) && !(WIN && (NAMES_WIN_SHELL.test(plain) || NAMES_WIN_SHELL.test(command)) && (winKill(command) || /\s[-/]+e/i.test(plain)))) return { why: '' };
   let kills = killCommands(command);
+  // A line that names none of the tools is here for a Windows shell: a $ program on it counts only with a kill word of its own.
+  if (!mentions(command)) kills = kills.filter((k) => k.win || winKill(k.unreadable ?? ''));
   const unread = kills.find((k) => k.unreadable);
   if (unread) return { why: `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`, rule: 'unreadable' };
   for (const k of kills.filter((x) => x.prog === 'taskkill')) {

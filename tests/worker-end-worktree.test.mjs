@@ -833,7 +833,7 @@ test('--reported stamps the worker and keeps it in the registry', () => {
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /Once its PR is merged, end it: --end refund \(its worktree goes when clean and merged, else it is named\)/);
   // #732 review: only what the worker started is stopped; the owner's editor or shell is named, not stopped.
-  assert.match(res.stdout, /stop each process it names that the worker started \(the owner's own editor or shell is named, not stopped\)/);
+  assert.match(res.stdout, /stops the processes it can show are the worker's alone; one it only names is never yours to stop/);
   assert.ok(Date.parse(workers(s)[0].reported));
   assert.ok(existsSync(join(s.data, 'sessions', 'ab12cd34-0000-4000-8000-refund')));
   assert.notEqual(run(s, ['--reported', 'nobody']).code, 0);

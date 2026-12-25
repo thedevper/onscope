@@ -1,0 +1,311 @@
+// The start gate: a worker start reads free memory and CPU load first (scripts/lib/heavy-slot.mjs startRoom). With room it
+// goes on; without, its command line waits in D/start-queue.json (docs/formats.md) with the reason, and a runner, this file
+// run as `start-gate.mjs run`, starts it once there is room: high before normal before low, then first come.
+// The runner is a process of its own (detached), so the queue outlives the master session that filled it. One that is gone
+// (a reboot, a kill) is started again by the broker's watch (queueWatch), the next queued start, `--starts` or
+// `--inbox master`. It ends with the queue. What came of each start goes to the master's inbox.
+// The queue never forces a start on low memory: the watch names one that waited TELL_MS, and `--now` starts it at once.
+// Not here: `--fresh` and `--respawn-all`, which replace a session whose memory they give back first.
+// No ps and no memory reading runs under the file's lock: each can take 5 s under load, as long as another start waits
+// for the lock.
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, existsSync, renameSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { freePct, startRoom } from '../../../../scripts/lib/heavy-slot.mjs';
+import { MASTER_BOX, send } from '../../../../scripts/lib/inbox.mjs';
+import { readJson, readJsonStrict, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
+import { withLock } from '../../../../scripts/lib/lock.mjs';
+import { dataDir, real } from '../../../../scripts/lib/paths.mjs';
+import { sameStart } from '../../../../scripts/lib/proc.mjs';
+import { alive, liveSessions, quiet, readStarts } from '../../../../scripts/lib/sessions.mjs';
+import { readRegistry } from '../registry.mjs';
+
+export const PRIORITIES = ['high', 'normal', 'low'];
+export const QUEUE_FROM = 'start queue'; // its messages' sender: a space, so no worker's name
+// Set for the start the runner runs: the gate is passed, and what the master's permission mode was (bypass or ask), which
+// a process outside the master's claude cannot read.
+export const QUEUED_VAR = 'ONSCOPE_QUEUED_START';
+const RECENT_MS = 60_000; // a new session's memory is in by then
+const TELL_MS = 30 * 60_000;
+const START_MS = 10 * 60_000;
+const BOOT_MS = 15_000; // a runner just spawned has not written its own start time yet
+const SELF = fileURLToPath(import.meta.url);
+export const queueFile = () => join(dataDir(), 'start-queue.json');
+
+const isEntry = (e) => e && typeof e === 'object' && typeof e.id === 'string' && typeof e.name === 'string' && Array.isArray(e.argv) && e.argv.every((a) => typeof a === 'string') && typeof e.cwd === 'string' && typeof e.script === 'string';
+const isMail = (m) => m && typeof m.text === 'string' && m.text.trim() !== '';
+const rank = (e) => (PRIORITIES.indexOf(e.priority) + 1 || 2);
+const inOrder = (entries) => entries.toSorted((a, b) => rank(a) - rank(b)); // stable: first come within one priority
+
+// In the runner, { pid, start } of itself: what others print, it mails to the master, since nobody reads its stderr.
+let me = null;
+
+// { pid, starts }: the runner the file names and the start times of it and of this process, read before the lock. Tried again
+// when ps failed (this process is in every good reading).
+function runnerStarts() {
+  const pid = quiet(() => readJson(queueFile())?.runner?.pid);
+  if (!alive(pid)) return { pid, starts: new Map() };
+  let starts;
+  for (let i = 0; i < 3; i++) {
+    starts = readStarts([pid, process.pid]);
+    if (starts.has(process.pid)) break;
+  }
+  return { pid, starts };
+}
+// Does `runner` run? Only a start time read now that matches the recorded one says so, or a spawn moments ago.
+function runs(runner, starts) {
+  if (!alive(runner?.pid)) return false;
+  const age = Date.now() - runner.at;
+  return runner.start ? sameStart(runner.pid, runner.start, starts) === true : age >= 0 && age < BOOT_MS;
+}
+
+// fn(queue, running) under the file's lock, written back; `running`: a runner runs. With `wake`, starts a runner when
+// something waits and none runs: under the lock, so two callers never start two, and after the write, so the runner finds
+// the file. What cannot be read is said each time and kept aside, never read as "no one waits" without a word.
+// A runner named between the reading of the start times and the lock is not known to be gone: the lock is let go, and it is
+// read again (after five times it counts as running: a second runner is worse than a late one).
+function change(fn, opts = {}) {
+  for (let left = 5; ; left--) {
+    const res = changeOnce(fn, opts, left);
+    if (res !== AGAIN) return res;
+  }
+}
+const AGAIN = Symbol('read again');
+function changeOnce(fn, { wake = false }, left) {
+  const file = queueFile();
+  const { pid, starts } = runnerStarts();
+  let said;
+  const out = withLock(file, () => {
+    let q;
+    try {
+      q = readJsonStrict(file);
+    } catch (err) {
+      if (err.code !== 'EPARSE') throw err;
+      q = null;
+    }
+    const unknown = Boolean(q?.runner?.start) && q.runner.pid !== pid && alive(q.runner.pid);
+    if (unknown && left) return AGAIN;
+    const aside = `${file}.bad-${Date.now()}`;
+    if (q !== undefined && !Array.isArray(q?.entries)) {
+      renameSync(file, aside);
+      q = undefined;
+      said = `the start queue could not be read and was moved to ${aside}: starts that waited in it do not start by themselves`;
+    }
+    const now = Date.now();
+    const entries = (q?.entries ?? []).filter(isEntry);
+    const bad = (q?.entries ?? []).length - entries.length;
+    if (bad) {
+      copyFileSync(file, aside);
+      said = `${bad} start${bad > 1 ? 's' : ''} in the start queue could not be read and ${bad > 1 ? 'do' : 'does'} not start by ${bad > 1 ? 'themselves' : 'itself'}: the file as it was is kept in ${aside}`;
+    }
+    const next = { version: 1, runner: q?.runner ?? null, recent: (Array.isArray(q?.recent) ? q.recent : []).filter((t) => now - t >= 0 && now - t < RECENT_MS), entries, mail: (Array.isArray(q?.mail) ? q.mail : []).filter(isMail) };
+    if (said && me) {
+      next.mail.push({ text: said, kind: 'blocked' });
+      next.runner ??= me; // the file it was named in is gone: it stays to send this
+    }
+    const running = unknown || runs(next.runner, starts);
+    const res = fn(next, running);
+    if (q !== undefined || next.entries.length || next.recent.length || next.mail.length) writeJsonAtomic(file, next);
+    if (wake && (next.entries.length || next.mail.length) && !running) {
+      next.runner = spawnRunner();
+      writeJsonAtomic(file, next);
+    }
+    return res;
+  });
+  if (said && !me) process.stderr.write(`${said}\n`);
+  return out;
+}
+function spawnRunner() {
+  const child = spawn(process.execPath, [SELF, 'run'], { detached: true, stdio: 'ignore' });
+  child.on('error', () => {}); // no pid: the next look starts one
+  child.unref();
+  return child.pid ? { pid: child.pid, start: '', at: Date.now() } : null; // it writes its start time at its first look
+}
+
+const recorded = () => quiet(() => readJson(join(dataDir(), 'master-session.json'))); // the master's own record
+
+// One start at the gate. { go: true, notes } when it may start now; else { place, waiting, why, notes }, queued.
+// `entry`: { name, priority, argv, cwd, script, mode, owner }, `owner` the id of the session that asks for the start.
+// `now`: the user or --fresh said start it now. A lock still held after its wait is waited for twice more, then throws.
+export function admit(entry, { now = false } = {}) {
+  const pct = now ? null : freePct();
+  const once = () => change((q, running) => {
+    const queued = q.entries.find((e) => e.name === entry.name);
+    if (now) {
+      if (queued?.state === 'starting' && running) throw Object.assign(new Error(`${entry.name} is starting now, from the start queue: --end ${entry.name} once it runs`), { waits: true });
+      q.entries = q.entries.filter((e) => e !== queued);
+      q.recent.push(Date.now());
+      return { go: true, notes: [] };
+    }
+    if (queued) throw Object.assign(new Error(`${entry.name} already waits in the start queue (${queued.why}): --starts shows it, --unqueue ${entry.name} takes it out`), { waits: true });
+    const { short, notes } = startRoom({ recent: q.recent.length, freePct: () => pct });
+    const ahead = q.entries.filter((e) => rank(e) <= rank(entry)).length;
+    if (!short.length && !ahead) {
+      q.recent.push(Date.now());
+      return { go: true, notes };
+    }
+    const why = short.join('; ') || `${ahead} start${ahead > 1 ? 's wait' : ' waits'} ahead of it`;
+    q.entries.push({ ...entry, ownerRecorded: entry.owner === recorded()?.sessionId, id: randomUUID(), at: new Date().toISOString(), why });
+    return { place: ahead + 1, waiting: q.entries.length, why, notes };
+  }, { wake: true });
+  for (let i = 0; ; i++) {
+    try {
+      return once();
+    } catch (err) {
+      if (!err.locked || i === 2) throw err;
+    }
+  }
+}
+
+// The queue as text, for the master; it starts a runner again when none runs.
+export function describeQueue() {
+  const entries = change((q) => inOrder(q.entries), { wake: true });
+  const lines = entries.map((e, i) => `${i + 1}. ${e.name} (${e.priority}, since ${e.at}${e.state === 'starting' ? ', starting now' : ''}): ${e.why}`);
+  return `${lines.length ? `starts waiting for free memory and CPU: ${lines.length}\n${lines.join('\n')}` : 'no start waits'}\n`;
+}
+export const resumeQueue = () => existsSync(queueFile()) && change(() => {}, { wake: true });
+
+// 'gone' when it was taken out, 'starting' when the runner is on it already, 'none' when it does not wait.
+export const unqueue = (name) => change((q, running) => {
+  const e = q.entries.find((x) => x.name === name);
+  if (e?.state === 'starting' && running) return 'starting';
+  q.entries = q.entries.filter((x) => x !== e);
+  return e ? 'gone' : 'none';
+});
+
+// For the broker's watch, as [key, line] pairs: each call starts a runner that is gone again, and names a runner that does
+// not stay up, a queue that cannot be used twice running, and each start that has waited TELL_MS.
+export function queueWatch() {
+  let failed = 0;
+  let revived = 0;
+  return () => {
+    if (!existsSync(queueFile())) return [];
+    let q;
+    try {
+      q = change((x, running) => ({ waits: x.entries.length + x.mail.length, running, entries: x.entries.map((e) => ({ ...e })) }), { wake: true });
+      failed = 0;
+    } catch (err) {
+      failed += 1;
+      return failed < 2 ? [] : [['start-queue-failed', `the start queue could not be used (${String(err.message).split('\n')[0].slice(0, 160)}): queued starts may wait for good; run worker.mjs --starts`]];
+    }
+    revived = q.waits && !q.running ? revived + 1 : 0;
+    return [
+      ...(revived >= 3 ? [['start-queue-runner', 'the start queue\'s runner does not stay up, so no queued start starts by itself: run worker.mjs --starts, then start each one with --now']] : []),
+      ...q.entries.filter((e) => Date.now() - Date.parse(e.at) >= TELL_MS).map((e) => [`start-late:${e.id}`, `${e.name} has waited in the start queue since ${e.at}: ${e.why}. It still starts by itself once there is room; tell the owner: the same start command with --now starts it at once, worker.mjs --unqueue ${e.name} takes it out`]),
+    ];
+  };
+}
+
+// The session a queued start belongs to: the one that queued it. Only when that one no longer runs, and was the recorded
+// master, does it move to the master recorded now (a master restarted under a new id).
+function ownerOf(e) {
+  if (!e.owner || liveSessions().some((s) => s.sessionId === e.owner)) return e.owner;
+  const now = recorded()?.sessionId;
+  return e.ownerRecorded && typeof now === 'string' && now ? now : e.owner;
+}
+const withMaster = (argv, sid) => (sid ? argv.map((a, i) => (a.startsWith('--master=') ? `--master=${sid}` : argv[i - 1] === '--master' ? sid : a)) : argv);
+// The runner's own environment is that of whichever session started it: the start gets its owner's id, and the master's
+// variable, which a desktop master has not and worker.mjs takes from any master.
+function envFor(e, sid) {
+  const { CLAUDE_CODE_SESSION_ID: _, ...env } = process.env;
+  return { ...env, ...(sid ? { CLAUDE_CODE_SESSION_ID: sid } : {}), ONSCOPE_MASTER: real(dataDir()), [QUEUED_VAR]: e.mode };
+}
+
+// What the registry holds under `name`: 'runs' (a worker with a session), 'starting' (its start's process runs), 'cut' (a
+// start that ended with no session), or undefined.
+function nameHeld(name) {
+  const w = quiet(() => readRegistry().workers.find((x) => x.name === name));
+  return w && (w.session || w.kind === 'headless' ? 'runs' : alive(w.starter) ? 'starting' : 'cut');
+}
+
+const runStart = (e) => new Promise((res) => {
+  const sid = ownerOf(e);
+  const child = spawn(process.execPath, [e.script, ...withMaster(e.argv, sid)], { cwd: e.cwd, env: envFor(e, sid), stdio: ['ignore', 'pipe', 'pipe'], timeout: START_MS });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stderr.on('data', (d) => (err += d));
+  child.on('error', (x) => res({ ok: false, text: x.message }));
+  child.on('close', (code, sig) => res({ ok: code === 0, text: (code === 0 ? out : err || out).trim() || `exit ${code ?? sig}` }));
+});
+
+// The runner: one look every `pollMs`, one start at a time, until nothing waits. What it has to say is kept in the file
+// (`mail`) until it is in the master's inbox, so neither a held inbox nor this process's end loses it.
+export async function runQueue({ pollMs = 10_000 } = {}) {
+  const D = dataDir();
+  const rest = () => new Promise((res) => setTimeout(res, pollMs));
+  me = { pid: process.pid, start: readStarts([process.pid]).get(process.pid) ?? '', at: Date.now() };
+  // change(), waited for as long as the lock is held.
+  const sure = async (fn) => {
+    for (;;) {
+      try {
+        return change(fn);
+      } catch (err) {
+        if (!err.locked) throw err;
+        await rest();
+      }
+    }
+  };
+  let inboxHeld = false; // a message could not be sent at this look: the starts go on, and it is tried at the next
+  const wait = async () => {
+    await rest();
+    inboxHeld = false;
+  };
+  while (existsSync(queueFile())) {
+    const pct = freePct();
+    me.start ||= readStarts([process.pid]).get(process.pid) ?? '';
+    const r = await sure((q) => {
+      if (q.runner?.pid !== process.pid) return { done: true }; // another runner has the queue
+      q.runner = { ...me };
+      if (q.mail.length && !inboxHeld) return { mail: q.mail[0] };
+      const [e] = inOrder(q.entries);
+      if (!e) {
+        if (q.mail.length) return {};
+        q.runner = null;
+        return { done: true };
+      }
+      const { short, notes } = startRoom({ recent: q.recent.length, freePct: () => pct });
+      // Its name is held by a start that has not bound a session yet: under way, or cut off, which is told below.
+      if (nameHeld(e.name) === 'starting') short.push(`another start under the name ${e.name} is under way`);
+      if (short.length) {
+        e.why = short.join('; ');
+        delete e.state; // left by a runner that ended mid-start
+        return {};
+      }
+      e.state = 'starting';
+      q.recent.push(Date.now());
+      return { e: { ...e }, notes };
+    });
+    if (r.done) return;
+    if (r.mail) {
+      try {
+        send(D, MASTER_BOX, { from: QUEUE_FROM, ...r.mail });
+      } catch {
+        inboxHeld = true; // kept in the file
+        continue;
+      }
+      await sure((q) => { q.mail.shift(); });
+      continue;
+    }
+    if (!r.e) {
+      await wait();
+      continue;
+    }
+    const { e, notes } = r;
+    const held = nameHeld(e.name);
+    const did = held === 'runs' ? { ok: true, text: `a worker named ${e.name} is registered already, so its queued start was dropped` }
+      : held ? { ok: false, text: `a start under the name ${e.name} was cut off before it bound a session: --bind ${e.name} to its session, or --end ${e.name}` } : await runStart(e);
+    const by = `queued since ${e.at}${notes.length ? `; ${notes.join('; ')}` : ''}`;
+    const mail = did.ok ? { text: `${e.name} left the start queue (${by}): ${did.text}`, kind: 'note' }
+      : { text: `${e.name} left the start queue but did not start (${by}): ${did.text}\nIts command, to run again once that is settled: ${JSON.stringify([e.script, ...e.argv])}`, kind: 'blocked' };
+    // In one write: a runner that ends before it tries again and finds the name registered, so a start is never lost.
+    await sure((q) => {
+      q.entries = q.entries.filter((x) => x.id !== e.id);
+      q.mail.push(mail);
+    });
+  }
+}
+
+if (process.argv[1] && real(process.argv[1]) === real(SELF) && process.argv[2] === 'run') await runQueue({ pollMs: Number(process.env.ONSCOPE_START_POLL_MS) || undefined }); // the variable: tests only

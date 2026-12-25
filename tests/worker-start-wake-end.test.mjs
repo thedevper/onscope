@@ -626,13 +626,13 @@ test('--end leftover scan names 10 and counts the rest', () => {
   // 11: one past the 10 shown.
   const out = endWithPs(s, heredoc(Array.from({ length: 11 }, (_, i) => `  ${600 + i}     1 node ${tree}/s${i}.mjs`)));
   assert.deepEqual(namedPids(out), Array.from({ length: 10 }, (_, i) => String(600 + i)), out);
-  assert.match(out, /pid 609 \(ppid 1\) node [^;]*\/s9\.mjs and 1 more\. Stop each/, out);
+  assert.match(out, /pid 609 \(ppid 1\) node [^;]*\/s9\.mjs and 1 more\. None of these was stopped/, out);
 });
 
 test('--end leftover scan ends a command cut after the shown part with an ellipsis', () => {
   const s = setup();
   const out = endWithPs(s, `echo "  710 1 node ${refundTree(s)}/s.mjs ${'y'.repeat(500)}"`);
-  assert.match(out, /pid 710 \(ppid 1\) node [^…;]*y…\. Stop each/, out);
+  assert.match(out, /pid 710 \(ppid 1\) node [^…;]*y…\. None of these was stopped/, out);
 });
 
 test('--end leftover scan reads whole commands from ps (-ww), not cut at the terminal width', () => {

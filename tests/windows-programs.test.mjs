@@ -2,7 +2,7 @@
 // the name through one helper (progName in scripts/shell-words.mjs); one test per guard, on a node that takes itself for Windows.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -38,7 +38,7 @@ test('the secret scan reads git.exe as git', () => {
   for (const c of [...commits, ...hidden]) assert.match(scan(c).reason, /k\.txt/, c);
 });
 
-const DELETES = ['python.exe -c "import shutil; shutil.rmtree(\'x\')"', 'node.exe -e "fs.rmSync(\'x\', { recursive: true })"', 'cd x &&\nPYTHON.EXE -c "shutil.rmtree(\'x\')"', 'env.exe python.exe -c "shutil.rmtree(\'x\')"', 'cmd //c rmdir /s /q x', 'cmd.exe /c "rd /s /q x"', 'powershell -c "Remove-Item -Recurse -Force x"', 'powershell.exe -Command Remove-Item x -r', 'echo "Remove-Item -Recurse x" | powershell -', 'cmd <<EOF\nrmdir /s x\nEOF'];
+const DELETES = ['python.exe -c "import shutil; shutil.rmtree(\'x\')"', 'node.exe -e "fs.rmSync(\'x\', { recursive: true })"', 'cd x &&\nPYTHON.EXE -c "shutil.rmtree(\'x\')"', 'env.exe python.exe -c "shutil.rmtree(\'x\')"', 'cmd //c rmdir /s /q x', 'cmd.exe /c "rd /s /q x"', 'powershell -c "Remove-Item -Recurse -Force x"', 'powershell.exe -Command Remove-Item x -r', 'echo "Remove-Item -Recurse x" | powershell -', 'cmd <<EOF\nrmdir /s x\nEOF', 'echo rmdir /s /q x | cmd', 'echo.exe Remove-Item x -Recurse | powershell -', "'C:\\Python312\\python.exe' -c \"shutil.rmtree('x')\""];
 const KEEPS = ['python.exe -c "print(1)"', 'cmd //c dir /s', 'cmd //c "del x.txt"', 'powershell -c "Remove-Item x.txt"', 'powershell -c "Get-ChildItem -Recurse"', 'git.exe commit -m "rmdir /s"'];
 test('the delete matcher reads python.exe, and a tree deleted by cmd or PowerShell', () => {
   const body = '!!M.interpDelete(l)';
@@ -48,6 +48,29 @@ test('the delete matcher reads python.exe, and a tree deleted by cmd or PowerShe
   const noProcess = 'globalThis.process = undefined';
   assert.deepEqual(each('delete-match.mjs', body, [...DELETES, 'pwsh -c "rm -r x"'], noProcess), [...DELETES.map(() => true), false]);
   assert.deepEqual(each('delete-match.mjs', body, KEEPS, noProcess), KEEPS.map(() => false));
+});
+
+// A switch file named by its Windows path, or written by a program with .exe.
+const S = 'safety' + '.json';
+const WRITES = ['cp.exe x ~/.claude/onscope/' + S, 'mv.exe x ~/.claude/onscope/' + S, 'echo x | tee.exe ~/.claude/onscope/' + S, 'dd.exe if=x of=/c/Users/x/.claude/onscope/' + S, 'cp x "C:\\Users\\x\\.claude\\onscope\\' + S + '"', "echo x > 'C:\\Users\\x\\.claude\\onscope\\" + S + "'", "dd if=x 'of=C:\\Users\\x\\.claude\\onscope\\" + S + "'", 'mv ' + S + " 'C:\\Users\\x\\.claude\\onscope\\'"];
+const READS = ['cat.exe ~/.claude/onscope/' + S, "cp 'C:\\Users\\x\\.claude\\onscope\\" + S + "' x", 'cp.exe x ~/other/' + S];
+test('a write to a switch file is refused by any name of the program and any spelling of the path', () => {
+  for (const before of ['', 'globalThis.process = undefined']) {
+    assert.deepEqual(each('delete-match.mjs', '!!M.switchDeny(l)', WRITES, before), WRITES.map(() => true), before);
+    assert.deepEqual(each('delete-match.mjs', '!!M.switchDeny(l)', READS, before), READS.map(() => false), before);
+  }
+});
+
+test('the refusal of a tree delete names a way that works on Windows, and that way is not refused', () => {
+  const [{ deny }] = each('delete-match.mjs', 'M.interpDelete(l)', ['cmd //c rmdir /s x']);
+  const way = /on Windows, .*?`(powershell .*?)`/.exec(deny)?.[1];
+  assert.match(way, /SendToRecycleBin/);
+  assert.deepEqual(each('delete-match.mjs', 'M.interpDelete(l) ?? null', [way]), [null]);
+  if (process.platform !== 'win32') return;
+  const dir = join(tempDir(), 'gone');
+  mkdirSync(dir);
+  const r = spawnSync('bash', ['-c', way.replace('C:\\full\\path', dir)], { encoding: 'utf8' });
+  assert.equal(existsSync(dir), false, r.stderr);
 });
 
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));

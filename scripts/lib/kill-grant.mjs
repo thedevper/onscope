@@ -82,14 +82,14 @@ const isWinClaude = (p) => {
   return /^claude(\.exe)?$/i.test(p.name ?? '') || isClaudeExe(exe) || /[\\/]@anthropic-ai[\\/]+claude-code[\\/]/i.test(p.command ?? '');
 };
 // Why one of the Windows pids is never killed, or ''. table: { me, procs: [{ pid, ppid, name, exe, command, sid }] }, sid
-// (the owner) read for the asked pids alone. tree: taskkill /T, which ends every process below too.
-export function winNeverWhy(pids, { me, procs }, tree = false) {
+// (the owner) read for the asked pids alone and judged for `owned`. tree: taskkill /T, which ends every process below too.
+export function winNeverWhy(pids, { me, procs }, tree = false, owned = pids) {
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const asked = pids.map((n) => byPid.get(n)).filter(Boolean); // a pid no process holds ends nothing
   const all = new Set(asked);
   if (tree) for (const p of all) for (const c of procs) if (c.ppid === p.pid) all.add(c);
   for (const p of all) if (isWinClaude(p)) return `${p.pid} is a claude process (${p.name})`;
-  for (const p of asked) {
+  for (const p of asked.filter((x) => owned.includes(x.pid))) {
     if (!p.sid) return `${p.pid} (${p.name}), whose owner cannot be read`;
     if (p.sid !== me) return `${p.pid} (${p.name}) belongs to another user`;
   }
@@ -140,7 +140,12 @@ export function winWhy(pids, { msys = false, tree = false, command }) {
   if (last.err) throw last.err;
   const { unread, rows, table } = last.read;
   if (msys && unread) throw new Error(unread);
-  return winNeverWhy(msys ? pids.flatMap((n) => winPidsOf(n, rows)) : pids, table, tree);
+  if (!msys) return winNeverWhy(pids, table, tree);
+  // Any reading that is a claude refuses. The owner is judged on Git Bash's own process when it has that number, since
+  // kill then ends that one: a Windows process that happens to share the number is not reached.
+  // Not with kill -W, which takes the number as a Windows pid.
+  const own = (n) => (/\s-(?:\w*W|-winpid)/.test(command) ? [] : rows.filter((r) => r.pid === n).map((r) => r.win));
+  return winNeverWhy(pids.flatMap((n) => winPidsOf(n, rows)), table, tree, pids.flatMap((n) => (own(n).length ? own(n) : winPidsOf(n, rows))));
 }
 
 // Every record, a line that is no JSON object skipped; [] when the file cannot be read.

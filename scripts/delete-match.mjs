@@ -83,7 +83,7 @@ export function bare(words, whole = '', wrapped = false) {
 const RUNNER = /^(?:heavy-slot|done-check)\.mjs$/i
 const behind = (c, n) => {
   const { w } = bare(c.w)
-  if (!w.some(x => RUNNER.test(base(x.t))) && !w[0]?.dyn && !(INTERP.test(base(w[0]?.t ?? '')) && w.some(x => x.dyn))) return c
+  if (!w.some(x => RUNNER.test(progName(x.t))) && !w[0]?.dyn && !(INTERP.test(progName(w[0]?.t ?? '')) && w.some(x => x.dyn))) return c
   const dashes = [...w.keys()].filter(j => w[j].t === '--')
   return dashes.length ? { ...c, w: w.slice(dashes[Math.min(n, dashes.length) - 1] + 1), dashes: dashes.length } : c
 }
@@ -119,7 +119,7 @@ export function segments(command, depth = 0, n = 0) {
     const script = k > 0 ? w.slice(k + 1).find(x => x.dyn || !/^(--?|[-+][a-zA-Z]+)$/.test(x.t)) : undefined
     if (SHELLS.test(name) && script) out.push(...segments(script.t, depth + 1, n))
     const up = cs[i - 1]
-    if (SHELLS.test(name) && k < 0 && c.piped && up && /^(echo|printf)$/.test(base(up.w[0]?.t ?? ''))) {
+    if (SHELLS.test(name) && k < 0 && c.piped && up && /^(echo|printf)$/.test(progName(up.w[0]?.t ?? ''))) {
       out.push(...segments(up.w.slice(1).filter(x => !/^-[neE]+$/.test(x.t)).map(x => x.t).join(' '), depth + 1, n))
     }
     if (name === 'eval') out.push(...segments(w.slice(1).map(x => x.t).join(' '), depth + 1, n))
@@ -135,23 +135,24 @@ export function segments(command, depth = 0, n = 0) {
 // dd's of= and truncate's files.
 const SWITCHES = String.raw`(?:safety\.[\w.]*json|workers\.json|setup-state\.json)`
 const SWITCH_PATH = new RegExp(String.raw`(?:^|\/)onscope\/+${SWITCHES}$`, 'i')
-const SWITCH_NAME = new RegExp(`^${SWITCHES}$`, 'i')
+const SWITCH_FILE = new RegExp(String.raw`(?:^|\/)${SWITCHES}$`, 'i')
 const switchWrite = (c, whole) => {
   // Every path refused here names onscope, so a line without it is not read further.
   if (!/onscope/i.test(whole)) return false
-  const plain = x => x.src.replace(/["'\\]/g, '')
-  if (c.out.some(x => SWITCH_PATH.test(plain(x)))) return true
+  // A \ is taken out as the shell does; on Windows a quoted path keeps it, as its / ("C:\Users\x\.claude\onscope\…").
+  const is = (re, x, cut = 0) => [x.src.replace(/["'\\]/g, ''), ...(MAYBE_WIN ? [x.src.replace(/["']/g, '').replace(/\\/g, '/')] : [])].some(p => re.test(p.slice(cut)))
+  if (c.out.some(x => is(SWITCH_PATH, x))) return true
   const w = bare(c.w, whole).w
-  const name = base(w[0]?.t ?? '')
+  const name = progName(w[0]?.t ?? '')
   const ops = w.slice(1).filter(x => !/^-/.test(x.t))
   if (/^(cp|mv|install|ln|gcp|gmv|ginstall)$/.test(name)) {
     const t = w.findIndex(x => /^(-t|--target-directory)(=|$)/.test(x.t))
     const dest = t >= 0 ? (w[t].t.includes('=') ? { src: w[t].src.split('=').slice(1).join('=') } : w[t + 1]) : ops.at(-1)
-    const into = dest && /(?:^|\/)onscope\/*$/.test(plain(dest)) && ops.some(x => SWITCH_NAME.test(base(plain(x))))
-    return !!dest && (SWITCH_PATH.test(plain(dest)) || into || (name.endsWith('mv') && ops.some(x => SWITCH_PATH.test(plain(x)))))
+    const into = dest && is(/(?:^|\/)onscope\/*$/, dest) && ops.some(x => is(SWITCH_FILE, x))
+    return !!dest && (is(SWITCH_PATH, dest) || into || (name.endsWith('mv') && ops.some(x => is(SWITCH_PATH, x))))
   }
-  if (name === 'tee' || name === 'truncate') return ops.some(x => SWITCH_PATH.test(plain(x)))
-  if (name === 'dd') return w.some(x => /^of=/.test(x.t) && SWITCH_PATH.test(plain(x).slice(3)))
+  if (name === 'tee' || name === 'truncate') return ops.some(x => is(SWITCH_PATH, x))
+  if (name === 'dd') return w.some(x => /^of=/.test(x.t) && is(SWITCH_PATH, x, 3))
   return false
 }
 const SWITCH_DENY = { deny: 'onscope: this command writes an onscope switch file (safety*.json, workers.json or setup-state.json in the onscope data folder), so it did not run and nothing was changed. A switch changes only through `safety.mjs set`, which asks the owner.' }
@@ -235,8 +236,8 @@ const outputRuns = (all, i, command) => {
   const top = all.filter(n => n.line === command)
   if (c.line !== command || c.depth || !INTERP.test(first(c)) || (c.here && !c.hereQuoted && /[$`]/.test(c.body))) return true
   if (top.some(n => n.inSub || BLOCK.test(first(n)))) return true
-  const script = base(c.w.slice(1).find(x => !x.t.startsWith('-'))?.t ?? '')
-  const names = x => base(x.t) === script
+  const script = progName(c.w.slice(1).find(x => !x.t.startsWith('-'))?.t ?? '')
+  const names = x => progName(x.t) === script
   const runsIt = a => {
     const at = a.findIndex(x => x.t !== '--check')
     return at >= 0 && names(a[at]) && a.filter(names).length === 1
@@ -261,6 +262,8 @@ const outputRuns = (all, i, command) => {
 // are programs of Windows alone; pwsh runs elsewhere too, so it is read only where the system is known to be Windows.
 const CMD_TREE = /\b(?:rd|rmdir|del|erase)(?:\.exe)?\b[^&|\n]*\/s\b/i
 const PS_TREE = /\b(?:remove-item|ri|rm|rmdir|rd|del|erase)\b[^;|\n]*\s-r(?:[a-z]*)\b|\bDirectory\]::Delete\s*\([^)]*true/i
+// Windows has no trash command; this line moves a folder to the Recycle Bin (run on windows-latest, #1366).
+const WIN_TRASH = MAYBE_WIN ? `; on Windows, for a folder by its full path, \`powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('C:\\full\\path', 'OnlyErrorDialogs', 'SendToRecycleBin')"\`` : ''
 const winShell = (name) => !MAYBE_WIN ? undefined : name === 'cmd' ? CMD_TREE : name === 'powershell' || (WIN && name === 'pwsh') ? PS_TREE : undefined
 export function interpDelete(command) {
   for (const all of readings(command)) {
@@ -279,13 +282,14 @@ function treeDelete(all, command) {
     const data = !shell && runsFile(name, w.slice(1)) && !outputRuns(all, i, command)
     if (!data && c.here && c.body) texts.push(c.body)
     const up = all[i - 1]
-    if (!data && c.piped && up?.line === c.line && /^(echo|printf)$/.test(base(bare(up.w).w[0]?.t ?? ''))) texts.push(...bare(up.w).w.slice(1).map(x => x.t))
+    if (!data && c.piped && up?.line === c.line && /^(echo|printf)$/.test(progName(bare(up.w).w[0]?.t ?? ''))) texts.push(...bare(up.w).w.slice(1).map(x => x.t))
     // Each text alone, then all together: a runner and its string may sit in two -e words (osascript -e 'set c to "rm -rf x"'
     // -e 'do shell script c') or two echo arguments.
+    if (shell && texts.length > 1) texts.push(texts.join(' ')) // echo rmdir /s x | cmd: one command, a word each
     const next = all[i + 1]
     const shown = c.out.length || c.inSub || (next?.piped && next.line === c.line) ? (t) => t : unprinted
     const hit = shell ? texts.find(t => shell.test(t)) : texts.find(t => deletes(shown(t))) ?? (deletes(shown(texts.join('\n'))) ? texts.join(' ') : undefined)
-    if (hit) return { deny: `onscope: this command deletes a folder tree through ${name}'s inline code (${hit.trim().replace(/\s+/g, ' ').slice(0, 120)}), which no rm approval sees, so it did not run and nothing was deleted. Move what should go to the Trash instead: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`) (#830). If the delete is only sample text for a probe, put the probe in a script file and run that file.` }
+    if (hit) return { deny: `onscope: this command deletes a folder tree through ${name}'s inline code (${hit.trim().replace(/\s+/g, ' ').slice(0, 120)}), which no rm approval sees, so it did not run and nothing was deleted. Move what should go to the Trash instead: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`${WIN_TRASH}) (#830). If the delete is only sample text for a probe, put the probe in a script file and run that file.` }
   }
   return undefined
 }
