@@ -34,7 +34,9 @@ test('a kill by name, or in a language the guard does not read, is refused', () 
     'pkill -f node', 'killall node',
     // a script handed over by a pipe, a here-document or in base64, and a shell's name in quotes (review of #1367)
     "echo 'kill -Name node' | powershell -", "echo 'kill -Name node' | powershell -Command -", 'powershell - <<EOF\nkill -Name node\nEOF', "echo '(Get-Process node).Kill()' | powershell -",
-    "echo 'wmic process where processid=12 delete' | cmd", 'start kill 12', "p'o'wershell -c 'kill 12'", "c'm'd /c 'start kill 12'", 'powershell -enc AAAA', 'pwsh.exe -EncodedCommand AAAA', 'cd x &&\npowershell -ec AAAA',
+    "echo 'wmic process where processid=12 delete' | cmd", 'start kill 12', "p'o'wershell -c 'kill 12'", "c'm'd /c 'start kill 12'", 'powershell -enc AAAA', 'pwsh.exe -EncodedCommand AAAA', 'cd x &&\npowershell -ec AAAA', 'powershell -NoProfile -ExecutionPolicy Bypass -enc AAAA', 'powershell /e AAAA', "'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -enc AAAA",
+    'powershell -c "Get-Process node | %{ kill $_ }"', 'powershell -c "1;kill 12"', "cmd //c 'C:\\Windows\\System32\\taskkill.exe /IM node.exe'", "X=powershell; $X -c 'kill 12'",
+    'pkill -f no-such-process-anywhere', // the by-name refusal itself: a match of nothing is refused too
   ];
   const got = rules(lines);
   lines.forEach((l, i) => assert.ok(got[i], `let through: ${l}`));
@@ -49,7 +51,9 @@ test('a kill by pid is read inside a shell named with .exe', () => {
 });
 
 test('a line that ends no process runs', () => {
-  const lines = ['git commit -m "stop using taskkill /IM"', 'grep -rn taskkill scripts', 'echo Stop-Process', 'powershell -c "Get-Process node"', 'cmd //c dir', 'wmic process get name', 'tasklist //FI "IMAGENAME eq node.exe"', 'npm start', 'npm start; kill 12', 'echo hi | powershell -', 'powershell -ExecutionPolicy Bypass -File x.ps1', 'cmd //c dir; kill 12', 'node --test tests/taskkill.test.mjs', 'ls skills/kill'];
+  const lines = ['git commit -m "stop using taskkill /IM"', 'grep -rn taskkill scripts', 'echo Stop-Process', 'powershell -c "Get-Process node"', 'cmd //c dir', 'wmic process get name', 'tasklist //FI "IMAGENAME eq node.exe"', 'npm start', 'npm start; kill 12', 'powershell -c Get-Content log.txt -Encoding UTF8', 'powershell -c docker run -e FOO=1 img', 'pwsh -c dotnet test -e X=1', 'powershell -c docker -e FOO=1', 'powershell -File x.ps1 -e a','powershell -c robocopy a b /e', 'cmd //c robocopy a b /e',
+    'cmd //c npm run kill-port', 'powershell -c "npm run kill-port"', 'powershell -File scripts/kill-port.ps1', 'powershell -ep Bypass -File x.ps1 -Encoding a', 'start http://localhost:3000/kill', 'cmd //c "type docs\\kill"', '"$NODE" x.js & start http://localhost:3000; kill 12', 'wmic process get name; echo delete',
+    'echo hi | powershell -', 'powershell -ExecutionPolicy Bypass -File x.ps1', 'cmd //c dir; kill 12', 'node --test tests/taskkill.test.mjs', 'ls skills/kill'];
   assert.deepEqual(rules(lines), lines.map(() => null));
 });
 

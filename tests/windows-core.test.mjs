@@ -74,7 +74,9 @@ test('the kill guard reads the process list once per command, and refuses when i
   mkdirSync(bin, { recursive: true });
   const tool = (file, body) => (writeFileSync(file, `#!/bin/sh\necho x >> "${root}/${file.split('/').at(-1)}.runs"\n${body}\n`), chmodSync(file, 0o755));
   const procs = [[12, 'node.exe', 'me'], [13, 'node.exe', 'me'], [20, 'claude.exe', 'me'], [30, 'x.exe', 'other']].map(([pid, name, sid]) => ({ pid, ppid: 1, name, sid }));
-  tool(join(root, 'ps'), "echo '  PID PPID PGID WINPID TTY UID STIME COMMAND'; echo '  700 1 700 20 ? 1 10:00 /usr/bin/x'");
+  const rows = (...r) => `echo '  PID PPID PGID WINPID TTY UID STIME COMMAND'; ${r.map((x) => `echo '  ${x} ? 1 10:00 /usr/bin/x'`).join('; ')}`;
+  const ps = (body) => tool(join(root, 'ps'), body);
+  ps(rows('700 1 700 20', '30 1 30 12'));
   const powershell = (body) => tool(join(bin, 'powershell.exe'), body);
   const url = pathToFileURL(join(ROOT, 'scripts/kill-guard.mjs')).href;
   const why = (command) => {
@@ -89,7 +91,17 @@ test('the kill guard reads the process list once per command, and refuses when i
   assert.match(why('taskkill //PID 12; kill 700').why, /20 is a claude process/);
   assert.match(why('kill -- -700').why, /20 is a claude process/);
   assert.match(why('taskkill //PID 30').why, /another user/);
-  for (const body of ['exit 1', 'echo no json', "echo '{}'"]) {
+  // Git Bash's own process 30 is Windows' 12, the user's; Windows' 30 is another user's and is not what kill 30 ends.
+  assert.equal(why('kill 30').why, '');
+  assert.match(why('kill -W 30').why, /another user/);
+  // Git's ps failing, by its exit alone or with no table: a plain kill is refused, taskkill needs no ps.
+  for (const body of [`${rows('30 1 30 12')}; exit 1`, 'echo PID']) {
+    ps(body);
+    assert.match(why('kill 12').why, /could not read the process .*ps failed/, body);
+    assert.equal(why('taskkill //PID 12').why, '', body);
+  }
+  ps(rows('700 1 700 20'));
+  for (const body of ['exit 1', 'echo no json', "echo '{}'", `echo '${JSON.stringify({ me: 'me', procs: [] })}'`, `echo '${JSON.stringify({ procs })}'`, `echo '${JSON.stringify({ me: 'me', procs })}'; exit 1`]) {
     powershell(body);
     const r = why('taskkill //PID 12; kill 13');
     assert.match(r.why, /could not read the process/, body);
