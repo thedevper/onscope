@@ -109,16 +109,18 @@ $procs=@(Get-CimInstance Win32_Process | ForEach-Object {
 // Reads the live processes and answers winNeverWhy; throws when either list cannot be read. msys: pids as Git Bash's
 // kill reads them, else Windows pids. Both reads together stay under the hook's 15 s.
 export function winWhy(pids, { msys = false, tree = false } = {}) {
+  const root = process.env.SystemRoot || 'C:\\Windows';
   let win = pids;
   if (msys) {
-    const r = spawnSync('ps', ['-a'], { encoding: 'utf8', timeout: 3000 });
+    // Windows looks for a bare name in the working folder first: never the repo's own ps.exe.
+    const r = spawnSync('ps', ['-a'], { encoding: 'utf8', timeout: 3000, cwd: root });
     if (r.status !== 0 || !/WINPID/.test(r.stdout)) throw new Error(`Git's ps failed: ${r.error?.message ?? r.stderr.trim()}`);
     const rows = msysRows(r.stdout);
     win = pids.flatMap((n) => winPidsOf(n, rows));
   }
   win = [...new Set(win)].filter(Number.isSafeInteger);
   if (!win.length) return '';
-  const exe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const exe = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const r = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', PS_READ(win)], { encoding: 'utf8', timeout: 10_000, maxBuffer: 64 << 20, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.status !== 0) throw new Error(`the Windows process list failed: ${r.error?.message ?? r.stderr.trim().slice(0, 200)}`);
   const table = JSON.parse(r.stdout);
