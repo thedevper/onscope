@@ -21,6 +21,8 @@
 // process and another user's process are refused, grant or not; the owner's kill grant (scripts/kill-grant.mjs) lets
 // the master's one `kill [-<signal>] <pid>` of exactly the granted process through once; any other kill of the user's
 // own processes runs as before.
+// On Windows (#1366), where nothing lists what a kill by name reaches: every one is refused, taskkill /IM and a kill word
+// handed to PowerShell, cmd or wmic too; kill <pid> and taskkill /PID are read by the Windows process list; no kill grant.
 // Not covered: kill of a pid not written as a number (kill $(pgrep …), kill %1, kill $PID), a kill inside a script file or another language, a script written
 // and run on the same line (cat > s.sh <<EOF … EOF; sh s.sh) or across two calls, an alias or a function defined in an
 // earlier call, a variable or config file set in an earlier call (export PAGER=…, git config core.pager …), a kill

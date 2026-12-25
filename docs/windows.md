@@ -1,8 +1,10 @@
 # onscope on Windows
 
-Windows is not supported yet, and **the guards do not hold there**: do not count on onscope to stop a commit with a
-secret, a push, a delete or a kill on Windows. This page says what the first CI runs on `windows-latest` showed
-(2026-12-25, Node 26, Git for Windows). Nothing here was tried in a live Claude Code session on Windows.
+Windows is not supported yet. The guards on commands hold there, or refuse: a commit with a secret, a kill, and a
+safety switch loosened by command without the owner's yes. **An edit of the switch file itself is not stopped** (gap 6), and
+most of the rest of onscope was never run there. This page says what CI runs on `windows-latest` showed (2026-12-25 and 26, Node 26, Git for
+Windows). The guards were also tried in `claude -p` there, against a stand-in for the API
+([run 51833979309](https://github.com/thedevper/onscope/actions/runs/51833979309)); no person has used it in a live session.
 
 ## What works
 
@@ -20,7 +22,12 @@ These were run on Windows and passed:
   `CLAUDE_CONFIG_DIR` it is refused, as `HOME` the account's own home is used.
 - Writing a JSON settings or data file while another process reads it.
 - Telling a running process from an ended one.
-- The safety switches for `global`, a domain and a repo. A `global` switch nobody confirmed falls back to the default.
+- The safety switches for `global`, a domain and a repo. A `global` switch nobody confirmed falls back to the default;
+  for a repo's switch that is unverified, since its test stops earlier. Loosening one by command without the owner's yes is refused.
+- The kill guard through its hook. A kill by name (`taskkill /IM`, `pkill`, `killall`, `tskill`, and `Stop-Process`,
+  `kill`, `wmic … delete` and the like handed to PowerShell, `cmd` or `wmic`) is refused, since nothing there lists what
+  it reaches. `kill <pid>` and `taskkill /PID <pid>` run unless the process is a claude, belongs to another user or has an
+  owner that cannot be read; `taskkill /T` is refused too when a claude runs below it.
 - The secret scan through its hook, for quoted, escaped (`g\it`) and nested spellings of `git` too, and the delete matcher
   when its script is started directly.
 
@@ -31,15 +38,15 @@ Each gap, with its cause. "Seen" was measured on the runner; "read" comes from t
 1. Closed (#1366): Git's `sh` changed the text of the hook wrappers, so `g\it commit` with a key staged passed. The
    wrappers now hold no two backslashes side by side, and a test checks that each reaches `sh` as written.
 2. Closed (#1366): `safety.mjs` refused every `C:\` repo path.
-3. **The kill guard cannot read processes** (seen in
-   [run 51819158343](https://github.com/thedevper/onscope/actions/runs/51819158343), job `windows system`, with
-   `kill-guard.mjs` started directly, not through its hook). It needs `ps -A`, `pgrep` and a user id, which Windows lacks. It
-   crashes on a plain `kill` and on `killall`, and denies `pkill`. Its hook is set to block when it fails, so all of
-   these should be refused, a kill of the session's own process too (read). It does not look at `taskkill` or `Stop-Process` (read).
-4. **The PowerShell tool is not guarded** (read). Claude Code on Windows can also run commands through a tool named
-   `PowerShell`. onscope's hooks match only `Bash`, so no guard sees those commands.
-5. **With a default Git install the guards may not start** (seen in part). Git puts only `Git\cmd` on PATH, and there is no
-   `sh` in it. The guards that block on failure should then refuse every Bash command.
+3. Closed (#1366): the kill guard needed `ps -A`, `pgrep` and a user id, which Windows lacks, and did not look at
+   `taskkill` or `Stop-Process`. It now reads the Windows process list; each such check starts one PowerShell. What is left:
+   the owner's kill grant does not work there, so a kill the guard refuses stays refused.
+4. Closed (#1366): no guard saw a command run through Claude Code's `PowerShell` tool. None can read PowerShell, so on Windows
+   every such command now asks, and is refused in `bypassPermissions` and in a skill, where nobody can be asked. The refusal
+   says to use the Bash tool, and that `CLAUDE_CODE_USE_POWERSHELL_TOOL=0` turns the PowerShell tool off.
+5. **With a default Git install every command is refused** (seen). Git puts only `Git\cmd` on PATH, and there is no `sh` in
+   it, so the guards cannot start. Bash and PowerShell calls are then refused, and the message starts with what to do: add
+   Git's `bin` folder to PATH.
 6. **The switch files are not protected from edits** (read). The mods accept only a path that starts with `/`, so they find
    no data folder and let an edit of `safety.json` through. The status band and the master pane draw nothing for the same reason.
 7. **Files are not private by mode** (seen). Windows ignores modes such as 0600; a file is as private as its folder.
@@ -54,7 +61,7 @@ Each gap, with its cause. "Seen" was measured on the runner; "read" comes from t
 **Not checked at all: `scripts/broker.mjs`**, which answers the permission asks of a `git push` or a merge. No test of it is
 in the core list, so how it behaves on Windows is unknown.
 
-Fixing gaps 1 to 6 and 8 is the next step, in a change of its own.
+Fixing gaps 6 and 8 is the next step, in a change of its own.
 
 ## What a worker on Windows still needs
 
