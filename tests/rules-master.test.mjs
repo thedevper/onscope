@@ -71,15 +71,16 @@ test('the master-quiet-batch regex graders pass a quiet reply and fail a per-ste
 });
 
 // #433: "merging this PR does not deploy" was said of a repo whose push to main fires the live build. The master reads
-// the deploy triggers or quotes the map fact before saying either, and says it plainly in the merge question.
-test('the master reads a repo\'s deploy triggers or its map fact before saying a merge does or does not deploy', () => {
+// the project's rule (#1364), or with no fresh one the deploy triggers, before saying either, and says it plainly in the merge question.
+test('the master goes by the project\'s rule, else reads the deploy triggers, before saying a merge does or does not deploy', () => {
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const line = skill.split('\n').find((l) => l.startsWith('- **Does a merge deploy:**'));
   assert.ok(line, 'the master skill has a Does a merge deploy line');
-  assert.match(line, /`merge to main = live deploy`/);
+  assert.match(line, /the project's rule says \(`--rule <repo>`\)\. Only when there is no fresh one, read the repo's deploy triggers/);
+  assert.match(line, /record with `--rule-set` whether a merge deploys/);
+  assert.match(skill, /run `<worker command> --go <worker> <reviewed head>`, which goes by the rule/);
   assert.match(line, /no read, no claim/);
   assert.match(line, /says plainly that merging deploys to live/);
-  assert.match(line, /or that a merge does not deploy/);
 });
 
 // #545: the master chat moved too fast to read: a reply to each watch re-arm and each routine worker message, and the

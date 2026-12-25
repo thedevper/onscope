@@ -56,6 +56,8 @@
 //   node worker.mjs --after-merge <worker>   after a merge on a judged go (#1277): waits for the deploy, reads the health check, rolls back once when red
 //   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|full-control|judged   the master's merge go (#573, #674): the broker passes that worker's next
 //                                       <branch>:main push that fast-forwards origin/main, once
+//   node worker.mjs --rule <repo folder>   the project's merge and deploy rule (#1364), and whether it is fresh; --go with no --deploys goes by it
+//   node worker.mjs --rule-set <repo folder> ['<JSON>']   the master records that rule; with no JSON: the trigger files to read, and the form
 //   node worker.mjs --ship-ask <worker> "<what changes for users>" [--repo <folder>]   where a merge deploys, before the work
 //                                       (#1327): the question whether its PR ships when done or is held; --deploys ship is the go on that yes, with --seen "<why>" for what it shows
 //   node worker.mjs --hold <worker> [<reviewed head>]   the owner said wait: voids its unspent go; with the head: its finished PR goes on the ready list
@@ -145,6 +147,7 @@ import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mj
 import { configOf, historyOf, judgeMerge } from '../../../scripts/judge.mjs';
 import { canMergePush } from '../../../scripts/lib/merge-push.mjs';
 import { githubRemote } from './lib/remote-host.mjs';
+import { ruleForGo, setRule, showRule } from './lib/project-rule.mjs';
 import { ghRead, GO_MS, JUDGED, mergeOf, readChecks, recordRun, requiredChecks, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
@@ -467,7 +470,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }]]),
     ),
   });
@@ -563,7 +566,7 @@ if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
 if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185) with --why "<reason>", or --keep-tools "<why>" (#1278)', ['model', 'why', 'keep-tools']);
 if (o['after-merge'] !== undefined) alone('after-merge', '--after-merge takes only the worker name');
-for (const k of ['ship-ask', 'hold']) {
+for (const k of ['ship-ask', 'hold', 'rule-set']) {
   const extra = Object.keys(o).find((x) => o[k] !== undefined && o[x] !== undefined && x !== k && !(k === 'ship-ask' && x === 'repo'));
   if (extra) fail(`--${k} goes on a run of its own: --${extra} is another command. Nothing was changed`);
 }
@@ -571,11 +574,11 @@ if (o.ready) alone('ready', '--ready takes nothing else');
 if (o.teammates) alone('teammates', '--teammates takes nothing else');
 if (o.teammate !== undefined) alone('teammate', '--teammate takes only the worker name');
 if (o.ship) alone('ship', '--ship takes no names: it reads the owner\'s own typed order');
-const shipCmd = o['ship-ask'] !== undefined || o.hold !== undefined || o.ready || o.ship || o.teammate !== undefined || o.teammates;
+const shipCmd = o['ship-ask'] !== undefined || o.hold !== undefined || o.ready || o.ship || o.teammate !== undefined || o.teammates || o['rule-set'] !== undefined;
 if (o.tag !== undefined && o.go === undefined) fail('--tag goes only with --go <worker> <commit>: nothing was changed');
 if (o.send !== undefined && (o.go === undefined || o.tag !== undefined)) fail('--send goes only with --go <worker> <reviewed head> --deploys …: nothing was changed');
 if (o.send !== undefined && (!o.send.trim() || /[<>\p{C}\p{Zl}\p{Zp}]/u.test(o.send))) fail('--send takes the merge rule the go line names, in one line, as in --send "the repo\'s own rule: squash merge": nothing was changed');
-if (o.seen !== undefined && (o.go === undefined || o.deploys !== SHIP || !o.seen.trim() || /\p{C}/u.test(o.seen) || o.seen.length > 500)) fail('--seen goes only with --go <worker> <reviewed head> --deploys ship, and says in one line of up to 500 characters why each thing it showed is inside what the owner was told: nothing was changed');
+if (o.seen !== undefined && (o.go === undefined || o.tag !== undefined || ![undefined, SHIP].includes(o.deploys) || !o.seen.trim() || /\p{C}/u.test(o.seen) || o.seen.length > 500)) fail('--seen goes only with --go <worker> <reviewed head> --deploys ship, and says in one line of up to 500 characters why each thing it showed is inside what the owner was told: nothing was changed');
 if (o.kind !== undefined && (o.report === undefined || !KINDS.includes(o.kind))) fail(`--kind goes only with --report, and is one of ${KINDS.join(', ')}: nothing was sent`);
 for (const k of ['pr', 'land']) if (o[k] !== undefined) alone(k, `--${k} takes only the worker name`);
 if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
@@ -583,6 +586,16 @@ if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only wit
 if (o.go !== undefined) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys' && k !== 'tag' && k !== 'send' && k !== 'seen');
   if (extra.length) fail(`--go takes only the worker, the reviewed head and --deploys: --${extra[0]} goes on a run of its own. Nothing was changed`);
+}
+// #1364: any session may read the rule, so this runs before the master's own check.
+if (o.rule !== undefined) {
+  alone('rule', '--rule takes only the repo folder');
+  try {
+    process.stdout.write(showRule(D, o.rule));
+  } catch (err) {
+    fail(err.message.split('\n')[0]);
+  }
+  process.exit(0);
 }
 // The sweep (#476): every Claude Code worktree of the registered repos, the clean, merged, idle ones removed (their
 // branches kept), the rest named with why. --deps: node_modules cloned into this worktree from the main clone when
@@ -1845,6 +1858,13 @@ function goTarget(w, rev) {
   if (!canMergePush(branch)) no(`the guard cannot read the branch name ${plain(branch)} in a push to main: have ${w.name} rename it (letters, digits, . _ / -; not main), then --go again`);
   return { head, branch, into, pr, pushes: true, current, github: repo, title: mine[0].title };
 }
+// #1364: --rule-set <repo folder> ['<JSON>'] (lib/project-rule.mjs).
+function ruleSet(path, [json, ...more]) {
+  if (more.length) fail('--rule-set takes the repo folder and one JSON object in quotes: nothing was changed');
+  const sid = recordedMaster();
+  process.stdout.write(setRule({ D, path, json, declared: (repo) => Boolean(mergeOf(repo, configOf(brokerConfig()).merges)), master: sid }));
+  process.exit(0);
+}
 // #573: --go <worker> <reviewed head> --deploys no|<id>|full-control|judged: the master's merge go, after its review, as the go line is sent. It records a
 // mark the broker spends on the worker's next `git push origin <its branch>:main` that fast-forwards origin/main, once
 // (owner 2026-11-27: no nonce, no hour, no tree match). The head is only recorded, as the commit the master reviewed.
@@ -1868,6 +1888,16 @@ async function go(name, [rev, ...more]) {
   const asked = ready().some((x) => sameRepo(x, here)) ? askedOf(w, target()) : [];
   const held = asked.filter((s) => s.why);
   const again = (held.length ? held : asked).find((s) => s.x.line); // a hold made by --hold alone has no question to ask again
+  // #1364: with no --deploys the project's rule names the way to go, and that way makes its own checks below.
+  const rule = ruleForGo({ D, w, github: here.github, said: o.deploys, target, command: `node ${WORKER_CMD}` });
+  if (rule.why) fail(`no go: ${plain(rule.why)}`);
+  if (rule.note) process.stderr.write(`onscope worker: note: ${plain(rule.note)}\n`);
+  if (rule.deploys) {
+    o.deploys = rule.deploys;
+    o.send ??= rule.send;
+    process.stdout.write(`by the project's rule of ${rule.at}: --deploys ${rule.deploys}, merge by ${plain(o.send)}\n`);
+  }
+  if (o.seen !== undefined && o.deploys !== undefined && o.deploys !== SHIP) fail(`--seen goes only with a go by the owner's ship yes, and the project's rule makes this one --deploys ${o.deploys}: run it again without --seen. Nothing was changed`);
   const early = asked.length || o.deploys === SHIP ? shipYes(w, asked, target()) : undefined;
   if (early?.why && [SHIP, JUDGED, FULL_CONTROL, 'no'].includes(o.deploys)) fail(`no go: ${name} holds for the owner's word: ${plain(early.why)}. Put it on the ready list with --hold ${name} ${reviewed.slice(0, 12)}, which asks nothing. Once they type the order to ship it, --ship records their yes (then --deploys ${SHIP}). Else the way out is ${name}'s [อนุมัติ] question to merge PR #${target().pr ?? '<n>'}, naming that PR alone and pressed after the hold (--deploys <id>)${again ? `, or the same ship question asked again and answered "${SHIP_YES}" (--ship-ask ${name} "${plain(again.x.line)}", then --deploys ${SHIP})` : ''}`);
   const { deploys, yesAt, sameAs, read } = [JUDGED, SHIP].includes(o.deploys) ? { deploys: o.deploys } : deployYes(name, w, o.deploys, held.length ? { held, pr: target().pr } : undefined, target);
@@ -1884,7 +1914,7 @@ async function go(name, [rev, ...more]) {
   // #1134: a worker moved to another branch than the one it was started on: the go names that branch, and the broker
   // lets the merge push of that branch (and of no other) through on it.
   const moved = typeof w.branch === 'string' && w.branch !== branch;
-  const rec = { at: began, worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, ...here, head, ...((moved || pr) && { branch }), into, ...(pr && { pr }), ...(into === 'main' && !pushes && { push: false }), deploys, ...(asked.length && { asks: asked.map((s) => s.x.id) }), ...(deploys === SHIP && { ship: early.ship.id, ...(hits.length && { hits }), ...(o.seen && { seen: o.seen.trim() }) }), ...(yesAt && { yesAt }), ...(sameAs && { sameAs }), by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
+  const rec = { at: began, worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, ...here, head, ...((moved || pr) && { branch }), into, ...(pr && { pr }), ...(into === 'main' && !pushes && { push: false }), deploys, ...(asked.length && { asks: asked.map((s) => s.x.id) }), ...(deploys === SHIP && { ship: early.ship.id, ...(hits.length && { hits }), ...(o.seen && { seen: o.seen.trim() }) }), ...(yesAt && { yesAt }), ...(sameAs && { sameAs }), ...(rule.deploys && { rule: rule.at }), by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   // #1278: for --land, once the head itself is on the default branch: where the PR's change starts, as last fetched.
   const mergeBase = quiet(() => git(['-C', w.worktree, 'merge-base', head, pr ? `origin/${into}` : 'origin/HEAD']), undefined);
   if (mergeBase && mergeBase !== head) rec.mergeBase = mergeBase;
@@ -3593,6 +3623,7 @@ try {
   if (o.teammate !== undefined) await teammate(o.teammate);
   if (o.teammates) teammatesList();
   if (o.ship) shipOrdered();
+  if (o['rule-set'] !== undefined) ruleSet(o['rule-set'], positionals);
   if (o.pending) pendingList();
   if (o['missed-done'] !== undefined) missedDone(o['missed-done'], positionals);
   if (o.fresh !== undefined) await fresh(o.fresh);

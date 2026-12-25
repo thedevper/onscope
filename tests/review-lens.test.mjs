@@ -87,11 +87,11 @@ test('the real rules.md marks exactly the lines the lens carries', () => {
 const lens = (name) => read('agents/review-lens.md').split('\n').find((l) => new RegExp(`^\\d+\\. \\*\\*${name}\\*\\*`).test(l)) ?? '';
 
 // #433: the master told the owner a merge does not deploy where a push to main fires the live build. The lens reads
-// the repo's deploy triggers (or the map fact) before any claim about what a merge deploys.
+// the repo's deploy triggers before any claim about what a merge deploys.
 test('the ci-and-deploy lens reads the deploy triggers before a claim that a merge does or does not deploy', () => {
   const l = lens('ci-and-deploy');
   assert.match(l, /a claim that a merge does or does not deploy/);
-  assert.match(l, /merge to main = live deploy/);
+  assert.match(l, /read the repo's deploy triggers;/);
   assert.match(l, /a merge question for a repo that deploys on merge and does not say so is a finding/);
 });
 
