@@ -179,9 +179,6 @@ test('a bad limit is refused and changes nothing', (t) => {
   }
   assert.match(m.cli('limit').stderr, /usage: heavy-slot.mjs \[limit <n> \| floor <percent> \| run \[--label <text>\] \[--low-wait <minutes>\] -- <command> \[args…\]\]/);
   assert.match(m.cli().stdout, /0 of 2 in use \(limit: default\)/);
-  const r = spawnSync(process.execPath, [LIB], { env: { ...m.env, ONSCOPE_HEAVY_SLOTS: 'many' }, encoding: 'utf8' });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /ONSCOPE_HEAVY_SLOTS must be a whole number from 0 to 64; got "many"/);
 });
 
 test('a slot file that is not JSON does not hold the queue shut', async (t) => {
@@ -296,9 +293,6 @@ test('AC13.4 the floor reads the real free memory: at floor 100 a `run` waits fo
   await until(() => /encode waits for free memory \(\d+% free, floor 100%\)/.test(r.out), 'run waits on the real reading');
   await wait(300);
   assert.doesNotMatch(r.out, /ran/);
-  const bad = spawnSync(process.execPath, [LIB], { env: { ...m.env, ONSCOPE_HEAVY_FLOOR: 'lots' }, encoding: 'utf8' });
-  assert.equal(bad.status, 1);
-  assert.match(bad.stderr, /ONSCOPE_HEAVY_FLOOR must be a whole percent from 0 to 100; got "lots"/);
 });
 
 test('run --low-wait sets how long this one run waits on low memory (the review lens\'s own Bash limit is shorter)', async (t) => {
@@ -366,21 +360,76 @@ test('AC13.7 `run` under the minimum (here 100, on the real reading) exits 75 an
   assert.doesNotMatch(r.out, /^ran$/m);
 });
 
-test('AC13.7 a bad ONSCOPE_HEAVY_MIN is said and reads as 5, and a role check under it still never starts', async (t) => {
-  const m = machine(t);
-  // The real reading faked at 3% (macOS asks sysctl, Linux os.freemem), and a clock 600 times as fast for the 10 min wait.
-  const fake = `import cp from 'node:child_process'; import os from 'node:os'; import { syncBuiltinESMExports } from 'node:module';
+// The real reading faked at 3% (macOS asks sysctl, Linux os.freemem), and a clock 600 times as fast for the 10 min wait.
+const LOW = `import cp from 'node:child_process'; import os from 'node:os'; import { syncBuiltinESMExports } from 'node:module';
 const real = cp.spawnSync; cp.spawnSync = (c, ...a) => (c === '/usr/sbin/sysctl' ? { status: 0, stdout: '3\\n' } : real(c, ...a));
 os.freemem = () => os.totalmem() * 0.03; syncBuiltinESMExports();
 const now = Date.now.bind(Date), from = now(); Date.now = () => from + (now() - from) * 600;`;
-  const env = { ...m.env, ONSCOPE_HEAVY_FLOOR: '15', ONSCOPE_HEAVY_MIN: '5%', NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(fake)}` };
-  const role = `const m = await import(${JSON.stringify(join(ROOT, 'plugins/dev/scripts/lib/slot.mjs'))}); await m.takeSlot('dev check', '/w'); console.log('check runs');`;
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', role], { env, encoding: 'utf8', timeout: 30_000 });
+const ROLE = `const m = await import(${JSON.stringify(join(ROOT, 'plugins/dev/scripts/lib/slot.mjs'))}); await m.takeSlot('dev check', '/w'); console.log('check runs');`;
+
+test('AC13.7 a bad ONSCOPE_HEAVY_MIN is said and reads as 5, and a role check under it still never starts', async (t) => {
+  const m = machine(t);
+  const env = { ...m.env, ONSCOPE_HEAVY_FLOOR: '15', ONSCOPE_HEAVY_MIN: '5%', NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(LOW)}` };
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', ROLE], { env, encoding: 'utf8', timeout: 30_000 });
   assert.equal(r.status, 75, r.stdout + r.stderr);
   assert.equal(r.stderr.match(/^ONSCOPE_HEAVY_MIN must be a whole percent from 0 to 100; got "5%", so the default 5 is used$/gm)?.length, 1, r.stderr);
   assert.match(r.stderr, /free memory is 3%, under the 5% minimum; dev check does not run/);
   assert.doesNotMatch(r.stdout, /check runs/);
   assert.match(spawnSync(process.execPath, [LIB], { env, encoding: 'utf8' }).stdout, /hard minimum 5%/);
+});
+
+// #1353: a bad value once made takeSlot throw, and a role check then ran with no slot and no memory check.
+test('AC13.9 a bad ONSCOPE_HEAVY_FLOOR or ONSCOPE_HEAVY_SLOTS is said once and a role check under it still never starts on low memory', (t) => {
+  const m = machine(t);
+  for (const [name, bad, line] of [
+    ['ONSCOPE_HEAVY_FLOOR', 'lots', 'ONSCOPE_HEAVY_FLOOR must be a whole percent from 0 to 100; got "lots", so the default 15 is used'],
+    ['ONSCOPE_HEAVY_SLOTS', 'many', 'ONSCOPE_HEAVY_SLOTS must be a whole number from 0 to 64; got "many", so the default 2 is used'],
+  ]) {
+    const env = { ...m.env, ONSCOPE_HEAVY_FLOOR: '', [name]: bad, NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(LOW)}` };
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', ROLE], { env, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.status, 75, r.stdout + r.stderr);
+    assert.equal(r.stderr.split('\n').filter((l) => l === line).length, 1, r.stderr);
+    assert.match(r.stderr, /free memory is 3%, under the 5% minimum; dev check does not run/);
+    assert.doesNotMatch(r.stdout, /check runs/);
+  }
+});
+
+test('AC13.9 every shape of a bad value reads as the one in the file, else the default', (t) => {
+  const m = machine(t);
+  const show = (extra) => {
+    const r = spawnSync(process.execPath, [LIB], { env: { ...m.env, ONSCOPE_HEAVY_FLOOR: '', ...extra }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  for (const [seed, limit, floor, from] of [[{}, 2, 15, 'default'], [{ limit: 1, floor: 40 }, 1, 40, m.file]]) {
+    m.seed(seed);
+    const used = (n) => (from === 'default' ? `so the default ${n} is used` : `so the ${n} in ${m.file} is used`);
+    for (const bad of ['-1', '2.5', '5%', ' ', '1 ', '1e1', '0x1', '101']) {
+      const slots = show({ ONSCOPE_HEAVY_SLOTS: bad });
+      assert.ok(slots.includes(`0 of ${limit} in use (limit: ${from})`), slots);
+      assert.ok(slots.includes(`got "${bad}", ${used(limit)}`), slots);
+      const low = show({ ONSCOPE_HEAVY_FLOOR: bad });
+      assert.ok(low.includes(`free memory floor: ${floor}% (${from})`), low);
+      assert.ok(low.includes(`got "${bad}", ${used(floor)}`), low);
+    }
+  }
+  const good = show({ ONSCOPE_HEAVY_SLOTS: '64', ONSCOPE_HEAVY_FLOOR: '100' });
+  assert.match(good, /0 of 64 in use \(limit: ONSCOPE_HEAVY_SLOTS\)[^]*floor: 100% \(ONSCOPE_HEAVY_FLOOR\)/);
+  assert.doesNotMatch(good, /must be/);
+});
+
+test('AC13.9 a check that waits under two bad values says each once, not at every look', async (t) => {
+  const m = machine(t);
+  m.seed({ limit: 1, holders: [liveEntry('h', { since: new Date(Date.now() - 60_000).toISOString() })] });
+  const bad = { ONSCOPE_HEAVY_SLOTS: 'many', ONSCOPE_HEAVY_FLOOR: 'lots' };
+  const a = m.check('a', bad, 'freePct: () => 3');
+  await until(() => /a waits/.test(a.out), 'a waits for the one slot in the file');
+  m.seed({ ...JSON.parse(readFileSync(m.file, 'utf8')), holders: [] });
+  await until(() => /a waits for free memory \(3% free, floor 15%\)/.test(a.out), 'a waits for memory');
+  await wait(500); // about ten looks
+  assert.equal(a.out.match(/ONSCOPE_HEAVY_SLOTS must be/g)?.length, 1, a.out);
+  assert.equal(a.out.match(/ONSCOPE_HEAVY_FLOOR must be/g)?.length, 1, a.out);
+  assert.ok(!held(a), a.out);
 });
 
 // A command that starts three children, prints their pids, then does `then`. `kid` is what each child runs.
@@ -397,8 +446,8 @@ function runPool(t, m, args, extra, opts) {
   t.after(() => poolOf(r.out).filter(alive).forEach((p) => process.kill(p, 'SIGKILL')));
   return r;
 }
-// The guard processes of the run with this pid.
-const guards = (pid) => spawnSync('ps', ['-A', '-ww', '-o', 'command='], { encoding: 'utf8' }).stdout.split('\n').filter((l) => l.includes(`heavy-slot-guard-${pid} `));
+// The guard processes of the run with this pid, as ps lines that start with the guard's own pid.
+const guards = (pid) => spawnSync('ps', ['-A', '-ww', '-o', 'pid=,command='], { encoding: 'utf8' }).stdout.split('\n').filter((l) => l.includes(`heavy-slot-guard-${pid} `));
 // The pool's processes still alive.
 function survivors(out) {
   const pids = poolOf(out);
@@ -459,7 +508,25 @@ nodeTest('AC13.8 nothing is left alive, however the run ends', { timeout: 60_000
   await until(() => !guards(r.pid).length, 'no guard left', 5000);
 }))));
 
-test('AC13.8 the guard is there while the command runs, holds no output of the caller, and is gone after every end', async (t) => {
+// The guard is stopped, so it cannot end by itself: with the run and its pool gone, the caller's pipes close only if the
+// guard holds neither of them.
+test('AC13.8 the guard holds no output of the caller', async (t) => {
+  const m = machine(t);
+  const r = runPool(t, m, ['--', process.execPath, '-e', POOL(`${IDLE};`)]);
+  let closed = false;
+  r.on('close', () => (closed = true));
+  await until(() => poolOf(r.out).length, 'the pool runs');
+  const guard = parseInt(guards(r.pid)[0], 10);
+  t.after(() => alive(guard) && process.kill(guard, 'SIGKILL'));
+  process.kill(guard, 'SIGSTOP');
+  r.kill('SIGKILL');
+  await r.done;
+  for (const p of poolOf(r.out)) process.kill(p, 'SIGKILL');
+  await until(() => closed, "the caller's pipes close", 5000);
+  assert.equal(guards(r.pid).length, 1, 'the guard is still there');
+});
+
+test('AC13.8 the guard is there while the command runs and is gone after every end', async (t) => {
   const m = machine(t);
   const live = runPool(t, m, ['--', process.execPath, '-e', POOL(`${IDLE};`)]);
   await until(() => poolOf(live.out).length, 'the pool runs');

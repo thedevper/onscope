@@ -142,11 +142,28 @@ test("an installed role plugin takes its slot through the installed onscope's li
   assert.equal(typeof JSON.parse(k.out), 'object', k.out + k.err);
 });
 
-test('a slot library that throws (a bad ONSCOPE_HEAVY_SLOTS) costs the check no result: it runs without a slot and says why', async (t) => {
+test('a role check under a bad ONSCOPE_HEAVY_SLOTS says so and waits for its slot like one without it (#1353)', async (t) => {
   const m = fullMachine(t);
   const k = start(t, 'plugins/dev/scripts/build.mjs', ['check'], webRepo(), passing('npm'), m.home, { ONSCOPE_HEAVY_SLOTS: 'many' });
+  await until(() => k.err.includes('dev-web check waits'), 'it waits');
+  assert.ok(k.err.includes(`ONSCOPE_HEAVY_SLOTS must be a whole number from 0 to 64; got "many", so the 1 in ${m.file} is used\n`), k.err);
+  assert.equal(k.out, '', 'no step ran while the slot was held');
+  m.holder.kill('SIGKILL');
   assert.equal(await k.done, 0, k.err);
-  assert.match(k.err, /^dev-web check: runs without a heavy-check slot \(ONSCOPE_HEAVY_SLOTS must be a whole number from 0 to 64; got "many"\)$/m);
+  assert.doesNotMatch(k.err, /runs without a heavy-check slot/);
+});
+
+test('a slot library that throws costs the check no result: it runs without a slot and says why', async (t) => {
+  const script = installed();
+  const m = fullMachine(t);
+  const broken = tempDir('onscope-slot-roles-broken-');
+  mkdirSync(join(broken, 'scripts', 'lib'), { recursive: true });
+  writeFileSync(join(broken, 'scripts', 'lib', 'heavy-slot.mjs'), "export async function takeSlot() { throw new Error('broken install'); }\n");
+  mkdirSync(join(m.home, '.claude', 'plugins'), { recursive: true });
+  writeFileSync(join(m.home, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'onscope@onscope': [{ scope: 'user', installPath: broken }] } }));
+  const k = start(t, script, ['check'], webRepo(), passing('npm'), m.home);
+  assert.equal(await k.done, 0, k.err);
+  assert.match(k.err, /^dev-web check: runs without a heavy-check slot \(broken install\)$/m);
   assert.equal(typeof JSON.parse(k.out), 'object', k.out + k.err);
 });
 

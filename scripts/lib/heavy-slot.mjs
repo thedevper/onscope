@@ -84,36 +84,23 @@ function locked(file, fn) {
   return withLock(file, () => fn(load(file, starts)));
 }
 
-// The limit in force and where it comes from: ONSCOPE_HEAVY_SLOTS, else the file, else the default.
-function limitOf(st, file) {
-  const env = process.env.ONSCOPE_HEAVY_SLOTS;
-  if (env !== undefined && env !== '') {
-    if (!validLimit(env)) throw new Error(`ONSCOPE_HEAVY_SLOTS must be a whole number from 0 to ${MAX_LIMIT}; got "${env}"`);
-    return { n: Number(env), from: 'ONSCOPE_HEAVY_SLOTS' };
-  }
-  return st.limit === undefined ? { n: DEFAULT_LIMIT, from: 'default' } : { n: st.limit, from: file };
+// The value in force and where it comes from: the variable `name`, else `other` (the file's or the default). A bad value
+// reads as `other` and is said, never a throw (#1343, #1353): a role plugin's slot.mjs catches one and runs its check
+// with no slot and no memory check.
+function fromEnv(name, valid, must, other, say) {
+  const env = process.env[name];
+  if (env === undefined || env === '') return other;
+  if (valid(env)) return { n: Number(env), from: name };
+  say(`${name} must be ${must}; got "${env}", so the ${other.from === 'default' ? `default ${other.n}` : `${other.n} in ${other.from}`} is used`);
+  return other;
 }
-
-// The free-memory floor in force, the same way: ONSCOPE_HEAVY_FLOOR, else the file, else the default.
-function floorOf(st, file) {
-  const env = process.env.ONSCOPE_HEAVY_FLOOR;
-  if (env !== undefined && env !== '') {
-    if (!validFloor(env)) throw new Error(`ONSCOPE_HEAVY_FLOOR must be a whole percent from 0 to 100; got "${env}"`);
-    return { n: Number(env), from: 'ONSCOPE_HEAVY_FLOOR' };
-  }
-  return st.floor === undefined ? { n: DEFAULT_FLOOR, from: 'default' } : { n: st.floor, from: file };
-}
-
-// The hard minimum in force: ONSCOPE_HEAVY_MIN, else the default. Not in the file: an older onscope on the same machine
-// writes the file back without a key it does not know. A bad value is the default and said so, never a throw: a role
-// plugin's slot.mjs catches one and runs its check with no memory check at all.
-function minimum(say) {
-  const env = process.env.ONSCOPE_HEAVY_MIN;
-  if (env === undefined || env === '') return DEFAULT_MIN;
-  if (validFloor(env)) return Number(env);
-  say(`ONSCOPE_HEAVY_MIN must be a whole percent from 0 to 100; got "${env}", so the default ${DEFAULT_MIN} is used`);
-  return DEFAULT_MIN;
-}
+const PERCENT = 'a whole percent from 0 to 100';
+const fileOr = (n, dflt, file) => (n === undefined ? { n: dflt, from: 'default' } : { n, from: file });
+const limitOf = (st, file, say) => fromEnv('ONSCOPE_HEAVY_SLOTS', validLimit, `a whole number from 0 to ${MAX_LIMIT}`, fileOr(st.limit, DEFAULT_LIMIT, file), say);
+const floorOf = (st, file, say) => fromEnv('ONSCOPE_HEAVY_FLOOR', validFloor, PERCENT, fileOr(st.floor, DEFAULT_FLOOR, file), say);
+// The hard minimum is not in the file: an older onscope on the same machine writes the file back without a key it does
+// not know.
+const minimum = (say) => fromEnv('ONSCOPE_HEAVY_MIN', validFloor, PERCENT, { n: DEFAULT_MIN, from: 'default' }, say).n;
 
 const ago = (since) => (Number.isFinite(Date.parse(since)) ? `${Math.max(0, Math.round((Date.now() - Date.parse(since)) / 60000))} min` : '? min');
 const who = (e) => `pid ${e.pid} ${e.label ?? '?'} in ${e.cwd ?? '?'}, ${ago(e.since)}`;
@@ -134,10 +121,12 @@ export async function takeSlot({
   if (process.env.ONSCOPE_HEAVY_SLOT_HELD === file) return () => {};
   const me = { id: randomUUID(), pid: process.pid, start: '', label: String(label), cwd, since: new Date().toISOString() };
   const min = minimum(say);
+  const said = new Set(); // the limit and the floor are read at every look, a bad value of theirs is said once
+  const sayOnce = (l) => said.has(l) || (said.add(l), say(l));
   let lowSince = null; // when this one, first in line with no holder, began to wait on low memory
   // Why a slot this one's count allows is still held back: the newest holder has not settled, or memory is low.
   const memoryHold = (st, pos) => {
-    const set = floorOf(st, file).n;
+    const set = floorOf(st, file, sayOnce).n;
     if (set === 0) return null;
     const floor = Math.max(set, min);
     const newest = Math.max(0, ...st.holders.map((e) => Date.parse(e.since) || 0));
@@ -156,7 +145,7 @@ export async function takeSlot({
   };
   // One look under the lock: join the queue (or refresh this waiter's place) and take a slot when it is this one's turn.
   const look = (st) => {
-    const limit = limitOf(st, file).n;
+    const limit = limitOf(st, file, sayOnce).n;
     if (limit === 0) {
       // Off: leave the queue if this one was in it; else write nothing (a run with the queue off never makes the file).
       const left = st.waiting.filter((e) => e.id !== me.id);
@@ -227,13 +216,15 @@ export async function takeSlot({
 export function describe() {
   const file = slotFile();
   const st = locked(file, (st) => st);
-  const limit = limitOf(st, file);
-  const lines = [`heavy-check slots: ${st.holders.length} of ${limit.n} in use (limit: ${limit.from})`];
+  const lines = [];
+  const say = (l) => lines.push(`  ${l}`);
+  const limit = limitOf(st, file, say);
+  lines.unshift(`heavy-check slots: ${st.holders.length} of ${limit.n} in use (limit: ${limit.from})`);
   for (const e of st.holders) lines.push(`  running: ${who(e)}`);
   for (const e of st.waiting) lines.push(`  waiting: ${who(e)}`);
-  const floor = floorOf(st, file);
+  const floor = floorOf(st, file, say);
   const pct = freePct();
-  lines.push(`  free memory floor: ${floor.n}% (${floor.from}), now ${pct === null ? 'unknown' : `${pct}%`} free; hard minimum ${minimum((l) => lines.push(`  ${l}`))}%`);
+  lines.push(`  free memory floor: ${floor.n}% (${floor.from}), now ${pct === null ? 'unknown' : `${pct}%`} free; hard minimum ${minimum(say)}%`);
   return lines.join('\n');
 }
 
