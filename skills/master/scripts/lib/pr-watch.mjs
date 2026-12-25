@@ -3,7 +3,11 @@
 // newest PR with one gh GraphQL call (checks, mergeable state, unresolved review threads, comments and reviews): no
 // model runs, so a quiet PR costs no tokens. On a change the worker must act on (red CI, a conflict or a base it is
 // behind, a new review thread or comment from someone with write access or a configured bot, a cap reached) it puts
-// one event in the worker's inbox (lib/inbox.mjs) and wakes it (worker.mjs --nudge, the --wake path). The state per
+// one event in the worker's inbox (lib/inbox.mjs) and wakes it (worker.mjs --nudge, the --wake path). #1362: the event
+// is held until the worker reads it. A worker mid-turn (busy, or waiting on a prompt) costs the master nothing: each
+// pass asks --nudge again (which wakes a session that ended; not for three passes after a wake that landed), and a
+// line is said only for an idle session (nothing else wakes it), an event unread
+// UNREAD_MS, a wake that failed, or a ready PR whose checks went red after the worker reported done. The state per
 // worker is D/pr-watch.json, so a re-armed watch sends no event twice; a merged or closed PR is polled no more and
 // leaves one line in D/pr-care.jsonl (time from red to green, pushes, reruns, escalations, threads), for rule 7.
 // Ideas borrowed, no code: Claude Code's /ship and /pr-steward (https://code.claude.com/docs/en/ship-command).
@@ -11,15 +15,14 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { appendFileSync, mkdirSync, renameSync } from 'node:fs';
 import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
-import { send, unread } from '../../../../scripts/lib/inbox.mjs';
+import { MASTER_BOX, messages, send, unread } from '../../../../scripts/lib/inbox.mjs';
 import { withLock } from '../../../../scripts/lib/lock.mjs';
 import { clean } from '../../../../scripts/lib/redact.mjs';
 import { MASTER_VAR } from '../../../../scripts/lib/wake.mjs';
-import { pushed as pushedTree } from './inbox-watch.mjs';
+import { asksFresh, FROM, HELD, PR_STATE, pushed as pushedTree, UNREAD_MS } from './inbox-watch.mjs';
 
-export const PR_STATE = 'pr-watch.json';
+export { FROM, PR_STATE, UNREAD_MS };
 export const PR_LOG = 'pr-care.jsonl';
-export const FROM = 'onscope-pr-watch';
 // A worker's reply carries this mark, so the watch never reads the worker's own words (posted as the owner's account)
 // as a new comment to act on.
 export const MARK = '<!-- onscope:pr-care -->';
@@ -44,7 +47,7 @@ const MAP = 'broker.json prAccounts';
 const ACCOUNT = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$/;
 
 export const QUERY = `query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){pullRequests(headRefName:$branch,first:10,orderBy:{field:CREATED_AT,direction:DESC}){nodes{
-number url state headRefOid baseRefName headRepository{nameWithOwner} mergeable mergeStateStatus
+number url state isDraft headRefOid baseRefName headRepository{nameWithOwner} mergeable mergeStateStatus
 commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename ...on CheckRun{name conclusion status detailsUrl} ...on StatusContext{context state targetUrl}}}}}}}
 reviewThreads(first:100){nodes{id isResolved path line comments(last:1){nodes{databaseId url body author{login} authorAssociation}}}}
 comments(last:30){nodes{databaseId url body author{login} authorAssociation}}
@@ -123,6 +126,7 @@ export function snapshot(answer, bots = [], head = null) {
   return {
     number: pr.number, url: String(pr.url), state: pr.state, head: String(pr.headRefOid), base: String(pr.baseRefName),
     // UNKNOWN while GitHub computes it: read as "no change" by step().
+    draft: pr.isDraft === true,
     conflict: pr.mergeable === 'CONFLICTING' ? true : pr.mergeable === 'MERGEABLE' ? false : null,
     behind: pr.mergeStateStatus === 'BEHIND',
     checks: {
@@ -164,10 +168,12 @@ export function step(prev, snap, { repo, branch, now, owners = [] }) {
     s.greens.push(now - s.red);
     s.red = null;
   }
+  if (c.state === 'SUCCESS') delete s.redHead; // red again on this head is a new red
   for (const k of Object.keys(s.issues)) if (k.startsWith('check:') && (c.state === 'SUCCESS' || c.passed.includes(k.slice(6)))) delete s.issues[k];
   const newRed = red(c.state) && !(s.checks && s.checks.head === snap.head && red(s.checks.state) && s.checks.failed.join('\n') === c.failed.join('\n'));
   for (const n of red(c.state) ? c.failed : []) s.issues[`check:${n}`] ??= { pushes: 0 };
   s.checks = { head: snap.head, state: c.state, failed: c.failed };
+  if (red(c.state) && s.redHead?.head !== snap.head) s.redHead = { head: snap.head, at: now };
   // Conflict and base: UNKNOWN keeps the last known value.
   const conflict = snap.conflict ?? s.conflict;
   if (conflict) s.issues.conflict ??= { pushes: 0 };
@@ -234,8 +240,8 @@ function load(file, out, t) {
   }
 }
 
-// The watcher: `prLines()` runs one pass when its time has come and returns [key, line] pairs for the master (only a
-// failed read or a wake that did not land: an event that reached its worker costs the master nothing). `gh(repo,
+// The watcher: `prLines()` runs one pass when its time has come and returns [key, line] pairs for the master (a failed
+// read, an event its worker did not read, red checks after done: an event that reached its worker costs nothing). `gh(repo,
 // branch)` returns gh's GraphQL answer or throws; `ghAs(account, repo, branch, D)` the same read as a broker.json
 // prAccounts account; `wake(name)` returns { code, out } from worker.mjs --nudge.
 export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], bots = [], now = Date.now, everyMs = 180_000, pushed = pushedTree }) {
@@ -260,8 +266,6 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
       const p = pushed(w.worktree);
       if (!p || !p.repo) continue;
       const saved = before[w.name];
-      // A wake an earlier watch never finished (it ended mid-wake): tried again while its event is unread.
-      if (saved?.wake && unread(D, w.name).some((m) => m.id === saved.wake)) await wakeUp(w.name, saved.wake, out);
       // Merged or closed: read only every tenth pass (reopened, or a new PR), until the branch moves on (`local`, the
       // pushed head when it ended).
       if (saved?.done && saved.branch === p.branch && saved.local === p.head && t - (saved.readAt ?? 0) < 10 * everyMs) continue;
@@ -300,24 +304,33 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
         }
       }
       // Under the state file's lock: two watches never send one event twice.
-      const sent = withLock(file, () => {
+      const { redAt } = withLock(file, () => {
         const all = load(file, out, t);
         const r = step(all[w.name], snap, { repo: p.repo, branch: p.branch, now: t, owners: who });
         const next = { ...r.next, readAt: t };
         if (next.done) next.local = p.head;
         let m = null;
         if (r.lines.length) m = send(D, w.name, { from: FROM, text: r.lines.join('\n') });
-        if (m) next.wake = m.id;
+        // Held with the event itself, so a watch that ends before the wake loses nothing. A newer event is waited for
+        // anew, on the older one's clock, and woken for at once.
+        if (m) {
+          const { line: _, woke: __, ...old } = waiting(w.name, all[HELD]?.[w.name]) ?? { since: t };
+          (all[HELD] ??= {})[w.name] = { ...old, id: m.id };
+        }
         all[w.name] = next;
         if (r.log) {
           mkdirSync(D, { recursive: true });
           appendFileSync(join(D, PR_LOG), `${JSON.stringify({ worker: w.name, ...r.log })}\n`, { mode: 0o600 });
         }
         writeJsonAtomic(file, all);
-        return m;
+        return { redAt: next.done || snap.draft || !red(snap.checks.state) ? null : next.redHead?.at };
       });
-      if (sent) await wakeUp(w.name, sent.id, out);
+      if (redAt != null && reportedDoneBefore(w, redAt)) {
+        out.push([`pr-red:${w.name}:${snap.head}:${redAt}`, `${w.name}'s PR ${snap.url} is ready and its checks went red on ${snap.head.slice(0, 8)} (${quoteText(snap.checks.failed.join(', '), 200) || 'no check named'}) after it reported done: the event went to its inbox`]);
+      }
     }
+    // Every worker's held event, read or not this pass (a PR merged, a failed read).
+    for (const w of workers) await care(w.name, out, t);
     return out;
   };
 
@@ -338,26 +351,57 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
     });
   }
 
-  // Wakes the worker for event `id`; the pending wake is cleared once worker.mjs answered, whatever it said.
-  async function wakeUp(name, id, out) {
-    const r = await wake(name);
+  // The held entry while its event is unread, else undefined.
+  function waiting(name, e) {
+    return e && unread(D, name).some((m) => m.id === e.id) ? e : undefined;
+  }
+
+  // A report that says done (no --kind, or done) in the master's inbox, sent before `at` and since worker `w` started
+  // (an earlier worker may have had its name).
+  function reportedDoneBefore(w, at) {
+    const from = Date.parse(w.started) || 0;
+    return messages(D, MASTER_BOX).some((m) => m.from === w.name && (m.kind ?? 'done') === 'done' && !asksFresh(m.text) && Date.parse(m.at) >= from && Date.parse(m.at) < at);
+  }
+
+  // Looks after a worker's unread event: wakes the worker until the master's line is due, then says it every pass while
+  // the event stays unread (broker.mjs prints a key once), so a watch that ended early still says it.
+  async function care(name, out, t) {
+    const held = withLock(file, () => load(file, out, t))[HELD]?.[name];
+    if (!held) return;
+    let e = waiting(name, held);
+    if (e && !e.line) {
+      // A wake that landed gets three passes to be read before the next.
+      const recent = t - (e.woke ?? -Infinity) < 3 * everyMs;
+      const r = recent ? { code: 0 } : await wake(name);
+      if (r.code === 0 && !recent) e = { ...e, woke: t };
+      e = judge(name, e, r, t);
+    }
     withLock(file, () => {
-      const all = load(file, out, now());
-      if (all[name]?.wake === id) {
-        delete all[name].wake;
-        writeJsonAtomic(file, all);
-      }
+      const all = load(file, out, t);
+      if (all[HELD]?.[name]?.id !== held.id) return; // another watch has a newer event
+      if (e) all[HELD][name] = e;
+      else delete all[HELD][name];
+      writeJsonAtomic(file, all);
     });
-    if (r.code === 0) return;
+    if (e?.line) out.push([`pr-event:${e.id}`, e.line]);
+  }
+
+  // The held entry after one answer of worker.mjs --nudge (code 0: a wake landed, now or up to three passes ago).
+  function judge(name, e, r, t) {
+    const late = t - e.since >= UNREAD_MS ? `PR event ${e.id} is unread in ${name}'s inbox for ${Math.round((t - e.since) / 60_000)} min` : null;
+    if (r.code === 0) return late ? { ...e, line: `${late} though the watch woke its session: look at its pane` } : e;
     // #1229: a running worker's line (code 3) ends with the nudge to send word for word, so it is never cut; an error is.
     const first = String(r.out ?? '').trim().split('\n')[0];
     const said = r.code === 3 ? first : first.slice(0, 400);
     // A wake that may have reached it (a copy started, a reply not confirmed) or was stopped is not sent twice.
-    const twice = r.code === 'killed' || /again|may have reached/i.test(said);
-    out.push([`pr-event:${id}`, r.code === 3
-      ? `PR event ${id} waits in ${name}'s inbox and it runs: ${said || `nudge it with SendMessage to read its inbox (worker.mjs --inbox ${name})`}`
-      : twice
-        ? `PR event ${id} is in ${name}'s inbox; the wake did not confirm (${said || 'stopped after 180 s'}): do not wake it again, look at its pane`
-        : `PR event ${id} is in ${name}'s inbox, but the wake failed (${said || `exit ${r.code}`}): wake it with worker.mjs --nudge ${name}`]);
+    if (r.code !== 3 || /not confirmed/.test(said)) {
+      const twice = r.code === 'killed' || r.code === 3 || /again|may have reached/i.test(said);
+      return { ...e, line: twice
+        ? `PR event ${e.id} is in ${name}'s inbox; the wake did not confirm (${said || 'stopped after 180 s'}): do not wake it again, look at its pane`
+        : `PR event ${e.id} is in ${name}'s inbox, but the wake failed (${said || `exit ${r.code}`}): wake it with worker.mjs --nudge ${name}` };
+    }
+    const nudge = said || `nudge it with SendMessage to read its inbox (worker.mjs --inbox ${name})`;
+    if (/\(session [^()]*, idle\): not woken/.test(said)) return { ...e, line: `PR event ${e.id} waits in ${name}'s inbox and its session is idle: ${nudge}` };
+    return late ? { ...e, line: `${late}: ${nudge}` } : e;
   }
 }

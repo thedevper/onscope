@@ -2,7 +2,7 @@
 // pairs; the watch prints each key once. Every line names what the master runs next.
 // - A report waiting in the master's inbox past the grace: the master reads it (--inbox master).
 // - A background worker whose session ended, or is listed no more, with a message in its inbox unread past the grace:
-//   the master wakes it (--nudge), and the worker reads its inbox first.
+//   the master wakes it (--nudge), and the worker reads its inbox first. Not for a PR event the PR watch still holds (#1362).
 // - A background worker whose session ended with its branch pushed, an open PR on it and no report in the master's
 //   inbox since its last commit: the master wakes it to send the report.
 // The listing of sessions (claude agents --json) and gh run only when a worker could be one of these, so an idle
@@ -17,6 +17,14 @@ import { ended, listAgents, stalled } from '../../../../scripts/lib/wake.mjs';
 import { adapterRuns, supervisorRuns } from './harness-start.mjs';
 import { git } from './worktrees.mjs';
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
+
+// #1362: the PR watch's (pr-watch.mjs) state file, its sender name, and that file's entry for unread events, { <worker>:
+// { id, since, woke?, line? } }: the newest event's id, since when one has waited, when a wake last landed, and the
+// master's line once it is due (after UNREAD_MS at the latest). Here, since pr-watch.mjs imports this file.
+export const PR_STATE = 'pr-watch.json';
+export const FROM = 'onscope-pr-watch';
+export const HELD = '#held';
+export const UNREAD_MS = 3_600_000;
 
 export const RETRY_MS = 30_000; // a failed read is read again after 30 s, doubling up to everyMs
 export const FAIL_WAKE_MS = 900_000; // a read that keeps failing this long is said, once
@@ -241,11 +249,18 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000,
       out.push([`headless:${w.name}:${w.run}`, `${w.name}'s ${w.harness} ${adapterRuns(w) === false ? `run ended with no report (its supervisor is gone): look at its worktree ${w.worktree}, then --end ${w.name} (it names a process that still works there)` : `supervisor is gone, so no report will come, but its run goes on in ${w.worktree}: --end ${w.name} stops it; look at that worktree`} and start it again`]);
     }
     const workers = all.filter((w) => w.kind === 'bg');
+    // #1362: a PR event the PR watch still looks after (no line due) is its to wake for, on its next pass. Bounded, so
+    // a PR watch that stopped silences nothing.
+    let held = {};
+    try {
+      held = readJson(join(D, PR_STATE))?.[HELD] ?? {};
+    } catch {} // unreadable: nothing counts as held, so the message is named
+    const cared = (name, m) => m.from === FROM && held[name] && !held[name].line && t - held[name].since < UNREAD_MS + 600_000;
     const cands = [];
     for (const w of workers) {
       let mine = [];
       try {
-        mine = unread(D, w.name).filter((m) => old(m) && !isCarryOn(m));
+        mine = unread(D, w.name).filter((m) => old(m) && !isCarryOn(m) && !cared(w.name, m));
       } catch {} // a name no inbox can have: it has no inbox
       const p = boxRead && typeof w.worktree === 'string' ? pushed(w.worktree) : null;
       const reported = p && box.some((m) => m.from === w.name && !isQuiet(m) && Date.parse(m.at) >= p.time);

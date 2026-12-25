@@ -645,3 +645,38 @@ test('#1011: an own push chained with other steps waits, the push alone runs, an
   assert.doesNotMatch(d.message, /Once the master has done/);
   assert.doesNotMatch(d.message, /joins your own push/);
 });
+
+test('#1362: a --once that ends before its first PR read lands keeps the PR lines it already said', async () => {
+  const s = setup({ config: FAST });
+  const wt = join(s.home, 'wt');
+  const git = (...a) => execFileSync('git', ['-C', wt, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...a], { env: s.env });
+  mkdirSync(wt);
+  git('init', '-q', '-b', 'feat/x');
+  git('commit', '-q', '--allow-empty', '-m', 'one');
+  git('remote', 'add', 'origin', 'https://github.com/acme/app.git');
+  git('update-ref', 'refs/remotes/origin/feat/x', 'HEAD');
+  git('branch', '-q', '--set-upstream-to=origin/feat/x');
+  writeFileSync(join(s.data, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'refund', kind: 'bg', session: 's1', worktree: wt }] }));
+  const bin = join(s.home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexec sleep 12\n', { mode: 0o755 });
+  writeFileSync(join(s.data, 'watch-seen.json'), JSON.stringify(['pr-event:m-1', 'pr-red:refund:abc']));
+  mkdirSync(join(s.data, 'inbox'));
+  writeFileSync(join(s.data, 'inbox', '.master.jsonl'), `${JSON.stringify({ id: 'm-2', at: '2026-01-01T00:00:00.000Z', from: 'other', text: 'done' })}\n`);
+  const child = spawn(process.execPath, [BROKER, '--watch', '--once', '--for', '10'], { env: { ...s.env, PATH: `${bin}:${s.env.PATH}` } });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  await new Promise((r) => child.on('close', r));
+  assert.match(out, /report m-2 from other/);
+  const seen = JSON.parse(readFileSync(join(s.data, 'watch-seen.json'), 'utf8'));
+  assert.ok(seen.includes('pr-event:m-1') && seen.includes('pr-red:refund:abc'), JSON.stringify(seen));
+});
+
+test('#1362: a --once whose PR read landed drops the saved key of a PR line that is no more', async () => {
+  const s = setup({ config: FAST });
+  writeFileSync(join(s.data, 'watch-seen.json'), JSON.stringify(['pr-event:gone']));
+  const child = spawn(process.execPath, [BROKER, '--watch', '--once', '--for', '3'], { env: s.env });
+  await new Promise((r) => child.on('close', r));
+  const seen = JSON.parse(readFileSync(join(s.data, 'watch-seen.json'), 'utf8'));
+  assert.ok(!seen.includes('pr-event:gone'), JSON.stringify(seen));
+});

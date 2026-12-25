@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
-import { unread } from '../scripts/lib/inbox.mjs';
+import { MASTER_BOX, send, take, unread } from '../scripts/lib/inbox.mjs';
 import { FROM, MARK, PR_LOG, PR_STATE, PUSH_CAP, prWatch, readAs, replyDirect, snapshot, step } from '../skills/master/scripts/lib/pr-watch.mjs';
 
 // gh's GraphQL answer for one PR, as `gh api graphql` prints it (shape read from a real run on 2026-11-25).
@@ -140,7 +140,7 @@ function watcher(D, answers, wakeCode = 0, o = {}) {
   const calls = { gh: [], wake: [] };
   let t = o.t0 ?? 0;
   const lines = prWatch({
-    D, everyMs: 1000, now: () => (t += 1000), owners: o.owners ?? (async () => ['acme']), ghAs: o.ghAs,
+    D, everyMs: 1000, now: o.now ?? (() => (t += 1000)), owners: o.owners ?? (async () => ['acme']), ghAs: o.ghAs,
     pushed: (dir) => ({ branch: 'feat/x', head: H1, time: 0, repo: dir === '/wt/refund' ? 'acme/app' : 'acme/mine' }),
     gh: async (repo, branch) => {
       calls.gh.push([repo, branch]);
@@ -167,12 +167,156 @@ test('an event goes into the worker\'s inbox once and wakes it; only background 
   assert.equal(JSON.parse(readFileSync(join(D, PR_STATE), 'utf8')).refund.number, 7);
 });
 
-test('a worker that runs gets the SendMessage line in the master\'s watch; a failed read is said, never "no PR"', async () => {
+// #1362: what worker.mjs --nudge prints for a live session (exit 3), by the state claude agents lists.
+const live = (state) => ({ code: 3, out: `refund is running (session s1, ${state}): not woken. Nudge it with SendMessage to "refund", word for word: read your inbox\n` });
+// A watch whose clock and worker state the test moves: at(minutes, state) runs one pass.
+function clocked(state = 'busy') {
   const D = tempDir();
-  const { lines } = watcher(D, [answer({ ...RED })], 3);
-  const [[key, line]] = await lines();
+  const w = { t: 0, state, woke: 0 };
+  const { lines } = watcher(D, Array.from({ length: 40 }, () => answer({ ...RED })), 0, { now: () => w.t, wake: async () => (w.woke++, w.state === 'ended' ? { code: 0, out: 'woke refund' } : live(w.state)) });
+  return { D, w, at: (min, s = w.state) => ((w.t = 1_000_000 + min * 60_000), (w.state = s), lines()) };
+}
+
+test('#1362: a busy worker\'s event is no line for the master; it is woken once its session ended', async () => {
+  const { D, w, at } = clocked();
+  for (const min of [0, 3, 6, 9, 12, 30, 57]) assert.deepEqual(await at(min), [], `busy at ${min} min`);
+  assert.deepEqual(await at(58, 'ended'), [], 'a wake that landed costs the master nothing');
+  assert.equal(w.woke, 8, 'each pass asks again while the event is unread');
+  take(D, 'refund');
+  assert.deepEqual(await at(90, 'idle'), []);
+  assert.equal(w.woke, 8, 'a read event is looked after no more');
+});
+
+test('#1362: an idle worker with its event unread is said to the master at once, and stays said', async () => {
+  const { D, w, at } = clocked();
+  assert.deepEqual(await at(0, 'busy'), []);
+  const [[key, line]] = await at(3, 'idle');
   assert.match(key, /^pr-event:m-/);
-  assert.match(line, /waits in refund's inbox and it runs: refund is running: not woken\. Nudge it with SendMessage/);
+  assert.match(line, /waits in refund's inbox and its session is idle: refund is running .*Nudge it with SendMessage/);
+  const asked = w.woke;
+  assert.equal((await at(6, 'busy'))[0][0], key, 'kept while unread, so a watch that ended early says it');
+  assert.equal(w.woke, asked);
+  take(D, 'refund');
+  assert.deepEqual(await at(9), []);
+});
+
+test('#1362: an event unread for an hour is said even while the worker stays busy', async () => {
+  const { at } = clocked();
+  assert.deepEqual(await at(0), []);
+  assert.deepEqual(await at(59), []);
+  const [[, line]] = await at(60);
+  assert.match(line, /unread in refund's inbox for 60 min: refund is running/);
+});
+
+test('#1362: a ready PR whose checks go red after the worker reported done is said, a draft is not', async () => {
+  for (const [draft, kind, said] of [[false, undefined, true], [true, undefined, false], [false, 'plan', false]]) {
+    const D = tempDir();
+    send(D, MASTER_BOX, { from: 'refund', text: 'report', kind });
+    const t = Date.now() + 1000;
+    const pr = answer({ ...RED });
+    pr.data.repository.pullRequests.nodes[0].isDraft = draft;
+    const out = await watcher(D, [pr], 0, { now: () => t, wake: async () => live('busy') }).lines();
+    assert.deepEqual(out.map(([k]) => k), said ? [`pr-red:refund:${H1}:${t}`] : [], `draft ${draft} kind ${kind}`);
+    if (said) assert.match(out[0][1], /pull\/7 is ready and its checks went red .*test.* after it reported done/);
+  }
+});
+
+// One ready red PR whose worker's done report is in the master's inbox; `o` changes one thing at a time.
+async function redAfterDone({ from = 'refund', now = Date.now() + 1000, state = 'OPEN', started } = {}) {
+  const D = tempDir();
+  send(D, MASTER_BOX, { from, text: 'report' });
+  const w = watcher(D, [answer({ ...RED, state })], 0, { now: () => now, wake: async () => live('busy') });
+  if (started) writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'refund', kind: 'bg', session: 's1', worktree: '/wt/refund', started: new Date(started).toISOString() }] }));
+  return (await w.lines()).filter(([k]) => k.startsWith('pr-red:')).length;
+}
+
+test('#1362: red after done counts only this run\'s own report, sent before the red, on an open PR', async () => {
+  assert.equal(await redAfterDone(), 1);
+  assert.equal(await redAfterDone({ started: Date.now() - 60_000 }), 1, 'reported since it started');
+  assert.equal(await redAfterDone({ from: 'other' }), 0, 'another worker\'s report');
+  assert.equal(await redAfterDone({ now: Date.now() - 60_000 }), 0, 'red before the report: the worker knew');
+  assert.equal(await redAfterDone({ state: 'MERGED' }), 0, 'a merged PR');
+  assert.equal(await redAfterDone({ started: Date.now() + 60_000 }), 0, 'a report of an earlier worker of the same name');
+});
+
+test('#1362: red, green, then red again on the same head after done is said again under a new key; a rerun is not', async () => {
+  const D = tempDir();
+  send(D, MASTER_BOX, { from: 'refund', text: 'report' });
+  let t = Date.now() + 1000;
+  const pending = answer({ roll: 'PENDING', checks: [run('test', null, 'IN_PROGRESS')] });
+  const { lines } = watcher(D, [answer(RED), pending, answer(RED), answer(), answer(RED)], 0, { now: () => (t += 1000), wake: async () => live('busy') });
+  const got = [];
+  for (let i = 0; i < 5; i++) got.push((await lines()).map(([k]) => k).find((k) => k.startsWith('pr-red:')));
+  assert.ok(got[0]);
+  assert.deepEqual([got[1], got[2], got[3]], [undefined, got[0], undefined]);
+  assert.ok(got[4] && got[4] !== got[0], String(got[4]));
+});
+
+test('#1362: a session waiting on a prompt is mid-turn, as a busy one', async () => {
+  const { at } = clocked('waiting');
+  for (const min of [0, 3, 57]) assert.deepEqual(await at(min), []);
+  assert.match((await at(60))[0][1], /unread in refund's inbox for 60 min/);
+});
+
+test('#1362: a wake not confirmed (exit 3) or stopped is said as one not to send again', async () => {
+  for (const r of [
+    { code: 3, out: 'refund was woken but its transcript does not show the nudge: not confirmed. Nudge it with SendMessage to "refund", word for word: read your inbox\n' },
+    { code: 'killed', out: '' },
+  ]) {
+    const [[, line]] = await watcher(tempDir(), [answer(RED)], 0, { wake: async () => r }).lines();
+    assert.match(line, /did not confirm .*do not wake it again, look at its pane/, String(r.code));
+  }
+});
+
+test('#1362: a wake that landed is not sent again for three passes, unless a newer event comes; an hour unread is said', async () => {
+  const D = tempDir();
+  let t = 0;
+  let woke = 0;
+  const more = answer({ ...RED, comments: [note(1, 'dev', 'MEMBER')] });
+  const { lines } = watcher(D, [answer(RED), answer(RED), answer(RED), answer(RED), more, more, more], 0, { now: () => t, wake: async () => (woke++, { code: 0, out: 'woke refund' }) });
+  const pass = async (at) => ((t = at), [await lines(), woke]);
+  assert.deepEqual(await pass(1000), [[], 1]);
+  assert.deepEqual(await pass(2000), [[], 1]);
+  assert.deepEqual(await pass(3000), [[], 1]);
+  assert.deepEqual(await pass(4000), [[], 2], 'still unread after three passes');
+  assert.deepEqual(await pass(5000), [[], 3], 'a newer event wakes at once');
+  const [[[key, line]]] = await pass(3_601_000);
+  assert.match(key, /^pr-event:m-/);
+  assert.match(line, /unread .*for 60 min though the watch woke its session: look at its pane/);
+});
+
+test('#1362: an hour unread is said on a pass that skips the wake too', async () => {
+  let t = 3_599_000;
+  const D = tempDir();
+  const { lines } = watcher(D, [answer(RED), answer(RED), answer(RED)], 0, { now: () => t, wake: async () => (t < 3_600_000 ? live('busy') : { code: 0, out: '' }) });
+  await lines();
+  t += 3_599_000;
+  assert.deepEqual(await lines(), [], 'woken a second before the hour');
+  t += 1000;
+  assert.match((await lines())[0][1], /though the watch woke its session/);
+});
+
+test('#1362: a read event is held no more, and one watch never overwrites another\'s newer event', async () => {
+  const D = tempDir();
+  const file = join(D, PR_STATE);
+  const held = () => JSON.parse(readFileSync(file, 'utf8'))['#held'];
+  const { lines } = watcher(D, [answer(RED), answer(RED)], 0, { wake: async () => live('busy') });
+  await lines();
+  assert.ok(held().refund);
+  take(D, 'refund');
+  await lines();
+  assert.equal(held().refund, undefined);
+  const newer = { id: 'm-newer', since: 5 };
+  await watcher(D, [answer({ ...RED, head: H2 })], 0, { wake: async () => {
+    const all = JSON.parse(readFileSync(file, 'utf8'));
+    all['#held'].refund = newer;
+    writeFileSync(file, JSON.stringify(all));
+    return live('busy');
+  } }).lines();
+  assert.deepEqual(held().refund, newer);
+});
+
+test('a failed read of a PR is said, never "no PR"', async () => {
   const E = tempDir();
   const failed = watcher(E, [new Error('HTTP 401: Bad credentials')]);
   const [[k2, l2]] = await failed.lines();
@@ -185,7 +329,11 @@ test('a worker that runs gets the SendMessage line in the master\'s watch; a fai
 test('#1229: the word for word nudge of a running worker is printed whole; a failed wake\'s text is still cut', async () => {
   const nudge = `Your onscope master "onscope-master" asks you to read your inbox first, with node /home/dev/${'x'.repeat(200)}/bin/worker.mjs --inbox refund, and act on what it holds; then, if your PR is open and your report to the master is not sent yet, send it now with node /home/dev/${'x'.repeat(200)}/bin/worker.mjs --report refund "<report>". (nudge 10:00:00 UTC)`;
   const out = `refund is running (session s1, busy): not woken. Nudge it with SendMessage to "refund", word for word: ${nudge}\n`;
-  const [[, line]] = await watcher(tempDir(), [answer({ ...RED })], 0, { wake: async () => ({ code: 3, out }) }).lines();
+  let t = 0;
+  const { lines } = watcher(tempDir(), [answer({ ...RED }), answer({ ...RED })], 0, { now: () => t, wake: async () => ({ code: 3, out }) });
+  assert.deepEqual(await lines(), []);
+  t = 3_600_000;
+  const [[, line]] = await lines();
   assert.ok(line.endsWith(nudge), line);
   const [[, failed]] = await watcher(tempDir(), [answer({ ...RED })], 0, { wake: async () => ({ code: 1, out: `boom ${'y'.repeat(2000)}` }) }).lines();
   assert.ok(failed.length < 700, 'an error text stays short');
@@ -220,14 +368,14 @@ test('a wake the watch never finished is tried again', async () => {
   const pending = watcher(D, [answer(RED)], 0, { wake: async () => (hang ? new Promise(() => {}) : { code: 0 }) });
   pending.lines(); // the watch ends mid-wake
   await new Promise((r) => setTimeout(r, 50));
-  const st = JSON.parse(readFileSync(join(D, PR_STATE), 'utf8')).refund;
-  assert.ok(st.wake, 'the pending wake is saved with the event');
+  const held = () => JSON.parse(readFileSync(join(D, PR_STATE), 'utf8'))['#held'].refund;
+  assert.equal(held().id, unread(D, 'refund')[0].id, 'the event is held for a wake with the event itself');
   const woke = [];
   const next = watcher(D, [answer(RED)], 0, { wake: async (name) => (woke.push(name), { code: 0 }) });
   await next.lines();
   assert.deepEqual(woke, ['refund'], 'woken again for the unread event, no second event');
   assert.equal(unread(D, 'refund').length, 1);
-  assert.equal(JSON.parse(readFileSync(join(D, PR_STATE), 'utf8')).refund.wake, undefined);
+  assert.equal(held().line, undefined, 'a wake that landed is no line');
   hang = false;
 });
 

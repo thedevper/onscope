@@ -66,6 +66,23 @@ test('a worker whose session ended with an unread message is named for --nudge; 
   assert.equal(calls.length, 1);
 });
 
+test('#1362: an ended worker\'s PR event the PR watch still holds is left to it; once said, not held or held too long it is named', async () => {
+  const at = later();
+  const ask = async (held, from = 'onscope-pr-watch') => {
+    const D = tempDir();
+    registry(D, [bg('a')]);
+    send(D, 'a', { from, text: 'PR event' });
+    if (held) writeFileSync(join(D, 'pr-watch.json'), JSON.stringify({ '#held': { a: held } }));
+    return keys(await inboxWatch({ D, claude: 'claude', run: runner([]), now: () => at })()).map((k) => k.split(':')[0]);
+  };
+  const e = { id: 'm-1', since: at - 120_000 };
+  assert.deepEqual(await ask(e), [], 'the PR watch wakes it on its next pass');
+  assert.deepEqual(await ask({ ...e, line: 'the wake failed' }), ['ended']);
+  assert.deepEqual(await ask(null), ['ended']);
+  assert.deepEqual(await ask({ ...e, since: at - 71 * 60_000 }), ['ended'], 'a PR watch that stopped silences nothing');
+  assert.deepEqual(await ask(e, 'onscope-master'), ['ended'], 'only the PR watch\'s own messages');
+});
+
 test('nothing unread and nothing pushed: no listing runs', async () => {
   const D = tempDir();
   registry(D, [bg('refund')]);

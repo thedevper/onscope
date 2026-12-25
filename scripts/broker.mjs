@@ -1589,7 +1589,7 @@ async function watch(args) {
   const inboxLines = inboxWatch({ D, claude, run, graceMs: grace, everyMs: boxEvery, since: live.at });
   // PR care: each background worker's open PR, read with gh every prPollMs (default 3 minutes, 30 s to an hour); an
   // event goes to the worker's inbox and wakes it (worker.mjs --nudge, with the master's own environment, which --nudge
-  // checks), and only a failed read or a wake that did not land is a line here. prWatch: false in broker.json turns it off.
+  // checks); what the master still hears of is pr-watch.mjs's prWatch. prWatch: false in broker.json turns it off.
   const { prWatch, QUERY } = await import('../skills/master/scripts/lib/pr-watch.mjs');
   const prEvery = Math.min(Math.max(Number(cfg.prPollMs) || 180_000, 30_000), 3_600_000);
   const gh = async (repo, branch) => {
@@ -1614,10 +1614,11 @@ async function watch(args) {
   const prLines = cfg.prWatch === false ? async () => [] : prWatch({ D, gh, wake, owners, bots: Array.isArray(cfg.prBots) ? cfg.prBots.map(String) : [], everyMs: prEvery });
   let pr = [];
   let prReading = null;
+  let prLanded = false; // as changeLanded below, for the PR lines' saved keys
   const readPrs = () => {
     if (prReading) return;
     prReading = prLines()
-      .then((l) => { if (l) pr = l; })
+      .then((l) => { if (l) ((pr = l), (prLanded = true)); })
       .catch((err) => (pr = [['pr-watch-failed', `the PR watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): workers' PRs are not looked after until it runs again`]]))
       .finally(() => (prReading = null));
   };
@@ -1726,6 +1727,7 @@ async function watch(args) {
     const open = new Set([...openIds(), ...last.map(([k]) => k)]);
     // A --once that ends before its first change read lands keeps the saved red, did-not-run, dead and failed-read keys it could not read yet.
     const notRead = changeLanded ? [] : [...late].filter((id) => /^(?:(?:main-red|main-norun|dead|main-read-failed):|dead-list-failed$)/.test(id));
+    if (!prLanded) notRead.push(...[...late].filter((id) => /^pr-(?:event|red):/.test(id))); // #1362
     writeJsonAtomic(seenFile, [...[...seen].filter((id) => open.has(id)), ...notRead]);
   } catch (err) {
     process.stderr.write(`onscope broker: could not save ${seenFile} (${err.message}); the next --once may show these again\n`);
