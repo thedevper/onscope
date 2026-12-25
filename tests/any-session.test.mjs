@@ -209,6 +209,9 @@ test('the SessionStart hook gives a recorded session its page again, and no othe
   mkdirSync(join(s.data, 'masters'));
   writeFileSync(sessionRecordFile(s.data, A), JSON.stringify({ sessionId: A, cwd: s.desk, session: true }));
   assert.match(hook(A), /not the one onscope master[\s\S]*Repo changes go to workers/);
+  assert.doesNotMatch(hook(A), /Job list/);
+  writeFileSync(join(s.data, 'jobs.json'), JSON.stringify({ version: 1, jobs: [{ id: 'j1', repoPath: '/work/shop', text: 'refunds', priority: 'normal' }] }));
+  assert.match(hook(A), /Job list: 1 open order of the owner[^]*- not started: j1 \(shop, normal\) "refunds"/);
   assert.equal(hook(B), '');
   assert.equal(hook(A, { CLAUDE_JOB_DIR: '/j' }), '', 'a background session under that id');
   assert.equal(hook(A, { ONSCOPE_CLAIM: 't' }), '', 'a worker under that id');
@@ -235,7 +238,7 @@ const OPTIONS = /\[('[a-z-]+'(?:, '[a-z-]+')*)\]\.map\(\(k\) => \[k, \{ type: 's
 const NAMES_A_WORKER = {
   name: ['--repo', '/r', '--domain', 'demo'], adopt: ['--name', 'zz', '--domain', 'demo'], bind: ['--adopt', 'feed0009-0000-4000-8000-000000000009'], end: [], reported: [], scope: ['--owns', 'src/**'], rebrief: [], rethread: ['--thread', 'other'],
   wake: ['hi'], ask: ['[อนุมัติ] run it? [run | wait]'], approve: ['a-12345678', 'allow'], approved: ['a-12345678'], go: ['abc1234', '--deploys', 'no'], inbox: [], report: ['a report'], nudge: [], pr: [], land: [], fresh: [], 'missed-done': ['1763300000000-4242'],
-  'after-merge': [], 'ship-ask': ['adds a button'], hold: [], teammate: [], unqueue: [],
+  'after-merge': [], 'ship-ask': ['adds a button'], hold: [], teammate: [], unqueue: [], worker: ['--job', 'j1'],
 };
 test('every worker.mjs option is classed: a read, other words, or a worker name', () => {
   assert.ok(OPTIONS.length > 40 && OPTIONS.includes('ship-ask'), 'the option table was read');
@@ -248,11 +251,11 @@ const said = (r) => `${r.stdout}${r.stderr}`;
 
 // Round 2 on PR #1359 (2): the commands that name no worker. Each on/off option of worker.mjs is classed here, so a new
 // one fails until it is: `own` takes this session's workers or rows only (tested below), `none` touches no worker (this
-// session's record or settings, this folder's node_modules and checks; --sweep goes by a worktree's state and keeps
-// every registered worker's, lib/worktrees.mjs judge), `with` only goes with a command that names its worker.
+// session's record or settings, this folder's node_modules and checks; --jobs only reads the one list all sessions share; --sweep goes by a
+// worktree's state and keeps every registered worker's, lib/worktrees.mjs judge), `with` only goes with a command that names its worker.
 const NO_NAME = {
   own: ['pending', 'respawn-all', 'ready', 'ship', 'teammates', 'starts'],
-  none: ['session-master', 'master-settings', 'deps', 'checks', 'sweep'],
+  none: ['session-master', 'master-settings', 'deps', 'checks', 'sweep', 'jobs'],
   with: ['dry-run', 'open', 'tmux', 'stopped', 'remove-worktree', 'keep-worktree', 'replace', 'now'],
 };
 test('every worker.mjs command that names no worker is classed: its own only, no worker at all, or part of a named one', () => {

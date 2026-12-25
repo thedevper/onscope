@@ -440,6 +440,16 @@ test('merges: --deploys judged records the judge\'s go, and the broker lets exac
   git(s.wt, 'reset', '-q', '--hard', clean);
   assert.equal(await m.hook('git push origin feat/x:main'), 'allow');
   assert.match(await m.hook('git push origin feat/x:main'), /was spent/);
+  // docs/design/job-list.md: the worker's job keeps a merge whose service stayed healthy, and none that was rolled back.
+  const list = join(s.data, 'jobs.json');
+  writeFileSync(list, JSON.stringify({ version: 1, jobs: [{ id: 'j1', repoPath: s.main, text: 'x', priority: 'normal', at: go.at, by: null, worker: 'refund', linked: '2026-11-01T10:00:00+07:00' }] }));
+  const merged = () => JSON.parse(readFileSync(list, 'utf8')).jobs[0].merged;
+  const log = readFileSync(s.log, 'utf8');
+  for (const [result, code, kept] of [['rolled-back', 2, undefined], ['healthy', 0, [7]]]) {
+    writeFileSync(s.log, `${log}${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', id: 'watch-1', kind: 'merge-watch', carried: go.id, result })}\n`);
+    assert.equal(m.cli('--after-merge', 'refund').status, code);
+    assert.deepEqual(merged(), kept, result);
+  }
 });
 
 test('merges: no go without the switch, the declaration or the evidence; the owner\'s question is the way on', () => {

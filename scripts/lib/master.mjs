@@ -135,7 +135,7 @@ export function claudeHeadless(argv) {
 // (--who a worker's session, --handoff a thread, --context a session id); WORKER_TEXTS hold other words (a folder, a
 // thread, a session id, free text).
 export const WORKER_READS = ['who', 'handoff', 'context'];
-export const WORKER_TEXTS = ['repo', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'check', 'out-of-scope', 'trust', 'parent', 'role', 'shares', 'model', 'deploys', 'tag', 'kind', 'send', 'keep-tools', 'harness', 'why', 'seen', 'rule', 'rule-set', 'priority'];
+export const WORKER_TEXTS = ['repo', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'check', 'out-of-scope', 'trust', 'parent', 'role', 'shares', 'model', 'deploys', 'tag', 'kind', 'send', 'keep-tools', 'harness', 'why', 'seen', 'rule', 'rule-set', 'priority', 'job-add', 'job', 'job-done', 'job-drop', 'after'];
 // What a worker runs on its own name, so its own session may: the rest are its session's (or the master's) to run.
 export const WORKER_OWN = ['report', 'inbox', 'approved', 'missed-done', 'after-merge'];
 // The worker names command line `o` (parseArgs values) acts on, each with its option.

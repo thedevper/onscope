@@ -12,6 +12,12 @@
 //                                       queue and starts by itself (lib/start-gate.mjs); --now starts it at once
 //   node worker.mjs --starts            the starts that wait, in order, with why
 //   node worker.mjs --unqueue <name>    take one out
+//   node worker.mjs --job-add '<the owner's words>' --repo <folder> [--priority high|normal|low] [--after <id,id>] [--why '<why not now>']
+//                                       one row per order of the owner in the job list (lib/jobs.mjs, docs/design/job-list.md)
+//   node worker.mjs --jobs              every open job by project: its state, what it waits for and its next step
+//                                       --job <id> on a start or --adopt links the worker, so the merge of its PR closes the job
+//   node worker.mjs --job <id> --worker <name>   links a worker that runs already
+//   node worker.mjs --job-done <id> '<what shows it>'   and --job-drop <id> '<why>': close one by hand; single quotes, so the shell runs nothing in the words
 //   node worker.mjs --adopt <session id or name> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type …] [--owns <files>] [--check <command>] [--out-of-scope <text>]
 //                   [--master <session id>] [--dry-run]
@@ -142,6 +148,7 @@ import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MI
 import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, noSince, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, ownersLast, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter, saidByOwner, SHIP, goVoid, sameRepo, sameTask, approves, allYes, leavesYes, mergeAsk, saysNo, yesCarries } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { addedLines, askTask, beyondYes, datedBack, holdTask, isAbout, isAnswer, joinTask, laterAnswer, landTask, prsIn, putBack, READY_FILE, startTask, voidRow, wordOn, SHIP_DAYS, SHIP_MS, SHIP_YES, shipOrder, shipQuestion, takesShipBack } from './lib/ship.mjs';
+import { addJob, claimJob, claimOver, closeJob, closeJobsOf, jobsOf, listText, mergeSeen, oneLine, prWaits, readJobs, readWorld } from './lib/jobs.mjs';
 import { samePr, setTeammateRows, TEAMMATE_FILE, teammateRows, teammateView } from './lib/teammate.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, queuedStart, resumeQueue, unqueue } from './lib/start-gate.mjs';
@@ -477,18 +484,25 @@ function firstLine(r) {
   return (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0].slice(0, 200);
 }
 
+// An order that starts with a dash (a list) reads as an option too.
+function dashHint() {
+  const given = (f) => process.argv.some((a) => a === f);
+  if (given('--job-add')) return "; an order or a why that starts with - goes with =: --job-add='<the owner's words>' --why='<why>'";
+  const by = ['--job-done', '--job-drop'].find(given);
+  return by ? `; a text that starts with - goes after --: ${by} <id> -- '<text>'` : '';
+}
 let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }]]),
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker'].map((k) => [k, { type: 'string' }])
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }], ['jobs', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
   // A --wake message starting with - (a list, "-1 on that") reads as an option: `--` before it ends the options.
-  fail(`${err.message.split('\n')[0]}${process.argv.includes('--wake') ? '; put -- before the message: --wake <name> -- "<message>"' : ''}`);
+  fail(`${err.message.split('\n')[0]}${process.argv.includes('--wake') ? '; put -- before the message: --wake <name> -- "<message>"' : ''}${dashHint()}`);
 }
 const { values: o, positionals } = parsed;
 // #1113: said to a worker too, so it says a worker never runs it; inside the master, the repair is named.
@@ -577,6 +591,16 @@ if (o.starts) alone('starts', '--starts takes nothing else');
 if (o.unqueue !== undefined) alone('unqueue', '--unqueue takes only the name');
 if ((o.now || o.priority !== undefined) && o.repo === undefined) fail(`--${o.now ? 'now' : 'priority'} goes with a start (--repo)`);
 if (o.priority !== undefined && !PRIORITIES.includes(o.priority)) fail(`--priority must be ${PRIORITIES.join(', ')}`);
+if (o.jobs) alone('jobs', '--jobs takes nothing else');
+if (o['job-add'] !== undefined) alone('job-add', '--job-add takes the owner\'s words in quotes, --repo, --priority, --after and --why', ['repo', 'priority', 'after', 'why']);
+for (const k of ['job-done', 'job-drop']) {
+  const extra = Object.keys(o).find((x) => o[k] !== undefined && o[x] !== undefined && x !== k);
+  if (extra) fail(`--${k} takes the job and one text in quotes: --${extra} is another command. Nothing was changed`);
+}
+if (o.after !== undefined && o['job-add'] === undefined) fail('--after goes only with --job-add');
+if (o.worker !== undefined) o.job === undefined ? fail('--worker goes only with --job <id>') : alone('job', '--job <id> --worker <name> takes nothing else', ['worker']);
+else if (o.job !== undefined && (o.name === undefined || (o.repo === undefined && o.adopt === undefined))) fail('--job goes on a start (--repo … --name …) or --adopt, or with --worker <name> for one that runs already');
+const jobCmd = o.jobs || o.worker !== undefined || ['job-add', 'job-done', 'job-drop'].some((k) => o[k] !== undefined);
 if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
@@ -627,14 +651,14 @@ if (o.sweep || o.deps) {
   process.exit(0);
 }
 // Only --wake, --ask, --approve, --approved, --go, --report and --missed-done take words that are no option's value.
-if (positionals.length && !shipCmd && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>" and --missed-done <worker> <id> take one`);
+if (positionals.length && !shipCmd && !jobCmd && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>" and --missed-done <worker> <id> take one`);
 // #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
 const boxCmds = ['inbox', 'report', 'nudge', 'missed-done'].filter((k) => o[k] !== undefined);
 if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0] && !(k === 'kind' && boxCmds[0] === 'report'));
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = !shipCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'] && !o['session-master'];
+const master = !shipCmd && !jobCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'] && !o['session-master'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -2294,8 +2318,9 @@ function land(name) {
   // #1327: merged, so the ship questions about that branch are over. Any other of its name stays open, and so does one held since the merge.
   const left = setReady((tasks) => landTask(tasks, { repoPath: w.repoPath, github: originOf(w.repoPath), branch: go.branch ?? w.branch, pr: go.pr, at: go.at, merged: when })).filter((x) => sameTask(x, seenAt(w)));
   if (left.length) process.stdout.write(`still open under its name, for work not merged: ${left.map((x) => `${x.id} ("${plain(x.line || 'held')}")`).join(', ')}\n`);
+  process.stdout.write(jobsDone(w, `merged as ${merged.slice(0, 12)}`, go.at));
   for (const step of ['--reported', '--end']) {
-    const r = spawnSync(process.execPath, [SELF, step, name], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES });
+    const r = spawnSync(process.execPath, [SELF, step, name], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES, env: { ...process.env, [JOBS_SAID]: '1' } });
     process.stdout.write(step === '--end' ? r.stdout ?? '' : '');
     process.stderr.write(r.stderr ?? '');
     if (r.status !== 0) fail(`${step} ${name} failed (${r.error?.message ?? `exit ${r.status}`}): run it by hand`);
@@ -2361,7 +2386,7 @@ function afterMergeOf(name) {
   }
   if (!d) fail(`the merge of #${go.pr} is NOT watched: the owner's declaration of this repo is gone from broker.json`);
   const { code, line } = watchGo(d, go, { worktree: w.worktree, worker: name, rows: mine, record: (rec) => recordApproval(D, rec), lock: (fn) => withLock(file, fn) });
-  process.stdout.write(`${line}\n`);
+  process.stdout.write(`${line}\n${code === 0 ? jobsMerged(w, go.pr, go.at) : ''}`);
   process.exit(code);
 }
 // #1264: --go <worker> <commit> --tag <t>: the go for one tag push, on the owner's own typed release order that names the tag
@@ -2678,17 +2703,159 @@ async function teammate(name) {
   process.stdout.write(`${name}'s PR #${row.pr} waits on a teammate (${join(D, TEAMMATE_FILE)}); --teammates lists it\n`);
   reportAndEnd(name);
 }
+// --land sets it for its own --end: it has closed the worker's jobs by the go already, and named the ones that stay open.
+const JOBS_SAID = 'ONSCOPE_JOBS_SAID';
+// The job list (lib/jobs.mjs, docs/design/job-list.md). A worker reads it and changes nothing: its orders come from the master.
+async function jobList() {
+  const sid = process.env.CLAUDE_CODE_SESSION_ID;
+  const workers = readRegistry().workers ?? [];
+  if (o.jobs) {
+    const next = (w) => /^## Next[ \t]*\n+(?!#)(.+)$/m.exec(threadText(w.thread).replace(/\r\n?/g, '\n'))?.[1].replace(/^- /, '') ?? '';
+    const world = readWorld(D);
+    const live = world.workers.length ? await liveOf(world.workers) : undefined;
+    const runs = (w) => {
+      if (w.kind === 'headless') return w.state === 'running' && supervisorRuns(w);
+      const s = live.of(w);
+      return s && !ended(s) ? true : live.read ? false : undefined;
+    };
+    process.stdout.write(listText(world, { asks: questionsOf, next, runs }));
+    process.exit(0);
+  }
+  const marker = markerPath(sid);
+  if (process.env.ONSCOPE_CLAIM || (sid && workers.some((w) => w.session === sid)) || (marker && existsSync(marker))) fail('a worker does not change the job list: say it in your report to the master. Nothing was changed');
+  if (o.worker !== undefined) {
+    const w = workers.find((x) => x.name === o.worker) ?? fail(`no worker named ${o.worker}: nothing was changed`);
+    const { job, needs } = claimJob(D, o.job.trim(), { name: w.name, repoPath: w.repoPath });
+    process.stdout.write(`${job.id} is ${w.name}'s now${needs ? `; it was to come after ${needs}, still open` : ''}\n`);
+    process.exit(0);
+  }
+  let hid = false;
+  // The words as they are stored: private spans out, on one line. A tag left over (never closed, or one inside another) could
+  // hide words the owner meant or store private ones, so it is refused. Credentials are looked for as typed and as stored:
+  // a key and its value on two lines meet only there.
+  const keep = (t = '') => {
+    const open = t.replace(/<\s*private(?:[\s/][^>]*)?>[\s\S]*?<\s*\/\s*private(?:\s[^>]*)?>/gi, '');
+    if (/<\s*\/?\s*private(?:[\s/][^>]*)?>/i.test(open)) fail('the text holds a <private> tag without its other half: close it, or leave those words out. Nothing was changed');
+    const said = oneLine(open);
+    const shape = shapeOf(t) || shapeOf(said);
+    if (shape) fail(`the text holds ${shape}: give it without that. Nothing was changed`);
+    hid ||= open !== t;
+    return said;
+  };
+  const kept = (...said) => (hid ? `the private part was left out; stored: ${said.filter(Boolean).map((x) => `"${x}"`).join(', why: ')}\n` : '');
+  if (o['job-add'] !== undefined) {
+    if (!o.repo || !isDir(resolve(o.repo))) fail('--job-add needs --repo <the project\'s folder>, a folder that is there: nothing was added');
+    const { job, was } = addJob(D, { text: keep(o['job-add']), repoPath: quiet(() => mainTree(o.repo), undefined) ?? real(resolve(o.repo)), priority: o.priority, after: o.after?.split(/[\s,]+/).filter(Boolean), why: keep(o.why), by: sid });
+    process.stdout.write(was ? `${job.id} holds that order already: nothing was added\n` : `${job.id} added for ${basename(job.repoPath)}. Start it with --job ${job.id}\n`);
+    if (!was) process.stdout.write(kept(job.text, job.why));
+    process.exit(0);
+  }
+  const as = o['job-done'] !== undefined ? 'done' : 'dropped';
+  if (positionals.length > 1) fail(`--job-${as === 'done' ? 'done' : 'drop'} takes the job and one text in single quotes: nothing was changed`);
+  const job = closeJob(D, (o['job-done'] ?? o['job-drop']).trim(), as, keep(positionals[0]));
+  process.stdout.write(`${job.id} ${as}: "${job.text}"${workerLeft(job, workers)}\n${kept(job.closed.how)}`);
+  process.exit(0);
+}
+// What a job closed by hand leaves behind. The job is closed by now, so a file that cannot be read is said and fails nothing.
+function workerLeft(job, workers) {
+  if (!job.worker) return '';
+  if (workers.some((w) => w.name === job.worker && w.repoPath === job.repoPath)) return `. Its worker ${job.worker} still runs: --end it if nothing else is its work`;
+  try {
+    const waits = readWorld(D).queue.some((q) => q.name === job.worker && (q.repoPath === undefined || q.repoPath === job.repoPath));
+    return waits ? `. Its worker ${job.worker} still waits to start: --unqueue ${job.worker}` : '';
+  } catch (err) {
+    return `. Whether its worker ${job.worker} still waits to start could not be read (${firstWords(err)})`;
+  }
+}
+// What a start prints of its job, once its worker is registered or queued. With no --job, an open job under that name is taken
+// up, and said. The worker runs by now, so nothing here fails the start.
+function jobLine() {
+  if (order) return `${o.name} has job ${order.id}\n`;
+  try {
+    const had = jobsOf(readJobs(D), { name: o.name, repoPath: repo });
+    return had.length ? `${o.name} takes up ${had.map((j) => `${j.id} ("${j.text.slice(0, 100)}")`).join(', ')}, linked to that name\n` : '';
+  } catch (err) {
+    return `the job list could not be read (${firstWords(err)})\n`;
+  }
+}
+const openStill = (ids, why) => `job ${ids} is open still: ${why}. Close it with --job-done <id> '<what shows it>' once the owner has the result; if it is no longer wanted, --job-drop <id> '<why>'\n`;
+const doneLines = (jobs) => jobs.map((j) => `job ${j.id} is done: "${j.text}"\n`).join('');
+const idsOf = (jobs) => jobs.map((j) => j.id).join(', ');
+// The jobs worker `w` had by `before` closed as done, its work shown merged: the lines that say so, and name the ones it got
+// later, which stay open. Never fails its command.
+function jobsDone(w, how, before) {
+  try {
+    const { closed, left } = closeJobsOf(D, w, how, { before });
+    return doneLines(closed) + (left.length ? openStill(idsOf(left), `${w.name} got it later than what was shown done (${how})`) : '');
+  } catch (err) {
+    return `the job list was not updated (${firstWords(err)}): --job-done closes ${w.name}'s job by hand\n`;
+  }
+}
+// A PR on a list (--ready, --teammates) counts as merged for its job only in the base it was listed for.
+const mergedInto = (p, base) => p.merged === true && p.base?.ref === base && Number.isFinite(Date.parse(p.merged_at));
+// A PR of `{ name, repoPath }`, listed or given its go `at`, that is seen merged: its job is done. While a worker of that name runs
+// (it may be on more of the job) the merge is kept on the job instead, and that worker's own --land or --end closes it.
+function jobsMerged(w, pr, at) {
+  if (!(readRegistry().workers ?? []).some((x) => x.name === w.name && x.repoPath === w.repoPath)) return jobsDone(w, `PR #${pr} is merged`, at);
+  try {
+    const { closed } = closeJobsOf(D, w, '', { before: at, merged: pr });
+    return closed.length ? `job ${idsOf(closed)} is open still: its PR #${pr} is merged, and ${w.name} runs, so its end after a done report closes it; --jobs shows the merge\n` : '';
+  } catch (err) {
+    return `the job list was not updated (${firstWords(err)}): PR #${pr} of ${w.name} is merged\n`;
+  }
+}
+// Why the work in worker `w`'s worktree is not shown to be in the default branch, or ''. For any kind of worker, also one whose
+// worktree --end never removes.
+function workLeft(w) {
+  const tree = typeof w.worktree === 'string' ? w.worktree : '';
+  if (!tree || !existsSync(tree)) return 'its worktree is not there, so its work was not looked at';
+  const dirty = dirtyLine(tree, { scratch: true });
+  if (dirty) return dirty;
+  if (!quiet(() => git(['-C', tree, 'symbolic-ref', '-q', 'HEAD']), '')) return DETACHED;
+  try {
+    const base = defaultBase(tree);
+    const n = unmerged(tree, base.ref);
+    return n ? `its work is not merged: ${n} commit${n === 1 ? '' : 's'} hold changes ${base.ref} lacks` : '';
+  } catch (err) {
+    return `it cannot be told whether its work is merged (${firstWords(err)})`;
+  }
+}
+// --end: a job is done only by a merge of its own that onscope saw while this worker ran (jobsMerged), once its done report was
+// taken and nothing unmerged is left in its worktree; any other stays open (docs/design/job-list.md). `removed`: its worktree
+// went, which --end does only after that same look.
+function jobsAtEnd(w, removed) {
+  if (process.env.ONSCOPE_LEDGER_END === 'fresh' || process.env[JOBS_SAID]) return '';
+  try {
+    const mine = jobsOf(readJobs(D), w);
+    if (!mine.length) return '';
+    if (prWaits(readWorld(D), w)) return `job ${idsOf(mine)} stays open: its PR waits to be merged\n`;
+    if (!w.reported) return openStill(idsOf(mine), 'no done report of its worker was taken (--reported)');
+    const own = mine.filter((j) => mergeSeen(j, w));
+    const why = own.length && !removed ? workLeft(w) : '';
+    if (why) return openStill(idsOf(mine), why);
+    const { closed, left } = own.length ? closeJobsOf(D, w, `${w.name} ended after its done report, its PR merged`, { ended: w }) : { closed: [], left: mine };
+    return doneLines(closed) + (left.length ? openStill(idsOf(left), 'no merge of its own was seen') : '');
+  } catch (err) {
+    return `the job list was not updated (${firstWords(err)}): see --jobs\n`;
+  }
+}
 // --teammates: the PRs that wait on a teammate, oldest first. Merged or closed ones leave the list; a failed read keeps its row.
 function teammatesList() {
   const workers = readRegistry().workers ?? [];
   const sid = process.env.CLAUDE_CODE_SESSION_ID;
+  const merged = [];
   const { lines, gone } = teammateView(teammateRows(D).filter(askShown), {
-    read: (r) => pullNow(r, true),
+    read: (r) => {
+      const p = pullNow(r, true);
+      if (mergedInto(p, r.base)) merged.push(r);
+      return p;
+    },
     clean: plain,
     start: (r) => (workers.some((w) => w.name === r.worker && w.repoPath === r.repoPath) ? `${plain(r.worker)} runs: --wake it to take origin/${plain(r.base)} in, run its checks and push` : shipStart(r, sid, r.repoPath, 'kept at --teammates')),
   });
   if (gone.length) setTeammateRows(D, (rows) => rows.filter((x) => !gone.some((g) => samePr(g, x) && g.at === x.at)));
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on a teammate\n');
+  for (const r of merged) process.stdout.write(jobsMerged({ name: r.worker, repoPath: r.repoPath }, r.pr, r.at));
   process.exit(0);
 }
 // #1201: the numbers of the open PRs on the held rows' branches, kept on the rows once the hold stands, so a branch renamed on GitHub is
@@ -2728,7 +2895,7 @@ function readyList() {
       const p = pullNow(r, true);
       if (p.state !== 'open') {
         // Merged into another base, it is not live by the merge it was held for. With no time of the merge the hold may be from after it.
-        const over = p.merged && p.base?.ref === r.base && Number.isFinite(Date.parse(p.merged_at)) ? { repoPath: x.repoPath, github: r.github, branch: r.branch, pr: r.pr, at: r.at, merged: p.merged_at } : undefined;
+        const over = mergedInto(p, r.base) ? { repoPath: x.repoPath, github: r.github, branch: r.branch, pr: r.pr, at: r.at, merged: p.merged_at } : undefined;
         gone.push({ ...x, over });
         const stays = !over || landTask([x], over).length > 0;
         return `${lead} | ${p.merged ? `merged${p.base?.ref === r.base ? '' : ` into ${plain(p.base?.ref)}`}` : 'closed'} on GitHub: off the list now, ${stays ? 'its hold stays' : 'and its hold with it'}`;
@@ -2750,6 +2917,7 @@ function readyList() {
   });
   if (gone.length) setReady((tasks) => gone.filter((g) => g.over).reduce((list, g) => landTask(list, g.over), tasks).map((x) => (gone.some((g) => g.id === x.id && g.ready.pr === x.ready?.pr && g.ready.at === x.ready.at) ? { ...x, ready: undefined } : x)));
   recordApproval(D, { at: new Date().toISOString(), kind: 'ready', by: 'master', via: 'master', rows: shown, ...heldBy() });
+  for (const g of gone.filter((x) => x.over)) process.stdout.write(jobsMerged({ name: g.ready.worker, repoPath: g.repoPath }, g.ready.pr, g.ready.at));
   process.stdout.write(lines.length ? `${lines.join('\n')}\nShow the owner each one by its name and PR number. Once they type "ship all", "ship these" or "ship <name>", run --ship\n` : 'nothing is held for production\n');
   process.exit(0);
 }
@@ -3574,6 +3742,7 @@ try {
     process.stdout.write(`wrote ${settingsFile}\n${first}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_SH} --repo ...\n`);
     process.exit(0);
   }
+  if (jobCmd) await jobList();
   if (o.role !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who || o.scope)) fail('--role is read only when a worker starts or is adopted; --rebrief reads the role its entry already has');
   // --model (#659): the worker's model, a Claude Code alias or a claude-* id, passed to its claude and kept in its entry;
   // only a start chooses it (an adopted session already runs its own).
@@ -3721,6 +3890,7 @@ try {
     if (ended?.worktree && unknown) process.stdout.write(`${o.end}'s session could not be shown as gone (claude agents --json could not be read), so no leftover was looked for: none is to be stopped until it is\n`);
     else if (ended?.worktree && !open) process.stdout.write(leftoverLine(o.end, ended.worktree, [...new Set([ended.session, run?.sessionId, lastLive(lastLiveIds(), ended)].filter((x) => SESSION_ID.test(x ?? '')))], family));
     else if (ended?.worktree) process.stdout.write(`${o.end}'s session stays open, so the processes in its worktree are its own: none was looked for or is to be stopped\n`);
+    if (ended) process.stdout.write(jobsAtEnd(ended, Boolean(tree) && !tree.keep && !tree.gone));
     if (ended) process.stdout.write(closeEndedThread(ended, readRegistry().workers ?? [], Boolean(run) || Boolean(live?.read && !live.of(ended))));
     if (ledger) {
       try {
@@ -4082,6 +4252,37 @@ try {
 }
 // Workers start only in a folder the owner mapped (a map domain binds it) or registered in broker.json.
 if (!registeredRepos().includes(repo) && !boundDomains(repo).length) fail(`${repo} is neither bound to a map domain nor registered for workers. Bind it with the map skill, or the owner adds it to "repos" in ${join(D, 'broker.json')}.`);
+// --job: the order this worker is for (lib/jobs.mjs claimJob). Claimed by claimOrder before the start makes anything, and given
+// back at any exit before the worker is registered or queued (orderKept), a stop signal's too.
+let order;
+let orderKept = false;
+function keepOrder() {
+  orderKept = true;
+  if (!order) return;
+  try {
+    claimOver(D, order.id);
+  } catch (err) {
+    process.stderr.write(`the job list was not updated (${firstWords(err)}): ${order.id} stays ${o.name}'s\n`);
+  }
+}
+function claimOrder() {
+  if (o.job === undefined || order) return;
+  try {
+    const got = claimJob(D, o.job.trim(), { name: o.name, repoPath: repo, start: true });
+    process.on('exit', () => {
+      if (orderKept) return;
+      try {
+        got.undo();
+      } catch (err) {
+        process.stderr.write(`the job list was not updated (${firstWords(err)}): --jobs shows ${got.job.id}\n`);
+      }
+    });
+    order = got.job;
+    if (got.needs) process.stderr.write(`${order.id} was to come after ${got.needs}, still open\n`);
+  } catch (err) {
+    fail(`${firstWords(err)}. Nothing was started`);
+  }
+}
 // #1240: a task on another harness; agy owns only the files the start names, so no test is added to them.
 if (o.harness !== undefined && o.trust === undefined) {
   if (o.check !== undefined) o.check = o.check.trim() || undefined; // a blank check is none
@@ -4807,6 +5008,7 @@ async function adopt(s) {
     process.stdout.write(JSON.stringify({ dryRun: true, adopt: { session: s.sessionId, cwd: top, worktree: tree, branch: o.branch, base: base.ref, ...(base.failed ? { fetchFailed: base.failed } : {}), sendTo: to }, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o), globsOf(o.owns)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
     process.exit(0);
   }
+  claimOrder();
   // As a start does: once reserved, a step that throws or a stop signal takes the entry back out.
   let reserved = false;
   let bound = false;
@@ -4856,25 +5058,28 @@ async function adopt(s) {
   }
   bound = true;
   adoptedSession(s.sessionId);
+  keepOrder();
   const asks = takeAsks(entry, [o.branch], true);
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${base.note}${deps}`);
+  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${jobLine()}${base.note}${deps}`);
   process.exit(0);
 }
 
+claimOrder();
 // The start gate (lib/start-gate.mjs): every check above passed, nothing is written yet. A queue that cannot be used says
 // so and holds no start back.
 if (!process.env[QUEUED_VAR]) {
   let r;
   try {
-    r = admit({ name: o.name, priority: o.priority ?? 'normal', argv: process.argv.slice(2), cwd: CWD, script: existsSync(WORKER_CMD) && installedRoot(CFG) ? WORKER_CMD : SELF, mode: masterBypass ? 'bypass' : 'ask', owner: o.master || ownSession().sid || null, session: Boolean(sessionMine()) }, { now: o.now, shown: startShown() });
+    r = admit({ name: o.name, repoPath: repo, priority: o.priority ?? order?.priority ?? 'normal', argv: process.argv.slice(2), cwd: CWD, script: existsSync(WORKER_CMD) && installedRoot(CFG) ? WORKER_CMD : SELF, mode: masterBypass ? 'bypass' : 'ask', owner: o.master || ownSession().sid || null, session: Boolean(sessionMine()) }, { now: o.now, shown: startShown() });
   } catch (err) {
     if (err.waits) fail(err.entry ? startTheirs(o.name, err.entry) : err.message);
     r = { go: true, notes: [`the start queue could not be used (${err.message}), so it held nothing back`] };
   }
   for (const n of r.notes) process.stderr.write(`${n}\n`);
   if (!r.go) {
-    process.stdout.write(`${o.name} is not started yet: it waits in the start queue, place ${r.place} of ${r.waiting}, because ${r.why}. It starts by itself once there is room, and ${sessionMine() ? "this session's inbox says so (--inbox master reads it)" : "the master's inbox says so (keep the broker watch running)"}. --starts shows the queue, --unqueue ${o.name} takes it out, the same command with --now starts it at once\n`);
+    keepOrder();
+    process.stdout.write(`${o.name} is not started yet: it waits in the start queue, place ${r.place} of ${r.waiting}, because ${r.why}. It starts by itself once there is room, and ${sessionMine() ? "this session's inbox says so (--inbox master reads it)" : "the master's inbox says so (keep the broker watch running)"}. --starts shows the queue, --unqueue ${o.name} takes it out, the same command with --now starts it at once\n${jobLine()}`);
     process.exit(0);
   }
 }
@@ -4965,8 +5170,9 @@ try {
     set({ base: from, worktree: real(tree) }); // before the supervisor reads its entry
     const supervisor = await startSupervisor({ name: o.name, run: entry.run, cwd: tree, env: workerEnv() });
     bound = true;
+    keepOrder();
     set({ supervisor });
-    process.stdout.write(`started ${o.name} on ${o.harness} (supervisor pid ${supervisor.pid}), one headless run of at most 20 min${o.check ? ', then its check and, when that fails, one more of each (about 80 min at most),' : ''} in its own worktree ${tree}. It takes no message; its report comes to the master's inbox when it ends, and a clean run's branch ${o.branch} is pushed. --end ${o.name} stops it.${await tellPeers(peers, o.name)}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
+    process.stdout.write(`started ${o.name} on ${o.harness} (supervisor pid ${supervisor.pid}), one headless run of at most 20 min${o.check ? ', then its check and, when that fails, one more of each (about 80 min at most),' : ''} in its own worktree ${tree}. It takes no message; its report comes to the master's inbox when it ends, and a clean run's branch ${o.branch} is pushed. --end ${o.name} stops it.${await tellPeers(peers, o.name)}${branchNote}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
     process.exit(0);
   }
   const runStart = Date.now();
@@ -4986,6 +5192,7 @@ try {
   }
   updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.started === entry.started ? { ...w, session: found.sessionId, worktree: real(found.cwd) } : w)));
   bound = true;
+  keepOrder();
   failNote = '';
   const asks = takeAsks(entry, [o.branch, o.onBranch], true);
   const marker = markerPath(found.sessionId);
@@ -4995,7 +5202,7 @@ try {
   }
   const linked = o.parent ? linkParent() : '';
   process.stdout.write(`${proposalLine(o.tier)}; started on ${o.model}${o.why ? `, why: ${o.why}` : ''}\n`);
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}${asks.said}\n${reopen || branchThere ? '' : base.note}`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}${asks.said}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
 } catch (err) {
   try {
     drop();

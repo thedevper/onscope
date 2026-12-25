@@ -399,6 +399,15 @@ try {
   else if (DESKTOP) parts.push(masterPage(dataDir()));
   else if (SESSION) parts.push(sessionPage(masterPage(dataDir())));
 } catch {}
+// The owner's open orders (lib/jobs.mjs), a few lines, only when one is open; loaded only when there is a list.
+try {
+  if ((process.env.ONSCOPE_MASTER || DESKTOP || SESSION) && existsSync(join(dataDir(), 'jobs.json'))) {
+    const open = (await import('./lib/jobs.mjs')).startText(dataDir());
+    if (open) parts.push(open);
+  }
+} catch (err) {
+  parts.push(`The job list could not be read (${err.message}): run worker.mjs --jobs once that is fixed. Tell the owner in one line.`);
+}
 if (handoff) parts.push(handoff);
 if (nameNote) parts.push(nameNote);
 try {

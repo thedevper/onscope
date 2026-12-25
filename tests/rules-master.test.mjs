@@ -101,6 +101,20 @@ test('the master keeps routine events to one line, its open decisions in the pan
   assert.match(brief, /send the master one short report[^\n]*what the master must do[^\n]*whether a merge deploys\. Only these[^\n]*goes in your thread \(its decisions/);
 });
 
+// docs/design/job-list.md: an order with no worker yet lived only in the chat, where a restart could lose it.
+test('the master skill puts each order in the job list before a start, with options worker.mjs has', () => {
+  const read = (...p) => readFileSync(join(ROOT, 'skills', 'master', ...p), 'utf8');
+  const line = read('SKILL.md').split('\n').find((l) => l.startsWith('**Each owner order goes into the job list first:**'));
+  assert.match(line, /A new order never stops a running one;/);
+  assert.match(line, /one chat line per finished job/);
+  // The owner's words may hold backticks or $(…): in double quotes the master's shell would run them.
+  for (const f of [['SKILL.md'], ['references', 'start-workers.md'], ['scripts', 'worker.mjs']]) assert.doesNotMatch(read(...f), /--job-(?:add|done <id>|drop <id>) "/, f.at(-1));
+  const more = read('references', 'start-workers.md').split('\n').find((l) => l.startsWith('- **The job list**'));
+  assert.match(more, /`--job-drop <id> '<why>'` only on the owner's word/);
+  const worker = read('scripts', 'worker.mjs');
+  for (const [, option] of `${line}${more}`.matchAll(/`--([a-z-]+)/g)) assert.ok(worker.includes(`'${option}'`), `worker.mjs has --${option}`);
+});
+
 // #548: with two or more workers the owner scrolled to find which worker said what. The master's one line per worker
 // message starts with the worker's name in brackets, and the master skill says which chat lines no plugin can hide.
 test('the master starts its one line per worker message with [worker-name] and names the chat lines it cannot hide', () => {
