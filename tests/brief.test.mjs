@@ -265,6 +265,32 @@ test('the brief keeps gh run watch with --exit-status', () => {
   assert.match(readBrief(), /`gh run watch <run id> --exit-status`/);
 });
 
+// Owner, 2026-12-25: reviewers found real defects, called them minor, and the merge bar parked them, so they shipped.
+// AC12.9, AC12.10: the started brief sends a worker to the repo's rules and the check table, and no text parks a defect.
+test('a worker\'s own defect is fixed before ready, its PR says what was tried, and the merge bar parks only what harms no user and older bugs', () => {
+  const text = (...p) => readFileSync(join(ROOT, ...p), 'utf8');
+  const brief = fx.briefOf(fx.setup(), 'refund');
+  assert.match(brief, /before the first edit read the repo's own rule files \(CLAUDE\.md, AGENTS\.md [^\n]*CONTRIBUTING, rules folders, the PR template\) and any plan or spec/);
+  assert.match(brief, /fix every true defect of the change[^\n]*review the fixed lines once more, fill the check table of its `self-check\.md` in a code PR's body, push as its own Bash call \(only `2>&1 \| tail -N` after it: no other pipe or redirect, no joined step, else an owner ask\), mark the PR ready/);
+  const rules = text('skills', 'master', 'references', 'worker-rules.md');
+  assert.match(rules, /^- When the destination is met:[^\n]*Fix every true defect of the change[^\n]*review the fixed lines once more and fill the check table[^\n]*mark the PR ready/m);
+  assert.match(rules, /^- \*\*Know first\.\*\*[^\n]*the repo's rule files and plan or spec read/m);
+  const table = text('skills', 'review', 'references', 'self-check.md').split('## Check table')[1] ?? '';
+  for (const row of ['normal path', 'each error path', 'retry or repeat', 'data an existing user already has', 'the other side of an API or file format', 'sibling screens or callers', 'real data', 'the real app or command opened', 'the repo\'s own rules read']) assert.ok(table.includes(row), row);
+  const step4 = text('skills', 'review', 'SKILL.md').split('## 4. Fix or card')[1].split('## 5.')[0];
+  assert.match(step4, /whatever level a reviewer gave it/);
+  assert.match(step4, /a text that states false behaviour to a user or caller\), and a test that stays green when the behaviour the change claims is broken\. A stale comment, a surviving mutant elsewhere, missing extra tests and wording hold no merge/);
+  assert.match(step4, /Harm sorts findings; it decides no merge\./);
+  assert.match(step4, /"Rare", "documented in the PR" and "not verified" never lower it/);
+  assert.doesNotMatch(step4, /too big for this task/);
+  const bar = text('skills', 'master', 'SKILL.md').split('\n').find((l) => l.startsWith('- **Merge bar**')) ?? '';
+  assert.match(text('skills', 'master', 'SKILL.md'), /^- \*\*Before the go, on the PR head:\*\*[^\n]*; every result is in, and no line says `READ FAILED`/m);
+  const [back, rest] = bar.split('The rest holds none:');
+  assert.match(back, /a true defect of its own whatever its level [^\n]*a text that states false behaviour to a user or caller, a test that stays green when the behaviour the PR claims is broken\)[^\n]*a reviewer's harm call alone holds no merge/);
+  assert.match(rest ?? '', /^ a stale comment, a surviving mutant elsewhere, missing extra tests and wording go [^\n]*an older bug in code the change does not reach gets its own issue\.$/);
+  assert.doesNotMatch(text('rules', 'master.md'), /only a real bug that ships gets its own issue/);
+});
+
 // #1217: a worker that passes 150k soon after its start does not ask for another fresh restart.
 test('the brief tells a worker past 150k within 30 min of its start to carry on, not restart', () => {
   assert.match(readBrief(), /Past it within 30 min of start: no restart, carry on, cut screenshots, big reads\./);
