@@ -14,7 +14,7 @@
 // rm is not read here: the rm-trash mod was removed (#702, onscope 0.4.23), and a permission deny rule on rm aborts an
 // injected rm natively. The push ask rule needs nothing here either: Claude Code checks injected commands against the
 // permission rules first, and an ask or deny rule aborts the skill (skills docs, "Permission checks on injected commands").
-// hooks.json matches Bash alone: the guards read POSIX shell only.
+// The guards read POSIX shell only: a PowerShell command is refused on Windows (powershell-guard.mjs) and passes elsewhere.
 // With no node the sh wrapper refuses a line any guard would read for (commit, push, pkill, killall, <<), as the
 // PreToolUse entries refuse those then, and lets the rest run.
 import { spawn } from 'node:child_process';
@@ -24,6 +24,7 @@ import { guardLog } from './lib/guard-log.mjs';
 import { readStdinText } from './lib/io.mjs';
 import { gitActions } from './secret-scan.mjs';
 import { pluginRoot, real } from './lib/paths.mjs';
+import { powershellAnswer } from './powershell-guard.mjs';
 
 // Each guard with the gate its PreToolUse sh wrapper uses (hooks/hooks.json), read on the command with quotes,
 // backslashes and line breaks taken out (the shell joins a word split by a backslash-newline), so a command no guard
@@ -93,6 +94,7 @@ async function decide(text, root = pluginRoot()) {
     input = JSON.parse(text);
   } catch {}
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('the hook input is not one JSON object');
+  if (input.tool_name === 'PowerShell') return process.platform === 'win32' ? JSON.stringify(powershellAnswer(input)) : '';
   const command = input.tool_input?.command;
   if (typeof command !== 'string') throw new TypeError('the hook input has no tool_input.command');
   const where = input.command_name ? ` in /${input.command_name}` : '';

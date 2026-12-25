@@ -39,12 +39,10 @@ test('hooks.json holds the 16 planned entries', () => {
       'PostToolUse:scripts/journal.mjs',
       'PostToolUse:scripts/skill-usage.mjs',
       'PreCompact:scripts/journal.mjs',
-      'PreSkillShellCommand:scripts/powershell-guard.mjs',
       'PreSkillShellCommand:scripts/skill-shell-guard.mjs',
       'PreToolUse:hooks/read-size.mjs',
       'PreToolUse:scripts/heredoc-guard.mjs',
       'PreToolUse:scripts/kill-guard.mjs',
-      'PreToolUse:scripts/powershell-guard.mjs',
       'PreToolUse:scripts/secret-scan.mjs',
       'SessionEnd:scripts/journal.mjs',
       'SessionStart:scripts/session-start.mjs',
@@ -133,11 +131,7 @@ test('the dormant stubs read stdin and exit 0 with no output', () => {
 // loading, a timeout, a command that cannot start) no longer refuses a Code Mode script's tool call, as outside
 // Code Mode; only "onFailure": "block" makes the error refuse (hooks docs: "block" does what exit 2 does).
 // The guards that refuse a tool call: every sync PreToolUse hook is one, so a new one without block fails here.
-const REFUSING = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/powershell-guard.mjs', 'scripts/secret-scan.mjs'];
-// The PowerShell guard (#1366) is started by node itself: on Windows its tool may be the only one, with no sh to start a
-// wrapper. So with no node, or its script gone, a PowerShell call is refused, on every system that has that tool.
-const PS_GUARD = 'scripts/powershell-guard.mjs';
-const SH_REFUSING = REFUSING.filter((f) => f !== PS_GUARD);
+const REFUSING = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs'];
 // The read size hint (#1214) saves context and guards nothing, so it is no refusing guard: when it errors the Read goes on.
 const READ_SIZE = 'hooks/read-size.mjs';
 const refusing = (h) => h.event === 'PreToolUse' && !h.async && script(h) !== READ_SIZE;
@@ -262,15 +256,14 @@ test('with no node on PATH the kill guard lets a plain kill run and still refuse
   assert.notEqual(go('pkill -f example').status, 0);
 });
 
-test('with no node on PATH every node hook fails, and only the PowerShell guard is configured to block', () => {
+test('with no node on PATH every node hook fails, and none of them is configured to block', () => {
   const emptyPath = tempDir('onscope-nopath-');
   for (const h of handlers.filter((x) => x.command === 'node')) {
     const args = argv(h);
     const res = spawnSync(h.command, args, { env: { PATH: emptyPath, HOME: tempDir() }, input: '{}', encoding: 'utf8' });
     assert.equal(res.error?.code, 'ENOENT', `${h.event}: node must not be found`);
     // A failing command hook with onFailure unset or "continue" does not block the action (hooks.md).
-    if (script(h) === PS_GUARD) assert.equal(h.onFailure, 'block', h.event);
-    else assert.ok(h.onFailure === undefined || h.onFailure === 'continue', `${h.event}: onFailure is ${h.onFailure}`);
+    assert.ok(h.onFailure === undefined || h.onFailure === 'continue', `${h.event}: onFailure is ${h.onFailure}`);
   }
 });
 
@@ -308,8 +301,7 @@ function missingScriptRuns(h, command) {
 }
 
 test('a refusing guard whose script is missing refuses with a reason, but lets kill <pid>, pgrep and ps run', () => {
-  assert.notEqual(missingScriptRuns(handlers.find((x) => script(x) === PS_GUARD), 'ls').status, 0, 'onFailure block refuses on any error');
-  for (const file of SH_REFUSING) {
+  for (const file of REFUSING) {
     const h = handlers.find((x) => script(x) === file);
     // Each gate's own word added, so the line reaches the missing-script check (a line the gate passes never did).
     const gated = (c) => (file.includes('heredoc') ? `${c} <<EOF` : file.includes('kill') ? `${c} pkill` : `${c} git`);
@@ -323,7 +315,7 @@ test('a refusing guard whose script is missing refuses with a reason, but lets k
   const kg = handlers.find((x) => script(x) === 'scripts/kill-guard.mjs');
   for (const c of ['pkill -9 -f User', 'killall node']) assert.equal(missingScriptRuns(kg, c).status, 2, c);
   // A gate word makes any line fail the check, so the check itself is cut out of each wrapper and run on the bare lines.
-  for (const file of SH_REFUSING) {
+  for (const file of REFUSING) {
     const h = handlers.find((x) => script(x) === file);
     const check = h.args[1].match(/\[ -f "\$1" \] \|\| \{.*?exit 2; \};/)[0];
     const only = { ...h, args: ['-c', `input=$(cat); ${check} exit 0`, ...h.args.slice(2)] };

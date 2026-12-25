@@ -37,6 +37,7 @@ import { readJson, readStdin } from './lib/io.mjs';
 import { dataDir, home, pluginRoot, real, under } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
 import { GRANTS_FILE, grantsOf, isClaudeExe, liveGrants, neverWhy, pid1Why, processOf, record, sameProcess, winWhy } from './lib/kill-grant.mjs';
+import { powershellAnswer } from './powershell-guard.mjs';
 import { CODE, CODE_ATTACHED, codeWords, INTERP, SCRIPT, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
@@ -740,6 +741,11 @@ export function killPid(command, { session, agent, D = dataDir(), uid = process.
 
 if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   const input = await readStdin({ strict: true }); // input it cannot read refuses (onFailure block)
+  // A PowerShell call comes here on Windows alone, whatever it names (hooks.json); no guard reads that shell.
+  if (input?.tool_name === 'PowerShell') {
+    if (WIN) console.log(JSON.stringify(powershellAnswer(input)));
+    process.exit(0);
+  }
   const command = input?.tool_input?.command;
   if (typeof command !== 'string') process.exit(0);
   const { why, rule } = checkWhy(command);

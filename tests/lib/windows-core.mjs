@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
 
 // node flags under which a script takes this machine for Windows, for what a guard reads from the words alone.
-export const AS_WINDOWS = ['--import', "data:text/javascript,Object.defineProperty(process,'platform',{value:'win32'})"];
+export const AS_WINDOWS = ['--import', "data:text/javascript,Object.defineProperties(process, Object.getOwnPropertyDescriptors({ platform: 'win32' }))"];
 
 // The groups run side by side in CI, one job each.
 export const GROUPS = {
