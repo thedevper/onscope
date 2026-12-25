@@ -11,6 +11,7 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson } from './lib/io.mjs';
+import { grantRefusal } from './lib/master.mjs';
 import { configDir, dataDir } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
 import { transcriptFile } from './lib/wake.mjs';
@@ -47,6 +48,9 @@ const ends = (r) => hhmm(Date.parse(r.at) + GRANT_MS);
 const label = (r) => `pid ${r.pid} (uid ${r.uid}, started ${r.start} UTC): ${r.command.slice(0, 200)}`;
 
 const masterSid = () => {
+  // Any session: a recorded session is told so, not to restart a master it is not.
+  const no = grantRefusal(D, process.env, readJson);
+  if (no) fail(no);
   const sid = readJson(join(D, 'master-session.json'))?.sessionId;
   if (typeof sid !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(sid)) fail(`the master has not recorded its session id (${join(D, 'master-session.json')}): restart the master, then run this again`);
   return sid;

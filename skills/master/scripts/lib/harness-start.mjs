@@ -17,7 +17,7 @@ import { agy, summarize } from '../../../../scripts/harness/agy.mjs';
 import { OWN_BRANCH } from '../../../../scripts/harness/agy-policy.mjs';
 import { SANDBOX_EXEC } from '../../../../scripts/harness/agy-sandbox.mjs';
 import { configRefusal } from '../../../../scripts/harness/git-config.mjs';
-import { MASTER_BOX, send } from '../../../../scripts/lib/inbox.mjs';
+import { boxOf, send } from '../../../../scripts/lib/inbox.mjs';
 import { dataDir, real, under } from '../../../../scripts/lib/paths.mjs';
 import { parseStarts, psStartArgv, sameStart } from '../../../../scripts/lib/proc.mjs';
 import { readRegistry, updateRegistry } from '../registry.mjs';
@@ -233,7 +233,7 @@ async function supervise(name, run) {
   const { state, text } = outcome({ w, summary, stopped, tail: err.trim().split('\n').slice(-3).join(' ').slice(0, 300) });
   // The report first: an entry that says it ended with no report would hide the run from the watch. The run id stands
   // where a session's id would, so --inbox shows the report as this worker's own.
-  send(dataDir(), MASTER_BOX, { from: name, text, session: run, ...(state === 'done' ? {} : { kind: 'blocked' }) });
+  send(dataDir(), boxOf(dataDir(), w), { from: name, text, session: run, ...(state === 'done' ? {} : { kind: 'blocked' }) });
   setEntry(name, run, { state, ...(summary?.usage ? { usage: counts(summary.usage) } : {}) });
 }
 

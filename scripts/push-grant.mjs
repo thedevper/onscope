@@ -13,6 +13,7 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson } from './lib/io.mjs';
+import { grantRefusal } from './lib/master.mjs';
 import { configDir, dataDir } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
 import { transcriptFile } from './lib/wake.mjs';
@@ -57,6 +58,12 @@ const workerOf = (name) => {
 const file = join(D, GRANTS_FILE);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 
+// Any session (docs/design/any-session.md): a grant is proved in the one master's transcript, so a recorded session is
+// told it cannot ask for or give one yet, before anything is written, not to restart a master it is not.
+if (o.ask !== undefined || o.grant !== undefined) {
+  const no = grantRefusal(D, process.env, readJson);
+  if (no) fail(no);
+}
 if (o.ask !== undefined) {
   const w = workerOf(o.ask);
   if (!rest.length) fail('--ask takes the worker and the branches: --ask <worker> <branch>…');

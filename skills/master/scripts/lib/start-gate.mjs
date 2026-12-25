@@ -4,6 +4,9 @@
 // The runner is a process of its own (detached), so the queue outlives the master session that filled it. One that is gone
 // (a reboot, a kill) is started again by the broker's watch (queueWatch), the next queued start, `--starts` or
 // `--inbox master`. It ends with the queue. What came of each start goes to the master's inbox.
+// Any session (docs/design/any-session.md "A queued start"): a start a recorded session queued (`session: true`) is that
+// session's. It runs as its owner, what came of it goes to that session's box, and only that session sees it or takes
+// it out; one whose session no longer runs is not started, and the master is told with its command.
 // The queue never forces a start on low memory: the watch names one that waited TELL_MS, and `--now` starts it at once.
 // Not here: `--fresh` and `--respawn-all`, which replace a session whose memory they give back first.
 // No ps and no memory reading runs under the file's lock: each can take 5 s under load, as long as another start waits
@@ -14,7 +17,7 @@ import { copyFileSync, existsSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { freePct, startRoom } from '../../../../scripts/lib/heavy-slot.mjs';
-import { MASTER_BOX, send } from '../../../../scripts/lib/inbox.mjs';
+import { boxOf, MASTER_BOX, roleOf, send } from '../../../../scripts/lib/inbox.mjs';
 import { readJson, readJsonStrict, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
 import { withLock } from '../../../../scripts/lib/lock.mjs';
 import { dataDir, real } from '../../../../scripts/lib/paths.mjs';
@@ -127,12 +130,15 @@ function spawnRunner() {
 const recorded = () => quiet(() => readJson(join(dataDir(), 'master-session.json'))); // the master's own record
 
 // One start at the gate. { go: true, notes } when it may start now; else { place, waiting, why, notes }, queued.
-// `entry`: { name, priority, argv, cwd, script, mode, owner }, `owner` the id of the session that asks for the start.
-// `now`: the user or --fresh said start it now. A lock still held after its wait is waited for twice more, then throws.
-export function admit(entry, { now = false } = {}) {
+// `entry`: { name, priority, argv, cwd, script, mode, owner, session }, `owner` the id of the session that asks for the
+// start, `session` true when that one is a recorded session (worker.mjs sessionMine), which the runner cannot ask.
+// `now`: the user or --fresh said start it now. `shown`: whether a queued entry is this caller's, so --now never takes
+// out another session's start of the same name. A lock still held after its wait is waited for twice more, then throws.
+export function admit(entry, { now = false, shown = () => true } = {}) {
   const pct = now ? null : freePct();
   const once = () => change((q, running) => {
     const queued = q.entries.find((e) => e.name === entry.name);
+    if (queued && !shown(queued)) throw Object.assign(new Error(`${entry.name} waits in the start queue as another's start`), { waits: true, entry: { ...queued } }); // the caller says whose
     if (now) {
       if (queued?.state === 'starting' && running) throw Object.assign(new Error(`${entry.name} is starting now, from the start queue: --end ${entry.name} once it runs`), { waits: true });
       q.entries = q.entries.filter((e) => e !== queued);
@@ -159,21 +165,27 @@ export function admit(entry, { now = false } = {}) {
   }
 }
 
-// The queue as text, for the master; it starts a runner again when none runs.
-export function describeQueue() {
+// The queue as text, for the master or a recorded session (`shown`: its own entries, each at its place in the whole
+// queue); it starts a runner again when none runs.
+export function describeQueue(shown = () => true) {
   const entries = change((q) => inOrder(q.entries), { wake: true });
-  const lines = entries.map((e, i) => `${i + 1}. ${e.name} (${e.priority}, since ${e.at}${e.state === 'starting' ? ', starting now' : ''}): ${e.why}`);
+  const lines = entries.flatMap((e, i) => (shown(e) ? [`${i + 1}. ${e.name} (${e.priority}, since ${e.at}${e.state === 'starting' ? ', starting now' : ''}): ${e.why}`] : []));
   return `${lines.length ? `starts waiting for free memory and CPU: ${lines.length}\n${lines.join('\n')}` : 'no start waits'}\n`;
 }
 export const resumeQueue = () => existsSync(queueFile()) && change(() => {}, { wake: true });
 
-// 'gone' when it was taken out, 'starting' when the runner is on it already, 'none' when it does not wait.
-export const unqueue = (name) => change((q, running) => {
+// { was, entry }: 'gone' when it was taken out, 'starting' when the runner is on it already, 'none' when it does not
+// wait, 'theirs' when it is another's (`shown`) and stays; `entry` as it waited.
+export const unqueue = (name, shown = () => true) => change((q, running) => {
   const e = q.entries.find((x) => x.name === name);
-  if (e?.state === 'starting' && running) return 'starting';
+  const entry = e && { ...e };
+  if (e && !shown(e)) return { was: 'theirs', entry };
+  if (e?.state === 'starting' && running) return { was: 'starting', entry };
   q.entries = q.entries.filter((x) => x !== e);
-  return e ? 'gone' : 'none';
+  return { was: e ? 'gone' : 'none', entry };
 });
+// A queued start's command, to run again.
+export const commandOf = (e) => JSON.stringify([e.script, ...e.argv]);
 
 // For the broker's watch, as [key, line] pairs: each call starts a runner that is gone again, and names a runner that does
 // not stay up, a queue that cannot be used twice running, and each start that has waited TELL_MS.
@@ -193,7 +205,7 @@ export function queueWatch() {
     revived = q.waits && !q.running ? revived + 1 : 0;
     return [
       ...(revived >= 3 ? [['start-queue-runner', 'the start queue\'s runner does not stay up, so no queued start starts by itself: run worker.mjs --starts, then start each one with --now']] : []),
-      ...q.entries.filter((e) => Date.now() - Date.parse(e.at) >= TELL_MS).map((e) => [`start-late:${e.id}`, `${e.name} has waited in the start queue since ${e.at}: ${e.why}. It still starts by itself once there is room; tell the owner: the same start command with --now starts it at once, worker.mjs --unqueue ${e.name} takes it out`]),
+      ...q.entries.filter((e) => Date.now() - Date.parse(e.at) >= TELL_MS).map((e) => [`start-late:${e.id}`, `${e.name} has waited in the start queue since ${e.at}: ${e.why}. It still starts by itself once there is room; tell the owner: the same start command with --now starts it at once, worker.mjs --unqueue ${e.name} takes it out${e.session !== true ? '' : ownerLost(e) ? ` (session ${e.owner} queued it and is gone, so the master takes it out, and it is not started)` : ` (session ${e.owner} queued it, and only that session runs either)`}`]),
     ];
   };
 }
@@ -206,11 +218,36 @@ function ownerOf(e) {
   return e.ownerRecorded && typeof now === 'string' && now ? now : e.owner;
 }
 const withMaster = (argv, sid) => (sid ? argv.map((a, i) => (a.startsWith('--master=') ? `--master=${sid}` : argv[i - 1] === '--master' ? sid : a)) : argv);
+// Whether `e` starts as a recorded session's own: one queued it, and by the one identity rule (inbox.mjs roleOf) it is
+// one still. A session that became the one master since has its start run as the master's.
+const asSession = (e) => e.session === true && roleOf(dataDir(), e.owner) === 'session';
+// Why a recorded session's start is not started, or '': its session no longer runs (it ended, or /clear gave it a new
+// id) or hands no work on any more (a worker now, or its record is gone), so no one would read its worker's report.
+function ownerLost(e) {
+  if (e.session !== true) return '';
+  const role = roleOf(dataDir(), e.owner);
+  if (role === 'master') return '';
+  const why = role !== 'session' ? 'hands no work on any more' : liveSessions().some((s) => s.sessionId === e.owner) ? '' : 'no longer runs (it ended, or /clear gave it a new id)';
+  return why && `session ${e.owner}, which queued it, ${why}, so no session would read its worker's reports: it was not started`;
+}
 // The runner's own environment is that of whichever session started it: the start gets its owner's id, and the master's
-// variable, which a desktop master has not and worker.mjs takes from any master.
+// variable, which a desktop master has not and worker.mjs takes from any master. A recorded session's start gets none
+// of the master's: worker.mjs reads who it is from the queue file (queuedStart), never from a variable.
 function envFor(e, sid) {
   const { CLAUDE_CODE_SESSION_ID: _, ...env } = process.env;
-  return { ...env, ...(sid ? { CLAUDE_CODE_SESSION_ID: sid } : {}), ONSCOPE_MASTER: real(dataDir()), [QUEUED_VAR]: e.mode };
+  if (asSession(e)) for (const k of ['ONSCOPE_MASTER', 'ONSCOPE_CWD']) delete env[k];
+  else env.ONSCOPE_MASTER = real(dataDir());
+  return { ...env, ...(sid ? { CLAUDE_CODE_SESSION_ID: sid } : {}), [QUEUED_VAR]: e.mode };
+}
+// For worker.mjs in a start the runner runs: the queue's entry of this start, or null. The proof is the queue file's
+// own, which only the runner and a start at the gate write: the entry under `name` is being started now, by the runner
+// the file names, and that runner is this process's parent: by its pid, and by its recorded start time when ps reads
+// one (a parent whose pid a dead runner had is no runner). An environment variable any process may set proves nothing.
+export function queuedStart(name) {
+  const q = readJson(queueFile());
+  if (q?.runner?.pid !== process.ppid || !Array.isArray(q.entries)) return null;
+  if (sameStart(process.ppid, q.runner.start, q.runner.start ? readStarts([process.ppid]) : new Map()) === false) return null;
+  return q.entries.find((e) => isEntry(e) && e.name === name && e.state === 'starting') ?? null;
 }
 
 // What the registry holds under `name`: 'runs' (a worker with a session), 'starting' (its start's process runs), 'cut' (a
@@ -281,7 +318,8 @@ export async function runQueue({ pollMs = 10_000 } = {}) {
     if (r.done) return;
     if (r.mail) {
       try {
-        send(D, MASTER_BOX, { from: QUEUE_FROM, ...r.mail });
+        const { box, ...mail } = r.mail;
+        send(D, /^master\.[A-Za-z0-9-]{8,64}$/.test(box) ? box : MASTER_BOX, { from: QUEUE_FROM, ...mail });
       } catch {
         inboxHeld = true; // kept in the file
         continue;
@@ -295,11 +333,16 @@ export async function runQueue({ pollMs = 10_000 } = {}) {
     }
     const { e, notes } = r;
     const held = nameHeld(e.name);
+    const lost = ownerLost(e);
     const did = held === 'runs' ? { ok: true, text: `a worker named ${e.name} is registered already, so its queued start was dropped` }
-      : held ? { ok: false, text: `a start under the name ${e.name} was cut off before it bound a session: --bind ${e.name} to its session, or --end ${e.name}` } : await runStart(e);
+      : held ? { ok: false, text: `a start under the name ${e.name} was cut off before it bound a session: --bind ${e.name} to its session, or --end ${e.name}` }
+      : lost ? { ok: false, text: lost } : await runStart(e);
+    // To its session's box while that one is a recorded session that runs, else the master's (inbox.mjs boxOf, as a
+    // report). Read after the start, which takes minutes: its owner may be the master by now, or gone.
+    const box = boxOf(D, { master: e.session === true && !ownerLost(e) ? e.owner : null });
     const by = `queued since ${e.at}${notes.length ? `; ${notes.join('; ')}` : ''}`;
-    const mail = did.ok ? { text: `${e.name} left the start queue (${by}): ${did.text}`, kind: 'note' }
-      : { text: `${e.name} left the start queue but did not start (${by}): ${did.text}\nIts command, to run again once that is settled: ${JSON.stringify([e.script, ...e.argv])}`, kind: 'blocked' };
+    const mail = { ...(box !== MASTER_BOX && { box }), ...(did.ok ? { text: `${e.name} left the start queue (${by}): ${did.text}`, kind: 'note' }
+      : { text: `${e.name} left the start queue but did not start (${by}): ${did.text}\nIts command, to run again once that is settled: ${commandOf(e)}`, kind: 'blocked' }) };
     // In one write: a runner that ends before it tries again and finds the name registered, so a start is never lost.
     await sure((q) => {
       q.entries = q.entries.filter((x) => x.id !== e.id);

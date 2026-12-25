@@ -21,7 +21,7 @@ import { constants } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { checkAdapter, inboxSendTo, MASTER_BOX } from './adapter.mjs';
+import { boxOfName, checkAdapter, inboxSendTo } from './adapter.mjs';
 import { decide } from './agy-policy.mjs';
 import { profile, SANDBOX_EXEC } from './agy-sandbox.mjs';
 import { dataDir } from '../lib/paths.mjs';
@@ -254,8 +254,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const summary = summarize(o.name, run);
   process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
   if (o.report) {
-    const m = agy.send(dataDir(), MASTER_BOX, { from: o.name, text: `agy run ${summary.ok ? 'done' : 'failed'} (${summary.status}${summary.denied.length ? `, denied: ${summary.denied.join('; ').slice(0, 200)}` : ''}), ${summary.minutes} min: ${summary.response.slice(0, 400)}` });
-    process.stdout.write(`report ${m.id} is in the master's inbox\n`);
+    const m = agy.send(dataDir(), boxOfName(dataDir(), o.name), { from: o.name, text: `agy run ${summary.ok ? 'done' : 'failed'} (${summary.status}${summary.denied.length ? `, denied: ${summary.denied.join('; ').slice(0, 200)}` : ''}), ${summary.minutes} min: ${summary.response.slice(0, 400)}` });
+    process.stdout.write(`report ${m.id} is in the inbox of the session that started ${o.name} (the master's, or a recorded session's own)\n`);
   }
   process.exit(summary.ok ? 0 : 1);
 }

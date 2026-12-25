@@ -118,7 +118,7 @@ import { checksBlock } from '../../../scripts/lib/tested-trees.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { isModel, MODEL_HINT } from '../../../scripts/lib/model.mjs';
 import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
-import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SESSION_ID } from '../../../scripts/lib/master.mjs';
+import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, namedWorkers, noBackslash, quote, SESSION_ID, sessionBox, sessionPage, sessionRecordFile, sessionRefusal, WORKER_OWN } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
@@ -144,7 +144,7 @@ import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { addedLines, askTask, beyondYes, datedBack, holdTask, isAbout, isAnswer, joinTask, laterAnswer, landTask, prsIn, putBack, READY_FILE, startTask, voidRow, wordOn, SHIP_DAYS, SHIP_MS, SHIP_YES, shipOrder, shipQuestion, takesShipBack } from './lib/ship.mjs';
 import { samePr, setTeammateRows, TEAMMATE_FILE, teammateRows, teammateView } from './lib/teammate.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
-import { admit, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, resumeQueue, unqueue } from './lib/start-gate.mjs';
+import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, queuedStart, resumeQueue, unqueue } from './lib/start-gate.mjs';
 import { familyOf, processes, sortLeftovers, stopLeftovers } from './lib/leftovers.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
@@ -157,7 +157,7 @@ import { canMergePush } from '../../../scripts/lib/merge-push.mjs';
 import { githubRemote } from './lib/remote-host.mjs';
 import { ruleForGo, setRule, showRule } from './lib/project-rule.mjs';
 import { ghRead, GO_MS, JUDGED, mergeOf, readChecks, recordRun, requiredChecks, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
-import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
+import { batchText, boxOf as boxOfIn, dropSession, foldMaster, inboxFile, MASTER_BOX, roleOf, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
 let failNote = '';
@@ -482,7 +482,7 @@ try {
     allowPositionals: true,
     options: Object.fromEntries(
       ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }]]),
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -633,7 +633,7 @@ if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0] && !(k === 'kind' && boxCmds[0] === 'report'));
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = !shipCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'];
+const master = !shipCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'] && !o['session-master'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -973,7 +973,126 @@ function fitSkills(repoDir, roleId) {
   return names.size ? `**Skills that fit this repo:** ${[...names].join(', ')}. Use each where it fits.\n${api}` : api;
 }
 
+// Any session (docs/design/any-session.md): the Claude Code session file of the claude this command runs under.
+// With that claude's command line, the second signal of a headless or background one (master.mjs sessionRefusal), and
+// `why` when there is no file to read, so the refusal says the true reason.
+function ownInteractive() {
+  const proc = masterProcess();
+  if (!proc) return { why: 'no claude process is found above this command (a shell outside Claude Code, or ps could not be read)' };
+  return { self: liveSessions(CFG).find((x) => x.pid === proc.pid), argv: proc.argv };
+}
+// Why this is no session to record, or '', and its session file.
+function ownRefusal() {
+  const own = quiet(() => ownInteractive(), { why: 'the claude process above this command could not be read' });
+  // A background session or a worker is said first (its environment); then no process, then what the file says.
+  const no = sessionRefusal(process.env, own.self, own.argv);
+  return { self: own.self, no: own.why && !process.env.CLAUDE_JOB_DIR && !process.env.ONSCOPE_CLAIM ? own.why : no };
+}
+// Whether `sid` is a recorded session by the one identity rule (inbox.mjs roleOf: the one master first, then a
+// registered worker, then a session record), read at each use: a record alone does not say so.
+const recorded = (sid) => roleOf(D, sid) === 'session';
+// This session's id when worker.mjs --session-master recorded it, else ''. Looked up once, and only where a record
+// can be: never in a master (ONSCOPE_MASTER), a worker or a background session, whatever file is there. The session
+// file is checked here too, at the read and not only when the record was written: a headless resume of a recorded id
+// (`claude -p --resume <id>`) is not that session, nor is one that became the master or a worker since.
+// A start the start queue's runner runs for a recorded session has no claude above it: it is its owner by the queue
+// file's own entry (lib/start-gate.mjs queuedStart), and by the same identity rule on the owner's id.
+let mineIs;
+function sessionMine() {
+  if (mineIs !== undefined) return mineIs;
+  mineIs = '';
+  const queued = process.env[QUEUED_VAR] && typeof o.name === 'string' ? quiet(() => queuedStart(o.name), null) : null;
+  if (queued?.session === true) return (mineIs = recorded(queued.owner) ? queued.owner : '');
+  if (process.env.ONSCOPE_MASTER || process.env.CLAUDE_JOB_DIR || process.env.ONSCOPE_CLAIM || !existsSync(join(D, 'masters'))) return mineIs;
+  const { self, no } = ownRefusal();
+  if (!no && recorded(self.sessionId)) mineIs = self.sessionId;
+  return mineIs;
+}
+// The master's record as this session reads it: its own when it is a recorded session, else the one master's. So
+// --approve proves the owner's yes in this session's transcript, and --go and --land name this session.
+const masterRecordFile = () => (sessionMine() ? sessionRecordFile(D, sessionMine()) : join(D, 'master-session.json'));
+// The inbox box worker `w` reports to: its own session's when a recorded session started it, else the master's.
+const boxOf = (w) => boxOfIn(D, w);
+// The one master: started with the master settings, or the recorded desktop master (#591).
+function oneMaster() {
+  if (process.env.ONSCOPE_MASTER === D) return true;
+  const own = ownSession();
+  return desktopMaster(quiet(() => readJson(join(D, 'master-session.json'))), own.sid, own.home);
+}
+// Whether `sid` is a recorded session that no longer runs (it ended, or /clear gave it a new id); each id looked up
+// once. What is such a session's (a worker, an ask) is shown to the one master, so nothing is hidden from everybody.
+const goneIs = new Map();
+let liveNow;
+function sessionGone(sid) {
+  if (!goneIs.has(sid)) goneIs.set(sid, recorded(sid) && !(liveNow ??= liveSessions(CFG)).some((x) => x.sessionId === sid));
+  return goneIs.get(sid);
+}
+// An ask under the name master (--ship-ask, the master's own --ask) is its asker's, the `master` id it carries: a
+// recorded session sees and answers its own, every other caller those of no recorded session that still runs.
+const askShown = (r) => (sessionMine() ? r.master === sessionMine() : !recorded(r.master) || sessionGone(r.master));
+// A start that waits in the start queue is its asker's the same way (--starts, --unqueue, --end, --now). Who this
+// session is and which sessions run are read here, before the queue's lock is taken: no ps runs under it.
+// The one master's are its own and those of a session that is gone; any other caller's (an unrecorded session, a
+// worker) are none.
+function startShown() {
+  const mine = sessionMine();
+  const one = !mine && oneMaster();
+  if (one && existsSync(join(D, 'masters'))) liveNow ??= liveSessions(CFG);
+  return (e) => (mine ? e.session === true && e.owner === mine : one && (e.session !== true || !recorded(e.owner) || sessionGone(e.owner)));
+}
+// The refusal for a waiting start that is not this caller's: who takes it out.
+function startTheirs(name, e) {
+  const who = e.session !== true ? "the onscope master's start: only the master takes it out or starts it now"
+    : !recorded(e.owner) || sessionGone(e.owner) ? `the start of session ${e.owner}, which is gone (it ended, /clear gave it a new id, or it hands no work on any more): the onscope master takes it out (--unqueue ${name}), and it is not started`
+      : `the start of session ${e.owner}, which still runs: only that session takes it out or starts it now`;
+  return `${name} waits in the start queue as ${who}. Nothing was done; tell the owner in one line`;
+}
+// What the master is told when it takes a gone session's start out: whose it was, and its command.
+const startTaken = (e) => (e?.session === true ? `. It was the start of session ${e.owner}, which is gone. Its command, to run again as the master's: ${commandOf(e)}` : '');
+// Whether this command runs in worker `w`'s own session: by its id (the registry's, or the last live one the pane
+// listed), or in its worktree; one whose start bound no session yet, as a background or claimed session. A folder is no
+// proof for a session that hands work on: a recorded session (by its record, whatever runs it now) or the master whose
+// Bash folder is in another's worker's worktree would report and read as that worker, and --approved would spend its yes.
+function ownSessionOf(w) {
+  const me = ownSession().sid;
+  if (me && [w.session, lastLive(lastLiveIds(), w)].includes(me)) return true;
+  if (sessionMine() || recorded(me) || oneMaster()) return false;
+  if (typeof w.worktree === 'string' && quiet(() => under(CWD, real(w.worktree)), false)) return true;
+  return !w.session && Boolean(process.env.CLAUDE_JOB_DIR || process.env.ONSCOPE_CLAIM);
+}
+// A worker belongs to the session that started it: with several sessions open none acts on another's, the one master on
+// none of a recorded session's, and a session on none of the master's. One check for every command, before any runs:
+// each option whose value is a registered worker's name (master.mjs namedWorkers: every string option but the listed
+// reads and texts, so a new command is refused here until it is classed) is refused unless this session reads that
+// worker's box, or is the worker itself on a command a worker runs on its own name (WORKER_OWN). Until a session's
+// workers can be taken over (docs/design/any-session.md, PR 4), the one master may act on a worker whose session no
+// longer runs (ended, or /clear gave it a new id), so none is left that no session can end or land.
+// With no session ever recorded (no D/masters) every worker is the master's, and nothing here runs, as before any
+// session; the registry is read only for a command that names a worker, and never for a read of the master's inbox.
+function ownWorkersOnly() {
+  const named = namedWorkers(o).filter((x) => !(x.opt === 'inbox' && x.name === MASTER_BOX));
+  if (!named.length || !existsSync(join(D, 'masters'))) return;
+  const reg = readRegistry().workers ?? [];
+  for (const { opt, name } of named) {
+    const w = reg.find((x) => x?.name === name);
+    if (!w) continue;
+    const box = boxOf(w);
+    const mine = sessionMine();
+    if (box === (mine ? sessionBox(mine) : MASTER_BOX)) continue;
+    if (WORKER_OWN.includes(opt) && ownSessionOf(w)) continue;
+    const gone = sessionGone(w.master);
+    if (gone && oneMaster()) continue;
+    const whose = box === MASTER_BOX ? 'the onscope master started it, and only the master' : gone ? `session ${w.master} started it and no longer runs (it ended, or /clear gave it a new id), so until a session can take its workers over only the onscope master` : `session ${w.master} started it and still runs, and only that session`;
+    throw new Error(`${name} is not this session's worker: ${whose} wakes it, answers it, approves for it, changes it, ends it and lands it. Nothing was done (--${opt}); tell the owner in one line`);
+  }
+}
+
+// A session that ran --session-master and is the one master now reads one box under one record (inbox.mjs foldMaster):
+// here for whichever command runs first, since a desktop master has no start hook that knows it. A failure changes
+// nothing: the identity rule alone already gives it the master's box, and the next command tries again.
+if (existsSync(join(D, 'masters'))) quiet(() => foldMaster(D));
 try {
+  ownWorkersOnly();
   if (o['master-settings']) {
     // #1113: a worker ran --master-settings in its own worktree, and every master call was refused after. A registered
     // worker's session or worktree (a folder below it too) never writes them. The master session itself (its id the
@@ -1011,9 +1130,13 @@ try {
     // A desktop master (#591) has no ONSCOPE_MASTER: its record in D/master-session.json names this session and folder,
     // read from the same source the open wrote them from.
     const own = process.env.ONSCOPE_MASTER === D ? { home: CWD } : ownSession();
-    if (own.sid !== undefined && !desktopMaster(quiet(() => readJson(join(D, 'master-session.json'))), own.sid, own.home)) throw new Error(`this is not an onscope master session. ${redo()}`);
-    if (typeof recorded !== 'string' || !isAbsolute(recorded) || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(recorded))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
-    if (own.home !== recorded) throw new Error(`the master runs in ${own.home}, not the folder recorded in ${settingsFile} (${recorded}). ${redo(process.env.ONSCOPE_MASTER === D)}`);
+    // Any session: a recorded session needs no settings file and no master folder, and its workers are its own.
+    const mine = own.sid !== undefined && sessionMine();
+    if (mine && o.master && o.master !== mine) throw new Error(`--master ${o.master} is not this session (${mine}): a session starts and answers only its own workers; leave --master out`);
+    if (mine) o.master = mine;
+    if (!mine && own.sid !== undefined && !desktopMaster(quiet(() => readJson(join(D, 'master-session.json'))), own.sid, own.home)) throw new Error(`this is not an onscope master session. In an interactive session the owner types in, run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --session-master once, then this again. ${redo()}`);
+    if (!mine && (typeof recorded !== 'string' || !isAbsolute(recorded) || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(recorded)))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
+    if (!mine && own.home !== recorded) throw new Error(`the master runs in ${own.home}, not the folder recorded in ${settingsFile} (${recorded}). ${redo(process.env.ONSCOPE_MASTER === D)}`);
     notInstalled();
     checkNode();
     if (stale.length) process.stderr.write(`onscope worker: note: ${settingsFile} still records ${stale.join(', ')}; onscope finds these tools on PATH now, so they were ignored. ${redo()}\n`);
@@ -1227,12 +1350,15 @@ async function respawnAll() {
   // session that still runs: not this one (its own id, else the one master-session.json records: with two masters on one
   // data folder that file names only one of them), so a worker left on an ended master's id (a handoff that did not run)
   // is still respawned, as is one that names no master.
-  const me = [ownSession().sid || quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null)].filter(Boolean).map((x) => sessionSlug(x));
+  const me = [ownSession().sid || quiet(() => readJson(masterRecordFile())?.sessionId, null)].filter(Boolean).map((x) => sessionSlug(x));
   const running = new Set(liveSessions(CFG).map((x) => sessionSlug(x.sessionId)));
   const bg = (readRegistry().workers ?? []).filter((w) => w.kind === 'bg' && w.session);
-  const theirs = (w) => typeof w.master === 'string' && !me.includes(sessionSlug(w.master)) && running.has(sessionSlug(w.master));
+  // Any session (round 2 on PR #1359): a recorded session respawns only the workers it started (those that report to its
+  // box), never the master's, also with the master closed; the master none of a recorded session's that still runs.
+  const mine = sessionMine();
+  const theirs = (w) => (mine ? boxOf(w) !== sessionBox(mine) : typeof w.master === 'string' && !me.includes(sessionSlug(w.master)) && running.has(sessionSlug(w.master)));
   const reg = bg.filter((w) => !theirs(w));
-  const others = bg.filter(theirs).map((w) => `${w.name}: another master's (session ${w.master}, running): not respawned\n`).join('');
+  const others = bg.filter(theirs).map((w) => `${w.name}: ${mine ? (boxOf(w) === MASTER_BOX ? "the onscope master's worker, not this session's" : `session ${w.master}'s worker, not this session's`) : `another master's (session ${w.master}, running)`}: not respawned\n`).join('');
   const live = await liveOf(reg);
   if (!live.read) fail('claude agents --json could not be read, so no running worker can be told apart: nothing was respawned');
   const claude = need('claude');
@@ -1342,7 +1468,8 @@ async function readInbox(name) {
   };
   const read = [];
   try {
-    takeInbox(D, name, { session: ownSession().sid || undefined, deliver });
+    // A recorded session reads its own box as `master`: only its own workers report there.
+    takeInbox(D, name === MASTER_BOX && sessionMine() ? sessionBox(sessionMine()) : name, { session: ownSession().sid || undefined, deliver });
   } catch (err) {
     fail(`could not read ${name === MASTER_BOX ? "the master's" : `${name}'s`} inbox: ${String(err.message).split('\n')[0].slice(0, 200)}; nothing was marked read, run it again`);
   }
@@ -1368,11 +1495,22 @@ async function report(name, words) {
     text = Buffer.concat(chunks).toString('utf8');
   }
   if (words.length !== 1 || !text.trim()) fail('--report takes the worker and one quoted report, or - to read it from stdin: --report <worker> "<report>"');
+  const owner = reg.find((x) => x.name === name);
+  const box = boxOf(owner);
   let m;
   try {
-    m = sendInbox(D, MASTER_BOX, { from: name, text, session: ownSession().sid || undefined, kind: o.kind === 'done' ? undefined : o.kind });
+    m = sendInbox(D, box, { from: name, text, session: ownSession().sid || undefined, kind: o.kind === 'done' ? undefined : o.kind });
   } catch (err) {
-    fail(`could not put the report in the master's inbox (${String(err.message).split('\n')[0].slice(0, 200)}); send it with SendMessage to "${MASTER_NAME}" instead`);
+    fail(box === MASTER_BOX ? `could not put the report in the master's inbox (${String(err.message).split('\n')[0].slice(0, 200)}); send it with SendMessage to "${MASTER_NAME}" instead` : `could not put the report in the inbox of the session that started you (${owner.master}): ${String(err.message).split('\n')[0].slice(0, 200)}; nothing was sent, run it again`);
+  }
+  // Any session: the session that started this worker has no fixed name. Its inbox holds the report until it reads it;
+  // the nudge goes by its name only when one live session carries it, else none is sent.
+  if (box !== MASTER_BOX) {
+    const live = liveSessions(CFG);
+    const to = live.find((x) => x.sessionId === owner.master)?.name;
+    const nudge = typeof to === 'string' && /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$/.test(to) && live.filter((x) => x.name === to).length === 1;
+    process.stdout.write(`report ${m.id} is in the inbox of the session that started you (${owner.master}), which reads it with worker.mjs --inbox ${MASTER_BOX}. ${nudge ? `Nudge it with SendMessage to "${to}", word for word: Report ${m.id} from ${name} waits in your inbox: read it with worker.mjs --inbox ${MASTER_BOX}` : 'It has no name of its own to send to, or is not running: send no nudge'}\n`);
+    process.exit(0);
   }
   // #1278: one wake per report: the master's running watch names it, so the nudge would be a second one.
   if (watchRuns(D)) {
@@ -1425,7 +1563,7 @@ const USED_FILE = 'approvals-used.jsonl'; // #994: one line per allow a worker r
 const SCOPE_EVENTS_FILE = 'scope-events.jsonl'; // one line per --scope that changed a worker's owns or shares (#659)
 function asksOf(w, within = RELAY_MS) {
   const now = Date.now();
-  const mine = new Map(transcriptEntries(join(D, ASKS_FILE)).filter((r) => r?.worker === w.name && typeof r.what === 'string' && r.id === questionId(r.what)).map((r) => [r.id, r]));
+  const mine = new Map(transcriptEntries(join(D, ASKS_FILE)).filter((r) => r?.worker === w.name && typeof r.what === 'string' && r.id === questionId(r.what) && (w.name !== MASTER_BOX || askShown(r))).map((r) => [r.id, r]));
   return [...mine.values()].filter((r) => now - Date.parse(r.at) < (r.ship ? SHIP_ASK_MS : within) && !(Date.parse(lastDecision(D, w.name, r.id)?.at) >= Date.parse(r.at)));
 }
 // #1122: when question `id` was last asked: its thread stamp `stamp`, or the master's open --ask of it when that is
@@ -1469,7 +1607,13 @@ const dayTime = (t) => {
 };
 function pendingList() {
   const all = queued(D);
-  const lines = withMaster(readRegistry().workers ?? []).flatMap((w) => pendingOf(w, all));
+  // Any session: a recorded session lists its own workers' and its own asks under the name master (asksOf) only; the
+  // one master (a desktop one too) none of a recorded session's that still runs, and those of one that is gone, which
+  // it alone may act on. A worker looking up its own id (any other caller) reads all, as before.
+  const reg = readRegistry().workers ?? [];
+  const mine = sessionMine();
+  const shown = withMaster(mine ? reg.filter((w) => boxOf(w) === sessionBox(mine)) : oneMaster() ? reg.filter((w) => boxOf(w) === MASTER_BOX || sessionGone(w.master)) : reg);
+  const lines = shown.flatMap((w) => pendingOf(w, all));
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
   process.exit(0);
 }
@@ -1884,6 +2028,10 @@ function goTarget(w, rev) {
 // #1364: --rule-set <repo folder> ['<JSON>'] (lib/project-rule.mjs).
 function ruleSet(path, [json, ...more]) {
   if (more.length) fail('--rule-set takes the repo folder and one JSON object in quotes: nothing was changed');
+  // Any session: a project's rule is every session's, and it stands in for the owner's answer on each later go there
+  // (the master's workers too), so a recorded session, which is not the master, does not write one. It reads the rule
+  // and the trigger files, and its own --go follows the rule or, with none, takes --deploys as before there were rules.
+  if (json !== undefined && sessionMine()) fail(`a project's merge and deploy rule is set from the onscope master, and this session hands work to workers by its own record (worker.mjs --session-master), so it is not the master: nothing was changed. Here it reads the rule (--rule ${JSON.stringify(path)}) and the trigger files (--rule-set ${JSON.stringify(path)} with no JSON), and --go on its own worker follows the rule, or with none takes --deploys. Tell the owner in one line: the rule is set from the onscope master`);
   const sid = recordedMaster();
   process.stdout.write(setRule({ D, path, json, declared: (repo) => Boolean(mergeOf(repo, configOf(brokerConfig()).merges)), master: sid }));
   process.exit(0);
@@ -1914,7 +2062,7 @@ async function go(name, [rev, ...more]) {
   // #1364: with no --deploys the project's rule names the way to go, and that way makes its own checks below.
   const rule = ruleForGo({ D, w, github: here.github, said: o.deploys, target, command: `node ${WORKER_CMD}` });
   if (rule.why) fail(`no go: ${plain(rule.why)}`);
-  if (rule.note) process.stderr.write(`onscope worker: note: ${plain(rule.note)}\n`);
+  if (rule.note) process.stderr.write(`onscope worker: note: ${plain(rule.note)}${sessionMine() ? ' (from the onscope master: a session does not set the rule)' : ''}\n`);
   if (rule.deploys) {
     o.deploys = rule.deploys;
     o.send ??= rule.send;
@@ -1937,7 +2085,7 @@ async function go(name, [rev, ...more]) {
   // #1134: a worker moved to another branch than the one it was started on: the go names that branch, and the broker
   // lets the merge push of that branch (and of no other) through on it.
   const moved = typeof w.branch === 'string' && w.branch !== branch;
-  const rec = { at: began, worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, ...here, head, ...((moved || pr) && { branch }), into, ...(pr && { pr }), ...(into === 'main' && !pushes && { push: false }), deploys, ...(asked.length && { asks: asked.map((s) => s.x.id) }), ...(deploys === SHIP && { ship: early.ship.id, ...(hits.length && { hits }), ...(o.seen && { seen: o.seen.trim() }) }), ...(yesAt && { yesAt }), ...(sameAs && { sameAs }), ...(rule.deploys && { rule: rule.at }), by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
+  const rec = { at: began, worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, ...here, head, ...((moved || pr) && { branch }), into, ...(pr && { pr }), ...(into === 'main' && !pushes && { push: false }), deploys, ...(asked.length && { asks: asked.map((s) => s.x.id) }), ...(deploys === SHIP && { ship: early.ship.id, ...(hits.length && { hits }), ...(o.seen && { seen: o.seen.trim() }) }), ...(yesAt && { yesAt }), ...(sameAs && { sameAs }), ...(rule.deploys && { rule: rule.at }), by: 'master', via: 'master', master: quiet(() => readJson(masterRecordFile())?.sessionId, null) ?? null };
   // #1278: for --land, once the head itself is on the default branch: where the PR's change starts, as last fetched.
   const mergeBase = quiet(() => git(['-C', w.worktree, 'merge-base', head, pr ? `origin/${into}` : 'origin/HEAD']), undefined);
   if (mergeBase && mergeBase !== head) rec.mergeBase = mergeBase;
@@ -2295,7 +2443,7 @@ function shipAsk(name, [line, ...more]) {
   const rows = setReady((tasks) => askTask(tasks, w ? seenAt(w) : there, { id, at, line: said, scope: w && scopeGlobs(w), runs: Boolean(w) }));
   // Asked now, so no go from before it carries the merge; dated after the row is written, as in hold().
   withLock(join(D, APPROVALS_FILE), () => recordApproval(D, voidRow(rows.at(-1), { at: new Date().toISOString(), worker: name, asked: true })));
-  appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at, worker: MASTER_BOX, id, what, ship: true, master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
+  appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at, worker: MASTER_BOX, id, what, ship: true, master: quiet(() => readJson(masterRecordFile())?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
   process.stdout.write(`${MASTER_BOX} ${id} question ${what}\nask the owner once, with the plan: AskUserQuestion, its question starting "${MASTER_BOX} (${id})", with the options ${choicesOf(what).map((c) => `"${c}"`).join(', ')}; several workers: one call, one question each. On "${SHIP_YES}": node ${WORKER_SH} --approve ${MASTER_BOX} ${id} allow "${SHIP_YES}". On the other: the same with deny. No answer is a hold: ${w ? name : `start ${name} within the hour (it takes this question with it)`}${w ? ' works on' : ''} and do not ask again.${w ? ` Then run --rebrief ${name}, so it raises no merge question of its own.` : ''}\n`);
   process.exit(0);
 }
@@ -2340,7 +2488,7 @@ function shipYes(w, asked, { pr, branch }) {
 function shipStop(w, x, rec, pr) {
   const since = Date.parse(rec.promptAt);
   const session = lastLive(lastLiveIds(), w) ?? w.session;
-  const sides = [[rec.master, false], [quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null), false], [w.session, true], [session, true], ...(x.sessions ?? []).map((sid) => [sid, true])].filter(([sid], i) => sid || i !== 1);
+  const sides = [[rec.master, false], [quiet(() => readJson(masterRecordFile())?.sessionId, null), false], [w.session, true], [session, true], ...(x.sessions ?? []).map((sid) => [sid, true])].filter(([sid], i) => sid || i !== 1);
   const files = new Map();
   for (const [sid, own] of sides) {
     const at = sid && transcriptOf(sid);
@@ -2443,6 +2591,9 @@ function shipStart(r, sid, repoPath, kept = 'kept at --ship') {
 }
 // --hold <worker>: the owner said wait, in any words: the early yes is off, and so is every go and
 // merge yes from before it. With the reviewed head: its finished PR goes on the ready list and the worker ends. A hold only ever keeps a PR back, so it asks for no proof.
+// Any session: a PR put on the ready list or the teammate list by a recorded session carries that session's id
+// (`master`), so --ready, --ship and --teammates, which name no worker, take a session's own rows only (askShown).
+const heldBy = () => (sessionMine() ? { master: sessionMine() } : {});
 function hold(name, [rev, ...more]) {
   if (more.length) fail('--hold takes the worker, and the reviewed head once its PR is finished: --hold <worker> [<reviewed head>]');
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
@@ -2451,7 +2602,7 @@ function hold(name, [rev, ...more]) {
   const t = rev && goTarget(w, quiet(() => git(['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`]), '') || fail(`${rev} is no commit in ${name}'s worktree`));
   if (t && !t.pr) fail(`${name} has no open PR on GitHub to put on the ready list`);
   const at = new Date().toISOString();
-  const line = t && { worker: name, at, repo: w.repo ?? basename(w.repoPath), github: t.github, pr: t.pr, branch: t.branch, base: t.into, head: t.head, line: plain(t.title ?? '').slice(0, 100), start: startOf(w) };
+  const line = t && { worker: name, at, repo: w.repo ?? basename(w.repoPath), github: t.github, pr: t.pr, branch: t.branch, base: t.into, head: t.head, line: plain(t.title ?? '').slice(0, 100), start: startOf(w), ...heldBy() };
   // An ended worker's task is found by its questions, in each repo that has one.
   const ons = w ? [seenAt(w, t || {})] : [...new Set(rows.map((x) => x.repoPath))].map((repoPath) => ({ repoPath, github: rows.find((x) => x.repoPath === repoPath).github, names: [name], branches: [] }));
   const tasks = setReady((all) => ons.reduce((list, on) => holdTask(list, on, { id: `s-${randomBytes(4).toString('hex')}`, at, scope: w && scopeGlobs(w), ready: line }), all));
@@ -2517,7 +2668,7 @@ async function teammate(name) {
   const held = ready().find((x) => (x.heldAt || x.ready) && sameTask(x, seenAt(w, { branch, pr: Number(p.number) })));
   if (held) no(`its task is held for the owner's word (${held.id} on the ready list), and the two lists are not mixed`);
   if (quiet(() => git(['-C', w.worktree, 'rev-parse', 'HEAD']), '') !== p.head.sha) no(`its worktree is not at the head of PR #${p.number}: push or take in the PR's commits first`);
-  const row = { worker: name, at: new Date().toISOString(), repo: w.repo ?? basename(w.repoPath), repoPath: w.repoPath, github, pr: Number(p.number), branch, base: p.base.ref, title: plain(p.title ?? '').slice(0, 100), opened: p.created_at, start: startOf(w) };
+  const row = { worker: name, at: new Date().toISOString(), repo: w.repo ?? basename(w.repoPath), repoPath: w.repoPath, github, pr: Number(p.number), branch, base: p.base.ref, title: plain(p.title ?? '').slice(0, 100), opened: p.created_at, start: startOf(w), ...heldBy() };
   setTeammateRows(D, (rows) => [...rows.filter((x) => !samePr(x, row)), row]);
   process.stdout.write(`${name}'s PR #${row.pr} waits on a teammate (${join(D, TEAMMATE_FILE)}); --teammates lists it\n`);
   reportAndEnd(name);
@@ -2526,7 +2677,7 @@ async function teammate(name) {
 function teammatesList() {
   const workers = readRegistry().workers ?? [];
   const sid = process.env.CLAUDE_CODE_SESSION_ID;
-  const { lines, gone } = teammateView(teammateRows(D), {
+  const { lines, gone } = teammateView(teammateRows(D).filter(askShown), {
     read: (r) => pullNow(r, true),
     clean: plain,
     start: (r) => (workers.some((w) => w.name === r.worker && w.repoPath === r.repoPath) ? `${plain(r.worker)} runs: --wake it to take origin/${plain(r.base)} in, run its checks and push` : shipStart(r, sid, r.repoPath, 'kept at --teammates')),
@@ -2564,7 +2715,7 @@ function pullNow({ github, pr }, settled = false) {
 // stays, and says so. What was printed goes to approvals.jsonl (kind `ready`), so --ship can tell what the owner had been shown.
 function readyList() {
   const [gone, shown] = [[], []];
-  const lines = ready().filter((x) => x.ready).map((x) => {
+  const lines = ready().filter((x) => x.ready && askShown(x.ready)).map((x) => {
     const r = x.ready;
     let lead = `${plain(r.worker)} PR #${r.pr}`;
     try {
@@ -2593,7 +2744,7 @@ function readyList() {
     }
   });
   if (gone.length) setReady((tasks) => gone.filter((g) => g.over).reduce((list, g) => landTask(list, g.over), tasks).map((x) => (gone.some((g) => g.id === x.id && g.ready.pr === x.ready?.pr && g.ready.at === x.ready.at) ? { ...x, ready: undefined } : x)));
-  recordApproval(D, { at: new Date().toISOString(), kind: 'ready', by: 'master', via: 'master', rows: shown });
+  recordApproval(D, { at: new Date().toISOString(), kind: 'ready', by: 'master', via: 'master', rows: shown, ...heldBy() });
   process.stdout.write(lines.length ? `${lines.join('\n')}\nShow the owner each one by its name and PR number. Once they type "ship all", "ship these" or "ship <name>", run --ship\n` : 'nothing is held for production\n');
   process.exit(0);
 }
@@ -2604,7 +2755,7 @@ function shipOrdered() {
   const file = transcriptOf(sid);
   const said = file ? ownersLast(transcriptEntries(file)) : { why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
   const tasks = ready();
-  const got = said.why ? said : shipOrder(said.text, { rows: tasks.filter((x) => x.ready), reply: said.reply, shown: transcriptEntries(join(D, APPROVALS_FILE)).findLast((r) => r?.kind === 'ready' && Date.parse(r.at) < Date.parse(said.at)) });
+  const got = said.why ? said : shipOrder(said.text, { rows: tasks.filter((x) => x.ready && askShown(x.ready)), reply: said.reply, shown: transcriptEntries(join(D, APPROVALS_FILE)).findLast((r) => r?.kind === 'ready' && askShown(r) && Date.parse(r.at) < Date.parse(said.at)) });
   if (got.why) fail(`nothing ships: ${plain(got.why)}. The owner's words that do: "ship all" or "ship these" after a --ready list, "ship <name>", "ship #<PR>", and nothing more`);
   // #1201: the order has no line in the file to compare a hold's with, so one dated after now is no order.
   if (Date.parse(said.at) > Date.now()) fail(`nothing ships: the owner's message is dated ${said.at}, after now: the clock was set back, so a hold since it may read as older. Have them order again`);
@@ -2842,7 +2993,7 @@ function askOwner(name, [question, ...given]) {
   const open = held !== undefined;
   // #1031: recorded even when the worker's thread holds it, so it stays open its hour though the worker clears or
   // rewrites its thread; an ask of the id still open here is not recorded twice.
-  if (!asksOf(w).some((r) => r.id === id)) appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: name, id, what, master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
+  if (!asksOf(w).some((r) => r.id === id)) appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: name, id, what, master: quiet(() => readJson(masterRecordFile())?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
   const labels = choicesOf(what);
   process.stdout.write(`${name} ${id} question ${what}\n${open ? 'already open: ' : ''}ask the owner now: run ${PENDING_LINE} first, then AskUserQuestion with the question starting "${name} (${id})"${labels.length ? ` and the options ${labels.map((c) => `"${c}"`).join(', ')}` : ' and a yes and a no option'}; on the owner's yes, node ${WORKER_SH} --approve ${name} ${id} allow${labels.length ? ' "<choice>"' : ''}. Open for an hour.\n`);
   process.exit(0);
@@ -2881,7 +3032,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
     process.exit(0);
   }
   const allow = verdict === 'allow';
-  const sid = allow ? recordedMaster() : quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null;
+  const sid = allow ? recordedMaster() : quiet(() => readJson(masterRecordFile())?.sessionId, null) ?? null;
   // #737: an open push-grant ask (push-grant.mjs --ask) waits too, so a yes after a reply that showed one beside this id
   // is no yes for this id.
   const grantAsks = quiet(() => openAsks(grantsOf(D)), []);
@@ -3252,7 +3403,7 @@ function approvedCheck(name, [id, ...more]) {
   // every reader of approvals.jsonl takes a line there as a decision. The master's run (recording a press for a worker
   // that cannot) is no use of it. A session that cannot write it still gets its APPROVED, and is told.
   const sid = process.env.CLAUDE_CODE_SESSION_ID;
-  const byMaster = process.env.ONSCOPE_MASTER === D || (Boolean(sid) && sid === quiet(() => readJson(join(D, 'master-session.json'))?.sessionId));
+  const byMaster = process.env.ONSCOPE_MASTER === D || (Boolean(sid) && sid === quiet(() => readJson(masterRecordFile())?.sessionId));
   if (ok && !byMaster) {
     try {
       appendFileSync(join(D, USED_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: name, id, of: r.at })}\n`, { mode: 0o600 });
@@ -3296,6 +3447,43 @@ function ownSession() {
     sid: (SESSION_ID.test(self?.sessionId ?? '') ? self.sessionId : process.env.CLAUDE_CODE_SESSION_ID) ?? '',
     home: (typeof self?.cwd === 'string' && quiet(() => real(self.cwd))) || CWD,
   };
+}
+
+// --session-master (docs/design/any-session.md): this interactive session hands work to workers from now on, with no
+// master settings and no restart. It writes D/masters/<its id>.json and prints the master page, so a session that never
+// delegates never pays for the page. Refused for a worker, a background session and a headless run, which would then
+// act as a master; the one master (ONSCOPE_MASTER) needs none.
+if (o['session-master']) {
+  if (process.env.ONSCOPE_MASTER) fail('this session is the onscope master already (ONSCOPE_MASTER is set): nothing was written, go on as the master');
+  const { self, no } = ownRefusal();
+  if (no) fail(`${no}, and only an interactive session the owner types in hands work to workers: nothing was written. A worker asks its master in its report`);
+  const sid = self.sessionId;
+  // The one master first (inbox.mjs roleOf): the id D/master-session.json names. A desktop master (#591) has no
+  // ONSCOPE_MASTER and goes on as the master. A session resumed from the master's conversation outside the master
+  // settings carries that id too: recorded, it would read no box, since its workers report to the master's.
+  if (roleOf(D, sid) === 'master') {
+    const record = quiet(() => readJson(join(D, 'master-session.json')));
+    if (desktopMaster(record, sid, (typeof self.cwd === 'string' && quiet(() => real(self.cwd))) || CWD)) fail('this session is the onscope master already (the recorded desktop master): nothing was written, go on as the master');
+    fail(`this session's id is the one the onscope master is recorded under (${join(D, 'master-session.json')}), and it does not run as the master now, so a record here would read no reports: nothing was written. Tell the owner in one line: open it as the master again (the restart skill), or hand the work on from a new session`);
+  }
+  // A worker by its id, or by its worktree: the Bash tool's folder (CWD) or the session's own (its file's cwd), since
+  // an adopted worker's Bash may have left the worktree.
+  const home = (typeof self.cwd === 'string' && quiet(() => real(self.cwd))) || CWD;
+  const worker = (readRegistry().workers ?? []).find((w) => w?.session === sid || (typeof w?.worktree === 'string' && [CWD, home].some((dir) => quiet(() => under(dir, real(w.worktree)), false))));
+  if (worker || lstatSync(join(D, 'sessions', sid), { throwIfNoEntry: false })) fail(`this session is ${worker ? `onscope worker ${worker.name}` : 'marked as an onscope worker'}, and a worker never hands work on: nothing was written. Ask your master in your report`);
+  try {
+    notInstalled();
+    checkNode();
+    const file = sessionRecordFile(D, sid);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeJsonAtomic(file, { sessionId: sid, at: new Date().toISOString(), cwd: home, session: true });
+    const repos = quiet(() => readJson(join(D, 'broker.json'))?.repos, []);
+    const page = `${readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8').trim()}\n\nRegistered repos (workers start only here):\n${Array.isArray(repos) && repos.length ? repos.map((r) => `- ${r}`).join('\n') : '- none yet'}`;
+    process.stdout.write(`recorded this session (${sid}) in ${file}: it starts workers, reads their reports and answers for them from now on, in this chat. Follow this, with the onscope:master skill:\n\n${sessionPage(page)}\n`);
+  } catch (err) {
+    fail(err.message);
+  }
+  process.exit(0);
 }
 
 try {
@@ -3411,10 +3599,11 @@ try {
     const reg = readRegistry().workers ?? [];
     const w = reg.find((x) => x.name === o.end);
     // Not started yet: its queued start goes, or it would start after this end.
-    const waited = w ? 'none' : unqueue(o.end);
+    const { was: waited, entry: waitedEntry } = w ? { was: 'none' } : unqueue(o.end, startShown());
+    if (waited === 'theirs') fail(startTheirs(o.end, waitedEntry));
     if (waited === 'starting') fail(`${o.end} is leaving the start queue and starts right now: run --end ${o.end} again in a minute`);
     if (waited === 'gone') {
-      process.stdout.write(`${o.end} waited in the start queue and was taken out: it had not started, and does not\n`);
+      process.stdout.write(`${o.end} waited in the start queue and was taken out: it had not started, and does not${startTaken(waitedEntry)}\n`);
       process.exit(0);
     }
     // A background worker's worktree goes with it when it is clean and its work is in the default branch (#476; before,
@@ -3646,13 +3835,13 @@ try {
   if (o.nudge !== undefined) await wakeWorker(o.nudge, [], { record: false });
   if (o['respawn-all']) await respawnAll();
   if (o.starts) {
-    process.stdout.write(describeQueue());
+    process.stdout.write(describeQueue(startShown()));
     process.exit(0);
   }
   if (o.unqueue !== undefined) {
-    const was = unqueue(o.unqueue);
-    if (was !== 'gone') fail(was === 'starting' ? `${o.unqueue} is starting now: --end ${o.unqueue} once it runs` : `${o.unqueue} does not wait in the start queue`);
-    process.stdout.write(`${o.unqueue} left the start queue: it does not start\n`);
+    const { was, entry: taken } = unqueue(o.unqueue, startShown());
+    if (was !== 'gone') fail(was === 'theirs' ? startTheirs(o.unqueue, taken) : was === 'starting' ? `${o.unqueue} is starting now: --end ${o.unqueue} once it runs` : `${o.unqueue} does not wait in the start queue`);
+    process.stdout.write(`${o.unqueue} left the start queue: it does not start${startTaken(taken)}\n`);
     process.exit(0);
   }
   if (o.inbox !== undefined) await readInbox(o.inbox);
@@ -3824,6 +4013,7 @@ try {
         if (other) throw new Error(`session ${s.sessionId} is already worker ${other.name}: nothing bound`);
         return ws.map((x) => (x.name === o.bind && x.started === w.started ? { ...x, session: s.sessionId } : x));
       });
+      adoptedSession(s.sessionId);
       // A cleared session no longer knows its brief (its worktree, branch, sender check): hand it over again.
       const brief = typeof w.brief === 'string' ? w.brief : join(D, 'briefs', `${o.bind}.md`);
       process.stdout.write(`bound ${o.bind} to session ${s.sessionId}; it is still the owner's own (no marker). Now hand it its brief again with SendMessage to "${sendTo(s)}": ${promptFor(brief)}\n`);
@@ -4362,7 +4552,7 @@ function briefFor(where, kind, refuse = fail) {
 // The master's session id as its SessionStart recorded it (D/master-session.json), which must be this master's: --approve
 // and an adoption fail without it (an adoption leaves the master's own session out by it).
 function recordedMaster() {
-  const file = join(D, 'master-session.json');
+  const file = masterRecordFile();
   const what = o.bind ? `--bind ${o.bind} --adopt ${o.adopt}` : o.approve !== undefined ? `--approve ${o.approve}` : o.name;
   let recorded;
   try {
@@ -4375,6 +4565,18 @@ function recordedMaster() {
   return recorded;
 }
 
+// A session registered as a worker hands no work on: a record --session-master left under its id is removed, and a
+// report still unread in its box moves to the master's (inbox.mjs dropSession), so none waits where no one reads. The
+// identity rule already reads it as a worker, so a failure here loses nothing and is only said.
+function adoptedSession(sid) {
+  if (!existsSync(sessionRecordFile(D, sid))) return;
+  try {
+    const moved = dropSession(D, sid);
+    process.stdout.write(`session ${sid} no longer hands work on (its record from --session-master is removed${moved ? `, ${moved} unread report${moved > 1 ? 's' : ''} moved to the master's inbox` : ''})\n`);
+  } catch (err) {
+    process.stderr.write(`onscope worker: note: session ${sid}'s record from --session-master could not be removed (${err.message.split('\n')[0]}); it is read as a worker all the same\n`);
+  }
+}
 // --adopt: the open session the owner named, by its id or its one name. Never the master, never a worker already.
 function adoptable(who, { except } = {}) {
   const live = liveSessions(CFG);
@@ -4388,6 +4590,11 @@ function adoptable(who, { except } = {}) {
   // make two workers share one worktree.
   const w = (readRegistry().workers ?? []).find((x) => x.name !== except && (x.session === s.sessionId || (s.kind === 'bg' && x.kind === 'bg' && x.name === s.name) || (typeof x.worktree === 'string' && under(real(s.cwd), real(x.worktree)))));
   if (w) throw new Error(`session ${s.sessionId} is already worker ${w.name}`);
+  // A recorded session (--session-master) that still has workers stays what it is: as a worker it would no longer
+  // read their reports or answer for them, and no session can take them over yet (docs/design/any-session.md, PR 4).
+  // With none left, its record goes once it is registered (adoptedSession).
+  const theirs = recorded(s.sessionId) ? (readRegistry().workers ?? []).filter((x) => x.name !== except && x.master === s.sessionId).map((x) => x.name) : [];
+  if (theirs.length) throw new Error(`session ${s.sessionId} hands work to workers itself (worker.mjs --session-master recorded it) and still has ${theirs.join(', ')}: a worker reads no reports and answers for none, so nothing was changed. Tell the owner in one line: it ends or lands ${theirs.length > 1 ? 'them' : 'it'} first, then it is adopted`);
   // A worker marker left under its id (a worker that ran as that id once): safety-confirm reads the marker first, so the
   // session would count as a worker and the owner's typed yes there would never count (master review 8).
   const marker = markerPath(s.sessionId);
@@ -4643,6 +4850,7 @@ async function adopt(s) {
     fail(`could not write the brief ${briefFile} (${err.message.split('\n')[0]}): nothing adopted. The worktree ${tree} on branch ${o.branch} was made and is left as it is: adopt again under another --name, or ask the owner to remove it`);
   }
   bound = true;
+  adoptedSession(s.sessionId);
   const asks = takeAsks(entry, [o.branch], true);
   const linked = o.parent ? linkParent() : '';
   process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${base.note}${deps}`);
@@ -4654,14 +4862,14 @@ async function adopt(s) {
 if (!process.env[QUEUED_VAR]) {
   let r;
   try {
-    r = admit({ name: o.name, priority: o.priority ?? 'normal', argv: process.argv.slice(2), cwd: CWD, script: existsSync(WORKER_CMD) && installedRoot(CFG) ? WORKER_CMD : SELF, mode: masterBypass ? 'bypass' : 'ask', owner: o.master || ownSession().sid || null }, { now: o.now });
+    r = admit({ name: o.name, priority: o.priority ?? 'normal', argv: process.argv.slice(2), cwd: CWD, script: existsSync(WORKER_CMD) && installedRoot(CFG) ? WORKER_CMD : SELF, mode: masterBypass ? 'bypass' : 'ask', owner: o.master || ownSession().sid || null, session: Boolean(sessionMine()) }, { now: o.now, shown: startShown() });
   } catch (err) {
-    if (err.waits) fail(err.message);
+    if (err.waits) fail(err.entry ? startTheirs(o.name, err.entry) : err.message);
     r = { go: true, notes: [`the start queue could not be used (${err.message}), so it held nothing back`] };
   }
   for (const n of r.notes) process.stderr.write(`${n}\n`);
   if (!r.go) {
-    process.stdout.write(`${o.name} is not started yet: it waits in the start queue, place ${r.place} of ${r.waiting}, because ${r.why}. It starts by itself once there is room, and the master's inbox says so (keep the broker watch running). --starts shows the queue, --unqueue ${o.name} takes it out, the same command with --now starts it at once\n`);
+    process.stdout.write(`${o.name} is not started yet: it waits in the start queue, place ${r.place} of ${r.waiting}, because ${r.why}. It starts by itself once there is room, and ${sessionMine() ? "this session's inbox says so (--inbox master reads it)" : "the master's inbox says so (keep the broker watch running)"}. --starts shows the queue, --unqueue ${o.name} takes it out, the same command with --now starts it at once\n`);
     process.exit(0);
   }
 }

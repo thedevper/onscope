@@ -15,11 +15,46 @@
 //   batch and marks it, and two readers never both take the same message.
 // It imports nothing from skills/: a worker's --report and the master's tools share it.
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
+import { appendFileSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { withLock } from './lock.mjs';
 
 export const MASTER_BOX = 'master';
+// Any session (docs/design/any-session.md): the box registry entry `w` reports to, for every writer of a report
+// (worker.mjs --report, a headless run's harness). The session's own, `master.<session id>`, when the session that
+// started it (`w.master`) is recorded in D/masters/<id>.json with `session: true` (docs/formats.md); else the
+// master's, also when that record cannot be read, so a report is never left in a box no one reads.
+export function boxOf(D, w) {
+  return roleOf(D, w?.master) === 'session' ? `master.${w.master}` : MASTER_BOX;
+}
+const json = (file) => {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+};
+// Who session `sid` is, said at this one place and read at each use, in this order (docs/design/any-session.md "Who
+// a session is"): 'master', the one master, by the id D/master-session.json names; 'worker', a registered worker's
+// session (D/workers.json) or one with a worker marker (D/sessions/<id>); 'session', one worker.mjs --session-master
+// recorded (D/masters/<id>.json); else ''. So a record left under the id of a session that is the master or a worker
+// now gives it no second identity: its workers report to the master's box, and it reads no session box.
+export function roleOf(D, sid) {
+  if (typeof sid !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(sid)) return '';
+  if (json(join(D, 'master-session.json'))?.sessionId === sid) return 'master';
+  const workers = json(join(D, 'workers.json'))?.workers;
+  if ((Array.isArray(workers) && workers.some((w) => w?.session === sid)) || lstatSync(join(D, 'sessions', sid), { throwIfNoEntry: false })) return 'worker';
+  const r = json(join(D, 'masters', `${sid}.json`));
+  return r?.session === true && r.sessionId === sid ? 'session' : '';
+}
+// The same by the worker's registry name (D/workers.json), for a writer that holds only the name.
+export function boxOfName(D, name) {
+  try {
+    return boxOf(D, (JSON.parse(readFileSync(join(D, 'workers.json'), 'utf8')).workers ?? []).find((w) => w?.name === name));
+  } catch {
+    return MASTER_BOX;
+  }
+}
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 // The file of one addressee: the master's, or a worker's by its registry name.
 export function inboxFile(D, to) {
@@ -111,6 +146,33 @@ export function take(D, to, { session, deliver } = {}) {
     }
     return batch;
   });
+}
+
+// A recorded session's record goes, since `sid` hands work on as a session no longer (it became the one master, or a
+// worker): the unread messages of its box move to the master's first, each as it was (its id, time and sender), then
+// D/masters/<sid>.json is removed, then the box is moved once more for a report that came between. A message is
+// written to the master's box before it is marked read in the session's, so a crash leaves it in both and never in
+// neither, and a second run adds nothing (messages() takes an id once). Returns how many moved.
+export function dropSession(D, sid, { session } = {}) {
+  if (typeof sid !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(sid)) return 0;
+  const move = () => take(D, `master.${sid}`, {
+    session,
+    deliver: (batch) => {
+      const file = mine(D, MASTER_BOX);
+      if (batch.length) withLock(file, () => append(file, batch.map(({ read, supersededBy, ...m }) => m)));
+    },
+  }).length;
+  const moved = move();
+  rmSync(join(D, 'masters', `${sid}.json`), { force: true });
+  return moved + move();
+}
+// The same for the one master: a session that ran --session-master and was then opened as the master under the same
+// id (restart.mjs --into-master or --self --resume-same, a desktop master) is the master only. Nothing to do, and no
+// file written, when the id D/master-session.json names has no record.
+export function foldMaster(D) {
+  const sid = json(join(D, 'master-session.json'))?.sessionId;
+  if (typeof sid !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(sid) || !lstatSync(join(D, 'masters', `${sid}.json`), { throwIfNoEntry: false })) return 0;
+  return dropSession(D, sid, { session: sid });
 }
 
 // The batch as a reader sees it: each message with its id, time, sender and words, or a line saying there is none.

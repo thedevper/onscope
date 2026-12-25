@@ -7,7 +7,7 @@
 //   resume(...)    continue a worker's conversation with a new message
 // An adapter is a plain object of these five functions plus a `harness` name; each documents its own arguments.
 // An operation a harness cannot do returns { supported: false, why } rather than being left out.
-import { send as inboxSend, MASTER_BOX } from '../lib/inbox.mjs';
+import { boxOfName, send as inboxSend, MASTER_BOX } from '../lib/inbox.mjs';
 
 export const OPERATIONS = ['spawn', 'send', 'events', 'respond', 'resume'];
 
@@ -21,4 +21,4 @@ export function checkAdapter(a) {
 // send, shared by every adapter: messages go through onscope's inbox (scripts/lib/inbox.mjs), never a harness's own
 // delivery. `to` is a worker's name or 'master'; D is onscope's data folder (scripts/lib/paths.mjs dataDir).
 export const inboxSendTo = (D, to, { from, text, session }) => inboxSend(D, to, { from, text, session });
-export { MASTER_BOX };
+export { boxOfName, MASTER_BOX };

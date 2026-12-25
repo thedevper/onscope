@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { staleToolKeys } from '../../../scripts/lib/install.mjs';
-import { desktopEntry, desktopMaster, quote } from '../../../scripts/lib/master.mjs';
+import { foldMaster, roleOf } from '../../../scripts/lib/inbox.mjs';
+import { desktopEntry, desktopMaster, quote, SESSION_ID, sessionPage } from '../../../scripts/lib/master.mjs';
 import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { installedRoot, TARGETS, writeShims } from './shim.mjs';
 
@@ -173,6 +174,14 @@ try {
       before = JSON.parse(readFileSync(file, 'utf8')).sessionId;
     } catch {}
     writeJsonAtomic(file, { sessionId: input.session_id, at: new Date().toISOString() });
+    // Any session: a session that ran worker.mjs --session-master and is opened as the master under the same id
+    // (restart.mjs --into-master, --self --resume-same) is the master only from here: its record goes, and its
+    // workers' unread reports move into the master's box. A failure is said and stops nothing.
+    try {
+      foldMaster(D);
+    } catch (err) {
+      process.stderr.write(`onscope master-session: this session's record from --session-master could not be folded in (${err.message}); worker.mjs tries again\n`);
+    }
     if (typeof before === 'string' && before && before !== input.session_id) await handOver(before, input.session_id);
     handoff = await handoffLine(D, input.session_id);
     nameNote = await nameLines(D, input.session_id);
@@ -374,12 +383,21 @@ let DESKTOP = false;
 if (!process.env.ONSCOPE_MASTER && desktopEntry(process.env.CLAUDE_CODE_ENTRYPOINT)) try {
   DESKTOP = desktopMaster(JSON.parse(readFileSync(join(dataDir(), 'master-session.json'), 'utf8')), input.session_id, real(input.cwd));
 } catch {}
+// Any session (docs/design/any-session.md): a session worker.mjs --session-master recorded reads its page again when its
+// context starts over (a compaction, a resume). Never a worker or a background session, whatever file is there; a
+// session with no record pays one failed read.
+let SESSION = false;
+if (!process.env.ONSCOPE_MASTER && !DESKTOP && !process.env.CLAUDE_JOB_DIR && !process.env.ONSCOPE_CLAIM && SESSION_ID.test(input.session_id ?? '')) try {
+  // By the one identity rule (inbox.mjs roleOf): not one that is the master's recorded id or a registered worker now.
+  SESSION = roleOf(dataDir(), input.session_id) === 'session';
+} catch {}
 const parts = [];
 // A master session (ONSCOPE_MASTER, set only by the master settings) gets the master page and the repos
 // registered for workers, so it hands repo work to workers instead of doing it itself.
 try {
   if (process.env.ONSCOPE_MASTER) parts.push(masterPage(process.env.ONSCOPE_MASTER));
   else if (DESKTOP) parts.push(masterPage(dataDir()));
+  else if (SESSION) parts.push(sessionPage(masterPage(dataDir())));
 } catch {}
 if (handoff) parts.push(handoff);
 if (nameNote) parts.push(nameNote);

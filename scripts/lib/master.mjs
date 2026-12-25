@@ -84,6 +84,83 @@ export const SESSION_ID = /^[A-Za-z0-9-]{8,64}$/;
 // The recorded folder when the record is a desktop master's and names session `sid`, else undefined.
 export const desktopCwd = (record, sid) => (record?.desktop === true && SESSION_ID.test(sid ?? '') && record.sessionId === sid && typeof record.cwd === 'string' ? record.cwd : undefined);
 export const desktopMaster = (record, sid, cwd) => typeof cwd === 'string' && desktopCwd(record, sid) === cwd;
+// Any session (docs/design/any-session.md): an interactive session that hands work to workers with no master settings
+// and no restart. worker.mjs --session-master records it in D/masters/<session id>.json (`session: true`, its id and
+// folder; docs/formats.md), one file per session, so several are recorded at once and none touches
+// D/master-session.json, the one master's own record. `sid` passes SESSION_ID before it is part of a path.
+export const sessionRecordFile = (D, sid) => `${D}/masters/${sid}.json`;
+export const sessionMaster = (record, sid) => record?.session === true && SESSION_ID.test(sid ?? '') && record.sessionId === sid;
+// Its own inbox box: a worker name has no dot, so no worker's box and not the master's (`master`).
+export const sessionBox = (sid) => `master.${sid}`;
+// Why a session is never recorded, or '': a worker, a background session or a headless run would then act as a master
+// and approve. `env` is the asking process's, `self` its Claude Code session file (the one whose pid is the claude this
+// command runs under), `argv` that claude's command line. The file tells them apart, as measured on Claude Code
+// 2.1.358 (docs/design/any-session.md "What a session file says"): a terminal session is kind interactive, entrypoint
+// cli; the desktop app interactive, claude-desktop (its command line is `claude --args-from-env`); `claude -p`
+// interactive, sdk-cli, whatever CLAUDE_CODE_ENTRYPOINT its environment holds; `claude --bg` kind bg. A file with no
+// entrypoint cannot say which, so it is refused too. The command line is the second signal (claudeHeadless).
+// The entrypoints an interactive session was measured to write: a terminal's and the desktop app's, with the app's
+// spelling on a third-party API (desktopEntry). A few values, unlike claude's options, so any other is refused and
+// named in the refusal (an IDE extension's or another host's is added here once its session file is measured).
+export const INTERACTIVE_ENTRY = ['cli', 'claude-desktop', 'claude-desktop-3p'];
+export function sessionRefusal(env, self, argv) {
+  if (env.CLAUDE_JOB_DIR) return 'this is a background session';
+  if (env.ONSCOPE_CLAIM) return 'this is an onscope worker';
+  if (!self) return 'no Claude Code session file is found for the claude that runs this command (a shell outside Claude Code, or a claude whose process cannot be read)';
+  if (self.kind !== 'interactive') return `this is ${self.kind === 'bg' ? 'a background session' : 'no interactive session'} (its session file says kind ${String(self.kind).slice(0, 40)})`;
+  if (typeof self.entrypoint !== 'string' || !self.entrypoint) return 'its Claude Code session file names no entrypoint, so a headless run cannot be told from an interactive session (Claude Code 2.1.358 writes it: update Claude Code)';
+  if (self.entrypoint.startsWith('sdk-')) return `this is a headless run (its session file says entrypoint ${self.entrypoint.slice(0, 40)})`;
+  if (!INTERACTIVE_ENTRY.includes(self.entrypoint)) return `its session file says entrypoint ${JSON.stringify(self.entrypoint.slice(0, 40))}, which onscope has not seen an interactive session write (it knows ${INTERACTIVE_ENTRY.join(', ')}), so it cannot be told from a headless run`;
+  if (!SESSION_ID.test(self.sessionId ?? '')) return 'its Claude Code session file holds no session id';
+  const line = argv === undefined ? '' : claudeHeadless(argv);
+  return line ? `this is ${line} by its command line` : '';
+}
+// A claude command line (`argv`, argv[0] the program) that says headless or background, as the reason, or ''. A plain
+// look for the -p, --print and --bg spellings in every word before `--`: no table of claude's options (one went stale
+// with a release and refused the desktop app's --args-from-env), so an option onscope does not know is no refusal, and
+// `claude "x" -p` is one. A short cluster counts when p comes before a letter that takes a value (-cp; not -nplan). A
+// ps line loses its quoting, so a prompt that holds the word -p reads as headless: the refusing side.
+export function claudeHeadless(argv) {
+  if (!Array.isArray(argv) || !argv.length || argv.some((a) => typeof a !== 'string')) return 'a command line that cannot be read';
+  for (const a of argv.slice(1)) {
+    if (a === '--') break;
+    if (/^-[chv]*p/.test(a) || /^--print(=|$)/.test(a)) return 'a headless run';
+    if (/^--(bg|background)(=|$)|^--bg-/.test(a)) return 'a background session';
+  }
+  return '';
+}
+// worker.mjs's string options by what their value is (tests/any-session.test.mjs holds the three lists to its option
+// table, so a new option fails there until it is put in one). One whose value names a worker is neither of these two:
+// worker.mjs refuses it on a worker another session started, with no list to forget it in. WORKER_READS only read
+// (--who a worker's session, --handoff a thread, --context a session id); WORKER_TEXTS hold other words (a folder, a
+// thread, a session id, free text).
+export const WORKER_READS = ['who', 'handoff', 'context'];
+export const WORKER_TEXTS = ['repo', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'check', 'out-of-scope', 'trust', 'parent', 'role', 'shares', 'model', 'deploys', 'tag', 'kind', 'send', 'keep-tools', 'harness', 'why', 'seen', 'rule', 'rule-set', 'priority'];
+// What a worker runs on its own name, so its own session may: the rest are its session's (or the master's) to run.
+export const WORKER_OWN = ['report', 'inbox', 'approved', 'missed-done', 'after-merge'];
+// The worker names command line `o` (parseArgs values) acts on, each with its option.
+export const namedWorkers = (o) => Object.entries(o).filter(([k, v]) => typeof v === 'string' && !WORKER_READS.includes(k) && !WORKER_TEXTS.includes(k)).map(([opt, name]) => ({ opt, name }));
+// Why a push or kill grant is refused here, or '': it is proved in the one master's transcript (D/master-session.json),
+// which a recorded session is not in. `read` reads a JSON file and may throw.
+export function grantRefusal(D, env, read) {
+  const sid = env.CLAUDE_CODE_SESSION_ID;
+  if (env.ONSCOPE_MASTER || !SESSION_ID.test(sid ?? '')) return '';
+  let record;
+  try {
+    // The one master first (inbox.mjs roleOf): a desktop master has no ONSCOPE_MASTER, and a record left under its id
+    // does not make it a session.
+    if (read(`${D}/master-session.json`)?.sessionId === sid) return '';
+  } catch {}
+  try {
+    record = read(sessionRecordFile(D, sid));
+  } catch {
+    return ''; // no record: not a recorded session
+  }
+  return sessionMaster(record, sid) ? "this session hands work to workers by its own record (worker.mjs --session-master), and a grant is proved in the one onscope master's transcript, so a session cannot give one yet (docs/design/any-session.md): nothing was written. Tell the owner in one line: the grant is given from the onscope master" : '';
+}
+// What such a session reads on first use and after a compaction: the master page (rules/master.md with the registered
+// repos, `page`) under the lines that say where it differs from the one master.
+export const sessionPage = (page) => `This session hands work to onscope workers (worker.mjs --session-master recorded it). It is not the one onscope master, so read the page below with these changes: it was not started with the master settings and has no pane, so every question, report and approval is said and answered in this chat; the work the owner gives this session itself stays its own, and rule 1 holds only for work the owner orders handed to a worker; it never opens, restarts or ends the master; the workers it starts are its own, and it reads their reports with worker.mjs --inbox master; a project's merge and deploy rule it reads (--rule) and never sets (--rule-set with a rule is the master's: with no rule its --go takes --deploys).\n\n${page}`;
 // The permission mode a transcript last records (a permission-mode entry, or the mode on a prompt), or undefined.
 // Quotes inside a message's text are escaped in JSONL, so only a key matches.
 export const lastPermissionMode = (text) => [...String(text ?? '').matchAll(/"permissionMode":"([A-Za-z]+)"/g)].at(-1)?.[1];

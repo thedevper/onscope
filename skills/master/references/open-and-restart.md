@@ -2,6 +2,9 @@
 
 Read when opening the master, adding a repo, or restarting the master or a worker fresh. `<plugin root>` is the folder that holds this file's `skills/` folder: a reference file gets no `${CLAUDE_PLUGIN_ROOT}` substitution, and the shell does not set it.
 
+## Hand work to a worker from this session, with no master
+When the owner orders work handed to a worker in an interactive session that is not the master, and did not ask for the master itself, open none: run `<worker command> --session-master` once. It records this session (`docs/design/any-session.md`) and prints the rules to follow; then start the worker as the skill's Start workers says. Its reports are read with `<worker command> --inbox master`, and every question and approval is asked and answered in this chat. The workers are this session's own: it never wakes, approves for or lands another session's or the master's. When it refuses (a worker, a background session, a headless run), tell the owner in one line.
+
 ## Open the master
 When the owner asks ("เปิด master", `/onscope:master`), or a script says "not an onscope master session", run from the master's folder (the one the master settings record, else the owner's; never home):
 ```
