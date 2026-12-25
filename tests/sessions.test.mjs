@@ -12,15 +12,17 @@ import { psStartArgv } from '../scripts/lib/proc.mjs';
 import { default as interactive } from './fixtures/real/session-interactive.ts';
 import { default as bg } from './fixtures/real/session-bg.ts';
 
+// A process of the system's own, which a user may not signal: init, or on Windows the process named System.
+const SYSTEM = process.platform === 'win32' ? 4 : 1;
 const endedPid = () => Number(execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }));
 
 test('alive: a running pid or EPERM (another user\'s process) is alive; an ended, out-of-range or non-positive pid is not', () => {
   assert.equal(alive(process.pid), true);
-  assert.equal(alive(1), true, 'pid 1 runs as root: kill(1, 0) is EPERM for a user, alive');
+  assert.equal(alive(SYSTEM), true, 'the system\'s own process: kill(pid, 0) is EPERM for a user, alive');
   assert.equal(alive(endedPid()), false);
   for (const pid of [0, -1, 1.5, NaN, '123', undefined, 2 ** 31, Number.MAX_SAFE_INTEGER]) assert.equal(alive(pid), false, String(pid));
   // lock.mjs reads its holder by the same rule.
-  assert.deepEqual([gone(`${process.pid} n`), gone('1 n'), gone(`${endedPid()} n`), gone('0 n'), gone('x')], [false, false, true, true, true]);
+  assert.deepEqual([gone(`${process.pid} n`), gone(`${SYSTEM} n`), gone(`${endedPid()} n`), gone('0 n'), gone('x')], [false, false, true, true, true]);
 });
 
 test('liveSessions on a real-shape sessions folder: live, EPERM and unstamped sessions count; ended, reused and broken files do not', () => {
@@ -76,6 +78,14 @@ test('liveSessions: a ps past its timeout counts every file by pid, a reused one
     kid.kill();
     old.kill();
   }
+});
+
+// Windows has no ps: a running session is never hidden there, and an ended one still is.
+test('liveSessions with no ps at all: a running pid counts, an ended one does not', () => {
+  const cfg = tempDir();
+  mkdirSync(join(cfg, 'sessions'));
+  for (const [pid, sessionId] of [[process.pid, 'live'], [endedPid(), 'ended']]) writeFileSync(join(cfg, 'sessions', `${pid}.json`), JSON.stringify({ ...bg, pid, sessionId }));
+  assert.deepEqual(liveSessions(cfg, { argv: () => ['onscope-no-such-ps'] }).map((s) => s.sessionId), ['live']);
 });
 
 test('threadHolder: a worker while its session runs (by id only), a bg one until closed, an unbound one while its start or job runs, else the live owner', () => {

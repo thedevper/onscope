@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs, { lstatSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { readJson, writeJsonAtomic } from '../scripts/lib/io.mjs';
-import { tempDir } from './helpers.mjs';
+import { endChild, tempDir } from './helpers.mjs';
 
 test('readJson: undefined when missing, throws on invalid JSON', () => {
   const dir = tempDir();
@@ -13,15 +15,42 @@ test('readJson: undefined when missing, throws on invalid JSON', () => {
   assert.throws(() => readJson(join(dir, 'bad.json')), /not valid JSON/);
 });
 
-test('writeJsonAtomic writes, keeps the mode and leaves no temp file', () => {
+test('writeJsonAtomic writes and leaves no temp file', () => {
+  const dir = tempDir();
+  const file = join(dir, 'settings.json');
+  writeFileSync(file, '{}');
+  writeJsonAtomic(file, { a: 1, list: ['$defaults'] });
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { a: 1, list: ['$defaults'] });
+  assert.deepEqual(readdirSync(dir), ['settings.json']);
+});
+
+test('writeJsonAtomic keeps the file\'s mode', () => {
   const dir = tempDir();
   const file = join(dir, 'settings.json');
   writeFileSync(file, '{}');
   chmodSync(file, 0o644);
-  writeJsonAtomic(file, { a: 1, list: ['$defaults'] });
-  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { a: 1, list: ['$defaults'] });
+  writeJsonAtomic(file, { a: 1 });
   assert.equal(statSync(file).mode & 0o777, 0o644);
-  assert.deepEqual(readdirSync(dir), ['settings.json']);
+});
+
+// Windows refuses to rename over a file another process holds open, even for a read.
+test('a write goes through while other processes read the file over and over', async () => {
+  const dir = tempDir();
+  const file = join(dir, 'settings.json');
+  writeJsonAtomic(file, { n: 0 });
+  const loop = `const { readFileSync } = require('node:fs'); process.stdout.write('up'); for (;;) JSON.parse(readFileSync(process.argv[1], 'utf8'));`;
+  const readers = [1, 2].map(() => spawn(process.execPath, ['-e', loop, file], { stdio: ['ignore', 'pipe', 'pipe'] }));
+  const errors = [];
+  for (const r of readers) r.stderr.on('data', (c) => errors.push(String(c)));
+  try {
+    await Promise.all(readers.map((r) => once(r.stdout, 'data')));
+    for (let n = 1; n <= 300; n++) writeJsonAtomic(file, { n });
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { n: 300 });
+    assert.deepEqual(readers.map((r) => r.exitCode), [null, null], errors.join('').slice(0, 800));
+    assert.deepEqual(readdirSync(dir), ['settings.json']);
+  } finally {
+    await Promise.all(readers.map((r) => endChild(r)));
+  }
 });
 
 test('a value that cannot be serialised leaves the old file and no temp file', () => {

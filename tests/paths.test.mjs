@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { ROOT, tempDir } from './helpers.mjs';
+
+const WIN = process.platform === 'win32';
+const PATHS = JSON.stringify(pathToFileURL(join(ROOT, 'scripts/lib/paths.mjs')).href); // a URL: import() takes no C:\ path
 
 // Load paths.mjs in a child process so each case gets its own environment.
 function paths(env) {
-  const code = `import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((p) => console.log(JSON.stringify({ config: p.configDir(), settings: p.settingsPath(), data: p.dataDir() })))`;
+  const code = `import(${PATHS}).then((p) => console.log(JSON.stringify({ config: p.configDir(), settings: p.settingsPath(), data: p.dataDir() })))`;
   const res = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
   return JSON.parse(res.stdout);
@@ -62,7 +67,7 @@ test('the documented trailing slash works; relative, root-level or id-less value
 
 test('setup-state.json sits in the data dir', () => {
   const home = tempDir();
-  const code = `import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((p) => console.log(JSON.stringify([p.setupStatePath(), p.dataDir()])))`;
+  const code = `import(${PATHS}).then((p) => console.log(JSON.stringify([p.setupStatePath(), p.dataDir()])))`;
   const res = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8' });
   const [state, data] = JSON.parse(res.stdout);
   assert.equal(state, join(data, 'setup-state.json'));
@@ -73,7 +78,7 @@ test('setup-state.json sits in the data dir', () => {
 test('a relative or root CLAUDE_CONFIG_DIR is refused, never replaced; a set one is normalised', () => {
   const home = tempDir();
   for (const bad of ['relcfg', './relcfg', '/', '//']) {
-    const code = `import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((p) => p.configDir())`;
+    const code = `import(${PATHS}).then((p) => p.configDir())`;
     const res = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: bad }, encoding: 'utf8' });
     assert.notEqual(res.status, 0, bad);
     assert.match(res.stderr, /CLAUDE_CONFIG_DIR must be an absolute path/, bad);
@@ -82,20 +87,36 @@ test('a relative or root CLAUDE_CONFIG_DIR is refused, never replaced; a set one
   assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: config + '/sub/../' }).config, config);
 });
 
-test('HOME=/ is a real home (root in a container): /.claude', () => {
-  assert.equal(paths({ HOME: '/' }).config, '/.claude');
+// On Windows / names no drive, so it is no home there.
+test('HOME=/ is a real home (root in a container): /.claude; on Windows it is the account\'s home instead', () => {
+  assert.equal(paths({ HOME: '/' }).config, WIN ? join(homedir(), '.claude') : '/.claude');
 });
 
 test('an empty or relative HOME never gives a relative config dir', () => {
   for (const home of ['', 'relhome']) {
     const p = paths({ HOME: home });
-    assert.ok(p.config.startsWith('/'), `${JSON.stringify(home)} gave ${p.config}`);
-    assert.ok(p.data.startsWith('/'));
+    assert.ok(isAbsolute(p.config), `${JSON.stringify(home)} gave ${p.config}`);
+    assert.ok(isAbsolute(p.data));
+  }
+});
+
+// Git Bash writes C:\Users\x as /c/Users/x, which Windows' own path rules read as C:\c\Users\x.
+test('on Windows a path with no drive is refused as CLAUDE_CONFIG_DIR and falls back as HOME; elsewhere it is a plain path', () => {
+  const home = paths({ HOME: '/c/Users/x' }).config;
+  const code = `import(${PATHS}).then((p) => console.log(p.configDir()))`;
+  const set = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { PATH: process.env.PATH, CLAUDE_CONFIG_DIR: '/c/Users/x/cfg' }, encoding: 'utf8' });
+  if (WIN) {
+    assert.equal(home, join(homedir(), '.claude'));
+    assert.notEqual(set.status, 0);
+    assert.match(set.stderr, /CLAUDE_CONFIG_DIR must be an absolute path/);
+  } else {
+    assert.equal(home, '/c/Users/x/.claude');
+    assert.equal(set.stdout.trim(), '/c/Users/x/cfg');
   }
 });
 
 test('with no usable HOME and no passwd entry, a clear error, not a raw system error', () => {
-  const code = `import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((p) => p.configDir())`;
+  const code = `import(${PATHS}).then((p) => p.configDir())`;
   const res = spawnSync(process.execPath, ['--require', join(ROOT, 'tests/fixtures/no-passwd.cjs'), '--input-type=module', '-e', code], { env: { PATH: process.env.PATH, HOME: '' }, encoding: 'utf8' });
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /no usable home folder: set HOME or CLAUDE_CONFIG_DIR/);

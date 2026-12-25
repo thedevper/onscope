@@ -1,0 +1,81 @@
+name: windows
+
+# The core tests on Windows (docs/windows.md): a first step, not support for Windows. A workflow of its own, not a job of
+# test.yml: done-check --ci takes a head as tested only when every job of its test.yml run passed, and this one is not a
+# required check. A merge tool that wants every check of a PR green still stops on a red one here.
+# Free: a hosted runner on a public repo.
+# By hand on any branch:   gh workflow run windows.yml --ref <branch> [-f files='tests/paths.test.mjs']
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows.yml
+      - docs/windows.md
+      - hooks/**
+      - scripts/*.mjs
+      - scripts/lib/**
+      - skills/map/**
+      - skills/master/scripts/pane-watch.mjs
+      - skills/git/branch.mjs
+      - tests/lib/**
+      - tests/fixtures/**
+      - tests/*helpers.mjs
+      - tests/map-lockworker.mjs
+      # The core tests: a change that breaks one on Windows shows in its own PR, not in the next one.
+      - tests/session-start.test.mjs
+      - tests/hook*.test.mjs
+      - tests/missing-script-exemption.test.mjs
+      - tests/map*.test.mjs
+      - tests/safety-s*.test.mjs
+      - tests/secret-scan*.test.mjs
+      - tests/delete-match.test.mjs
+      - tests/heredoc-guard.test.mjs
+      - tests/property-guards.test.mjs
+      - tests/shell-words.test.mjs
+      - tests/skill-shell-guard.test.mjs
+      - tests/io*.test.mjs
+      - tests/paths.test.mjs
+      - tests/sessions.test.mjs
+      - tests/kill-guard.test.mjs
+  workflow_dispatch:
+    inputs:
+      files:
+        description: test files to run alone (space-separated); empty runs the core list
+        type: string
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      # The groups of tests/lib/windows-core.mjs; a run of named files is one job.
+      matrix:
+        group: ${{ fromJSON(inputs.files && '["files"]' || '["start", "map", "safety", "scan", "scan-forms", "guards", "system"]') }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash # Git for Windows' bash, the shell Claude Code itself uses there
+    steps:
+      # The files as the repo holds them: without this git writes CRLF line ends on Windows.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm ci
+      # FILES unquoted on purpose: split into words. Only someone who can write the repo can start a run by hand.
+      - name: core tests
+        env:
+          FILES: ${{ inputs.files }}
+          GROUP: ${{ matrix.group }}
+        run: node tests/lib/windows-core.mjs ${FILES:---group=$GROUP}

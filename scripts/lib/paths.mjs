@@ -2,7 +2,7 @@
 // can point HOME or CLAUDE_CONFIG_DIR at a temp dir.
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The plugin root: CLAUDE_PLUGIN_ROOT inside a hook, else two levels above this file.
@@ -12,8 +12,10 @@ export function pluginRoot() {
 
 // An absolute, normalised path, or undefined. A relative value would follow each process's
 // cwd. The config dir itself may never be the filesystem root; a home may (root in a container).
+// On Windows a path must name its drive or share: /c/Users/x (Git Bash's form of C:\Users\x) counts as absolute there,
+// and would resolve to C:\c\Users\x, another folder, with none of the user's switches or settings in it.
 function absDir(value, { root = false } = {}) {
-  if (!value || !isAbsolute(value)) return undefined;
+  if (!value || !isAbsolute(value) || (process.platform === 'win32' && parse(value).root.length < 2)) return undefined;
   const dir = resolve(value);
   return !root && dir === dirname(dir) ? undefined : dir;
 }
