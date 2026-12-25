@@ -26,7 +26,7 @@ function rules(lines) {
 test('a kill by name, or in a language the guard does not read, is refused', () => {
   const lines = [
     'taskkill /IM claude.exe /F', 'taskkill //IM node.exe //F', 'taskkill -im node.exe', 'taskkill.exe //F //IM node.exe', 'TASKKILL //IM node.exe', "'C:/Windows/System32/taskkill.exe' //IM node.exe",
-    'npm test; taskkill //F //IM node.exe', 'cd x &&\ntaskkill //F //IM node.exe', 'taskkill \\\n//F //IM node.exe', '"task"kill //IM node.exe', "sh -c 'taskkill //F //IM node.exe'", 'sudo taskkill //IM node.exe', 'MSYS_NO_PATHCONV=1 taskkill /F /IM node.exe',
+    'npm test; taskkill //F //IM node.exe', 'cd x &&\ntaskkill //F //IM node.exe', 'taskkill \\\n//F //IM node.exe', '"task"kill //IM node.exe', "sh -c 'taskkill //F //IM node.exe'", "bash.exe -c 'taskkill //F //IM node.exe'", 'sudo taskkill //IM node.exe', 'MSYS_NO_PATHCONV=1 taskkill /F /IM node.exe',
     'taskkill //FI "IMAGENAME eq node.exe"', 'taskkill //S host //PID 12', 'taskkill //PID $PID', 'taskkill //PID $(cat pid)', 'echo 12 | xargs taskkill //PID', "echo 'taskkill /IM node.exe' | cmd",
     'cmd //c taskkill //IM node.exe', 'cmd.exe /c "taskkill /IM node.exe"', 'start taskkill //IM node.exe', 'tskill node',
     'powershell -Command "Stop-Process -Name node"', 'powershell.exe -c "Get-Process node | spps"', 'pwsh -c "kill -Name node"', "powershell -c '(Get-Process node).Kill()'", "echo 'Stop-Process -Name node' | powershell -",
@@ -35,6 +35,14 @@ test('a kill by name, or in a language the guard does not read, is refused', () 
   ];
   const got = rules(lines);
   lines.forEach((l, i) => assert.ok(got[i], `let through: ${l}`));
+});
+
+test('a kill by pid is read inside a shell named with .exe', () => {
+  const url = pathToFileURL(join(ROOT, 'scripts', 'kill-guard.mjs')).href;
+  const code = `const { killPids } = await import(${JSON.stringify(url)}); console.log(JSON.stringify(JSON.parse(process.argv[1]).map((l) => killPids(l))))`;
+  const lines = ['kill 12', 'kill.exe -f 12', "bash.exe -c 'kill 12'", 'sh.exe <<EOF\nkill 12\nEOF', 'cd x &&\n/usr/bin/kill.exe -9 12'];
+  const r = spawnSync(process.execPath, [...AS_WINDOWS, '--input-type=module', '-e', code, JSON.stringify(lines)], { encoding: 'utf8' });
+  assert.equal(r.stdout.trim(), JSON.stringify(lines.map(() => [12])), r.stderr);
 });
 
 test('a line that ends no process runs', () => {

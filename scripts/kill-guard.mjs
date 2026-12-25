@@ -565,7 +565,7 @@ export function check(command) {
 
 // check's answer with the fixed id of the check that fired (rule), for the guard log: { why: '' } when none did.
 export function checkWhy(command) {
-  if (!mentions(command) && !(WIN && /powershell|pwsh|cmd|wmic|start/i.test(command) && winKills(unquote(command)))) return { why: '' };
+  if (!mentions(command) && !(WIN && /powershell|pwsh|cmd|wmic/i.test(command) && winKills(unquote(command)))) return { why: '' };
   let kills = killCommands(command);
   const unread = kills.find((k) => k.unreadable);
   if (unread) return { why: `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`, rule: 'unreadable' };
@@ -601,7 +601,7 @@ export function checkWhy(command) {
 // later among another program's words is that program's: flock f npm test -- kill 1). A reader's words stay text
 // (echo kill 1, git commit -m "kill 1").
 function runText(w) {
-  const name = basename(w[0].t).toLowerCase();
+  const name = progName(w[0].t);
   const a = w.slice(1);
   // eval, watch and parallel join their words into a shell line; xargs and find -exec run them as argv, so each word
   // stays one word there (xargs sh -c 'kill 1').
@@ -666,7 +666,7 @@ export function killPids(line, depth = 0) {
     if (!w?.length || w[0].dyn) continue;
     for (const t of runText(w)) out.push(...killPids(t, depth + 1));
     // A shell's here-document or here-string is its script (sh <<EOF … kill 1 … EOF).
-    if (c.body && SHELLS.test(basename(w[0].t).toLowerCase())) out.push(...killPids(c.body, depth + 1));
+    if (c.body && SHELLS.test(progName(w[0].t))) out.push(...killPids(c.body, depth + 1));
     // macOS finds /bin/KILL on its case-blind disk, as it finds PKILL.
     if (progName(w[0].t) !== 'kill') continue;
     const a = w.slice(1);
@@ -743,7 +743,7 @@ export function killPid(command, { session, agent, D = dataDir(), uid = process.
 
 if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   const input = await readStdin({ strict: true }); // input it cannot read refuses (onFailure block)
-  // A PowerShell call comes here on Windows alone, whatever it names (hooks.json); no guard reads that shell.
+  // No guard reads PowerShell: on Windows every such call comes here (hooks.json) and gets its answer, elsewhere none.
   if (input?.tool_name === 'PowerShell') {
     if (WIN) console.log(JSON.stringify(powershellAnswer(input)));
     process.exit(0);
