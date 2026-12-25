@@ -25,11 +25,18 @@ These were run on Windows and passed:
 - The safety switches for `global`, a domain and a repo. A `global` switch nobody confirmed falls back to the default;
   for a repo's switch that is unverified, since its test stops earlier. Loosening one by command without the owner's yes is refused.
 - The kill guard through its hook. A kill by name (`taskkill /IM`, `pkill`, `killall`, `tskill`, and `Stop-Process`,
-  `kill`, `wmic … delete` and the like handed to PowerShell, `cmd` or `wmic`) is refused, since nothing there lists what
-  it reaches. `kill <pid>` and `taskkill /PID <pid>` run unless the process is a claude, belongs to another user or has an
-  owner that cannot be read; `taskkill /T` is refused too when a claude runs below it.
-- The secret scan through its hook, for quoted, escaped (`g\it`) and nested spellings of `git` too, and the delete matcher
-  when its script is started directly.
+  `kill`, `wmic … delete` and the like handed to PowerShell, `cmd` or `wmic`, on the line, by a pipe or in a here-document)
+  is refused, since nothing there lists what it reaches. So is `powershell -EncodedCommand`, which no guard can read. A
+  script file they run (`powershell -File x.ps1`) is not read, as on macOS and Linux. `kill <pid>` and `taskkill /PID <pid>`
+  run unless the process is a claude, belongs to another user or has an owner that cannot be read; `taskkill /T` is
+  refused too when a claude runs below it. The process list is read once per command, in 11 s at most; a hook past its
+  15 s refuses the call.
+- The secret scan through its hook, for quoted, escaped (`g\it`) and nested spellings of `git` too, `git.exe` by name or by
+  path, and a `git` handed to `cmd` or PowerShell.
+- The delete matcher, when its script is started directly: a folder tree deleted by the inline code of `python.exe`,
+  `node.exe` and the like, by `cmd /c rmdir /s` or by `powershell -c Remove-Item -Recurse`. A delete of single files or in
+  a script file is not held, and the mod that calls the matcher does not read `pwsh`. A plain `rm` in the Bash tool is
+  left to Claude Code and to `/setup`'s deny rule, as on macOS; a delete in the PowerShell tool asks (gap 4).
 
 ## What does not
 

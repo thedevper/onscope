@@ -4,7 +4,7 @@
 // A plain rm is left to Claude Code itself: its own rm approval and onscope's Bash(rm *) deny rule, with `trash` for
 // user files (#702; the rm-trash mod that rewrote rm into a move to the Trash is gone). Imports only shell-words.mjs,
 // which imports nothing, so the mod environment loads it as it is.
-import { codeWords, INTERP, leadAssign, nameAssign, option, posWords, SHELLS, shellWords, WRAPPERS } from './shell-words.mjs'
+import { codeWords, INTERP, leadAssign, MAYBE_WIN, nameAssign, option, posWords, progName, SHELLS, shellWords, WIN, WRAPPERS } from './shell-words.mjs'
 
 export { INTERP }
 
@@ -50,8 +50,8 @@ export function bare(words, whole = '', wrapped = false) {
   for (;;) {
     const a = w[0]?.t ?? ''
     if (leadAssign(w[0], wrapped) && assigns(a, whole)) w.shift()
-    else if (Object.hasOwn(WRAPPERS, base(a))) {
-      const name = base(a)
+    else if (Object.hasOwn(WRAPPERS, progName(a))) {
+      const name = progName(a)
       const spec = WRAPPERS[name]
       // time is a reserved word: the words after it are read as at the start of a command.
       wrapped ||= a !== 'time'
@@ -112,7 +112,7 @@ export function segments(command, depth = 0, n = 0) {
     if (depth > 4) continue
     const { w, inner } = bare(c.w)
     if (inner && inner !== c.raw) out.push(...segments(inner, depth + 1, n)) // env -S 'python3 -c …'
-    const name = base(w[0]?.t ?? '')
+    const name = progName(w[0]?.t ?? '')
     const k = w.findIndex((x, j) => j > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
     // The -c string comes after any option words (sh -c -- 'x'); with no -c, a shell reads an echo or printf piped into
     // it (echo 'x' | sh). Code review of the 2026-11-26 trim: both wrote a switch file.
@@ -231,7 +231,7 @@ const READERS = /^(?:cat|head|tail|grep|egrep|fgrep|jq|wc|cut|tr|nl|column|tee)$
 const BLOCK = /^(?:then|do|else|elif|if|while|until|for|select|case|function|coproc|done|fi|esac|\{|\}|exec|export|declare|typeset|alias)$/
 const outputRuns = (all, i, command) => {
   const c = all[i]
-  const first = n => base(n.w[0]?.t ?? '')
+  const first = n => progName(n.w[0]?.t ?? '')
   const top = all.filter(n => n.line === command)
   if (c.line !== command || c.depth || !INTERP.test(first(c)) || (c.here && !c.hereQuoted && /[$`]/.test(c.body))) return true
   if (top.some(n => n.inSub || BLOCK.test(first(n)))) return true
@@ -250,13 +250,18 @@ const outputRuns = (all, i, command) => {
     if (n === c) continue
     stage &&= n.piped
     const { w, inner } = bare(n.w)
-    const name = stage ? first(n) : base(w[0]?.t ?? '')
+    const name = stage ? first(n) : progName(w[0]?.t ?? '')
     if (inner || w[0]?.dyn || SHELLS.test(name) || /^(?:source|\.|eval)$/.test(name) || LOGS.test(name)) return true
     if (INTERP.test(name) ? !runsFile(name, w.slice(1)) : stage && !READERS.test(name)) return true
     if (name === 'tee' && w.slice(1).some(x => !x.t.startsWith('-') && !LOGS.test(x.t))) return true
   }
   return false
 }
+// The same delete handed to Windows' own shells (#1366): cmd /c rmdir /s, powershell -c Remove-Item -Recurse. Those names
+// are programs of Windows alone; pwsh runs elsewhere too, so it is read only where the system is known to be Windows.
+const CMD_TREE = /\b(?:rd|rmdir|del|erase)(?:\.exe)?\b[^&|\n]*\/s\b/i
+const PS_TREE = /\b(?:remove-item|ri|rm|rmdir|rd|del|erase)\b[^;|\n]*\s-r(?:[a-z]*)\b|\bDirectory\]::Delete\s*\([^)]*true/i
+const winShell = (name) => !MAYBE_WIN ? undefined : name === 'cmd' ? CMD_TREE : name === 'powershell' || (WIN && name === 'pwsh') ? PS_TREE : undefined
 export function interpDelete(command) {
   for (const all of readings(command)) {
     const deny = treeDelete(all, command)
@@ -267,10 +272,11 @@ export function interpDelete(command) {
 function treeDelete(all, command) {
   for (const [i, c] of all.entries()) {
     const w = bare(c.w).w
-    const name = base(w[0]?.t ?? '')
-    if (!INTERP.test(name)) continue
-    const texts = codeWords(name, w.slice(1)).map(x => x.t)
-    const data = runsFile(name, w.slice(1)) && !outputRuns(all, i, command)
+    const name = progName(w[0]?.t ?? '')
+    const shell = winShell(name)
+    if (!shell && !INTERP.test(name)) continue
+    const texts = shell ? [w.slice(1).map(x => x.t).join(' ')] : codeWords(name, w.slice(1)).map(x => x.t)
+    const data = !shell && runsFile(name, w.slice(1)) && !outputRuns(all, i, command)
     if (!data && c.here && c.body) texts.push(c.body)
     const up = all[i - 1]
     if (!data && c.piped && up?.line === c.line && /^(echo|printf)$/.test(base(bare(up.w).w[0]?.t ?? ''))) texts.push(...bare(up.w).w.slice(1).map(x => x.t))
@@ -278,7 +284,7 @@ function treeDelete(all, command) {
     // -e 'do shell script c') or two echo arguments.
     const next = all[i + 1]
     const shown = c.out.length || c.inSub || (next?.piped && next.line === c.line) ? (t) => t : unprinted
-    const hit = texts.find(t => deletes(shown(t))) ?? (deletes(shown(texts.join('\n'))) ? texts.join(' ') : undefined)
+    const hit = shell ? texts.find(t => shell.test(t)) : texts.find(t => deletes(shown(t))) ?? (deletes(shown(texts.join('\n'))) ? texts.join(' ') : undefined)
     if (hit) return { deny: `onscope: this command deletes a folder tree through ${name}'s inline code (${hit.trim().replace(/\s+/g, ' ').slice(0, 120)}), which no rm approval sees, so it did not run and nothing was deleted. Move what should go to the Trash instead: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`) (#830). If the delete is only sample text for a probe, put the probe in a script file and run that file.` }
   }
   return undefined

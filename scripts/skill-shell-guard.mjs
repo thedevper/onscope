@@ -34,7 +34,7 @@ import { powershellAnswer } from './powershell-guard.mjs';
 // The secret scan is not run here (#856 1): it answers only on a line whose gitActions holds a step, and decide()
 // refuses every such line before any guard runs, so its run could change no answer.
 const GUARDS = [
-  ['kill-guard.mjs', process.platform === 'win32' ? /kill|stop-process|spps|wmic|terminate/i : /pkill|killall|\bkill\b/i],
+  ['kill-guard.mjs', process.platform === 'win32' ? /kill|stop-process|spps|wmic|terminate|powershell|pwsh/i : /pkill|killall|\bkill\b/i],
   ['heredoc-guard.mjs', /<</],
 ];
 // Each guard gets at least the 15 s its own PreToolUse entry has, and answers well inside this hook's 60 s, so a slow

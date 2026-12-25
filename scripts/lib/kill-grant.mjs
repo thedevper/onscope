@@ -106,26 +106,41 @@ $procs=@(Get-CimInstance Win32_Process | ForEach-Object {
 })
 @{me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;procs=$procs} | ConvertTo-Json -Compress -Depth 3`;
 
-// Reads the live processes and answers winNeverWhy; throws when either list cannot be read. msys: pids as Git Bash's
-// kill reads them, else Windows pids. Both reads together stay under the hook's 15 s.
-export function winWhy(pids, { msys = false, tree = false } = {}) {
+// The live lists, read once for one command however many kills it holds: Git Bash's own (rows, or why they cannot be
+// read) and Windows' (table), with the owner of each pid the command names as a number. 2 s and 9 s at most, so the hook
+// answers inside its 15 s.
+function readWindows(command) {
   const root = process.env.SystemRoot || 'C:\\Windows';
-  let win = pids;
-  if (msys) {
-    // Windows looks for a bare name in the working folder first: never the repo's own ps.exe.
-    const r = spawnSync('ps', ['-a'], { encoding: 'utf8', timeout: 3000, cwd: root });
-    if (r.status !== 0 || !/WINPID/.test(r.stdout)) throw new Error(`Git's ps failed: ${r.error?.message ?? r.stderr.trim()}`);
-    const rows = msysRows(r.stdout);
-    win = pids.flatMap((n) => winPidsOf(n, rows));
-  }
-  win = [...new Set(win)].filter(Number.isSafeInteger);
-  if (!win.length) return '';
+  // Windows looks for a bare name in the working folder first: never the repo's own ps.exe.
+  const p = spawnSync('ps', ['-a'], { encoding: 'utf8', timeout: 2000, cwd: root });
+  const unread = p.status !== 0 || !/WINPID/.test(p.stdout) ? `Git's ps failed: ${p.error?.message ?? p.stderr.trim()}` : '';
+  const rows = unread ? [] : msysRows(p.stdout);
+  const named = [...new Set((command.replace(/["'\\]/g, '').match(/\d+/g) ?? []).map(Number))].filter((n) => n < 2 ** 32);
+  const ask = [...new Set(named.flatMap((n) => [...winPidsOf(n, rows), ...winPidsOf(-n, rows)]))];
   const exe = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const r = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', PS_READ(win)], { encoding: 'utf8', timeout: 10_000, maxBuffer: 64 << 20, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  // At most 1000 owners, so the script stays inside Windows' longest command line; a pid past them has no owner read.
+  const r = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', PS_READ(ask.slice(0, 1000))], { encoding: 'utf8', timeout: 9000, maxBuffer: 64 << 20, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.status !== 0) throw new Error(`the Windows process list failed: ${r.error?.message ?? r.stderr.trim().slice(0, 200)}`);
   const table = JSON.parse(r.stdout);
   if (!table.me || !table.procs?.length) throw new Error('the Windows process list came back empty');
-  return winNeverWhy(win, table, tree);
+  return { unread, rows, table };
+}
+let last;
+// winNeverWhy for pids of the command, on the live lists; throws when a list it needs cannot be read. msys: pids as Git
+// Bash's kill reads them, else Windows pids.
+export function winWhy(pids, { msys = false, tree = false, command }) {
+  if (last?.command !== command) {
+    last = { command };
+    try {
+      last.read = readWindows(command);
+    } catch (err) {
+      last.err = err;
+    }
+  }
+  if (last.err) throw last.err;
+  const { unread, rows, table } = last.read;
+  if (msys && unread) throw new Error(unread);
+  return winNeverWhy(msys ? pids.flatMap((n) => winPidsOf(n, rows)) : pids, table, tree);
 }
 
 // Every record, a line that is no JSON object skipped; [] when the file cannot be read.

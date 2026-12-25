@@ -69,6 +69,18 @@ export const leadAssign = (x, wrapped = false) => !!x?.assign && !(wrapped && x.
 export const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') && x.t.includes('=') &&
   (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
 
+// The name of the program a word starts, the one reading all the guards share (#1366). Windows finds it with \ in its
+// path, in any case and without its .exe (git.exe, "C:\Program Files\Git\cmd\git.exe", PYTHON.EXE). A mod has no
+// process to tell the system by: there an ending of Windows comes off too, as no other system's program has one.
+export const WIN = globalThis.process?.platform === 'win32'
+export const MAYBE_WIN = WIN || !globalThis.process
+export const progName = (t) => {
+  const name = t.replace(/\/+$/, '').split(WIN ? /[\\/]/ : '/').at(-1)
+  if (!MAYBE_WIN) return name
+  const bare = name.replace(/\.(exe|com|cmd|bat)$/i, '')
+  return WIN || bare !== name ? bare.toLowerCase() : name
+}
+
 // One table of each for the scans (secret-scan, delete-match), so an entry added for one reaches all
 // (#332); each scan keeps only its own extra rules where it reads them.
 // Shells that run a -c string, or text fed through a pipe, here-document or here-string.
@@ -182,7 +194,7 @@ export function skipWrapper(words, set) {
   let wrapped = false
   let wide = false
   for (;;) {
-    const a = w[0]?.t ?? ''
+    const a = WIN && !w[0]?.dyn ? progName(w[0]?.t ?? '') : w[0]?.t ?? ''
     if (leadAssign(w[0], wrapped)) {
       if (!set(w[0], false)) return { uncertain: true }
       assigned = true

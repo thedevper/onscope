@@ -20,7 +20,7 @@ import { readJson, readStdinText } from './lib/io.mjs';
 import { dataDir, home, real, settingsPath, under } from './lib/paths.mjs';
 import { clean, STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { approvableWorker, entries, note, scanApproved } from './safety-confirm.mjs';
-import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames } from './shell-words.mjs';
+import { boundNames, INTERP, progName, SHELLS, shellBody, shellWords, skipWrapper, usedNames, WIN } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
@@ -540,7 +540,8 @@ function tagMade(args) {
 const KNOWN_SAFE = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'man', 'info', 'whatis', 'which', 'type', 'whereis', 'help', 'brew', 'port', 'apt', 'apt-get', 'dnf', 'yum', 'apk', 'npm', 'yarn', 'pnpm', 'pip', 'pip3']);
 // git itself, or a git-core binary (git-commit, git-push) that runs the same step, as a word or
 // inside one (a path, a shell string).
-const gitWord = (t) => /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/.test(t);
+const GIT_WORD = WIN ? /(^|[\s;&|(`/\\"'])git(-[a-z-]+)?(\.exe|\.cmd)?([\s"']|$)/i : /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/;
+const gitWord = (t) => GIT_WORD.test(t);
 
 // The command a segment runs (shell-words.mjs's skipWrapper), collecting GIT_* assignments.
 // An unknown flag on a wrapper, env -S and similar make the segment uncertain. wide: the words came through a wrapper
@@ -842,7 +843,7 @@ export function gitActions(command, cwd) {
         still = true;
         continue;
       }
-      const name = basename(prog.t);
+      const name = progName(prog.t);
       if (name === 'cd' || name === 'pushd' || name === 'popd') {
         still = true;
         cds++;

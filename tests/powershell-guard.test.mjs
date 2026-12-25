@@ -6,11 +6,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
-import { AS_WINDOWS } from './lib/windows-core.mjs';
+import { WINDOWS_ENV } from './lib/windows-core.mjs';
 
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
-const windows = { OS: 'Windows_NT', NODE_OPTIONS: `--import="${AS_WINDOWS[1]}"` };
-function run(event, permission_mode, { command = 'Get-ChildItem', env = windows } = {}) {
+function run(event, permission_mode, { command = 'Get-ChildItem', env = WINDOWS_ENV } = {}) {
   const entries = hooks[event].filter((g) => new RegExp(`^(${g.matcher})$`).test('PowerShell')).flatMap((g) => g.hooks);
   assert.equal(entries.length, 1, `${event}: one hook answers for PowerShell`);
   assert.equal(entries[0].onFailure, 'block', event);

@@ -40,19 +40,21 @@ import { dataDir, home, pluginRoot, real, under } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
 import { GRANTS_FILE, grantsOf, isClaudeExe, liveGrants, neverWhy, pid1Why, processOf, record, sameProcess, winWhy } from './lib/kill-grant.mjs';
 import { powershellAnswer } from './powershell-guard.mjs';
-import { CODE, CODE_ATTACHED, codeWords, INTERP, SCRIPT, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
+import { CODE, CODE_ATTACHED, codeWords, INTERP, SCRIPT, KEYWORDS, progName as programOf, SHELLS, WIN, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
 // on its case-blind disk. On Linux such a spelling is no command, and is read as the lower-case one all the same.
 // On Windows (#1366) its own kill commands too; there every kill by name is refused, since nothing lists what it reaches.
-const WIN = process.platform === 'win32';
 const TOOLS = WIN ? 'pkill|killall|taskkill|tskill|stop-process|spps' : 'pkill|killall';
 const MENTIONS = new RegExp(TOOLS, 'i');
 const mentions = (s = '') => MENTIONS.test(s.replace(/[\\'"]/g, ''));
-// A program's name; Windows runs taskkill.exe as taskkill.
-const progName = (t) => (WIN ? basename(t).toLowerCase().replace(/\.exe$/, '') : basename(t).toLowerCase());
+const progName = (t) => programOf(t).toLowerCase();
 // Windows programs that read their words in a language this guard does not, refused when the words may end a process.
-const WIN_SHELL = /^(powershell|pwsh|cmd|wmic|tskill|start)$/;
+const WIN_SHELLS = 'powershell|pwsh|cmd|wmic|tskill|start';
+const WIN_SHELL = new RegExp(`^(${WIN_SHELLS})$`);
+const NAMES_WIN_SHELL = new RegExp(`\\b(${WIN_SHELLS})\\b`, 'i');
+// powershell -EncodedCommand (any start of the name, -ec too) hands it a script nobody can read here.
+const ENCODED = /\s[-/](?:ec|e(?:n[a-z]*)?)(?=[\s:]|$)/i;
 const winKills = (s) => /taskkill|tskill|stop-process|\bspps\b|\bkill\b|\bterminate\b/i.test(s) || (/\bwmic\b/i.test(s) && /\bdelete\b/i.test(s));
 const isClaude = (comm) => /(^|\/)claude( |$)/i.test(comm) || /\/claude\/versions\//.test(comm);
 // Linux keeps 15 characters of a name and no path, so a claude started by its versions path is named 2.1.x there: its
@@ -455,7 +457,8 @@ export function killCommands(line, named = mentions(line)) {
     const name = progName(p.t);
     // A loop's or case's words are text, its commands come after; a closing word runs nothing; break and continue neither.
     if (/^(for|select|case|break|continue)$/.test(name) || CLOSES.test(name)) continue;
-    if (WIN && WIN_SHELL.test(name) && winKills(unquote(raw))) out.push(unreadable(raw));
+    // Its script may also come from a pipe, a here-document or a file: then a kill word anywhere on the line counts.
+    if (WIN && WIN_SHELL.test(name) && (winKills(unquote(fed ? line : raw)) || (/^(powershell|pwsh)$/.test(name) && ENCODED.test(unquote(raw))))) out.push(unreadable(raw));
     else if (name === 'pkill' || name === 'killall' || (WIN && name === 'taskkill')) {
       out.push(w.slice(1).some(expands) ? unreadable(raw) : { prog: name, args: w.slice(1).map((x) => x.t) });
     } else if (isShell(name)) {
@@ -565,7 +568,8 @@ export function check(command) {
 
 // check's answer with the fixed id of the check that fired (rule), for the guard log: { why: '' } when none did.
 export function checkWhy(command) {
-  if (!mentions(command) && !(WIN && /powershell|pwsh|cmd|wmic/i.test(command) && winKills(unquote(command)))) return { why: '' };
+  const plain = unquote(command);
+  if (!mentions(command) && !(WIN && NAMES_WIN_SHELL.test(plain) && (winKills(plain) || ENCODED.test(plain)))) return { why: '' };
   let kills = killCommands(command);
   const unread = kills.find((k) => k.unreadable);
   if (unread) return { why: `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`, rule: 'unreadable' };
@@ -573,7 +577,7 @@ export function checkWhy(command) {
     const { error, pids, tree } = taskkillArgs(k.args);
     if (error) return { why: `taskkill ${k.args.join(' ')}: ${error}`, rule: 'target-unread' };
     try {
-      const why = winWhy(pids, { tree });
+      const why = winWhy(pids, { tree, command });
       if (why) return { why: `taskkill ${k.args.join(' ')} would reach ${why}`, rule: 'never-kill' };
     } catch (err) {
       return { why: `the kill guard could not read the process (${err.message})`, rule: 'process-unread' };
@@ -705,7 +709,7 @@ export function killPid(command, { session, agent, D = dataDir(), uid = process.
   try {
     if (WIN) {
       // No kill grant there: kill-grant.mjs --ask names a process by a ps Windows lacks (#1366).
-      const why = winWhy(pids, { msys: true });
+      const why = winWhy(pids, { msys: true, command });
       return why ? { deny: `kill would reach ${why}: never killed from a session`, rule: 'never-kill' } : null;
     }
     procs = pids.map((pid) => [pid, processOf(Math.abs(pid))]);

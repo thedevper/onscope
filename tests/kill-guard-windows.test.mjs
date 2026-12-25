@@ -32,6 +32,9 @@ test('a kill by name, or in a language the guard does not read, is refused', () 
     'powershell -Command "Stop-Process -Name node"', 'powershell.exe -c "Get-Process node | spps"', 'pwsh -c "kill -Name node"', "powershell -c '(Get-Process node).Kill()'", "echo 'Stop-Process -Name node' | powershell -",
     'wmic process where "name=\'node.exe\'" delete', "wmic process where processid=12 call terminate", 'cmd //c "wmic process where processid=12 delete"',
     'pkill -f node', 'killall node',
+    // a script handed over by a pipe, a here-document or in base64, and a shell's name in quotes (review of #1367)
+    "echo 'kill -Name node' | powershell -", "echo 'kill -Name node' | powershell -Command -", 'powershell - <<EOF\nkill -Name node\nEOF', "echo '(Get-Process node).Kill()' | powershell -",
+    "echo 'wmic process where processid=12 delete' | cmd", 'start kill 12', "p'o'wershell -c 'kill 12'", "c'm'd /c 'start kill 12'", 'powershell -enc AAAA', 'pwsh.exe -EncodedCommand AAAA', 'cd x &&\npowershell -ec AAAA',
   ];
   const got = rules(lines);
   lines.forEach((l, i) => assert.ok(got[i], `let through: ${l}`));
@@ -46,7 +49,7 @@ test('a kill by pid is read inside a shell named with .exe', () => {
 });
 
 test('a line that ends no process runs', () => {
-  const lines = ['git commit -m "stop using taskkill /IM"', 'grep -rn taskkill scripts', 'echo Stop-Process', 'powershell -c "Get-Process node"', 'cmd //c dir', 'wmic process get name', 'tasklist //FI "IMAGENAME eq node.exe"', 'npm start', 'node --test tests/taskkill.test.mjs', 'ls skills/kill'];
+  const lines = ['git commit -m "stop using taskkill /IM"', 'grep -rn taskkill scripts', 'echo Stop-Process', 'powershell -c "Get-Process node"', 'cmd //c dir', 'wmic process get name', 'tasklist //FI "IMAGENAME eq node.exe"', 'npm start', 'npm start; kill 12', 'echo hi | powershell -', 'powershell -ExecutionPolicy Bypass -File x.ps1', 'cmd //c dir; kill 12', 'node --test tests/taskkill.test.mjs', 'ls skills/kill'];
   assert.deepEqual(rules(lines), lines.map(() => null));
 });
 
@@ -80,9 +83,9 @@ test('a claude, a tree that holds one, and a process of another or an unknown ow
 // Real processes, through the hooks.json entry as Claude Code runs it.
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
 const entry = hooks.PreToolUse.flatMap((g) => g.hooks).find((h) => h.args?.some((a) => a.endsWith('/kill-guard.mjs')));
-function reason(command) {
+function reason(command, cwd) {
   const args = entry.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT));
-  const r = spawnSync(entry.command, args, { input: JSON.stringify({ session_id: 's1', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', timeout: entry.timeout * 1000, env: { ...process.env, CLAUDE_CONFIG_DIR: tempDir() } });
+  const r = spawnSync(entry.command, args, { input: JSON.stringify({ session_id: 's1', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', cwd, timeout: entry.timeout * 1000, env: { ...process.env, CLAUDE_CONFIG_DIR: tempDir() } });
   assert.equal(r.status, 0, `${command}: ${r.error ?? r.stderr}`);
   return r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason : '';
 }
@@ -102,7 +105,10 @@ test('on Windows a claude is refused by pid and in a tree, an own process is not
     assert.match(reason('taskkill //F //PID 4'), /owner cannot be read|another user/);
     assert.match(reason('taskkill //IM node.exe'), /never by name/);
     assert.match(reason('powershell -c "Stop-Process -Name node"'), /cannot read/);
-    for (const c of [`taskkill //F //T //PID ${own.pid}`, `kill -f ${own.pid}`, `taskkill //PID ${parent.pid}`]) assert.equal(reason(c), '', c);
+    for (const c of [`taskkill //F //T //PID ${own.pid}`, `kill -f ${own.pid}`, `taskkill //PID ${parent.pid}`, `taskkill //PID ${own.pid}; kill -f ${own.pid}`]) assert.equal(reason(c), '', c);
+    // A ps.exe planted in the working folder is not the one that runs: this one, a node, would fail on -a.
+    copyFileSync(process.execPath, join(dir, 'ps.exe'));
+    assert.equal(reason(`kill -f ${own.pid}`, dir), '');
   } finally {
     for (const k of [claude, own, parent]) await endChild(k);
   }

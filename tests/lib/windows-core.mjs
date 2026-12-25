@@ -14,6 +14,9 @@ const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
 // node flags under which a script takes this machine for Windows, for what a guard reads from the words alone.
 export const AS_WINDOWS = ['--import', "data:text/javascript,Object.defineProperties(process, Object.getOwnPropertyDescriptors({ platform: 'win32' }))"];
 
+// The env under which a hooks.json entry takes this machine for Windows: its sh wrapper by OS, node by NODE_OPTIONS.
+export const WINDOWS_ENV = { OS: 'Windows_NT', NODE_OPTIONS: `--import="${AS_WINDOWS[1]}"` };
+
 // The groups run side by side in CI, one job each.
 export const GROUPS = {
   start: ['session-start', 'hook-load', 'hooks', 'missing-script-exemption', 'secret-scan-wiring'],
@@ -21,7 +24,7 @@ export const GROUPS = {
   safety: ['safety-switches', 'safety-show'],
   scan: ['secret-scan', 'secret-scan-followups', 'secret-scan-property', 'secret-scan-release'],
   'scan-forms': ['secret-scan-bypass', 'secret-scan-bypass-mode', 'secret-scan-readings', 'secret-scan-unfinished', 'secret-scan-unfinished-cap'],
-  guards: ['delete-match', 'heredoc-guard', 'property-guards', 'shell-words', 'skill-shell-guard', 'powershell-guard'],
+  guards: ['delete-match', 'heredoc-guard', 'property-guards', 'shell-words', 'skill-shell-guard', 'powershell-guard', 'windows-programs'],
   // file locks (map-lock too), paths, process checks
   system: ['io', 'io-append', 'io-stdin', 'paths', 'sessions', 'kill-guard', 'kill-guard-windows'],
 };

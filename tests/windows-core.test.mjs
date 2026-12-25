@@ -1,11 +1,12 @@
 // tests/lib/windows-core.mjs, the runner of the Windows CI job: what it accepts, and that the workflow runs all of it.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, matchesGlob, posix } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { ROOT, tempDir } from './helpers.mjs';
-import { GROUPS, listed, verdict } from './lib/windows-core.mjs';
+import { AS_WINDOWS, GROUPS, listed, verdict } from './lib/windows-core.mjs';
 
 const read = (f) => readFileSync(join(ROOT, f), 'utf8');
 
@@ -63,4 +64,35 @@ test('the workflow runs every group, each file is there, and each row of docs/wi
   const known = listed(read('docs/windows.md'));
   assert.equal(known.size, rows.length, 'every row is read');
   for (const key of known.keys()) assert.ok(files.includes(key.split(' › ')[0]), key);
+});
+
+// #1366: the kill guard's read of Windows' process list, on stand-ins for ps and powershell.exe that count their runs.
+// Not in a group: Windows starts no #!/bin/sh file, and tests/kill-guard-windows.test.mjs reads the real list there.
+test('the kill guard reads the process list once per command, and refuses when it cannot', () => {
+  const root = tempDir();
+  const bin = join(root, 'System32', 'WindowsPowerShell', 'v1.0');
+  mkdirSync(bin, { recursive: true });
+  const tool = (file, body) => (writeFileSync(file, `#!/bin/sh\necho x >> "${root}/${file.split('/').at(-1)}.runs"\n${body}\n`), chmodSync(file, 0o755));
+  const procs = [[12, 'node.exe', 'me'], [13, 'node.exe', 'me'], [20, 'claude.exe', 'me'], [30, 'x.exe', 'other']].map(([pid, name, sid]) => ({ pid, ppid: 1, name, sid }));
+  tool(join(root, 'ps'), "echo '  PID PPID PGID WINPID TTY UID STIME COMMAND'; echo '  700 1 700 20 ? 1 10:00 /usr/bin/x'");
+  const powershell = (body) => tool(join(bin, 'powershell.exe'), body);
+  const url = pathToFileURL(join(ROOT, 'scripts/kill-guard.mjs')).href;
+  const why = (command) => {
+    for (const f of ['ps', 'powershell.exe']) writeFileSync(join(root, `${f}.runs`), '');
+    const code = `const M = await import(${JSON.stringify(url)}); const c = process.argv[1]; console.log(M.checkWhy(c).why || M.killPid(c, { D: '/nowhere' })?.deny || '')`;
+    const r = spawnSync(process.execPath, [...AS_WINDOWS, '--input-type=module', '-e', code, command], { encoding: 'utf8', env: { ...process.env, SystemRoot: root, PATH: `${root}:${process.env.PATH}` } });
+    assert.equal(r.status, 0, r.stderr);
+    return { why: r.stdout.trim(), runs: ['ps', 'powershell.exe'].map((f) => readFileSync(join(root, `${f}.runs`), 'utf8').length / 2) };
+  };
+  powershell(`echo '${JSON.stringify({ me: 'me', procs })}'`);
+  assert.deepEqual(why('taskkill //PID 12; taskkill //PID 13 //T; kill 12'), { why: '', runs: [1, 1] });
+  assert.match(why('taskkill //PID 12; kill 700').why, /20 is a claude process/);
+  assert.match(why('kill -- -700').why, /20 is a claude process/);
+  assert.match(why('taskkill //PID 30').why, /another user/);
+  for (const body of ['exit 1', 'echo no json', "echo '{}'"]) {
+    powershell(body);
+    const r = why('taskkill //PID 12; kill 13');
+    assert.match(r.why, /could not read the process/, body);
+    assert.deepEqual(r.runs, [1, 1], body);
+  }
 });
