@@ -36,12 +36,21 @@ import { guardLog } from './lib/guard-log.mjs';
 import { readJson, readStdin } from './lib/io.mjs';
 import { dataDir, home, pluginRoot, real, under } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
-import { GRANTS_FILE, grantsOf, isClaudeExe, liveGrants, neverWhy, pid1Why, processOf, record, sameProcess } from './lib/kill-grant.mjs';
+import { GRANTS_FILE, grantsOf, isClaudeExe, liveGrants, neverWhy, pid1Why, processOf, record, sameProcess, winWhy } from './lib/kill-grant.mjs';
 import { CODE, CODE_ATTACHED, codeWords, INTERP, SCRIPT, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
 // on its case-blind disk. On Linux such a spelling is no command, and is read as the lower-case one all the same.
-const mentions = (s = '') => /pkill|killall/i.test(s.replace(/[\\'"]/g, ''));
+// On Windows (#1366) its own kill commands too; there every kill by name is refused, since nothing lists what it reaches.
+const WIN = process.platform === 'win32';
+const TOOLS = WIN ? 'pkill|killall|taskkill|tskill|stop-process|spps' : 'pkill|killall';
+const MENTIONS = new RegExp(TOOLS, 'i');
+const mentions = (s = '') => MENTIONS.test(s.replace(/[\\'"]/g, ''));
+// A program's name; Windows runs taskkill.exe as taskkill.
+const progName = (t) => (WIN ? basename(t).toLowerCase().replace(/\.exe$/, '') : basename(t).toLowerCase());
+// Windows programs that read their words in a language this guard does not, refused when the words may end a process.
+const WIN_SHELL = /^(powershell|pwsh|cmd|wmic|tskill|start)$/;
+const winKills = (s) => /taskkill|tskill|stop-process|\bspps\b|\bkill\b|\bterminate\b/i.test(s) || (/\bwmic\b/i.test(s) && /\bdelete\b/i.test(s));
 const isClaude = (comm) => /(^|\/)claude( |$)/i.test(comm) || /\/claude\/versions\//.test(comm);
 // Linux keeps 15 characters of a name and no path, so a claude started by its versions path is named 2.1.x there: its
 // executable (readable for the user's own processes) is read too, a native install's versions/<v> or npm's claude.exe,
@@ -291,15 +300,15 @@ const local = (a) => a.some((x) => /^(?:[^@\s]*@)?(localhost|127\.0\.0\.1|::1|\[
 // --exec=pkill, !pkill). The tool named inside text (claude -p "explain pkill", --note "… let pkill -f x through") or
 // in a file name (scripts/killall.js, pkill.log) is not (#826).
 const RUN_WORD = String.raw`(?:then|do|else|exec|sudo|env|nohup|time|command|xargs|nice|spawn|shell|system|timeout \S+)`;
-const TOOL = String.raw`(?:[^\s;&|()]*\/)?(?:pkill|killall)(?=$|[\s;&|)\`])`;
-const RUNS_TOOL = new RegExp(String.raw`(?:^|[;&|(){}\`\n!=]|(?:^|\s)-[a-zA-Z]+?(?=pkill|killall)|\b${RUN_WORD})\s*${TOOL}`, 'i');
+const TOOL = String.raw`(?:[^\s;&|()]*\/)?(?:${TOOLS})${WIN ? String.raw`(?:\.exe)?` : ''}(?=$|[\s;&|)\`])`;
+const RUNS_TOOL = new RegExp(String.raw`(?:^|[;&|(){}\`\n!=]|(?:^|\s)-[a-zA-Z]+?(?=${TOOLS})|\b${RUN_WORD})\s*${TOOL}`, 'i');
 // #939: prose handed to one of the repo's own scripts is text (node bin/worker.mjs --wake w -- "step 2 (pkill -f x) is
 // refused; sudo pkill too"). Only such a word is read with startsTool, which refuses it when the tool starts it (alone
 // or by path, after a NAME= or --name=, any of ! ( { and a backquote, an attached short option or run-words); every
 // other word as before, with runsTool. Prose: the value of a named prose option or a word after a bare --, given to a
 // script an interpreter runs from bin/ or scripts/ of the repo, onscope's plugin root or its data folder's bin/ (never
 // node_modules, .yarn or a .bin), with no code option, shell, runner or interpreter named before it.
-const STARTS_TOOL = new RegExp(String.raw`^(?:-{0,2}[\w-]+=)?[\s!({\`]*(?:-[a-zA-Z]+?(?=pkill|killall))?(?:${RUN_WORD}\s*)*${TOOL}`, 'i');
+const STARTS_TOOL = new RegExp(String.raw`^(?:-{0,2}[\w-]+=)?[\s!({\`]*(?:-[a-zA-Z]+?(?=${TOOLS}))?(?:${RUN_WORD}\s*)*${TOOL}`, 'i');
 const PROSE = 'note|message|destination|dest|why|title|body|decision|next|waiting|done|park|blocker|reason|summary|description|comment|subject|text';
 const PROSE_OPT = new RegExp(`^(-m|--(${PROSE}))$`);
 const PROSE_ATTACHED = new RegExp(`^--(${PROSE})=`);
@@ -320,7 +329,7 @@ const runsNext = (x) => CODE.test(x) || CODE_ATTACHED.test(x) || x === 'eval' ||
 // this guard reads in its unsafe form (git, rg, man, gh, sed, awk, sort, find) and an interpreter's code refuse any
 // mention; another program only a word that runs the tool (runsTool), and a remote runner none.
 function says(c, name, before = '') {
-  const at = c.w.findIndex((x) => basename(x.t).toLowerCase() === name);
+  const at = c.w.findIndex((x) => progName(x.t) === name);
   if (testRun(name, c.w.slice(at + 1).map((x) => x.t))) return false;
   const args = c.w.slice(at + 1).map((x) => x.t);
   if (REMOTE.test(name) && runsHere(args).some((x) => mentions(x))) return true;
@@ -440,10 +449,11 @@ export function killCommands(line, named = mentions(line)) {
       out.push(unreadable(raw)); // a program named at run time may be pkill
       continue;
     }
-    const name = basename(p.t).toLowerCase();
+    const name = progName(p.t);
     // A loop's or case's words are text, its commands come after; a closing word runs nothing; break and continue neither.
     if (/^(for|select|case|break|continue)$/.test(name) || CLOSES.test(name)) continue;
-    if (name === 'pkill' || name === 'killall') {
+    if (WIN && WIN_SHELL.test(name) && winKills(unquote(raw))) out.push(unreadable(raw));
+    else if (name === 'pkill' || name === 'killall' || (WIN && name === 'taskkill')) {
       out.push(w.slice(1).some(expands) ? unreadable(raw) : { prog: name, args: w.slice(1).map((x) => x.t) });
     } else if (isShell(name)) {
       // sh -c '…', eval …, its here-document or here-string: each is read; a pipe or < input is not.
@@ -501,8 +511,22 @@ export function pgrepArgs(args, platform = process.platform) {
 
 const failure = (r) => (r.error?.message ?? r.stderr ?? '').trim() || `exit ${r.status}`;
 
+// taskkill's words: { pids, tree } or { error }. A flag is /X, or //X or -X as Git Bash needs it, in any case.
+export function taskkillArgs(args) {
+  const pids = [];
+  let tree = false;
+  for (let i = 0; i < args.length; i++) {
+    const f = /^(?:\/\/?|-)([a-z]+|\?)$/i.exec(args[i])?.[1].toLowerCase();
+    if (f === 'pid' && /^\d+$/.test(args[i + 1] ?? '')) pids.push(Number(args[++i]));
+    else if (f === 't') tree = true;
+    else if (f !== 'f' && f !== '?') return { error: `${args[i]} is not read by this guard, only /PID <number>, /F and /T` };
+  }
+  return { pids, tree };
+}
+
 // The PIDs a kill command would reach, or { error }.
 function targets(k) {
+  if (WIN) return { error: 'on Windows nothing can list what it reaches' };
   if (k.prog === 'pkill') {
     const r = spawnSync('pgrep', pgrepArgs(k.args), { encoding: 'utf8' });
     if (r.status === 1) return [];
@@ -538,10 +562,21 @@ export function check(command) {
 
 // check's answer with the fixed id of the check that fired (rule), for the guard log: { why: '' } when none did.
 export function checkWhy(command) {
-  if (!mentions(command)) return { why: '' };
-  const kills = killCommands(command);
+  if (!mentions(command) && !(WIN && /powershell|pwsh|cmd|wmic|start/i.test(command) && winKills(unquote(command)))) return { why: '' };
+  let kills = killCommands(command);
   const unread = kills.find((k) => k.unreadable);
   if (unread) return { why: `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`, rule: 'unreadable' };
+  for (const k of kills.filter((x) => x.prog === 'taskkill')) {
+    const { error, pids, tree } = taskkillArgs(k.args);
+    if (error) return { why: `taskkill ${k.args.join(' ')}: ${error}`, rule: 'target-unread' };
+    try {
+      const why = winWhy(pids, { tree });
+      if (why) return { why: `taskkill ${k.args.join(' ')} would reach ${why}`, rule: 'never-kill' };
+    } catch (err) {
+      return { why: `the kill guard could not read the process (${err.message})`, rule: 'process-unread' };
+    }
+  }
+  kills = kills.filter((x) => x.prog !== 'taskkill');
   if (!kills.length) return { why: '' };
   const found = kills.map((k) => ({ k, pids: targets(k) }));
   const bad = found.find((f) => f.pids.error);
@@ -630,7 +665,7 @@ export function killPids(line, depth = 0) {
     // A shell's here-document or here-string is its script (sh <<EOF … kill 1 … EOF).
     if (c.body && SHELLS.test(basename(w[0].t).toLowerCase())) out.push(...killPids(c.body, depth + 1));
     // macOS finds /bin/KILL on its case-blind disk, as it finds PKILL.
-    if (basename(w[0].t).toLowerCase() !== 'kill') continue;
+    if (progName(w[0].t) !== 'kill') continue;
     const a = w.slice(1);
     let i = 0;
     if (/^-[lL]$/.test(a[0]?.t ?? '')) continue;
@@ -653,7 +688,7 @@ const GRANTED_FORM = /^\s*kill(?:\s+-[A-Za-z0-9]+)?\s+([1-9]\d*)\s*$/;
 // grant names; null for any other kill, which runs as before. D: the onscope data folder; session: the hook's session.
 // agent: the hook's agent_id, which Claude Code sets only on a sub-agent's call; a sub-agent shares the master's
 // session id but never spends its grant.
-export function killPid(command, { session, agent, D = dataDir(), uid = process.getuid() } = {}) {
+export function killPid(command, { session, agent, D = dataDir(), uid = process.getuid?.() } = {}) {
   if (!mayKill(command)) return null;
   const pids = [...new Set(killPids(command))];
   if (!pids.length) return null;
@@ -665,6 +700,11 @@ export function killPid(command, { session, agent, D = dataDir(), uid = process.
   // A process group (-<pgid>) is read by its leader, the process whose pid is the group's id.
   let procs;
   try {
+    if (WIN) {
+      // No kill grant there: kill-grant.mjs --ask names a process by a ps Windows lacks (#1366).
+      const why = winWhy(pids, { msys: true });
+      return why ? { deny: `kill would reach ${why}: never killed from a session`, rule: 'never-kill' } : null;
+    }
     procs = pids.map((pid) => [pid, processOf(Math.abs(pid))]);
   } catch (err) {
     return { deny: `the kill guard could not read the process (${err.message})`, rule: 'process-unread' };
@@ -722,11 +762,12 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   }
   if (why) {
     // #1242: what is enforced and the way that works: a kill by PID passes outside the session's tree too (killPid).
-    const BY_PID = 'find the PID (pgrep -fl <pattern>, or $! of what you start), check it is the process you or the user mean, and kill <pid>.';
+    const BY_PID = WIN ? 'find the PID (tasklist //V //FI "IMAGENAME eq node.exe"), check it is the process you or the user mean, and run taskkill //PID <number> //F in the Bash tool.' : 'find the PID (pgrep -fl <pattern>, or $! of what you start), check it is the process you or the user mean, and kill <pid>.';
     const fix = why.startsWith(UNREAD)
-      ? 'This line names pkill or killall in a form the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable); if the word is only text a program reads (a message, a note), not code it or a shell runs, write that text to a file and pass "$(cat file)"; if it kills, ' + BY_PID
+      ? `This line names ${WIN ? 'a command that ends processes' : 'pkill or killall'} in a form` + ' the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable); if the word is only text a program reads (a message, a note), not code it or a shell runs, write that text to a file and pass "$(cat file)"; if it kills, ' + BY_PID
       : BY_PID[0].toUpperCase() + BY_PID.slice(1);
-    const reason = `onscope: pkill and killall run only when every process they reach is this session's own; else kill only the PIDs you have checked. ${why}. ${fix}`;
+    const RULE = WIN ? "on Windows kill only the PIDs you have checked, never by name, and never a claude's or another user's" : "pkill and killall run only when every process they reach is this session's own; else kill only the PIDs you have checked";
+    const reason = `onscope: ${RULE}. ${why}. ${fix}`;
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
   }
 }

@@ -11,6 +11,9 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
 
+// node flags under which a script takes this machine for Windows, for what a guard reads from the words alone.
+export const AS_WINDOWS = ['--import', "data:text/javascript,Object.defineProperty(process,'platform',{value:'win32'})"];
+
 // The groups run side by side in CI, one job each.
 export const GROUPS = {
   start: ['session-start', 'hook-load', 'hooks', 'missing-script-exemption', 'secret-scan-wiring'],
@@ -18,9 +21,9 @@ export const GROUPS = {
   safety: ['safety-switches', 'safety-show'],
   scan: ['secret-scan', 'secret-scan-followups', 'secret-scan-property', 'secret-scan-release'],
   'scan-forms': ['secret-scan-bypass', 'secret-scan-bypass-mode', 'secret-scan-readings', 'secret-scan-unfinished', 'secret-scan-unfinished-cap'],
-  guards: ['delete-match', 'heredoc-guard', 'property-guards', 'shell-words', 'skill-shell-guard'],
+  guards: ['delete-match', 'heredoc-guard', 'property-guards', 'shell-words', 'skill-shell-guard', 'powershell-guard'],
   // file locks (map-lock too), paths, process checks
-  system: ['io', 'io-append', 'io-stdin', 'paths', 'sessions', 'kill-guard'],
+  system: ['io', 'io-append', 'io-stdin', 'paths', 'sessions', 'kill-guard', 'kill-guard-windows'],
 };
 const inGroup = (g) => GROUPS[g].map((n) => `tests/${n}.test.mjs`);
 
