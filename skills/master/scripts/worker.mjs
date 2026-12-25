@@ -2060,7 +2060,10 @@ function land(name) {
     const dirty = uncommitted(main);
     if (dirty.length) no(`the main clone ${main} has ${dirty.length} uncommitted file${dirty.length > 1 ? 's' : ''} (${dirty.slice(0, 3).join(', ')})`);
     const on = at('branch', '--show-current');
-    if (on !== ref.slice('origin/'.length)) no(`the main clone ${main} is on ${on || 'no branch'}, not ${ref.slice('origin/'.length)}`);
+    // #1346: a local branch of another name is as good when its upstream is that very ref.
+    if (on !== ref.slice('origin/'.length) && !(on && at('for-each-ref', '--format=%(upstream)', `refs/heads/${on}`) === `refs/remotes/${ref}`)) no(`the main clone ${main} is on ${on || 'no branch'}, not ${ref.slice('origin/'.length)} or a branch that tracks ${ref}`);
+    // A branch ahead of the ref would pass the ff merge below as "already up to date", and a diverged one fail it after the go is spent.
+    if (at('rev-list', '--count', `${ref}..HEAD`) !== '0') no(`the main clone ${main} is on ${on}, which has commits ${ref} does not`);
     // Spent before anything moves, so the go cannot carry one more push. Read again under the lock the guard spends it in,
     // and recorded as the guard's own spend is (via broker: no decision of the owner's, lastDecision).
     if (!spent) {

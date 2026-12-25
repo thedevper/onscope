@@ -297,7 +297,7 @@ test('--land refuses when a newer go, or the guard\'s own spend, came while it r
 
 test('--land says the go is spent when the main clone then cannot fast-forward', () => {
   const { s } = merged({ spent: false });
-  gitIn(s.repo, 'commit', '-q', '--allow-empty', '-m', 'local only');
+  writeFileSync(join(s.repo, '.git', 'index.lock'), ''); // every read passes; the merge alone cannot write
   const r = run(s, ['--land', 'refund']);
   kept(s, r, /its go go-1 is spent now/);
   assert.doesNotMatch(r.stderr, /is not spent/);
