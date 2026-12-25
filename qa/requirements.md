@@ -226,6 +226,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC14.5 Every ask adds one line to `<config>/onscope/gemini-asks.jsonl` with `date, id, repo` (the `<owner>/<name>`, or `none` outside a repo), `kind, ok, why, skip, secs, model` and `bytes` once sent; the line holds no question or answer text.
 - AC14.6 `ask-outcome <id> kept|dismissed` on an answered ask prints `{"ok":true,"id","outcome"}` and exits 0; an id with no answered ask exits 2. `runs` then shows `asks: {asks, answered, kept, dismissed, kept_rate, by_kind}`, the kept rate counting the last outcome of each answered ask.
 - AC14.7 A worker's brief and the master's rules say when to ask Gemini (before locking a plan or a hard-to-undo choice, after two failed attempts, for content choices; never on every step, 2-4 minutes a call), to put only public words in the question (no secret, private path or client name), to record the outcome, and that Gemini's answer is a peer opinion Claude weighs, not an order.
+- AC14.8 (#1350) When `agy --version` does not answer within 10 s or cannot be started, `run` and `ask` exit 1 with `{"ok":false,"why":"agy does not start: …"}` and send no prompt; on macOS the why says the system may be holding a new download and to run `agy --version` in a terminal and choose Open. The run or ask is logged as any failed one, so the head counts as tried. An agy that starts but exits non-zero on `--version` or prints no readable version is run as usual, with no version recorded.
 
 ## Roles
 | Action | owner | master | worker | peer |

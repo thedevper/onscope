@@ -708,9 +708,19 @@ function usageOf(out) {
   return Object.keys(tokens).length ? { tokens } : {};
 }
 
-// agy's version, once per run, from `agy --version` run outside the repo; none when it cannot be read.
+// #1350: the why of an agy that cannot start. The log keeps only the words before the first ': '.
+export const notStarted = (reason, platform = process.platform) => `agy does not start: ${reason}${platform === 'darwin' ? '; macOS may be holding a new download: run `agy --version` in a terminal and choose Open' : ''}`;
+const VERSION_S = 10; // a working agy answers in under 1 s, also on a loaded machine
+const isFolder = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+// agy's version, once per run, from `agy --version` run outside the repo; none when it cannot be read, and `down`, the
+// why, when agy does not start at all: no prompt is sent to it then.
 function agyVersion(agy, env) {
-  const r = spawnSync(agy, ['--version'], { cwd: tmpdir(), env: agyEnv(env), encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+  // SIGKILL: a stuck agy that ignores SIGTERM would hold this call open.
+  const r = spawnSync(agy, ['--version'], { cwd: tmpdir(), env: agyEnv(env), encoding: 'utf8', timeout: VERSION_S * 1000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] });
+  // An agy that exited has started, whatever it left holding the pipe.
+  if (r.error?.code === 'ETIMEDOUT' && r.status === null) return { down: notStarted(`\`agy --version\` did not answer within ${VERSION_S} s`) };
+  // A temp folder that is gone or no folder stops the spawn too: that is not agy's fault, and the run names it itself.
+  if (r.error && !r.pid && isFolder(tmpdir())) return { down: notStarted(r.error.message) };
   const v = r.status === 0 ? /^[\w.+-]{1,40}$/.exec(String(r.stdout).trim())?.[0] : null;
   return v ? { agy: v } : {};
 }
@@ -838,6 +848,7 @@ export async function review({ diff, files = [], model = MODEL, timeout = TIMEOU
   const parts = partsOf(diff);
   if (typeof parts === 'string') return { ok: false, why: parts };
   const version = agyVersion(agy, env);
+  if (version.down) return { ok: false, why: version.down };
   return guarded(onStop, async (live) => {
     const results = new Array(parts.length);
     let next = 0;
@@ -907,6 +918,7 @@ export async function askGemini({ question, model = MODEL, timeout = TIMEOUT_S, 
   let prompt;
   try { prompt = askPromptFor(question); } catch (e) { return { ok: false, why: e.message }; }
   const version = agyVersion(agy, env);
+  if (version.down) return { ok: false, why: version.down };
   const r = await guarded(onStop, (live) => agyOnce({ prompt, schema: ASK_SCHEMA, check: (run) => judgeAsk(run), model, timeout, env, agy, live }));
   return { ...r, ...version };
 }

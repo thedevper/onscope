@@ -237,6 +237,12 @@ turned off.
    onscope's `worker.mjs --go` reads it
    to refuse a merge go for a head Gemini was never tried on (onscope's `docs/formats.md`).
 
+Before a prompt is sent, `agy --version` is run with a 10 s limit (a working agy answers in under 1 s). An agy that does
+not answer by then, or cannot be started at all, ends `run` and `ask` at once with `agy does not start: …` and gets no
+prompt; on macOS the reason says that the system may be holding a new download: run `agy --version` in a terminal and
+choose Open. The run is logged for its head as any failed run is (`skip` `error`). An agy that starts but exits
+non-zero on `--version`, or prints no readable version, is run as usual with no version recorded.
+
 A failed run is never a clean review. These all fail:
 
 - anything in the workspace;

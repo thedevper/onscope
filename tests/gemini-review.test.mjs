@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSyn
 import { delimiter, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { collapseMoves, configDir, homeDir, filesIn, findAgy, judge, MAX_DIFF, MAX_PARTS, MODEL, partsOf, runsSummary, shortWhy, skipOf, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
+import { collapseMoves, configDir, homeDir, filesIn, findAgy, judge, MAX_DIFF, MAX_PARTS, MODEL, notStarted, partsOf, runsSummary, shortWhy, skipOf, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
 import { tempDir } from './helpers.mjs';
 import { configDir as onscopeConfigDir, home as onscopeHome } from '../scripts/lib/paths.mjs';
 
@@ -24,7 +24,14 @@ writeFileSync(join(bin, 'agy'), `#!${process.execPath}
 const fs = require('node:fs');
 const cp = require('node:child_process');
 const cfg = JSON.parse(fs.readFileSync(process.env.HOME + '/fake.json', 'utf8'));
-if (process.argv.includes('--version')) process.exit(cfg.version ? (console.log(cfg.version), 0) : 1); // the version only when the test sets one
+if (process.argv.includes('--version')) {
+  // cfg.versionHang: never answers and ignores SIGTERM; cfg.versionDelay: a slow start, in ms
+  if (cfg.versionHang) { process.on('SIGTERM', () => {}); setTimeout(() => {}, 30000); return; }
+  // cfg.versionLingers: prints and exits while a child still holds its stdout
+  if (cfg.versionLingers) cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'inherit', detached: true }).unref();
+  setTimeout(() => { if (cfg.version) console.log(cfg.version); process.exitCode = cfg.version || cfg.versionQuiet ? 0 : 1; }, cfg.versionDelay ?? 0); // the version only when the test sets one
+  return;
+}
 const arg = (f) => process.argv[process.argv.indexOf(f) + 1];
 const prompt = arg('-p');
 const tag = /<(diff-[0-9a-f]{16})>\\n/.exec(prompt)[1];
@@ -1153,7 +1160,59 @@ test('agy that cannot start fails the run', () => {
   chmodSync(join(broken, 'agy'), 0o755);
   const r = run(dir, 'success', ['run', 'HEAD'], { bin: broken });
   assert.equal(r.code, 1);
-  assert.match(r.out.why, /did not start/);
+  assert.match(r.out.why, /^agy does not start: /);
+  assert.equal(r.called, null);
+  assert.equal(r.runs[0].why, 'agy does not start', 'the path in the reason stays out of the log');
+});
+
+test('#1350: agy --version hanging until its limit fails the run at once, sends no prompt, and the head is still logged as tried', () => {
+  const dir = repo();
+  on(dir);
+  commit(dir, 'a.js', 'new.js');
+  for (const n of ['p1.txt', 'p2.txt', 'p3.txt']) writeFileSync(join(dir, n), `${n} ${'y'.repeat(70)}\n`.repeat(700)); // several parts
+  commit(dir, 'p1.txt', 'p2.txt', 'p3.txt');
+  const t = Date.now();
+  const r = run(dir, 'success', ['run', 'HEAD~1', 'HEAD'], { versionHang: true });
+  const secs = (Date.now() - t) / 1000;
+  assert.equal(r.code, 1, JSON.stringify(r.out).slice(0, 300));
+  assert.deepEqual(r.out, { ok: false, why: notStarted('`agy --version` did not answer within 10 s') });
+  assert.ok(secs >= 9 && secs < 25, `took ${secs} s`);
+  assert.equal(existsSync(`${r.log}.prompts`), false, 'a prompt was sent');
+  const [line] = r.runs;
+  assert.deepEqual([line.ok, line.why, line.skip, line.head], [false, 'agy does not start', 'error', sha(dir, 'HEAD')]);
+});
+
+test('#1350: the reason names what macOS may be doing, and only on macOS', () => {
+  assert.match(notStarted('x', 'darwin'), /^agy does not start: x; macOS may be holding a new download: run `agy --version` in a terminal and choose Open$/);
+  assert.equal(notStarted('x', 'linux'), 'agy does not start: x');
+});
+
+test('#1350: an agy that starts keeps the review: a slow start under the limit, a non-zero exit, no output, an unreadable version', () => {
+  const dir = repo();
+  on(dir);
+  for (const [extra, version] of [[{ version: '1.6.4', versionDelay: 3000 }, '1.6.4'], [{}, undefined], [{ versionQuiet: true }, undefined], [{ version: 'x y' }, undefined]]) {
+    const r = run(dir, 'clean', ['run', 'HEAD'], extra);
+    assert.equal(r.code, 0, JSON.stringify([extra, r.out]));
+    assert.equal(r.runs[0].agy, version, JSON.stringify(extra));
+  }
+});
+
+test('#1350: an agy that exits while a child holds its stdout has started: the review runs', () => {
+  const dir = repo();
+  on(dir);
+  const r = run(dir, 'clean', ['run', 'HEAD'], { version: '1.6.4', versionLingers: true });
+  assert.equal(r.code, 0, JSON.stringify(r.out));
+  assert.equal(r.runs[0].agy, '1.6.4');
+});
+
+test('#1350: a temp folder that is a file is not blamed on agy', () => {
+  const dir = repo();
+  on(dir);
+  const file = join(root, 'tmp-is-a-file');
+  writeFileSync(file, '');
+  const r = run(dir, 'success', ['run', 'HEAD'], { env: { TMPDIR: file } });
+  assert.equal(r.code, 1);
+  assert.match(r.out.why, /^the review threw: ENOTDIR/);
 });
 
 test('timeout: a run that never answers is killed with the helpers it started, and fails', async () => {

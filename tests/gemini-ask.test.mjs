@@ -18,7 +18,10 @@ mkdirSync(bin);
 writeFileSync(join(bin, 'agy'), `#!${process.execPath}
 const fs = require('node:fs');
 const cfg = JSON.parse(fs.readFileSync(process.env.HOME + '/fake.json', 'utf8'));
-if (process.argv.includes('--version')) process.exit(1);
+if (process.argv.includes('--version')) {
+  if (cfg.mode === 'versionhang') { process.on('SIGTERM', () => {}); setTimeout(() => {}, 30000); return; }
+  process.exit(1);
+}
 const arg = (f) => process.argv[process.argv.indexOf(f) + 1];
 const prompt = arg('-p');
 const tag = /<(question-[0-9a-f]{16})>\\n/.exec(prompt)[1];
@@ -447,6 +450,16 @@ test('AC14.6 ask-outcome records kept or dismissed for an answered ask, and runs
   assert.deepEqual(asksSummary(log), { asks: 3, answered: 2, kept: 1, dismissed: 1, kept_rate: 0.5, by_kind: { plan: 1, content: 1, stuck: 1 } });
   assert.equal(askSkipOf('the question is 9 bytes'), 'size');
   assert.equal(askSkipOf('agy timed out'), 'timeout');
+});
+
+test('#1350: ask with an agy whose --version hangs says why at once and sends no question', () => {
+  const t = Date.now();
+  const r = call(repo(), 'versionhang', ['ask', 'q.md']);
+  assert.equal(r.code, 1, JSON.stringify(r.out));
+  assert.match(r.out.why, /^agy does not start: `agy --version` did not answer within 10 s/);
+  assert.ok(Date.now() - t < 25_000);
+  assert.equal(r.called, null, 'the question was sent');
+  assert.deepEqual([r.asks[0].ok, r.asks[0].why, r.asks[0].skip], [false, 'agy does not start', 'error']);
 });
 
 test('AC14.7 the worker rules say when to ask Gemini, with public words, as a peer opinion', () => {
