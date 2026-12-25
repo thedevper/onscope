@@ -1625,13 +1625,14 @@ async function watch(args) {
   let box = [];
   let boxAt = 0;
   let reading = null; // one read at a time; the loop goes on with the queue while it runs
+  let boxLanded = false; // as changeLanded below: until then no worker's stop is judged (#1375)
   const readBoxes = () => {
     if (reading || Date.now() < boxAt) return reading;
     boxAt = Date.now() + boxEvery;
     reading = inboxLines()
       .then((l) => (box = l))
       .catch((err) => (box = [['inbox-watch-failed', `the watch could not read the inboxes (${String(err.message).split('\n')[0].slice(0, 160)}): reports and unread messages may wait unseen`]]))
-      .finally(() => (reading = null));
+      .finally(() => ((reading = null), (boxLanded = true)));
     return reading;
   };
   // #822, #844: the master's own reviewer agents (scripts/lib/agent-stall.mjs stallWatch), read every minute: one whose
@@ -1639,6 +1640,10 @@ async function watch(args) {
   const { stallWatch } = await import('./lib/agent-stall.mjs');
   const { configDir } = await import('./lib/paths.mjs');
   const readStalls = stallWatch({ configDir: configDir(), session: process.env.CLAUDE_CODE_SESSION_ID, pid: process.env.CLAUDE_PID, stallMinutes: cfg.stallMinutes });
+  // #1375: a worker cut by an API error, or idle for stallMinutes with no report (skills/master/scripts/lib/worker-stall.mjs), read every minute.
+  const { watchedBy, workerStallWatch } = await import('../skills/master/scripts/lib/worker-stall.mjs');
+  const inboxNames = (name) => box.some(([k]) => k.startsWith(`noreport:${name}:`) || k.startsWith(`noreport-unread:${name}:`));
+  const readWorkerStalls = workerStallWatch({ D, configDir: configDir(), stallMinutes: cfg.stallMinutes, mine: watchedBy(D, process.env), inboxNames });
   // Change watch (skills/master/scripts/lib/change-watch.mjs): the registered repos' default-branch CI red and workers
   // that died mid-turn with nothing to wake them, read every changePollMs (broker.json, 60 s to an hour, default 5 minutes).
   const { changeWatch } = await import('../skills/master/scripts/lib/change-watch.mjs');
@@ -1681,7 +1686,7 @@ async function watch(args) {
     startsAt = Date.now() + boxEvery;
     starts = queueLines();
   };
-  const allLines = () => [...lines(), ...box, ...pr, ...change, ...ctx, ...starts, ...readStalls()];
+  const allLines = () => [...lines(), ...box, ...pr, ...change, ...ctx, ...starts, ...readStalls(), ...(boxLanded ? readWorkerStalls() : [])];
   const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
   // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
@@ -1741,7 +1746,10 @@ async function watch(args) {
     // A --once that ends before its first change read lands keeps the saved red, did-not-run, dead and failed-read keys it could not read yet.
     const notRead = changeLanded ? [] : [...late].filter((id) => /^(?:(?:main-red|main-norun|dead|main-read-failed):|dead-list-failed$)/.test(id));
     if (!prLanded) notRead.push(...[...late].filter((id) => /^pr-(?:event|red):/.test(id))); // #1362
-    writeJsonAtomic(seenFile, [...[...seen].filter((id) => open.has(id)), ...notRead]);
+    notRead.push(...[...late].filter((id) => /^worker-(?:cut|idle|stall-failed)/.test(id) && (!boxLanded || open.has(id))));
+    // #1375: an owed report told once stays told while its worker runs again.
+    const owed = [...seen, ...late].filter((id) => !open.has(id) && readWorkerStalls.owed(id));
+    writeJsonAtomic(seenFile, [...new Set([...[...seen].filter((id) => open.has(id)), ...notRead, ...owed])]);
   } catch (err) {
     process.stderr.write(`onscope broker: could not save ${seenFile} (${err.message}); the next --once may show these again\n`);
   }
