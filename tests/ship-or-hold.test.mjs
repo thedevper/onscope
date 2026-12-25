@@ -44,7 +44,7 @@ test('the diff net: files outside, migrations, deploy config and bulk deletes ar
   assert.match(see(['src/a.ts'], [], '').hard.join(), /outside its scope/, 'a scope that names no file covers none');
   assert.deepEqual(see(['packages/web/README.md']), { hard: [], soft: ['packages/web/README.md: outside its scope'] });
   for (const f of ['src/db/migrations/1_x.sql', 'src/prisma/schema.prisma', 'src/supabase/migrations/2_y.sql', 'src/db/migrate/3_z.rb', 'src/db/schema.rb', 'src/migrations/x.test.ts']) assert.match(see([f]).hard.join(), /migration/, f);
-  for (const f of ['.github/workflows/ci.yml', 'infra/main.tf', 'deploy/web.yaml', 'Dockerfile', 'vercel.json', 'fly.toml', 'src/wrangler.toml', '.env.production', 'scripts/deploy.sh']) assert.match(see([f], [], '**/*').hard.join(), /deploy or hosting/, f);
+  for (const f of ['.github/workflows/ci.yml', 'infra/main.tf', 'deploy/web.yaml', 'Dockerfile', 'amplify.yml', 'heroku.yml', 'apphosting.staging.yaml', 'vercel.json', 'fly.toml', 'src/wrangler.toml', '.env.production', 'scripts/deploy.sh']) assert.match(see([f], [], '**/*').hard.join(), /deploy or hosting/, f);
   for (const l of ["db.query('DELETE FROM orders WHERE id = 1')", 'await prisma.order.deleteMany()', 'DROP TABLE x', 'alter table x add y int;', 'TRUNCATE orders', "await supabase.from('orders').delete().eq('id', 1)"]) assert.match(of(l).hard.join(), /deletes in bulk or changes tables \(src\/a\.ts:1\)/, l);
   assert.match(see(['src/a.ts'], [['src/a.ts', "  .from('orders')"], ['src/a.ts', '  .delete()']]).hard.join(), /src\/a\.ts:2/, 'over two lines');
   for (const l of ['className="truncate text-sm"', '<button>Delete from favourites</button>', 'seen.delete(key)', 'const deleted = list.filter(keep);']) assert.deepEqual(of(l), none, l);

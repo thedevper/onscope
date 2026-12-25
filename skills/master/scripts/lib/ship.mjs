@@ -205,7 +205,7 @@ const HOSTING = [
   /^(?:infra|infrastructure|terraform|pulumi|cdk)\/.*\.(?!md$)[^./]+$/i,
   /(?:^|\/)(?:(?:Dockerfile|Containerfile)(?:\.[\w-]+)?|[\w-]+\.dockerfile|Jenkinsfile|Procfile|crontab|Caddyfile|nginx\.conf|\.firebaserc)$/i,
   /(?:^|\/)(?:docker-)?compose(?:\.[\w-]+)*\.ya?ml$/i,
-  /(?:^|\/)(?:cloudbuild|kustomization|skaffold|pulumi|render|serverless|buildspec|appspec|azure-pipelines|bitbucket-pipelines|\.gitlab-ci|\.travis|\.drone|captain-definition)(?:\.[\w-]+)*\.(?:ya?ml|json)$/i,
+  /(?:^|\/)(?:amplify|apphosting|heroku|cloudbuild|kustomization|skaffold|pulumi|render|serverless|buildspec|appspec|azure-pipelines|bitbucket-pipelines|\.gitlab-ci|\.travis|\.drone|captain-definition)(?:\.[\w-]+)*\.(?:ya?ml|json)$/i,
   /(?:^|\/)app\.ya?ml$|^app\.json$/i,
   /(?:^|\/)(?:(?:vercel|railway|firebase|cdk|now|eas)\.json|(?:netlify|fly|railway|wrangler|nixpacks)\.(?:toml|jsonc?)|vercel\.[cm]?[jt]s|sst\.config\.[cm]?[jt]s|(?:firestore|storage)\.rules|database\.rules\.json|firestore\.indexes\.json)$/i,
   /(?:^|\/)(?:deploy|release|rollback)[^/]*\.(?:sh|bash)$|(?:^|\/)(?:scripts?|bin)\/(?:deploy|release|rollback)[^/]*\.[cm]?[jt]s$/i,

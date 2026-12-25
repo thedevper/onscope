@@ -99,8 +99,8 @@ const OWNER_FILES = [
   /(^|\/)(infra|infrastructure|terraform|pulumi|ansible|k8s|kubernetes|kustomize|helm|argocd|deploy|deployment|deployments|\.github|\.gitlab|\.circleci|\.buildkite|\.husky|\.vercel|\.platform|\.ebextensions)\//i,
   /(^|\/)[^/]*(dockerfile|containerfile)[^/]*$/i,
   /(^|\/)(docker-)?compose[^/]*\.ya?ml$/i,
-  /(^|\/)(cloudbuild|kustomization|skaffold|chart|pulumi|render|app|serverless|buildspec|appspec|azure-pipelines|bitbucket-pipelines|\.gitlab-ci|\.travis|\.drone|captain-definition)(\.[\w-]+)*\.(ya?ml|json)$/i,
-  /(^|\/)(jenkinsfile|procfile|crontab|caddyfile|makefile|nginx\.conf|(vercel|railway|firebase|cdk|now|eas)\.json|(netlify|fly|railway|wrangler|nixpacks)\.(toml|jsonc?)|\.firebaserc|[^/]*\.rules|firestore\.indexes\.json)$/i,
+  /(^|\/)(amplify|apphosting|heroku|cloudbuild|kustomization|skaffold|chart|pulumi|render|app|serverless|buildspec|appspec|azure-pipelines|bitbucket-pipelines|\.gitlab-ci|\.travis|\.drone|captain-definition)(\.[\w-]+)*\.(ya?ml|json)$/i,
+  /(^|\/)(jenkinsfile|procfile|crontab|caddyfile|makefile|nginx\.conf|(vercel|railway|firebase|cdk|now|eas)\.json|(netlify|fly|railway|wrangler|nixpacks)\.(toml|jsonc?)|\.firebaserc|[^/]*\.rules|firestore\.indexes\.json|(vercel|sst\.config)\.[cm]?[jt]s)$/i,
   /(^|\/)(deploy|release|rollback)[^/]*\.(sh|bash|js|cjs|mjs|ts|py|rb)$/i,
   /(^|\/)\.env(?!\.(example|sample|template)$)[^/]*$/i, // those three hold names, no values
   /(^|\/)\.git(modules|attributes)$/i,
@@ -122,7 +122,7 @@ function isData(path) {
 // letter case. A core file imports nothing of the master, so this is a second reader of that rule.
 const GLOB = { '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' };
 const globRe = (g) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/|\*\*|\*|\?/g, (m) => GLOB[m])}$`, 'is');
-const matches = (list) => {
+export const matches = (list) => {
   const res = list.map(globRe);
   return (f) => res.some((re) => re.test(f));
 };
