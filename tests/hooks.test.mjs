@@ -168,6 +168,22 @@ test('a guard that crashes while it loads still refuses the call (#519)', () => 
   }
 });
 
+// #1366: on Windows node quotes an argument one way and Git's sh reads it another: of two backslashes side by side it
+// keeps one, so a wrapper holding them ran as another text and let g\it commit through.
+test('every sh wrapper reaches sh as it is written, on Windows too (#1366)', () => {
+  for (const h of handlers.filter((x) => x.command === 'sh')) {
+    assert.ok(!h.args[1].includes('\\\\'), `${script(h)}: two backslashes side by side`);
+    const res = spawnSync('sh', ['-c', 'printf %s "$1"', 'x', h.args[1]], { encoding: 'utf8' });
+    assert.equal(res.stdout, h.args[1], script(h));
+  }
+});
+
+// #1366: with no sh on PATH (a default Git for Windows) the guard cannot start, onFailure block refuses the call, and
+// Claude Code prints the wrapper's text as the reason, so what to install stands first in it.
+test('every guard wrapper starts with what to install when there is no sh (#1366)', () => {
+  for (const h of handlers.filter((x) => x.command === 'sh' && x.onFailure === 'block')) assert.match(h.args[1], /^: 'onscope: this guard needs sh\. On Windows install Git for Windows, add its bin folder [^']*'; /, script(h));
+});
+
 const hookInput = (command, { permission_mode = 'default', description = 'Run it' } = {}) => JSON.stringify({ session_id: 's1', transcript_path: '/tmp/git/t.jsonl', cwd: '/', hook_event_name: 'PreToolUse', tool_name: 'Bash', permission_mode, tool_input: { command, description }, tool_use_id: 'toolu_git' });
 
 // #527: with onFailure block a scan that cannot load refuses the call, so the wrapper starts node only for a call the
