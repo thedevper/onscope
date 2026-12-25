@@ -274,6 +274,27 @@ test('--fresh refuses while an approval of the worker is open, its inbox holds a
   assert.equal(bgStarts(old.s).length, 1);
 });
 
+// #1370: a question taken out of its thread can no longer be answered: a notice, not an open approval.
+test('--fresh prints a dropped question as a notice and restarts; one still open beside it refuses', () => {
+  const gone = '[อนุมัติ] delete a test branch [yes | no]';
+  const drop = (s) => writeFileSync(join(s.data, 'domains', 'shop-demo', 'dropped-asks.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), thread: 'thread:refund', what: gone, asked: new Date().toISOString() })}\n`);
+  const notice = /refund a-[0-9a-f]{8} taken out of refund's thread at \d\d:\d\d: dropped before a recorded answer, not approved: \[อนุมัติ\] delete a test branch/;
+
+  const both = started({ waiting: '[อนุมัติ] push feat/refund? [push | wait]' });
+  drop(both.s);
+  const a = run(both.s, ['--fresh', 'refund']);
+  assert.equal(a.code, 1);
+  assert.match(a.stderr, /it has approvals listed by --pending:\nrefund a-[0-9a-f]{8} question \[อนุมัติ\] push feat\/refund/);
+  assert.deepEqual(workers(both.s), [both.w]);
+
+  const only = started();
+  drop(only.s);
+  const b = run(only.s, ['--fresh', 'refund']);
+  assert.equal(b.code, 0, b.stderr);
+  assert.match(b.stdout, notice);
+  assert.match(b.stdout, /restarted refund fresh/);
+});
+
 // #1130 (was #1033, #996 item 2): a worker wrote its handoff, then one more note of its own, and --fresh refused it three
 // times in a day. The session's last handoff now passes, and the start names the notes its session wrote after it, so
 // their content reaches the new session (the master's condition, 2026-12-15). A note by another session (the master's)

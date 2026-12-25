@@ -487,12 +487,14 @@ test('AC13.8 a SIGINT, SIGTERM, SIGHUP or SIGQUIT to `run` ends the whole pool',
 // Ends that no handler sees, and what ignores SIGTERM. Each waits out the grace or a kill, so they run at the same time.
 const IDLE = 'setInterval(() => {}, 1000)';
 const DEAF = `process.on('SIGTERM', () => {}); ${IDLE}`;
+// The command's trap is set before the pool line: a SIGTERM that lands first ends it with 143, not 137 (#1361).
+const DEAF_POOL = `process.on('SIGTERM', () => {});\n${POOL(`${IDLE};`, DEAF)}`;
 const NESTED = [process.execPath, LIB, 'run', '--'];
 const ENDS = [
-  { name: 'a command and children that ignore SIGTERM are killed', end: (r) => r.kill('SIGTERM'), pool: POOL(`${DEAF};`, DEAF), code: 137 },
+  { name: 'a command and children that ignore SIGTERM are killed', end: (r) => r.kill('SIGTERM'), pool: DEAF_POOL, code: 137 },
   { name: 'a leftover that ignores SIGTERM is killed after a normal exit, which keeps its code', pool: POOL('process.exit(0);', DEAF), code: 0 },
-  { name: 'a run inside a run, SIGTERM ignored', pre: NESTED, end: (r) => r.kill('SIGTERM'), pool: POOL(`${DEAF};`, DEAF), code: 137 },
-  { name: 'a run inside a run, SIGTERM ignored, with the queue off', pre: NESTED, end: (r) => r.kill('SIGTERM'), pool: POOL(`${DEAF};`, DEAF), code: 137, extra: { ONSCOPE_HEAVY_SLOTS: '0' } },
+  { name: 'a run inside a run, SIGTERM ignored', pre: NESTED, end: (r) => r.kill('SIGTERM'), pool: DEAF_POOL, code: 137 },
+  { name: 'a run inside a run, SIGTERM ignored, with the queue off', pre: NESTED, end: (r) => r.kill('SIGTERM'), pool: DEAF_POOL, code: 137, extra: { ONSCOPE_HEAVY_SLOTS: '0' } },
   { name: 'a SIGKILL to the run alone', end: (r) => r.kill('SIGKILL'), pool: POOL(`${IDLE};`), code: null },
   { name: 'a SIGKILL to the whole group the run is in, as combine.mjs ends its check', own: true, end: (r) => process.kill(-r.pid, 'SIGKILL'), pool: POOL(`${IDLE};`), code: null },
   { name: 'a SIGKILL to a run around a run', pre: NESTED, end: (r) => r.kill('SIGKILL'), pool: POOL(`${IDLE};`), code: null },

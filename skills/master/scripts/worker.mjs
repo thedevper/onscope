@@ -1774,7 +1774,7 @@ function pendingOf(w, all = queued(D)) {
 // A worker whose context passed about 200k (#1214) reports `restart me fresh` once its handoff is in its thread (brief.md): the
 // master starts it again under its name on that handoff (SKILL.md), a new session whose context is empty, its worktree
 // and branch reopened. Refused, with the reason and nothing changed, while it is mid-command, an approval of it is still
-// listed (--pending), its inbox holds unread messages, or its thread has no handoff note from its own session (an
+// listed (--pending; a dropped question is only a notice), its inbox holds unread messages, or its thread has no handoff note from its own session (an
 // earlier run's never counts). The start gets the entry's arguments, the thread's domain and its latest destination
 // (the brief's at its start when the thread has none) plus "Resume from the handoff in <thread>.", once.
 // Kept in step with master-start.mjs turnEnded. Status shell (#1051, Claude Code 2.1.339, measured): the turn ended while
@@ -1831,8 +1831,12 @@ async function fresh(name) {
     no(`its session ${s.sessionId} is ${s.status ?? 'running'}${s.waitingFor ? ` (${s.waitingFor})` : ''}${what}, mid-command: run --fresh ${name} again once its turn has ended`);
   }
   // An answer the owner gave that the worker never used is no open approval: its question waits in the thread for the new session.
-  const pending = pendingOf(w).filter((l) => !/^\S+ \S+ answered .*, (expired unused|read by the worker with --approved at \d\d:\d\d; use not tracked): /.test(l));
+  const listed = pendingOf(w).filter((l) => !/^\S+ \S+ answered .*, (expired unused|read by the worker with --approved at \d\d:\d\d; use not tracked): /.test(l));
+  // #1370: one taken out of its thread can no longer be answered: a notice for the master, never an open approval.
+  const dropped = (l) => /^\S+ \S+ taken out of \S+ thread at \d\d:\d\d: dropped before a recorded answer, not approved: /.test(l);
+  const pending = listed.filter((l) => !dropped(l));
   if (pending.length) no(`it has approvals listed by --pending:\n${pending.join('\n')}\nRun --fresh ${name} again once none is listed`);
+  writeAll(listed.filter(dropped).map((l) => `notice: ${l}\n`).join(''));
   const unread = unreadInbox(D, name).filter((m) => !isCarryOn(m)).length;
   if (unread) no(`its inbox holds ${unread} unread message${unread > 1 ? 's' : ''}: wake it with --nudge ${name} to read ${unread > 1 ? 'them' : 'it'} first`);
   const text = threadText(w.thread).replace(/\r\n?/g, '\n');

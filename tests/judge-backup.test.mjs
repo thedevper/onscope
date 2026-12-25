@@ -335,8 +335,8 @@ test('backup: a staged version or a bundle that is not whole is refused', () => 
   withGit('--batch-check=%(objectsize)', 'echo other', () => assert.throws(() => s.backup('git reset --hard'), /size of a staged file/));
   withGit('blob', 'echo other', () => assert.throws(() => s.backup('git reset --hard'), /staged src\/b\.txt was not copied whole/));
   withGit('unbundle', 'exit 0', () => assert.throws(() => s.backup('git reset --hard'), /is not in the bundle/));
-  // The bundle's last byte is part of its checksum.
-  withGit('create', `"${REAL}" "$@" && for f in "${s.dir}"/*/commits.bundle; do n=$(wc -c < "$f"); head -c $((n - 1)) "$f" > "$f.x"; printf '\\001' >> "$f.x"; mv "$f.x" "$f"; done`, () => assert.throws(() => s.backup('git reset --hard'), /git .*exited/));
+  // The bundle's last byte is part of its checksum: flipped, as a fixed byte is the one already there 1 run in 256.
+  withGit('create', `"${REAL}" "$@" && for f in "${s.dir}"/*/commits.bundle; do n=$(wc -c < "$f"); o=$(printf %o $(( $(tail -c 1 "$f" | od -An -tu1) ^ 1 ))); head -c $((n - 1)) "$f" > "$f.x"; printf "\\\\$o" >> "$f.x"; mv "$f.x" "$f"; done`, () => assert.throws(() => s.backup('git reset --hard'), /git .*exited/));
   assert.ok(s.backup('git reset --hard'));
 });
 
