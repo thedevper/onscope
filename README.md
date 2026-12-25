@@ -67,7 +67,7 @@ The rules stay in your settings if you remove the plugin; delete them by hand or
 
 ## Review
 
-At the end of a code change the `review` skill runs the bundled reviewers and onscope's review-lens. For a second opinion from Google Gemini, install the optional plugin (needs the Antigravity CLI `agy` signed in once; installing it is the yes, and it sends the diff to Google):
+At the end of a code change the `review` skill runs the bundled reviewers and onscope's review-lens. A worker fixes every true defect of its own change before the pull request is ready, and a code pull request carries a table of what was tried. For a second opinion from Google Gemini, install the optional plugin (needs the Antigravity CLI `agy` signed in once; installing it is the yes, and it sends the diff to Google):
 
 ```
 /plugin install gemini-review@onscope
