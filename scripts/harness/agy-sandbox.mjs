@@ -51,19 +51,80 @@ function configFiles(worktree, env) {
 const AGY_DIRS = ['brain', 'cache', 'conversations', 'implicit', 'log', 'presence', 'persistent_terminals', 'media_cas', 'crashes'];
 const AGY_FILES = ['conversation_summaries.db', 'conversation_summaries.db-shm', 'conversation_summaries.db-wal', 'antigravity-oauth-token'];
 
+// The kernel matches real paths (/tmp is /private/tmp).
+const real = (p) => (existsSync(p) ? realpathSync.native(p) : p);
+const q = (p) => {
+  if (!String(p).startsWith('/')) throw new Error(`a sandbox profile needs a full path, not ${p}`); // no HOME: undefined would deny nothing
+  if (/["\\\n]/.test(p)) throw new Error(`${p} cannot be written in a sandbox profile`);
+  return `"${p}"`;
+};
+const sub = (...ps) => ps.map((p) => `(subpath ${q(p)})`).join(' ');
+const lit = (...ps) => ps.map((p) => `(literal ${q(p)})`).join(' ');
+
+// The profile of a code worker's check (agy.mjs checkCommit), which runs code agy wrote: stricter than agy's own, which
+// needs the network and its sign-in. It writes only in `dir`, its temp folder, and reads there, the clone's shared git
+// folder and the main clone's node_modules (`modules`); no network, local ports and sockets included, no agy state, no git
+// config of the owner. Every system service is denied: one could fetch a URL for it. Nor can it read another process's
+// arguments and environment (kern.procargs), where a login may stand. It is run by checkCommand only: launchd itself is out
+// of a profile's reach.
+export function checkProfile({ dir, common, modules, home }) {
+  return `(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* ${sub(real(dir))} ${lit('/dev/null', '/dev/tty', '/dev/dtracehelper')} (regex #"^/dev/(fd/|ptmx)"))
+(deny file-read-data (regex #"^/dev/ttys") ${sub(real(home), '/Volumes', '/private/tmp', '/private/var/folders', '/Library/Keychains')})
+(allow file-read-data ${sub(real(dir), real(common), ...(modules ? [real(modules)] : []))} ${lit(process.execPath, real(process.execPath))})
+(allow file-read* file-read-data file-write* (require-all (regex #"^/dev/ttys") (extension "com.apple.sandbox.pty")))
+(deny mach-lookup)
+(deny network*)
+(deny sysctl-read (sysctl-name-prefix "kern.procargs"))
+(deny process-info* (target others))
+(deny user-preference-read user-preference-write)
+(deny appleevent-send)
+(deny lsopen)
+(deny job-creation)
+(deny signal)
+(allow signal (target same-sandbox))
+`;
+}
+
+// Every process is born with a port to launchd, which no sandbox rule closes (measured on macOS 27.2: under (deny default)
+// launchctl still printed the environment of the user's services, and with mach-lookup denied launchd took a disable). So the check starts without one:
+// this script, run by macOS's own osascript, gives its port up, closes what osascript left open and becomes the command in
+// argv. A port given up cannot be asked for again, by it or by any child. If it cannot, it ends with an error and nothing runs.
+const NO_LAUNCHD = `function run(argv) {
+  const bind = (name, back, ...takes) => ObjC.bindFunction(name, [back, takes]);
+  bind('task_self_trap', 'unsigned int');
+  bind('task_set_special_port', 'int', 'unsigned int', 'int', 'unsigned int');
+  bind('strdup', 'unsigned long', 'char *');
+  bind('close', 'int', 'int');
+  bind('execv', 'int', 'char *', 'void *');
+  ObjC.import('Foundation');
+  // argv as C has it: the address of each string in 8 bytes, the low one first, then a 0. JavaScript reaches memory as base64.
+  const bytes = [...argv.map((a) => Number($.strdup(a))), 0].flatMap((p) => Array.from({ length: 8 }, (_, i) => Math.floor(p / 256 ** i) % 256));
+  while (bytes.length % 3) bytes.push(0);
+  const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = bytes[i] * 65536 + bytes[i + 1] * 256 + bytes[i + 2];
+    text += abc[n >> 18] + abc[(n >> 12) & 63] + abc[(n >> 6) & 63] + abc[n & 63];
+  }
+  const args = $.NSData.alloc.initWithBase64EncodedStringOptions(text, 0);
+  const bootstrap = 4;
+  if ($.task_set_special_port($.task_self_trap(), bootstrap, 0) !== 0) throw new Error('the port to launchd could not be given up');
+  for (let fd = 3; fd < 256; fd++) $.close(fd);
+  $.execv(argv[0], args.bytes);
+  throw new Error(argv[0] + ' could not be started');
+}`;
+
+// The program and arguments that run `argv` in the check's sandbox (box: checkProfile's text) with no port to launchd.
+export const checkCommand = (box, argv) => ['/usr/bin/osascript', ['-l', 'JavaScript', '-e', NO_LAUNCHD, SANDBOX_EXEC, '-p', box, ...argv]];
+
 // The profile text for one run. o: { worktree, branch, denyLog, hookDir, bin, env }; bin is agy's path,
 // env the one agy runs with (its HOME decides which git config and which agy state are meant).
 export function profile({ worktree, branch, denyLog, hookDir, bin, env }) {
   // The name goes into the paths below: a .. would fold out of refs/heads.
   if (!OWN_BRANCH.test(branch)) throw new Error(`${branch} is not a branch name`);
-  // The kernel matches real paths (/tmp is /private/tmp).
-  const real = (p) => (existsSync(p) ? realpathSync.native(p) : p);
-  const q = (p) => {
-    if (/["\\\n]/.test(p)) throw new Error(`${p} cannot be written in a sandbox profile`);
-    return `"${p}"`;
-  };
-  const sub = (...ps) => ps.map((p) => `(subpath ${q(p)})`).join(' ');
-  const lit = (...ps) => ps.map((p) => `(literal ${q(p)})`).join(' ');
   const wt = real(worktree);
   const h = real(env.HOME);
   const gitDir = real(resolve(wt, git(env, wt, 'rev-parse', '--absolute-git-dir')));

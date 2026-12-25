@@ -2,15 +2,15 @@
 // adapter's signals. The first part is tests/harness.test.mjs.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
-import { agy, agyArgs, events, GUARD_SH, pushBranch, summarize } from '../scripts/harness/agy.mjs';
+import { agy, agyArgs, checkCommit, endCheck, events, GUARD_SH, pushBranch, summarize } from '../scripts/harness/agy.mjs';
 import { commandRule, decide, lex, writeRule } from '../scripts/harness/agy-policy.mjs';
-import { profile, SANDBOX_EXEC } from '../scripts/harness/agy-sandbox.mjs';
+import { checkProfile, profile, SANDBOX_EXEC } from '../scripts/harness/agy-sandbox.mjs';
 
 const BRANCH = 'docs/fix-typo';
 const ISO = tempDir();
@@ -62,7 +62,8 @@ test('a TERM between the start of the policy and pid=$! still ends the policy', 
   const bin = tempDir();
   // The stand-in policy ends by itself after 20 s, so a failing run leaves nothing for long.
   script(bin, 'node', `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 20\n`, 0o755);
-  const src = 'trap \'case $BASH_COMMAND in "pid=\\$!") sleep 1; kill -TERM $$;; esac\' DEBUG; guard=$1; shift; . "$guard"';
+  // The TERM waits until the policy has started, 20 s at most: under load a new script's first start took over a second.
+  const src = `trap 'case $BASH_COMMAND in "pid=\\$!") for i in {1..200}; do [ -s "${pidFile}" ] && break; sleep 0.1; done; kill -TERM $$;; esac' DEBUG; guard=$1; shift; . "$guard"`;
   const { closed } = wrapper(['/bin/bash', '--posix', '-T', '-c', src, 'sh', GUARD_SH, script(dir, 'p.mjs', ''), WT, BRANCH, log, `${log}.tmp`], { env: { ...ENV, PATH: `${bin}:${process.env.PATH}` } });
   const { code, out } = await closed;
   assert.equal(code, 0);
@@ -328,7 +329,7 @@ console.log(JSON.stringify({ status: 'SUCCESS', response: String(r.stdout ?? '')
   assert.equal(summarize('w', idle).ok, true);
 });
 
-test('pushBranch refuses a branch that is no worker branch, runs pre-push in the sandbox, and reports a failed push', MAC, () => {
+test('pushBranch refuses a branch that is no worker branch, runs pre-push in the sandbox, and reports a failed push', MAC, async () => {
   const { top, home, clone, origin, wt, env } = scratch();
   const log = runFiles();
   const box = profile({ worktree: wt, branch: BRANCH, denyLog: log, hookDir: `${log}.hook`, env });
@@ -336,24 +337,24 @@ test('pushBranch refuses a branch that is no worker branch, runs pre-push in the
   writeFileSync(join(wt, 'README.md'), 'a sample\n');
   git(wt, '-c', 'user.name=Sample', '-c', 'user.email=sample@example.com', 'commit', '-q', '-am', 'docs: fix');
   git(clone, 'branch', 'plain', BRANCH);
-  assert.match(push('plain').why, /not a worker branch/);
+  assert.match((await push('plain')).why, /not a worker branch/);
   // A hook in the tree, as husky has it: what it runs is the worker's to change.
   mkdirSync(join(wt, '.husky'));
   git(clone, 'config', 'core.hooksPath', '.husky');
   const hook = (body) => script(join(wt, '.husky'), 'pre-push', `#!/bin/sh\n${body}\n`, 0o755);
   hook('echo "not today" >&2; exit 1');
-  assert.match(push().why, /pre-push hook refused: not today/);
+  assert.match((await push()).why, /pre-push hook refused: not today/);
   hook(`cat ${home}/.ssh/private.txt`);
-  assert.match(push().why, /pre-push hook refused: .*not permitted/, 'the hook has no logins');
+  assert.match((await push()).why, /pre-push hook refused: .*not permitted/, 'the hook has no logins');
   assert.equal(git(origin, 'branch', '--format=%(refname:short)'), 'main');
   git(clone, 'config', 'remote.origin.pushurl', join(origin, 'gone'));
   hook('exit 0');
-  const failed = push();
+  const failed = await push();
   assert.match(failed.why, /git push failed/);
   assert.equal(summarize('w', { status: 0, ms: 1, stdout: '{"status":"SUCCESS"}', push: failed }).ok, false);
   git(clone, 'config', '--unset', 'remote.origin.pushurl');
   hook(`echo "$1 $2" > ${wt}/seen; cat >> ${wt}/seen; echo x > ${top}/outside; exit 0`);
-  assert.deepEqual(push(), { pushed: true, why: '' });
+  assert.deepEqual(await push(), { pushed: true, why: '' });
   const head = git(wt, 'rev-parse', 'HEAD');
   assert.equal(readFileSync(join(wt, 'seen'), 'utf8'), `origin ${origin}\nrefs/heads/${BRANCH} ${head} refs/heads/${BRANCH} ${'0'.repeat(head.length)}\n`, 'the hook gets what git gives it');
   assert.equal(existsSync(join(top, 'outside')), false, 'the hook ran in the sandbox only');
@@ -399,12 +400,185 @@ await agy.spawn({ worktree: ${JSON.stringify(WT)}, branch: 'docs/x', prompt: 'x'
   assert.match(r.stdout, /agy runs only in the macOS sandbox/, r.stderr);
 });
 
-test('a push when git cannot start is reported, not a crash', () => {
-  assert.match(pushBranch(WT, BRANCH, { ...ENV, PATH: tempDir() }).why, /git rev-list failed: .*ENOENT/);
+test('a push when git cannot start is reported, not a crash', async () => {
+  assert.match((await pushBranch(WT, BRANCH, { ...ENV, PATH: tempDir() })).why, /git rev-list failed: .*ENOENT/);
 });
 
 test('agy runs with no shared server and its hook folder added', () => {
   const a = agyArgs({ prompt: 'x', hookDir: '/h' });
   assert.ok(a.includes('--no-server'), 'a shared server would run the tools outside the sandbox');
   assert.equal(a[a.indexOf('--add-dir') + 1], '/h');
+});
+
+test('a check runs on the commit alone, with no network, no login and no way to the worktree, the branch or the repo', MAC, async (t) => {
+  const { home, origin, clone, wt, env } = scratch();
+  mkdirSync(join(clone, 'node_modules'));
+  writeFileSync(join(clone, 'node_modules', 'dep.txt'), 'dep\n');
+  const sha = git(wt, 'rev-parse', 'HEAD');
+  const refs = git(clone, 'for-each-ref');
+  writeFileSync(join(wt, 'left.txt'), 'not committed\n');
+  const logDir = tempDir();
+  const check = (command, more) => checkCommit({ worktree: wt, sha, command, env, logDir, ...more });
+  const pass = { why: '', retry: false };
+  // Exits 0 when it read the made-up login in another process's environment, as ps does; node has no sysctl of its own.
+  const python = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3'].find((p) => existsSync(p));
+  const ENVIRON = (pid) => `import ctypes;b=ctypes.create_string_buffer(1<<20);n=ctypes.c_size_t(1<<20);ctypes.CDLL(None).sysctl((ctypes.c_int*3)(1,49,${pid}),3,b,ctypes.byref(n),None,0);raise SystemExit(b'made-up-login' not in b.raw)`;
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env: { SAMPLE: 'made-up-login' } });
+  t.after(() => holder.kill());
+  await new Promise((r) => holder.once('spawn', r));
+  if (python) assert.equal(spawnSync(python, ['-c', ENVIRON(holder.pid)]).status, 0, 'control: outside the sandbox it is read');
+  // launchd: its print of the user's services holds their environment. Only sizes and yes or no are read here. The second
+  // asks for launchd's port itself, which any direct call needs.
+  const LAUNCHD = 'test "$(/bin/launchctl print user/$(id -u) 2>/dev/null | wc -c)" -gt 0';
+  const PORT = "import ctypes;l=ctypes.CDLL(None);p=ctypes.c_uint32(0);l.task_get_special_port(ctypes.c_uint32.in_dll(l,'mach_task_self_').value,4,ctypes.byref(p));raise SystemExit(p.value==0)";
+  assert.equal(spawnSync('/bin/sh', ['-c', LAUNCHD]).status, 0, 'control: outside, launchd answers');
+  if (python) assert.equal(spawnSync(python, ['-c', PORT]).status, 0, 'control: outside, its port is there');
+  const server = createServer((c) => c.on('error', () => {}).destroy());
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const connect = `${process.execPath} -e "require('net').connect(${server.address().port}, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => process.exit(1))"`;
+  const open = spawn('/bin/sh', ['-c', connect]);
+  assert.equal(await new Promise((r) => open.once('close', r)), 0, 'control: outside the sandbox the port answers');
+  for (const [what, cmd] of Object.entries({
+    'the commit': `test "$(git rev-parse HEAD)" = ${sha} && test -z "$(git status --porcelain)" && grep -q smaple README.md`,
+    'its own files and an empty home': 'echo x > made && echo x > "$TMPDIR/x" && test -z "$(ls -A "$HOME")" && echo x > "$HOME/x"',
+    'the packages of the main clone': 'grep -q dep node_modules/dep.txt',
+    'node': `${process.execPath} -e "require('os').homedir()"`,
+    'words with spaces, quotes and other letters': `test "a  b" = 'a  b' && test "ไทย" = 'ไทย'`,
+    'no file left open by its launcher': `${process.execPath} -e "process.exit(+[3, 4, 5, 6, 7, 8, 9].some((n) => { try { return require('fs').fstatSync(n).isFile(); } catch { return false; } }))"`,
+  })) assert.deepEqual(await check(cmd), pass, what);
+  for (const [what, cmd] of Object.entries({
+    'a file agy did not commit': 'test -e left.txt',
+    'writing the worktree': `echo x > ${wt}/README.md`,
+    'reading the worktree': `cat ${wt}/README.md`,
+    'moving the branch': `git push -q origin HEAD:refs/heads/${BRANCH}x`,
+    'the shared git config': `echo x >> ${clone}/.git/config`,
+    'the lent packages': 'echo x > node_modules/dep.txt',
+    'the origin': `echo x > ${origin}/x`,
+    'a login': `cat ${home}/.ssh/private.txt`,
+    'agy\'s state': `echo x > ${home}/.gemini/antigravity-cli/brain/x`,
+    'the owner\'s git config': `cat ${home}/.gitconfig`,
+    'a local port': connect,
+    'the keychain service': '/usr/bin/security list-keychains',
+    'a signal out': `kill -0 ${process.pid}`,
+    'the environment of the services of the user': LAUNCHD,
+    ...(python && { 'the port of launchd': `${python} -c "${PORT}"` }),
+    ...(python && { 'another process\'s environment': `${python} -c "${ENVIRON(holder.pid)}"` }),
+  })) {
+    const r = await check(cmd);
+    assert.match(r.why, /^the check failed \(exit \d+\): /, what);
+    assert.equal(r.retry, true, what);
+  }
+  assert.equal(git(clone, 'for-each-ref'), refs);
+  assert.deepEqual(readdirSync(logDir), [], 'no temp folder is left');
+});
+
+test('a check that fails says the end of its output; one that cannot start or does not end is not for agy to fix', MAC, async () => {
+  const { wt, env } = scratch();
+  const sha = git(wt, 'rev-parse', 'HEAD');
+  const check = (command, more) => checkCommit({ worktree: wt, sha, command, env, logDir: tempDir(), ...more });
+  const long = await check('i=0; while [ $i -lt 2000 ]; do echo "line $i"; i=$((i+1)); done; echo last >&2; exit 3');
+  assert.match(long.why, /^the check failed \(exit 3\): [\s\S]*line 1999\nlast$/);
+  assert.ok(long.why.length < 3100, 'only the end');
+  assert.match((await check('false | cat')).why, /^the check failed \(exit 1\)/, 'a pipe fails when any part of it does');
+  assert.match((await check('no-such-tool')).why, /could not start \(exit 127\)/);
+  assert.equal((await check('no-such-tool')).retry, false);
+  const slow = await check('sleep 60', { deadlineMs: 1500 });
+  assert.match(slow.why, /did not end in/);
+  assert.equal(slow.retry, false);
+  assert.match((await checkCommit({ worktree: wt, sha: '0'.repeat(40), command: 'true', env, logDir: tempDir() })).why, /did not run: its clone could not be made/);
+  const left = await check(`sleep 300 >/dev/null 2>&1 & echo "pid $!"; exit 1`);
+  const pid = Number(/pid (\d+)/.exec(left.why)[1]);
+  assert.ok(await until(() => !alive(pid)), 'nothing the check started stays');
+});
+
+test('a check ends with its command: a child that keeps the output open changes neither its result nor its deadline', MAC, async (t) => {
+  const { wt, env } = scratch();
+  const sha = git(wt, 'rev-parse', 'HEAD');
+  const check = (command, more) => checkCommit({ worktree: wt, sha, command, env, logDir: tempDir(), ...more });
+  // A child in a session of its own is in no process group the adapter can kill, and holds the output for 20 s.
+  const away = `${process.execPath} -e "const c = require('child_process').spawn('/bin/sleep', ['20'], { detached: true, stdio: 'inherit' }); c.unref(); console.log('pid ' + c.pid)"`;
+  const pids = [];
+  t.after(() => pids.forEach((p) => alive(p) && process.kill(p, 'SIGKILL')));
+  const timed = async (command, more) => {
+    const t0 = Date.now();
+    const r = await check(command, more);
+    pids.push(...[...r.why.matchAll(/pid (\d+)/g)].map((m) => Number(m[1])));
+    assert.ok(Date.now() - t0 < 12_000, `${command.slice(-20)} took ${Date.now() - t0} ms`);
+    return r;
+  };
+  assert.deepEqual(await timed('sleep 20 & exit 0'), { why: '', retry: false });
+  assert.deepEqual(await timed(`${away}; exit 0`), { why: '', retry: false });
+  const failed = await timed(`${away}; echo the reason; exit 3`);
+  assert.match(failed.why, /^the check failed \(exit 3\): pid \d+\nthe reason$/);
+  const slow = await timed(`${away}; sleep 20`, { deadlineMs: 3000 });
+  assert.match(slow.why, /did not end in/);
+  assert.equal(slow.retry, false);
+});
+
+test('only the commit that was checked is pushed: a branch that moves during its check stays behind', MAC, async () => {
+  const { origin, wt, env } = scratch();
+  const commit = (m) => git(wt, '-c', 'user.name=Sample', '-c', 'user.email=sample@example.com', 'commit', '-q', '--allow-empty', '-m', m);
+  commit('docs: checked');
+  const checked = git(wt, 'rev-parse', 'HEAD');
+  const r = await pushBranch(wt, BRANCH, env, '(version 1)(allow default)', {}, async (sha) => {
+    assert.equal(sha, checked);
+    commit('docs: not checked');
+    return '';
+  });
+  assert.deepEqual(r, { pushed: true, why: '' });
+  assert.notEqual(git(wt, 'rev-parse', 'HEAD'), checked, 'control: the branch moved');
+  assert.equal(git(origin, 'rev-parse', BRANCH), checked);
+});
+
+test('a check stopped by a signal leaves no folder, and one whose adapter was killed outright still has a deadline', MAC, async () => {
+  const { wt, env } = scratch();
+  const sha = git(wt, 'rev-parse', 'HEAD');
+  const at = async (signal, deadlineMs) => {
+    const logDir = tempDir();
+    // A locked folder, as a check may leave one.
+    const o = { worktree: wt, sha, command: 'mkdir -p shut/in && chmod 000 shut; echo $$ > "$TMPDIR/pid"; wait; sleep 60', logDir, deadlineMs };
+    const caller = script(tempDir(), 'caller.mjs', `import { checkCommit } from ${JSON.stringify(join(ROOT, 'scripts/harness/agy.mjs'))}; await checkCommit(${JSON.stringify(o)});`);
+    const k = spawn(process.execPath, [caller], { env, stdio: 'ignore' });
+    const closed = new Promise((r) => k.on('close', r));
+    const file = () => readdirSync(logDir).map((d) => join(logDir, d, 'tmp', 'pid')).find((f) => existsSync(f) && readFileSync(f, 'utf8').trim());
+    assert.ok(await until(file, 20000), 'the check runs');
+    const pid = Number(readFileSync(file(), 'utf8'));
+    k.kill(signal);
+    await closed;
+    return { logDir, pid };
+  };
+  const term = await at('SIGTERM', 600000);
+  assert.ok(await until(() => !alive(term.pid), 3000));
+  assert.deepEqual(readdirSync(term.logDir), []);
+  const killed = await at('SIGKILL', 4000);
+  assert.equal(alive(killed.pid), true, 'control: it outlives its adapter');
+  assert.ok(await until(() => !alive(killed.pid), 15000), 'its own deadline ends it');
+  const [left] = readdirSync(killed.logDir);
+  assert.equal(await endCheck(left, killed.logDir), '');
+  assert.deepEqual(readdirSync(killed.logDir), [], 'a locked folder is removed too');
+});
+
+test('endCheck ends nothing outside the folder of the check, even when a link stands in its place', MAC, async (t) => {
+  const { wt, env } = scratch();
+  const [logDir, other] = [tempDir(), tempDir()];
+  const holder = spawn('/bin/sleep', ['60'], { cwd: other, detached: true, stdio: 'ignore' });
+  t.after(() => holder.kill('SIGKILL'));
+  await new Promise((r) => holder.once('spawn', r));
+  let name;
+  // The check can do it: its folder is its own to write.
+  const command = `d=$(dirname "$TMPDIR"); cd /; find "$d" -depth -delete; ln -s ${other} "$d"; test -L "$d" && echo linked; exit 1`;
+  const r = await checkCommit({ worktree: wt, sha: git(wt, 'rev-parse', 'HEAD'), env, logDir, onDir: (n) => (name = n), command });
+  assert.match(r.why, /linked/, 'control: a check can put a link there');
+  writeFileSync(join(other, 'kept'), '');
+  symlinkSync(other, join(logDir, name));
+  assert.equal(await endCheck(name, logDir), '');
+  assert.equal(alive(holder.pid), true, 'a process in the folder the link names goes on');
+  assert.deepEqual([readdirSync(other), readdirSync(logDir)], [['kept'], []]);
+});
+
+test('with no HOME there is no profile, so the home folder is never left readable', () => {
+  const o = { dir: tempDir(), common: tempDir(), modules: '' };
+  for (const home of [undefined, '', 'home']) assert.throws(() => checkProfile({ ...o, home }), /needs a full path/);
+  assert.match(checkProfile({ ...o, home: tempDir() }), /deny network/);
 });

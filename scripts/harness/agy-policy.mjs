@@ -3,8 +3,8 @@
 // allow into a deny. usage: node agy-policy.mjs <worktree> <branch> < agy hook payload
 // Prints {"decision":"allow"} or {"decision":"deny"} on line 1 and the reason on line 2.
 //
-// An ALLOWLIST for one worker type, a docs-only change pushed to its own branch (review of #1241: a list of bad words
-// let other spellings through). Every tool not named here is denied:
+// An ALLOWLIST for both worker types, a docs-only change and a small code change, each pushed to its own branch (review of
+// #1241: a list of bad words let other spellings through). Every tool not named here is denied:
 //   read_file                every path (reading changes nothing)
 //   write_file, edit_file    only a Path that resolves, symlinks followed, inside the worktree and outside .git/,
 //                            .agents/ and the guard's own files

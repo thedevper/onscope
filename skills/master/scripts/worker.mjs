@@ -147,6 +147,7 @@ import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, queuedStart, resumeQueue, unqueue } from './lib/start-gate.mjs';
 import { familyOf, processes, sortLeftovers, stopLeftovers } from './lib/leftovers.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
+import { switchAsks } from '../../../scripts/harness/agy.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES, stripPrivate } from '../../../scripts/lib/redact.mjs';
@@ -3585,7 +3586,7 @@ try {
   }
   if (o.replace && (!o.scope || (o.owns === undefined && o.shares === undefined))) fail('--replace goes with --scope <name> --owns "<globs>" or --shares "<globs>": it sets each list given in place of the one the worker has');
   if (o['keep-tools'] !== undefined && o.fresh === undefined && (o.name === undefined || o.adopt !== undefined || o.trust !== undefined || o.rebrief || o.rethread || o.bind || o.end || o.who || o.scope)) fail('--keep-tools is read when a worker starts and by --fresh (#1278)');
-  // --harness (#1240): what the worker runs on; agy takes one docs-only task (lib/harness-start.mjs).
+  // --harness (#1240): what the worker runs on; agy takes one docs-only task or small code change (lib/harness-start.mjs).
   if (o.harness !== undefined) {
     if (o.repo === undefined || o.name === undefined) fail('--harness is read only when a worker starts (--repo … --name …)');
     if (!['agy', 'claude-code'].includes(o.harness)) fail('--harness takes agy or claude-code (the default)');
@@ -4077,10 +4078,10 @@ try {
 }
 // Workers start only in a folder the owner mapped (a map domain binds it) or registered in broker.json.
 if (!registeredRepos().includes(repo) && !boundDomains(repo).length) fail(`${repo} is neither bound to a map domain nor registered for workers. Bind it with the map skill, or the owner adds it to "repos" in ${join(D, 'broker.json')}.`);
-// #1240: a docs-only task on another harness; agy edits no tests, so none are added to what it owns.
+// #1240: a task on another harness; agy owns only the files the start names, so no test is added to them.
 if (o.harness !== undefined && o.trust === undefined) {
-  const push = quiet(() => { const state = readSafety(); return effective(state, 'push', scopesFor(repo, {}, state), defaults()).value; }, undefined);
-  const why = agyRefusal(o, { repo, pushAuto: push === 'auto' });
+  if (o.check !== undefined) o.check = o.check.trim() || undefined; // a blank check is none
+  const why = agyRefusal(o, { repo, asks: switchAsks(repo) });
   if (why) fail(`${why}. Nothing was started`);
 }
 // --role: the role plugin's connection points (lib/role.mjs), read before anything is written, so a role that cannot
@@ -4230,7 +4231,7 @@ const reopened = reopen ? reopenAt(repo, tree) : undefined;
 o.onBranch = reopened?.branch ?? o.branch;
 const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner in the pane (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_SH} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
 let { fill, peers, brief, briefFile, fitted, keepWhy } = briefFor(startIn);
-const agyText = o.harness && agyBrief({ tree, branch: o.branch, destination: o.destination, owns: o.owns, outOfScope: o['out-of-scope'] });
+const agyText = o.harness && agyBrief({ tree, branch: o.branch, destination: o.destination, owns: o.owns, outOfScope: o['out-of-scope'], check: o.check });
 if (agyText && o.onBranch !== o.branch) fail(`${tree} is on ${o.onBranch}, not ${o.branch}: agy works only on its own branch. Nothing was started`);
 const startRoles = role ? [role, ...helpers] : fitted;
 const prompt = promptFor(briefFile);
@@ -4961,7 +4962,7 @@ try {
     const supervisor = await startSupervisor({ name: o.name, run: entry.run, cwd: tree, env: workerEnv() });
     bound = true;
     set({ supervisor });
-    process.stdout.write(`started ${o.name} on ${o.harness} (supervisor pid ${supervisor.pid}), one headless run of at most 20 min in its own worktree ${tree}. It takes no message; its report comes to the master's inbox when it ends, and a clean run's branch ${o.branch} is pushed. --end ${o.name} stops it.${await tellPeers(peers, o.name)}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
+    process.stdout.write(`started ${o.name} on ${o.harness} (supervisor pid ${supervisor.pid}), one headless run of at most 20 min${o.check ? ', then its check and, when that fails, one more of each (about 80 min at most),' : ''} in its own worktree ${tree}. It takes no message; its report comes to the master's inbox when it ends, and a clean run's branch ${o.branch} is pushed. --end ${o.name} stops it.${await tellPeers(peers, o.name)}${branchNote}\n${reopen || branchThere ? '' : base.note}`);
     process.exit(0);
   }
   const runStart = Date.now();

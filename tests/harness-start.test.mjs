@@ -1,8 +1,8 @@
 // #1240: worker.mjs --harness agy, with a stand-in agy run through the real supervisor, adapter, guard and sandbox.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync, chmodSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
 import { gitIn, run, setup, withOrigin, workers } from './lib/worker-fixture.mjs';
@@ -11,7 +11,7 @@ import { inboxWatch } from '../skills/master/scripts/lib/inbox-watch.mjs';
 import { ledgerLine } from '../skills/master/scripts/lib/work-ledger.mjs';
 import { dirtyLine, pruneBuilt, sweep, uncommitted } from '../skills/master/scripts/lib/worktrees.mjs';
 import { asksFresh } from '../skills/master/scripts/lib/inbox-watch.mjs';
-import { agyRefusal, counts, notMechanical, outcome, supervisorRuns, treeRefusal } from '../skills/master/scripts/lib/harness-start.mjs';
+import { agyBrief, agyRefusal, codeRefusal, counts, notMechanical, outcome, supervisorRuns, treeRefusal } from '../skills/master/scripts/lib/harness-start.mjs';
 
 // The owner's own git config is no part of these tests.
 Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
@@ -30,24 +30,32 @@ const AGY = `#!${process.execPath}
 const { readFileSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const a = process.argv.slice(2);
-const task = /^Task: (.*)$/m.exec(a[a.indexOf('-p') + 1])[1];
+const prompt = a[a.indexOf('-p') + 1];
+// A resumed run has no Task line: it does what the file retry in its state folder says, and keeps the prompt it got.
+const state = process.env.HOME + '/.gemini/antigravity-cli/brain/';
+const resumed = a.includes('--conversation');
+if (resumed) require('node:fs').writeFileSync(state + 'prompt', a[a.indexOf('--conversation') + 1] + '\\n' + prompt);
+const task = resumed ? readFileSync(state + 'retry', 'utf8') : /^Task: (.*)$/m.exec(prompt)[1];
 if (task === 'hang') return void setInterval(() => {}, 1000);
 if (task.startsWith('hold ')) while (!require('node:fs').existsSync('go')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
 const line = task.slice(task.indexOf('RUN ') + 4);
 const hook = JSON.parse(readFileSync(a[a.indexOf('--add-dir') + 1] + '/.agents/hooks.json', 'utf8'))['onscope-guard'].PreToolUse[0].hooks[0].command;
 const h = spawnSync('/bin/sh', ['-c', hook], { input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: line } }, cwd: process.cwd() }), encoding: 'utf8' });
 const r = JSON.parse(h.stdout).decision === 'allow' ? spawnSync('/bin/sh', ['-c', line], { encoding: 'utf8' }) : { stderr: h.stdout };
-console.log(JSON.stringify({ status: 'SUCCESS', response: 'I fixed it. ' + (r.stderr ?? ''), num_turns: 1, usage: { input_tokens: 7 } }));
+console.log(JSON.stringify({ status: 'SUCCESS', conversation_id: 'conv-1', response: 'I fixed it. ' + (r.stderr ?? ''), num_turns: 1, usage: { input_tokens: resumed ? 14 : 7 } }));
 `;
 function world() {
   const s = setup();
   writeFileSync(join(s.bin, 'agy'), AGY);
   chmodSync(join(s.bin, 'agy'), 0o755);
   const state = join(s.home, '.gemini', 'antigravity-cli');
-  mkdirSync(state, { recursive: true });
+  mkdirSync(join(state, 'brain'), { recursive: true });
   writeFileSync(join(state, 'antigravity-oauth-token'), 'made-up');
   writeFileSync(join(s.home, '.gitconfig'), '[user]\n\tname = Sample\n\temail = sample@example.com\n');
   mkdirSync(join(s.cfg, 'sessions'), { recursive: true });
+  // The owner's safety switches, which the guards cannot read inside the sandbox.
+  mkdirSync(join(s.home, '.claude', 'onscope'), { recursive: true });
+  writeFileSync(join(s.home, '.claude', 'onscope', 'safety.json'), '{}\n');
   const remote = withOrigin(s);
   return { ...s, remote };
 }
@@ -91,6 +99,55 @@ test('a docs task runs on agy, its branch is pushed and its report is verified; 
   assert.deepEqual(workers(s), []);
   const ledger = JSON.parse(readFileSync(join(s.data, 'work-ledger.jsonl'), 'utf8'));
   assert.deepEqual([ledger.harness, ledger.usage], ['agy', { input_tokens: 7 }]);
+});
+
+test('a --check of blanks is none: a docs task stays a docs task', MAC, async () => {
+  const s = world();
+  const res = START(s, 'blank', FIX, ['--check', '  ']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /then its check/);
+  assert.ok(await until(() => workers(s)[0].state !== 'running'));
+  assert.equal(workers(s)[0].check, undefined);
+  assert.match(readFileSync(workers(s)[0].brief, 'utf8'), /one docs-only change/);
+  assert.match(reports(s)[0].text, /^agy run done .*is pushed; agy opens no PR and cannot merge\. Read its diff/);
+});
+
+test('a code task is pushed only when its check passed on the commit; a failed one goes back to agy once', MAC, async () => {
+  const s = world();
+  const brain = (f) => join(s.home, '.gemini', 'antigravity-cli', 'brain', f);
+  const CHECK = `${process.execPath} -e "const a = require('fs').readFileSync('src/a.js', 'utf8'); console.log('got ' + a); process.exit(a === 'good\\n' ? 0 : 1)"`;
+  const put = (text) => `RUN mkdir -p src && echo ${text} > src/a.js && git add src/a.js && git commit -q -m "feat: a"`;
+  const at = async (name, task, retry, owns = 'src/a.js') => {
+    writeFileSync(brain('retry'), retry ?? 'RUN ls');
+    writeFileSync(brain('prompt'), '');
+    const res = START(s, name, task, ['--owns', owns, '--check', CHECK]);
+    assert.equal(res.code, 0, res.stderr);
+    assert.ok(await until(() => workers(s).find((w) => w.name === name).state !== 'running'));
+    return { text: reports(s).find((m) => m.from === name).text, prompt: readFileSync(brain('prompt'), 'utf8'), w: workers(s).find((w) => w.name === name) };
+  };
+  const pushed = (name) => gitIn(s.remote, 'show', `feat/${name}:src/a.js`).stdout;
+  const first = await at('first', put('good'));
+  assert.match(first.text, /^agy run done in [\d.]+ min: feat\/first is pushed; .* Its check passed\./);
+  assert.deepEqual([first.prompt, first.w.usage, pushed('first')], ['', { input_tokens: 7 }, 'good\n']);
+  const second = await at('second', put('bad'), put('good'));
+  assert.match(second.text, /^agy run done in [\d.]+ min, after its check failed once: feat\/second is pushed/);
+  assert.match(second.prompt, /^conv-1\n[\s\S]*the check failed \(exit 1\): got bad/);
+  assert.deepEqual([second.w.usage, pushed('second')], [{ input_tokens: 14 }, 'good\n']);
+  const never = await at('never', put('bad'), put('worse'));
+  assert.match(never.text, /^agy run failed .*feat\/never is not pushed \(the check failed \(exit 1\): got worse/);
+  assert.equal(never.w.state, 'failed');
+  const denied = await at('denied', put('bad'), 'RUN node src/a.js');
+  assert.match(denied.text, /^agy run failed .*node is not on the .*not pushed \(the run was not clean; before that, the check failed \(exit 1\): got bad/);
+  // The same code again, with no new commit or with commits that undo each other, is no second try: a check that passes now and then must not pass it.
+  for (const [name, line] of [['again', 'RUN ls'], ['undone', `${put('worse')} && ${put('bad').slice(4)}`]]) {
+    const same = await at(name, put('bad'), line);
+    assert.match(same.text, /^agy run failed .*not pushed \(its second run changed nothing; before that, the check failed \(exit 1\): got bad/);
+  }
+  // A file it does not own stops it before the check runs, and is no failed check to send back.
+  const stray = await at('stray', `${put('good')} && echo x > b.js && git add b.js && git commit -q -m "feat: b"`);
+  assert.match(stray.text, /not pushed \(it changed files it does not own: b\.js\)/);
+  assert.equal(stray.prompt, '');
+  assert.doesNotMatch(gitIn(s.remote, 'for-each-ref', '--format=%(refname:short)', 'refs/heads').stdout, /never|denied|again|undone|stray/);
 });
 
 test('a refused call, or a file the worker does not own, is a failed run', MAC, async () => {
@@ -146,6 +203,79 @@ test('a run that ends clean after its supervisor was killed outright pushes noth
   assert.equal(run(s, ['--end', 'alone']).code, 0);
 });
 
+test('a check that passes after its supervisor was killed outright pushes nothing', MAC, async () => {
+  const s = world();
+  const logs = join(s.data, 'harness', 'agy');
+  const temp = () => (existsSync(logs) ? readdirSync(logs) : []).map((f) => join(logs, f, 'tmp')).find((d) => existsSync(join(dirname(d), 'tree', 'src', 'a.js')));
+  const task = 'RUN mkdir -p src && echo good > src/a.js && git add src/a.js && git commit -q -m "feat: a"';
+  // It waits for a file only this test writes, then says that it passed.
+  assert.equal(START(s, 'late', task, ['--owns', 'src/a.js', '--check', 'touch "$TMPDIR/on"; while [ ! -e "$TMPDIR/go" ]; do sleep 0.1; done']).code, 0);
+  assert.ok(await until(() => temp() && existsSync(join(temp(), 'on'))), 'the check runs');
+  const [w] = workers(s);
+  process.kill(w.supervisor.pid, 'SIGKILL');
+  assert.ok(await until(() => supervisorRuns(w) === false));
+  writeFileSync(join(temp(), 'go'), '');
+  assert.ok(await until(() => !alive(w.adapter.pid)), 'the adapter ends by itself');
+  assert.equal(gitIn(w.worktree, 'show', 'HEAD:src/a.js').stdout, 'good\n', 'control: the run made its commit');
+  assert.equal(gitIn(s.remote, 'for-each-ref', 'refs/heads/feat/late').stdout, '');
+  assert.equal(run(s, ['--end', 'late']).code, 0);
+});
+
+test('a commit or push switch that asks, or cannot be read, stops the start, and the push when it is set during the run', MAC, async () => {
+  const s = world();
+  const file = join(s.data, 'safety.json');
+  const set = (switches) => writeFileSync(file, typeof switches === 'string' ? switches : JSON.stringify({ switches, log: [] }));
+  for (const [state, line] of [[{ global: { commit: 'ask' } }, 'commit'], [{ global: { push: 'ask' } }, 'push'], ['{ not json', 'push']]) {
+    set(state);
+    const res = START(s, 'asks', FIX);
+    assert.equal(res.code, 1, res.stdout);
+    assert.match(res.stderr, new RegExp(`the ${line} switch asks .*Nothing was started`));
+    assert.deepEqual(workers(s), []);
+  }
+  unlinkSync(file);
+  assert.equal(START(s, 'later', `hold ${FIX}`).code, 0);
+  assert.ok(await until(() => agyRuns(s).length > 0), 'agy runs');
+  set({ global: { commit: 'ask' } });
+  writeFileSync(join(workers(s)[0].worktree, 'go'), '');
+  assert.ok(await until(() => workers(s)[0].state !== 'running'));
+  assert.match(reports(s)[0].text, /later is not pushed \(the commit switch asks/);
+  assert.equal(gitIn(s.remote, 'for-each-ref', 'refs/heads/feat/later').stdout, '');
+});
+
+test('a switch set to ask during a check that fails gives agy no second turn, so no second commit', MAC, async () => {
+  const s = world();
+  const put = (text) => `RUN mkdir -p src && echo ${text} > src/a.js && git add src/a.js && git commit -q -m "feat: a"`;
+  writeFileSync(join(s.home, '.gemini', 'antigravity-cli', 'brain', 'retry'), put('good'));
+  const check = 'touch "$TMPDIR/on"; while [ ! -e "$TMPDIR/go" ]; do sleep 0.1; done; exit 1';
+  assert.equal(START(s, 'once', put('bad'), ['--owns', 'src/a.js', '--check', check]).code, 0);
+  const temp = () => join(s.data, 'harness', 'agy', workers(s)[0].checkDir ?? 'none', 'tmp');
+  assert.ok(await until(() => existsSync(join(temp(), 'on'))), 'the check runs');
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ switches: { global: { commit: 'ask' } }, log: [] }));
+  writeFileSync(join(temp(), 'go'), '');
+  assert.ok(await until(() => workers(s)[0].state !== 'running'));
+  assert.match(reports(s)[0].text, /once is not pushed \(the check failed .*; no second run: the commit switch asks/);
+  assert.equal(gitIn(workers(s)[0].worktree, 'show', 'HEAD:src/a.js').stdout, 'bad\n', 'its first commit is its last');
+});
+
+test('--end stops a check whose supervisor and adapter were killed outright, and removes its folder', MAC, async () => {
+  const s = world();
+  const logs = join(s.data, 'harness', 'agy');
+  const task = 'RUN mkdir -p src && echo good > src/a.js && git add src/a.js && git commit -q -m "feat: a"';
+  assert.equal(START(s, 'lost', task, ['--owns', 'src/a.js', '--check', 'mkdir shut && chmod 000 shut; echo $$ > "$TMPDIR/pid"; sleep 300; true']).code, 0);
+  const pidFile = () => workers(s)[0].checkDir && join(logs, workers(s)[0].checkDir, 'tmp', 'pid');
+  assert.ok(await until(() => pidFile() && existsSync(pidFile()) && readFileSync(pidFile(), 'utf8').trim()), 'the check runs');
+  const [w] = workers(s);
+  const pid = Number(readFileSync(pidFile(), 'utf8'));
+  for (const p of [w.supervisor, w.adapter]) process.kill(p.pid, 'SIGKILL');
+  assert.ok(await until(() => !alive(w.supervisor.pid) && !alive(w.adapter.pid)));
+  assert.equal(alive(pid), true, 'control: the check outlives them');
+  const end = run(s, ['--end', 'lost']);
+  assert.equal(end.code, 0, end.stderr);
+  assert.ok(await until(() => !alive(pid), 3000), 'the check is gone');
+  assert.equal(existsSync(join(logs, w.checkDir)), false, 'its folder is gone');
+  assert.deepEqual(workers(s), []);
+});
+
 test('--end refuses while agy still works in the worktree of a run whose supervisor and adapter were killed outright', MAC, async (t) => {
   const s = world();
   const kill = () => agyRuns(s).forEach((l) => process.kill(parseInt(l, 10), 'SIGKILL'));
@@ -193,6 +323,7 @@ test('a start agy cannot take is refused and registers nothing', () => {
     assert.deepEqual(workers(s), []);
   };
   no(['--owns', 'src/a.mjs'], /src\/a\.mjs is not docs only/);
+  no(['--owns', 'src/a.mjs', '--check', ' '], /a code task needs --check/);
   no(['--role', 'dev'], /--role does not go with --harness agy/);
   no(['--model', 'haiku'], /--model does not go/);
   no(['--harness', 'codex'], /--harness takes agy or claude-code/);
@@ -203,16 +334,38 @@ test('each check of agyRefusal, with everything else in place', () => {
   const s = world();
   const o = { owns: 'docs/**', branch: 'feat/x' };
   const env = { PATH: s.bin, HOME: s.home };
-  const at = { repo: s.repo, env, pushAuto: true, platform: 'darwin', exists: (p) => p === '/usr/bin/sandbox-exec' || existsSync(p) };
+  const at = { repo: s.repo, env, asks: '', platform: 'darwin', exists: (p) => p === '/usr/bin/sandbox-exec' || existsSync(p) };
   assert.equal(agyRefusal(o, at), '');
+  assert.match(agyRefusal({ ...o, check: 'npm test' }, at), /--check does not go with a docs-only task/);
+  assert.match(agyRefusal({ ...o, owns: 'src/a.ts' }, at), /src\/a\.ts is not docs only.*needs --check/);
+  assert.equal(agyRefusal({ ...o, owns: 'src/a.ts', check: 'npm test' }, at), '');
   assert.match(agyRefusal(o, { ...at, platform: 'linux' }), /only in the macOS sandbox/);
   assert.match(agyRefusal(o, { ...at, env: { ...env, PATH: '/nowhere' } }), /not on PATH/);
   assert.match(agyRefusal(o, { ...at, env: { ...env, HOME: '/nowhere' } }), /not signed in/);
-  assert.match(agyRefusal(o, { ...at, pushAuto: false }), /push switch asks/);
+  for (const asks of ['push', 'commit']) assert.match(agyRefusal(o, { ...at, asks }), new RegExp(`${asks} switch asks`));
+  assert.notEqual(agyRefusal(o, { ...at, asks: undefined }), '', 'a switch nobody read');
   assert.match(agyRefusal(o, { ...at, repo: tempDir() }), /no remote named origin/);
   for (const g of ['README.md', 'docs/**', 'docs/a.md, notes.rst']) assert.equal(notMechanical({ owns: g }), '', g);
   assert.match(notMechanical({ owns: 'docs/**', destination: 'write the database migration guide' }), /^migration: the destination says/);
   for (const g of ['requirements.txt', 'docs/robots.txt', 'docs/page.mdx', 'docs/conf.py', 'GEMINI.md', 'docs/AGENTS.override.md', '.github/**', '.github/pull_request_template.md', 'skills/git/SKILL.md', 'CLAUDE.md', 'docs/a.md src/b.ts', '**', '']) assert.notEqual(notMechanical({ owns: g }), '', g);
+});
+
+test('a code task: files named one by one, a check, no riskiest row, and none that builds, deploys or guards', () => {
+  const why = (owns, more) => codeRefusal({ owns, type: 'feat', destination: 'round the total', check: 'npm test', ...more });
+  for (const g of ['src/total.mjs', 'src/total.mjs, tests/total.test.mjs docs/total.md', 'app/[id]/page.tsx', 'src/hooks/useTotal.ts', 'lib/circle.py']) assert.equal(why(g), '', g);
+  for (const g of ['', 'src/**', 'src/*.mjs', 'src/', '/abs/a.mjs', '../a.mjs', './a.mjs', 'src/a.mjs src/**']) assert.match(why(g), /names each file by its path/, g);
+  for (const g of ['package.json', 'package-lock.json', 'yarn.lock', 'pyproject.toml', 'setup.py', 'Dockerfile', 'Makefile', 'Jenkinsfile', '.github/workflows/ci.yml', '.husky/run.js', 'ci/build.mjs', 'scripts/deploy.mjs', 'scripts/deploy-web.ts', 'scripts/release.mjs', 'infra/main.ts', 'vite.config.ts', 'scripts/pre-push.mjs', 'scripts/hooks/run.mjs', 'scripts/run.sh', 'CLAUDE.md', 'the', 'src/a.mjs go.mod']) assert.match(why(g), /is no ordinary source file/, g);
+  for (const g of ['scripts/predeploy.mjs', 'fabfile.py', 'config/environments/production.rb', 'settings.py', 'scripts/postinstall.js', 'githooks/lib.js', 'build.rs', 'karma.conf.js', 'conftest.py', 'scripts/harness/agy-sandbox.mjs', 'src/permissions.ts', 'src/userPermissions.ts', 'db/migrate/1_add.rb', 'scripts/rollback-web.js', 'app/settings/base.py', 'src/settings/index.ts', 'src/privacy-policy.ts', 'scripts/publish.mjs', 'cd/run.js', 'src/ACLManager.ts', 'src/XMLPolicy.ts', 'src/IAMPolicy.ts', 'src/ACLTable.tsx', 'install.js', 'scripts/npm-postinstall.js', 'gulpfile.babel.js', 'vitest.workspace.ts', 'test/setup.ts', 'tests/globalSetup.ts', 'global-setup.ts', 'node_modules/a/index.js', 'noxfile.py', 'src/config.ts', 'Fabfile.py', 'src/prepareRelease.ts']) assert.notEqual(why(g), '', g);
+  // Look-alikes that are ordinary code.
+  for (const g of ['src/rebuild.rs', 'src/configurable.ts', 'src/settingsPage.tsx', 'src/postCard.tsx', 'src/prepaid.ts', 'src/sandboxed-title.css', 'src/webhook.ts', 'src/hooks/useMission.ts', 'src/redeployed.ts', 'src/hooks/index.ts', 'app/settings/page.tsx', 'src/settings/ProfileForm.tsx', 'src/PublishButton.tsx', 'public/privacy-policy.html', 'src/ReleaseCard.vue', 'src/cd-player.js', 'src/InstallPrompt.tsx', 'src/XMLParser.ts']) assert.equal(why(g), '', g);
+  assert.match(why('src/authService.ts'), /^auth: owns/, 'camel case is read as words');
+  assert.match(why('scripts/kill-guard.mjs'), /^guards: owns/);
+  assert.match(why('src/login.ts'), /^auth: owns/);
+  assert.match(why('src/a.ts', { destination: 'refund the invoice' }), /^money: the destination says/);
+  for (const check of [undefined, '']) assert.match(why('src/a.ts', { check }), /needs --check/);
+  const brief = { tree: '/w/x', branch: 'fix/x', destination: 'd', owns: 'src/a.ts' };
+  assert.match(agyBrief({ ...brief, check: 'npm test' }), /one small code change[\s\S]*git commit -m "fix: [\s\S]*`npm test` is run on your commit/);
+  assert.doesNotMatch(agyBrief(brief), /is run on your commit|undefined/);
 });
 
 test('a tree whose hooks run files the worker may write, or that holds ignored files, is refused', () => {

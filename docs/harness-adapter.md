@@ -47,11 +47,14 @@ imports a master file (`tests/core-imports.test.mjs`), so the master passes its 
 
 ## The agy worker and its guard
 
-One worker type: a docs-only change in a worktree, committed and pushed to its own branch.
+Two worker types: a docs-only change, or a small code change with a check ("The code worker's check" below), each in a
+worktree, committed and pushed to its own branch. Sandbox, guard and allowlist are the same for both.
 
 - **Sandbox:** the whole run, its hook and every command in it ("The sandbox" below). No `sandbox-exec`, no run.
 - **Environment:** `env -i` with HOME, PATH, USER, LOGNAME, SHELL, TERM, LANG and TMPDIR only (`agyEnv`): no
-  `GH_TOKEN` or other token, no master variables. The adapter adds `GIT_TERMINAL_PROMPT=0` and a git setting that turns
+  `GH_TOKEN` or other token, no master variables. `CLAUDE_CONFIG_DIR` names the run's hook folder, so onscope's guards in
+  the hook keep each safety switch's default (secret scan on): they cannot read the owner's `safety.json` in the sandbox,
+  and denied every commit on a Mac that has one. The adapter adds `GIT_TERMINAL_PROMPT=0` and a git setting that turns
   commit signing off, and points TMPDIR at the run's temp folder.
 - **Push:** by the adapter (`pushBranch`), after a run that was ok with no denial, outside the sandbox: agy has no login
   at all. The push line first goes through the same policy and Bash guards; only the own branch's commit to
@@ -149,6 +152,38 @@ under it with the keychain denied: it reads its own sign-in from its state folde
   every terminal but the ones agy opens itself are denied.
 - `--no-server`: agy can attach to a shared local server (*docs*), whose tools would run outside the sandbox.
 
+### The code worker's check
+
+agy still runs no program of the repo: it edits, commits and ends. Then `checkCommit` (`agy.mjs`) runs the start's `--check`
+with `/bin/bash -o pipefail`, and only a commit that passed is pushed. With pipefail `npm test | tail` fails when `npm test` does; a
+part that a later one cuts short (`… | head -1`) can fail the check too.
+
+- **On the commit alone:** a fresh `git clone --shared` of that commit in a temp folder, removed after. A file agy left
+  uncommitted cannot make it pass, and the commit checked is the commit pushed.
+- **In a sandbox of its own** (`checkProfile`), stricter than agy's, which needs the network and its sign-in. Writes: the
+  temp folder only. Reads in the home folder: the temp folder, the clone's shared git folder, the main clone's
+  `node_modules` (lent read only through a link, since the check cannot install) and the node binary. No network, local ports
+  included, no system service, no other process's arguments or environment, an empty `HOME` and a `TMPDIR` in the temp folder,
+  the other six variables above, `GIT_TERMINAL_PROMPT=0`, and `__CF_USER_TEXT_ENCODING`, which macOS adds. With no full path as `HOME` there is no profile and no check.
+- **With no port to launchd** (`checkCommand`): every process is born with one, and no sandbox rule closes it. Under `(deny default)`
+  `launchctl print` still gave the environment of the user's services, and with every system service denied launchd still took a
+  `launchctl disable` (measured, macOS 27.2). macOS's own `osascript` gives the port up, then becomes `sandbox-exec`; a child cannot get it back. When that
+  fails, the check does not run and nothing is pushed.
+- **It ends with its command:** what is left of its process group is killed, and a child that left the group is no longer read, so
+  it can hold neither the result nor the report.
+- **It never outlives its run for long:** the temp folder's name is in the registry entry (`checkDir`), so when the supervisor and
+  the adapter were both killed outright, `--end` ends every process with its folder there, with its process group, and removes
+  the folder. Without `--end`, the check's own deadline kills its group 5 s after the adapter's would have. A stop by a signal removes the
+  folder too, also one the check locked (no permissions, an immutable flag).
+- **A failure goes back once:** the end of the output (3,000 characters) is the next prompt of the same conversation
+  (`resume`), and its new commit is checked again. A second failure is a failed run whose report holds that output, with
+  nothing pushed, and so is a second run that leaves the same files (a flaky check could pass them). Exit 126 or 127, a clone that cannot be made and a check past 10 min are not sent back.
+- **Time:** at most 21 min for each agy run, 10 for each clone and 10 for each check, so about 80 min with the retry.
+- **Limits:** a check that needs the network, a local server, a login, an ignored file, git-lfs content, a tool installed in
+  the home folder (nvm) or the user's entry (`os.userInfo()`, `getpwuid`: a system service) fails there. The lent `node_modules` is the main clone's as it is now. A process that leaves the
+  check's process group outlives it, still in its sandbox. Wrong code that passes, or a test agy made weaker, is for the
+  master's review of the diff.
+
 **What this stops.** A worker on agy cannot push anything but its own worker branch, run `gh`, delete files (`rm`,
 `git clean`, `git reset --hard`, a script), change git config, git's hooks folder or the guard, run a command built
 at run time, or write outside its worktree through the tools, a redirect, a symlink or a `..`; and a crash, hang,
@@ -174,8 +209,11 @@ those tests kill (listed in the PR).
 - A hook that lives where the worker cannot write but reads its steps from a file in the tree still runs what the
   worker wrote there: a `pre-commit` framework hook reads `.pre-commit-config.yaml`, a husky or lint-staged hook reads
   `package.json`. `worker.mjs --harness agy` refuses a repo with any active hook; a direct `agy.mjs run` does not.
-- Everything here was measured on macOS (APFS, case-insensitive) with agy 1.6.1 only. Linux, a case-sensitive disk
-  and other agy versions (a new tool name, a changed hook payload or error handling) were not measured.
+- After an agy update, agy rewrites its helper `~/.gemini/antigravity-cli/bin/agentapi` at its next shell command. The sandbox
+  denies that write (the owner's own agy runs the file), so every shell command of a worker fails and nothing is committed,
+  until agy has run one shell command outside the sandbox (measured, 1.6.2 to 1.6.4).
+- Everything here was measured on macOS (APFS, case-insensitive), with agy 1.6.1 where no other version is named. Linux, a
+  case-sensitive disk and what a later agy may change (a new tool name, the hook payload, error handling) were not measured.
 - A refusal by agy's own deny rules is not in the deny log. With both on, the hook answered first (measured: `rm -rf
   junk` was denied with the allowlist's reason), so that happens only when the hook is not loaded.
 - A signal in the wrapper's first milliseconds, before its trap line, ends it with nothing printed.
@@ -186,13 +224,25 @@ those tests kill (listed in the PR).
 ## Starting it from the master
 
 `worker.mjs --harness agy --repo … --name … --domain … --destination … --owns "<docs globs>" --master …` starts one docs-only
-worker on agy (`skills/master/scripts/lib/harness-start.mjs`); `--harness claude-code` is the default.
+worker on agy, and `--owns "<file> <file>" --check "<command>"` one code worker (`skills/master/scripts/lib/harness-start.mjs`); `--harness claude-code` is the default.
 
-- **Refused, with nothing started:** an `--owns` that is not docs only (a `.txt`, a `.mdx`, `GEMINI.md`, `CLAUDE.md`, `AGENTS.md`,
+- **A code task** (`codeRefusal`) names each file by its path, with no wildcard or folder, and needs `--check`. Each file is docs
+  as below or a source file by its extension, so a manifest, a lock file, a workflow, a Dockerfile or a shell script is
+  refused, and so are the files a merge leaves to the owner (`ownerFiles`: data, migrations, infrastructure, deploys), config and settings
+  (`*.config.*`, `config/`, `settings.py`), a file a tool runs by its name (`setup.py`, `conftest.py`, `build.rs`, a `postinstall`
+  or git event's script), a `hooks/` folder (but React's `use…` files and an `index`), and names of `ci`, `deploy`, `release`, `rollback`, `publish`,
+  `infra`, `sandbox`, `permissions`, `policy`, `acl` or `rbac`. A riskiest row of `lib/model-tier.mjs`, in a file or in the
+  destination's words, is refused. A name in camel case is read as its words (`ACLManager` too). A page or component (`.tsx`, `.jsx`, `.vue`, `.svelte`, `.html`, `.css`) may have
+  `settings`, `publish`, `policy` or `release` in its path. Still refused though often ordinary: a `.ts` or `.js` file with
+  one of those words (`releaseNotes.ts`, `src/settings/index.ts`), a `post-version.ts`, and any file of a riskiest row. **This is a list of
+  names, and it cannot be complete:** a file that builds, deploys or guards under another name passes it. The master's choice of
+  files and its review of the diff decide. The rest of this list holds for it too.
+- **Refused, with nothing started, for a docs task:** an `--owns` that is not docs only (a `.txt`, a `.mdx`, `GEMINI.md`, `CLAUDE.md`, `AGENTS.md`,
   `SKILL.md` and anything under a dot folder are no docs here), or a start whose proposed tier (`lib/model-tier.mjs`) is not
   haiku (`notMechanical`, the one place that decides it);
   `--role`, `--keep-tools`, `--parent`, `--model`, `--why`, `--check`, `--shares`, `--adopt`; no `sandbox-exec`, no agy on PATH, or no
-  sign-in file (only its presence is looked at); a push switch that is not `auto` (the adapter pushes with nobody to ask);
+  sign-in file (only its presence is looked at); a commit or push switch that is not `auto` or cannot be read (agy commits and the adapter pushes with nobody to ask; both are read
+  again before a code task's second run and right before the push, and the guards in agy's sandbox, which cannot read them, keep the defaults);
   no `origin`. Then, once the worktree is made: any active git hook a commit or push runs; a git
   config (`scripts/harness/git-config.mjs`) that holds a login (a URL with one, a proxy with an `@`, scheme or not, an `extraheader`, a token or password key, also in a
   file an `includeIf` names whose condition does not hold: agy may read them all, and only the key is printed), that includes a file in the repo, or that names a program which may be a file
@@ -204,7 +254,7 @@ worker on agy (`skills/master/scripts/lib/harness-start.mjs`); `--harness claude
 - **Supervisor:** agy has no detached session, so a detached node process runs the adapter in a child (`harness-start.mjs run`) and, however that
   ends, puts a report in the master's inbox and the state in the registry entry (`docs/formats.md`, kind `headless`). A run
   is done only when the adapter's was and a commit was pushed. Before the push, every file that any new commit touched must be one
-  the worker owns and be docs: else nothing is pushed, and the report names the files and which of the two they fail.
+  the worker owns and, for a docs task, be docs: else nothing is pushed, and the report names the files and which of the two they fail.
 - **After the start** it takes no message: `--wake`, `--go`, `--who`, `--fresh` and `--rebrief` say so. It opens no PR and
   cannot merge. `--end` sends the supervisor TERM, which stops agy through the adapter; one that does not stop in 15 s
   stays registered, and is never killed outright, since agy runs in a process group of its own and would outlive it.
@@ -281,6 +331,36 @@ again, with the same results.
 
 What the sandbox stops by itself, with no hook, is run line by line in `tests/harness-sandbox.test.mjs`,
 where each deny but the two named above has a case that fails when its rule is taken out.
+
+## Code runs
+
+Measured 2026-12-26, agy 1.6.4 (default model, the owner's plan) and Claude Code (`claude -p`, sonnet, the owner's settings
+and plugins), a sample repo of two small modules with `npm test` as the check, a clone and a local origin per run. agy ran
+through the real supervisor, adapter and check, with a registry entry written by hand instead of `worker.mjs`. One run per
+cell: a rough size, not an average.
+
+| | agy | Claude Code |
+| --- | --- | --- |
+| **Add a unit to a parser, with a test:** result | pushed, check passed the first time | pushed |
+| Wall time | 47 s | 19 s |
+| Tokens | 27,070 in, 76,288 cache read, 3,357 out | 14 in, 36,155 cache write, 290,163 cache read, 1,872 out |
+| Cost | plan quota | $0.19 (`total_cost_usd`) |
+| **Normalize a name before its hash, with a test that pins the hash:** result | the check failed, its output went back, pushed on the second try | pushed (it ran the code itself) |
+| Wall time | 116 s, both runs and both checks | 26 s |
+| Tokens | 62,072 in, 205,048 cache read, 5,742 out | 18 in, 37,181 cache write, 385,408 cache read, 2,601 out |
+| Cost | plan quota | $0.21 |
+
+The second task was chosen to fail first: a hash can only be known by running the code. An earlier run of it took 94 s. With a
+common word as the name, agy wrote the right hash from memory and passed the first time. Before the brief said that a failed
+check comes back, agy left the test out and committed nothing. A resumed run's token counts start at the beginning of its
+conversation, so the second run's are those of both.
+
+After review round 2 (a `bash` check with pipefail, a deadline of its own, both switches read) the same two kinds of task ran once more, at the
+same time, with `npm test 2>&1 | tail -40` as the check: the first pushed in 0.79 min; the second's check failed, its output
+went back, and it was pushed in 1.65 min. No check folder was left.
+
+Earlier runs that day committed nothing for two reasons now written above: the stale `agentapi` helper and the `safety.json` the
+guards could not read.
 
 ## Next steps
 

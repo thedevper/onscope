@@ -1,23 +1,27 @@
 #!/usr/bin/env node
-// worker.mjs --harness agy (#1240): one docs-only worker that runs on the Antigravity CLI instead of Claude Code. agy has
-// no detached session, so a supervisor (this file, run detached) runs the agy adapter in a child (this file's `run`), and
-// whatever way that ends, writes the result in the worker's workers.json entry and a report in the master's inbox. The entry is
-// `kind: "headless"` with session null, so every reader of background workers skips it.
-// Threat model: stops a task that is not docs only, a repo with a git hook, a submodule, or a git config that runs a program the
-// worker may write or holds a login (scripts/harness/git-config.mjs), and a worktree holding ignored files (an .env agy would
-// send to its provider) from starting, and a branch with a file the worker does not own from being pushed; does not judge what the docs
-// themselves say, and a supervisor killed outright reports nothing (lib/inbox-watch.mjs names it).
+// worker.mjs --harness agy (#1240): one worker that runs on the Antigravity CLI instead of Claude Code, for a docs-only change
+// or a small code change with a check. agy has no detached session, so a supervisor (this file, run detached) runs the agy
+// adapter in a child (this file's `run`), and whatever way that ends, writes the result in the worker's workers.json entry
+// and a report in the master's inbox. The entry is `kind: "headless"` with session null, so every reader of background
+// workers skips it.
+// Threat model: stops a task that is neither docs only nor a small code change with a check (codeRefusal), a repo with a git
+// hook, a submodule, or a git config that runs a program the worker may write or holds a login (scripts/harness/git-config.mjs),
+// and a worktree holding ignored files (an .env agy would send to its provider) from starting; and a branch with a file the
+// worker does not own, or a code change whose check did not pass in its sandbox (no network, no login), from being pushed.
+// Does not judge what the docs say, or wrong code that passes its check (the master's review of the PR does), and a
+// supervisor killed outright reports nothing (lib/inbox-watch.mjs names it).
 // usage: node harness-start.mjs supervise|run <worker> <run id>
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agy, summarize } from '../../../../scripts/harness/agy.mjs';
+import { agy, checkCommit, endCheck, summarize, switchAsks } from '../../../../scripts/harness/agy.mjs';
 import { OWN_BRANCH } from '../../../../scripts/harness/agy-policy.mjs';
 import { SANDBOX_EXEC } from '../../../../scripts/harness/agy-sandbox.mjs';
 import { configRefusal } from '../../../../scripts/harness/git-config.mjs';
 import { boxOf, send } from '../../../../scripts/lib/inbox.mjs';
+import { ownerFiles } from '../../../../scripts/lib/judge-merges.mjs';
 import { dataDir, real, under } from '../../../../scripts/lib/paths.mjs';
 import { parseStarts, psStartArgv, sameStart } from '../../../../scripts/lib/proc.mjs';
 import { readRegistry, updateRegistry } from '../registry.mjs';
@@ -28,7 +32,7 @@ import { git } from './worktrees.mjs';
 const SELF = fileURLToPath(import.meta.url);
 
 // The options of a start that agy cannot follow, and why. --model names a Claude model; agy runs on its own default.
-const NOT_ON_AGY = { role: 'it loads no role plugin', 'keep-tools': 'it has no connectors', parent: 'it cannot read a map thread', model: 'it runs on its own default model', why: 'it has no model tier to give a reason for', check: 'it can run no check: its commands are an allowlist', shares: 'it cannot hear from the workers it would share with', adopt: 'it has no open session' };
+const NOT_ON_AGY = { role: 'it loads no role plugin', 'keep-tools': 'it has no connectors', parent: 'it cannot read a map thread', model: 'it runs on its own default model', why: 'it has no model tier to give a reason for', shares: 'it cannot hear from the workers it would share with', adopt: 'it has no open session' };
 
 // Docs for agy, a file or a glob: what model-tier.mjs takes as docs nobody runs, but no .txt (requirements.txt, robots.txt),
 // no .mdx (code at build), no file an agent reads as its rules, and nothing under a dot folder (.github/).
@@ -46,16 +50,55 @@ export function notMechanical({ owns, type, destination }) {
   return p.tier === 'haiku' ? '' : p.reasons.join('; ');
 }
 
-// Why this start cannot run on agy, or ''. Read before anything is written.
-export function agyRefusal(o, { repo, env = process.env, pushAuto, platform = process.platform, exists = existsSync }) {
+// A code file agy may own: a source file by its extension, so no manifest, lock file, workflow, Dockerfile or shell script
+// is one. ownerFiles (what a merge leaves to the owner: data, infrastructure, deploys) and the riskiest rows come first;
+// NO_CODE is what they leave: source files that are a manifest or a config, that a tool runs by their name (a build, an
+// install, a git event, a test runner's start), that deploy or release, or that say who may do what. A list of names cannot
+// be complete: the master picks the files and reviews the diff, and this only stops the plain slips.
+const SOURCE = /\.([cm]?[jt]sx?|py|rb|go|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|vue|svelte|s?css|html)$/i;
+const NO_CODE = [
+  /(^|\/)\./,
+  /(^|\/)(setup|conftest|settings|fabfile|noxfile|tasks|dodo|manage|conanfile|sitecustomize)\.py$|(^|\/)(build\.rs|package\.swift|(gulp|grunt)file(\.\w+)+)$|(^|\/)node_modules\//i,
+  /(^|[/.])(config|conf)\.\w+$|(^|\/)(config|environments?)\//i,
+  /(^|\/)(pre|post)-?(install|uninstall|publish|pack|build|test|start|version)(?=[/._-])|(^|\/)(prepare|(global|jest|vitest|test)[.-]?setup|setup-?tests?|vitest\.workspace)(?=[/._-])/i,
+  /(^|\/)((un)?install|(tests?|spec|__tests__)\/setup)\.\w+$|[._-](pre|post)-?(un)?install(?=[/._-])/i,
+  /(^|[/._-])((pre|post)-(commit|push|merge|checkout|rewrite|receive)|commit-msg|ci|(pre|post)?-?deploy|deploy(er|ment)?s?|rollback|infra|terraform|helm|k8s|pulumi|cdk)(?=[/._-])|(^|\/)cd(?=[/.])/i,
+  /(^|\/)[\w-]*git-?hooks?\/|(^|\/)hooks?\/(?!([^/]+\/)*(use[^/]*|index\.[jt]sx?)$)/i,
+  /(^|[/._-])(sandbox|permissions?|acl|rbac)(?=[/._-])/i,
+];
+// These words are ordinary in the name of a page or a component (settings/page.tsx, PublishButton.tsx).
+const VIEW = /\.([jt]sx|vue|svelte|html|s?css)$/i;
+const NO_CODE_BUT_VIEWS = /(^|\/)settings\/|(^|[/._-])(publish|polic(y|ies)|release)(?=[/._-])/i;
+// A name in camel case as separate words, as every list here reads them (authService.ts, userPermissions.ts, ACLManager.ts).
+const words = (f) => f.replace(/([a-z\d])(?=[A-Z])|([A-Z])(?=[A-Z][a-z])/g, '$&-');
+
+// Why a task that is not docs only is no small code change either, or ''. Every word of --owns is one file by its path.
+export function codeRefusal({ owns, type, destination, check }) {
+  const files = String(owns ?? '').split(/[\s,]+/).filter(Boolean);
+  const wide = files.find((f) => /[*?]|^\/|\/$|(^|\/)\.\.?(\/|$)/.test(f));
+  if (!files.length || wide) return `a code task names each file by its path in the repo${wide ? `, and ${wide} is none` : ''}`;
+  const off = (f) => NO_CODE.some((re) => re.test(f)) || (!VIEW.test(f) && NO_CODE_BUT_VIEWS.test(f)) || ownerFiles([f], { owner: [], files: [] }).length > 0;
+  const bad = files.find((f) => !isDocs(f) && (!SOURCE.test(f) || off(f) || off(words(f))));
+  if (bad) return `${bad} is no ordinary source file (CI, deploy, hooks, manifests, lock files, config, permissions and data stay off agy)`;
+  const p = proposeTier({ owns: files.flatMap((f) => [f, words(f)]), type, destination });
+  if (p.tier === 'opus') return p.reasons.join('; ');
+  return check ? '' : 'a code task needs --check "<command>", which decides whether it is pushed';
+}
+
+const askText = (line) => `the ${line} switch asks before a ${line} here (or cannot be read), and agy commits and is pushed with nobody to ask`;
+
+// Why this start cannot run on agy, or ''. `asks`: switchAsks of the repo. Read before anything is written.
+export function agyRefusal(o, { repo, env = process.env, asks, platform = process.platform, exists = existsSync }) {
   for (const [k, why] of Object.entries(NOT_ON_AGY)) if (o[k] !== undefined && o[k] !== '') return `--${k} does not go with --harness agy: ${why}`;
   const task = notMechanical(o);
-  if (task) return `${task}: --harness agy takes a docs-only task`;
+  if (!task && o.check) return '--check does not go with a docs-only task on --harness agy: it runs none';
+  const code = task && codeRefusal(o);
+  if (code) return `${task}: --harness agy takes a docs-only task, or a small code change (${code})`;
   if (platform !== 'darwin' || !exists(SANDBOX_EXEC)) return `agy runs only in the macOS sandbox, and ${SANDBOX_EXEC} is not here`;
   if (!(env.PATH ?? '').split(':').some((d) => d.startsWith('/') && exists(join(d, 'agy')))) return 'agy is not on PATH';
   // Only whether the file is there: its content is a login.
   if (!exists(join(env.HOME ?? homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))) return 'agy is not signed in: the owner runs agy once and signs in';
-  if (!pushAuto) return "the push switch asks before a push here, and agy's adapter pushes the worker's branch with nobody to ask";
+  if (asks !== '') return askText(asks);
   if (!OWN_BRANCH.test(o.branch)) return `agy cannot work on branch ${o.branch}`;
   if (spawnSync('git', ['-C', repo, 'remote', 'get-url', 'origin'], { timeout: 10_000 }).status !== 0) return `${repo} has no remote named origin to push to`;
   return '';
@@ -82,8 +125,16 @@ export function treeRefusal(tree) {
   return '';
 }
 
+const COMMIT = { feat: 'feat', fix: 'fix', hotfix: 'fix' };
+// The second and last turn of a code task whose check failed: what it printed goes back to the same conversation.
+const retryBrief = (check, why) => `Your commit was not pushed: \`${check}\`, run on it, did not pass. ${why}
+
+Find the cause in the code, fix it in the files you may change, then git add and git commit once more, by the same rules as before. This is the last try. End with the same two lines.
+`;
+
 // The whole brief: agy can read no file of onscope's data folder and run no node, so it holds no onscope command.
-export const agyBrief = ({ tree, branch, destination, owns, outOfScope }) => `You make one docs-only change in the git worktree ${tree}, on its branch ${branch}, alone and without asking anyone.
+// `check`: a code task.
+export const agyBrief = ({ tree, branch, destination, owns, outOfScope, check }) => `You make one ${check ? 'small code' : 'docs-only'} change in the git worktree ${tree}, on its branch ${branch}, alone and without asking anyone.
 
 Task: ${destination.trim()}
 Files you may change: ${owns}
@@ -91,8 +142,9 @@ ${outOfScope?.trim() ? `Out of scope: ${outOfScope.trim()}\n` : ''}
 How to work:
 - Read a file before you change it, and change nothing the task does not name. Write only facts you read in the repo.
 - Your shell takes only: git status, diff, log, show, add, commit; ls, cat, head, tail, wc, grep, echo, pwd, mkdir and sed -n '1,20p' <file>. No $, backtick, backslash or glob in a command. Anything else is refused, and one refused call fails the whole run.
-- When the change is done, run git diff, then git add <the files> and git commit -m "docs: <what changed>". Do not push: that is done for you after you end.
-- End with two lines: what you changed, and anything you could not do.
+- When the change is done, run git diff, then git add <the files> and git commit -m "${check ? COMMIT[branch.split('/')[0]] ?? 'chore' : 'docs'}: <what changed>". Do not push: that is done for you after you end.
+${check ? `- You can run no code and no test. After you end, \`${check}\` is run on your commit, with no network, and only a pass is pushed: read the code and its tests with care, and never weaken a test to make it pass. If it fails, its output comes back to you once; so when a value can only be known by running the code, commit your best answer and say so.
+` : ''}- End with two lines: what you changed, and anything you could not do.
 `;
 
 export const superviseArgs = (name, run) => [SELF, 'supervise', name, run];
@@ -133,8 +185,12 @@ function runs({ pid, start } = {}, starts = startsOf) {
 export async function stopSupervisor(w, opts) {
   // The adapter is read once the supervisor is gone: it may have written its pid since `w` was read.
   const left = (await stop('supervisor', w.supervisor, opts)) || (await stop('adapter', (entryOf(w.name, w.run) ?? w).adapter, opts));
+  if (left) return left;
+  const now = entryOf(w.name, w.run) ?? w;
+  // An adapter killed outright leaves its check running, in a folder of its own outside the worktree.
+  const check = now.checkDir ? await endCheck(now.checkDir) : '';
   // A supervisor that ended by itself wrote how: only a run still marked running may have left agy behind.
-  return left || (entryOf(w.name, w.run)?.state === 'running' ? stillIn(w.worktree) : '');
+  return check || (now.state === 'running' ? stillIn(w.worktree) : '');
 }
 // The process whose folder is in `tree`, given 5 s to go: agy ends a moment after its adapter.
 async function stillIn(tree) {
@@ -165,13 +221,13 @@ async function stop(what, p, { waitMs = 15_000 } = {}) {
 }
 
 // Why commit `sha` must not be pushed, or '': a file that any commit since the worker's base touched and that it does not
-// own, or that is no docs whatever its glob takes. A push sends every commit, so one undone later counts too.
+// own, or, for a docs task, that is no docs whatever its glob takes (a code task names each file). A push sends every commit, so one undone later counts too.
 function strays(w, sha) {
   try {
     const own = ownsMatcher(globsOf(w.owns));
     const files = [...new Set(git(['-C', w.worktree, 'log', '--format=', '--name-only', '--no-renames', '-m', '-z', `${w.base}..${sha}`], true).split('\0'))].filter(Boolean);
     const said = (what, bad) => (bad.length ? `it changed files ${what}: ${bad.slice(0, 5).join(', ')}` : '');
-    return said('it does not own', files.filter((f) => !own(f))) || said('that are no docs', files.filter((f) => !isDocs(f)));
+    return said('it does not own', files.filter((f) => !own(f))) || (w.check ? '' : said('that are no docs', files.filter((f) => !isDocs(f))));
   } catch {
     return 'the files it changed could not be read';
   }
@@ -191,20 +247,50 @@ function said({ w, summary, stopped, tail }) {
   const push = summary.push?.pushed ? `${w.branch} is pushed; agy opens no PR and cannot merge` : `${w.branch} is not pushed (${summary.push?.why || 'no push was tried'})`;
   const ok = summary.ok && summary.push?.pushed;
   const why = [summary.ok ? '' : `status ${String(summary.status).slice(0, 40)}`, summary.denied?.length ? `denied: ${summary.denied.join('; ').slice(0, 300)}` : ''].filter(Boolean).join('; ');
-  return { state: ok ? 'done' : 'failed', text: `agy run ${ok ? 'done' : 'failed'} in ${summary.minutes} min${why ? ` (${why})` : ''}: ${push}. Read its diff before you use it. agy's own words: ${String(summary.response ?? '').slice(0, 600)}` };
+  return { state: ok ? 'done' : 'failed', text: `agy run ${ok ? 'done' : 'failed'} in ${summary.minutes} min${why ? ` (${why})` : ''}${summary.retried ? ', after its check failed once' : ''}: ${push}.${ok && w.check ? ' Its check passed.' : ''} Read its diff before you use it. agy's own words: ${String(summary.response ?? '').slice(0, 600)}` };
 }
 
 // agy's own token counts: numbers under plain keys, nothing else it says.
 export const counts = (usage) => Object.fromEntries(Object.entries(usage && typeof usage === 'object' ? usage : {}).filter(([k, v]) => /^\w{1,40}$/.test(k) && Number.isFinite(v)).slice(0, 20));
 
-// The supervisor's child: one adapter run, its summary on stdout. It starts and pushes only while its supervisor runs.
+// The summary of a run and the one retry after it: the second's, with the time of both. agy counts a resumed run's tokens
+// from the start of its conversation (measured, agy 1.6.4), so the second's are those of both.
+const bothRuns = (a, b) => ({ ...b, retried: true, minutes: +(a.minutes + b.minutes).toFixed(2), usage: b.usage ?? a.usage });
+
+// The supervisor's child: one adapter run, and for a code task whose check failed one more, its summary on stdout. It starts and pushes only while its supervisor runs.
 async function adapterRun(name, run) {
   setEntry(name, run, { adapter: me() }); // first, so --end finds it when the supervisor is gone
   const w = entryOf(name, run);
   const alone = () => (process.ppid === w?.supervisor?.pid ? '' : 'its supervisor is gone');
   if (alone()) throw new Error(alone());
-  const r = await agy.spawn({ worktree: w.worktree, branch: w.branch, prompt: readFileSync(w.brief, 'utf8'), mayPush: (sha) => alone() || strays(w, sha) });
-  process.stdout.write(`${JSON.stringify(summarize(name, r))}\n`);
+  let checked;
+  let failed; // the files of the commit whose check failed: the same ones again are no second try, or a flaky check would pass them
+  // Read again here: the owner may have set a switch while agy ran or its check did.
+  const asked = () => {
+    const line = switchAsks(w.worktree);
+    return line && askText(line);
+  };
+  const mayPush = async (sha) => {
+    const why = alone() || asked() || strays(w, sha);
+    if (why || !w.check) return why;
+    const files = git(['-C', w.worktree, 'rev-parse', '--verify', `${sha}^{tree}`], true).trim();
+    if (files === failed) return 'its second run changed nothing';
+    failed = files;
+    checked = await checkCommit({ worktree: w.worktree, sha, command: w.check, onDir: (checkDir) => setEntry(name, run, { checkDir }) });
+    setEntry(name, run, { checkDir: undefined });
+    return checked.why || alone() || asked(); // the check takes minutes
+  };
+  const o = { worktree: w.worktree, branch: w.branch, mayPush };
+  let s = summarize(name, await agy.spawn({ ...o, prompt: readFileSync(w.brief, 'utf8') }));
+  const no = checked?.retry && (alone() || asked()); // a second turn commits again
+  if (no) s.push.why += `; no second run: ${no}`;
+  else if (checked?.retry && s.conversationId) {
+    const { why } = checked;
+    checked = undefined;
+    s = bothRuns(s, summarize(name, await agy.resume({ ...o, conversation: s.conversationId, prompt: retryBrief(w.check, why) })));
+    if (!checked) s.push.why += `; before that, ${why}`; // the second run ended before its check
+  }
+  process.stdout.write(`${JSON.stringify(s)}\n`);
 }
 
 async function supervise(name, run) {
