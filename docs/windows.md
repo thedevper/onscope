@@ -2,9 +2,11 @@
 
 Windows is not supported yet. The guards on commands hold there, or refuse: a commit with a secret, a kill, and a
 safety switch loosened by command without the owner's yes. **An edit of the switch file itself is not stopped** (gap 6), and
-most of the rest of onscope was never run there. This page says what CI runs on `windows-latest` showed (2026-12-25 and 26, Node 26, Git for
-Windows). The guards were also tried in `claude -p` there, against a stand-in for the API
-([run 51833979309](https://github.com/thedevper/onscope/actions/runs/51833979309)); no person has used it in a live session.
+most of the rest of onscope was never run there. A folder tree deleted by inline code, `cmd` or PowerShell is refused too;
+other deletes are held only as far as the list below says. This page says what CI runs on `windows-latest` showed
+(2026-12-25 and 26, Node 26, Git for Windows). The guards were also tried in `claude -p` there, against a stand-in for the
+API ([run 51837523613](https://github.com/thedevper/onscope/actions/runs/51837523613), on the scripts and hooks of commit
+5730350a); no person has used it in a live session.
 
 ## What works
 
@@ -29,13 +31,13 @@ These were run on Windows and passed:
   is refused, since nothing there lists what it reaches. So is `powershell -EncodedCommand`, which no guard can read. A
   script file they run (`powershell -File x.ps1`) is not read, as on macOS and Linux. `kill <pid>` and `taskkill /PID <pid>`
   run unless the process is a claude, belongs to another user or has an owner that cannot be read; `taskkill /T` is
-  refused too when a claude runs below it. The process list is read once per command, in 11 s at most; a hook past its
-  15 s refuses the call.
+  refused too when a claude runs below it. The process list is read once per command, in 11 s at most; past the hook's
+  15 s Claude Code refuses the call (seen with a hook that slept).
 - The secret scan through its hook, for quoted, escaped (`g\it`) and nested spellings of `git` too, `git.exe` by name or by
   path, and a `git` handed to `cmd` or PowerShell.
-- The delete matcher, when its script is started directly: a folder tree deleted by the inline code of `python.exe`,
+- The delete matcher, through its mod: a folder tree deleted by the inline code of `python.exe`,
   `node.exe` and the like, by `cmd /c rmdir /s` or by `powershell -c Remove-Item -Recurse`. A delete of single files or in
-  a script file is not held, and the mod that calls the matcher does not read `pwsh`. A plain `rm` in the Bash tool is
+  a script file is not held, and `pwsh` is not read. A plain `rm` in the Bash tool is
   left to Claude Code and to `/setup`'s deny rule, as on macOS; a delete in the PowerShell tool asks (gap 4).
 
 ## What does not
