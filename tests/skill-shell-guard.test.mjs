@@ -30,7 +30,7 @@ function load(command, { cwd = '/', env = {}, permission_mode = 'default', tool_
 
 test('hooks.json guards Bash skill commands on PreSkillShellCommand, failing closed', () => {
   assert.ok(entry, 'no PreSkillShellCommand entry');
-  assert.equal(groups.find((g) => g.hooks.includes(entry)).matcher, 'Bash');
+  assert.equal(groups.find((g) => g.hooks.includes(entry)).matcher, 'Bash|PowerShell');
   assert.equal(entry.onFailure, 'block');
   assert.ok(!entry.async, 'an async hook cannot block');
 });

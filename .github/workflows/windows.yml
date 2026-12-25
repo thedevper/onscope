@@ -35,7 +35,9 @@ on:
       - tests/io*.test.mjs
       - tests/paths.test.mjs
       - tests/sessions.test.mjs
-      - tests/kill-guard.test.mjs
+      - tests/kill-guard*.test.mjs
+      - tests/powershell-guard.test.mjs
+      - tests/windows-programs.test.mjs
   workflow_dispatch:
     inputs:
       files:

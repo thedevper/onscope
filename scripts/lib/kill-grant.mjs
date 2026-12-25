@@ -65,6 +65,89 @@ export function neverWhy(p, uid = process.getuid()) {
   return '';
 }
 
+// Windows (#1366). Git Bash's kill takes an msys pid (ps -a: PID, PPID, PGID, WINPID, a state letter before some rows);
+// kill -f takes a Windows pid too, and ps -W writes one as itself + 4194304. taskkill takes a Windows pid.
+export function msysRows(text) {
+  return text.split(/\r?\n/).flatMap((l) => {
+    const m = /^[A-Z]?\s*(\d+)\s+\d+\s+(\d+)\s+(\d+)\s/.exec(l);
+    return m ? [{ pid: +m[1], pgid: +m[2], win: +m[3] }] : [];
+  });
+}
+// Every Windows pid that `kill <n>` may mean: each reading counts, since the wrong one could be a claude.
+export const winPidsOf = (n, rows) =>
+  n < 0 ? rows.filter((r) => r.pgid === -n).map((r) => r.win) : [n, ...(n > 4194304 ? [n - 4194304] : []), ...rows.filter((r) => r.pid === n).map((r) => r.win)];
+
+const isWinClaude = (p) => {
+  const exe = (p.exe ?? '').replaceAll('\\', '/').toLowerCase();
+  return /^claude(\.exe)?$/i.test(p.name ?? '') || isClaudeExe(exe) || /[\\/]@anthropic-ai[\\/]+claude-code[\\/]/i.test(p.command ?? '');
+};
+// Why one of the Windows pids is never killed, or ''. table: { me, procs: [{ pid, ppid, name, exe, command, sid }] }, sid
+// (the owner) read for the asked pids alone and judged for `owned`. tree: taskkill /T, which ends every process below too.
+export function winNeverWhy(pids, { me, procs }, tree = false, owned = pids) {
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const asked = pids.map((n) => byPid.get(n)).filter(Boolean); // a pid no process holds ends nothing
+  const all = new Set(asked);
+  if (tree) for (const p of all) for (const c of procs) if (c.ppid === p.pid) all.add(c);
+  for (const p of all) if (isWinClaude(p)) return `${p.pid} is a claude process (${p.name})`;
+  for (const p of asked.filter((x) => owned.includes(x.pid))) {
+    if (!p.sid) return `${p.pid} (${p.name}), whose owner cannot be read`;
+    if (p.sid !== me) return `${p.pid} (${p.name}) belongs to another user`;
+  }
+  return '';
+}
+
+const PS_READ = (pids) => `$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$ask=@(${pids.join(',')})
+$procs=@(Get-CimInstance Win32_Process | ForEach-Object {
+  $sid=$null
+  if ($ask -contains $_.ProcessId) { try { $sid=(Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid } catch {} }
+  @{pid=$_.ProcessId;ppid=$_.ParentProcessId;name=$_.Name;exe=$_.ExecutablePath;command=$_.CommandLine;sid=$sid}
+})
+@{me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;procs=$procs} | ConvertTo-Json -Compress -Depth 3`;
+
+// The live lists, read once for one command however many kills it holds: Git Bash's own (rows, or why they cannot be
+// read) and Windows' (table), with the owner of each pid the command names as a number. 2 s and 9 s at most, so the hook
+// answers inside its 15 s.
+function readWindows(command) {
+  const root = process.env.SystemRoot || 'C:\\Windows';
+  // Windows looks for a bare name in the working folder first: never the repo's own ps.exe.
+  const p = spawnSync('ps', ['-a'], { encoding: 'utf8', timeout: 2000, cwd: root });
+  const unread = p.status !== 0 || !/WINPID/.test(p.stdout) ? `Git's ps failed: ${p.error?.message ?? p.stderr.trim()}` : '';
+  const rows = unread ? [] : msysRows(p.stdout);
+  const named = [...new Set((command.replace(/["'\\]/g, '').match(/\d+/g) ?? []).map(Number))].filter((n) => n < 2 ** 32);
+  const ask = [...new Set(named.flatMap((n) => [...winPidsOf(n, rows), ...winPidsOf(-n, rows)]))];
+  const exe = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // At most 1000 owners, so the script stays inside Windows' longest command line; a pid past them has no owner read.
+  const r = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', PS_READ(ask.slice(0, 1000))], { encoding: 'utf8', timeout: 9000, maxBuffer: 64 << 20, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (r.status !== 0) throw new Error(`the Windows process list failed: ${r.error?.message ?? r.stderr.trim().slice(0, 200)}`);
+  const table = JSON.parse(r.stdout);
+  if (!table.me || !table.procs?.length) throw new Error('the Windows process list came back empty');
+  return { unread, rows, table };
+}
+let last;
+// winNeverWhy for pids of the command, on the live lists; throws when a list it needs cannot be read. msys: pids as Git
+// Bash's kill reads them, else Windows pids.
+export function winWhy(pids, { msys = false, tree = false, command }) {
+  if (last?.command !== command) {
+    last = { command };
+    try {
+      last.read = readWindows(command);
+    } catch (err) {
+      last.err = err;
+    }
+  }
+  if (last.err) throw last.err;
+  const { unread, rows, table } = last.read;
+  if (msys && unread) throw new Error(unread);
+  if (!msys) return winNeverWhy(pids, table, tree);
+  // Any reading that is a claude refuses. The owner is judged on Git Bash's own process when it has that number, since
+  // kill then ends that one: a Windows process that happens to share the number is not reached.
+  // Not with kill -W, which takes the number as a Windows pid.
+  const own = (n) => (/\s-(?:\w*W|-winpid)/.test(command) ? [] : rows.filter((r) => r.pid === n).map((r) => r.win));
+  return winNeverWhy(pids.flatMap((n) => winPidsOf(n, rows)), table, tree, pids.flatMap((n) => (own(n).length ? own(n) : winPidsOf(n, rows))));
+}
+
 // Every record, a line that is no JSON object skipped; [] when the file cannot be read.
 export function grantsOf(D) {
   let text = '';

@@ -23,7 +23,7 @@ export const SECRET_SCAN = {
   command: 'sh',
   args: [
     '-c',
-    "input=$(cat); cmd=$(printf '%s' \"$input\" | sed -nE '/\"command\"[[:space:]]*:/{s/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\\\]|\\\\.)*)\".*/=\\1/;s/\\\\n//g;s/[\\\\\"'\"'\"']//g;p;}' 2>/dev/null); case $cmd in =*) cmd=${cmd#=} ;; *) cmd=$input ;; esac; case $cmd in *[gG][iI][tT]*|*'$'*|*'`'*|*safety*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; [ -f \"$1\" ] || { c=$(printf '%s' \"$input\" | sed -nE 's/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\\\]|\\\\.)*)\".*/\\1/p'); case $c in *[!A-Za-z0-9\\ \\'._/=:,+-]*|'') ;; pgrep\\ *|ps|ps\\ *) exit 0 ;; kill\\ *) r=${c#kill }; case $r in -[A-Za-z0-9]*\\ *) r=${r#* } ;; esac; case \" $r \" in *[!0-9\\ ]*|*\\ 0*) ;; *[0-9]*) exit 0 ;; esac ;; esac; echo \"onscope: $1 is missing (the plugin folder was changed or deleted), so this guard cannot run and the call is refused. Only kill [-SIGNAL] with positive PIDs, pgrep or ps still runs, so a runaway job can be found and stopped by its PID. Reinstall the plugin, then start a new session.\" >&2; exit 2; }; if command -v node >/dev/null 2>&1; then printf '%s' \"$input\" | node \"$1\"; exit $?; fi; case $cmd in *commit*|*push*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; case $input in *'\"permission_mode\":\"bypassPermissions\"'*) printf '%s\\n' '{\"systemMessage\":\"onscope: node missing, secret scan could not run (bypassPermissions: not asked)\"}' ;; *) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"onscope: node missing, secret scan could not run\"}}' ;; esac; exit 0",
+    ": 'onscope: this guard needs sh. On Windows install Git for Windows, add its bin folder (C:/Program Files/Git/bin) to PATH, then start a new session.'; input=$(cat); cmd=$(printf '%s' \"$input\" | sed -nE '/\"command\"[[:space:]]*:/{s/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\]|[\\].)*)\".*/=\\1/;s/[\\]n//g;s/[\\\"'\"'\"']//g;p;}' 2>/dev/null); case $cmd in =*) cmd=${cmd#=} ;; *) cmd=$input ;; esac; case $cmd in *[gG][iI][tT]*|*'$'*|*'`'*|*safety*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; [ -f \"$1\" ] || { c=$(printf '%s' \"$input\" | sed -nE 's/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\]|[\\].)*)\".*/\\1/p'); case $c in *[!A-Za-z0-9\\ \\'._/=:,+-]*|'') ;; pgrep\\ *|ps|ps\\ *) exit 0 ;; kill\\ *) r=${c#kill }; case $r in -[A-Za-z0-9]*\\ *) r=${r#* } ;; esac; case \" $r \" in *[!0-9\\ ]*|*\\ 0*) ;; *[0-9]*) exit 0 ;; esac ;; esac; echo \"onscope: $1 is missing (the plugin folder was changed or deleted), so this guard cannot run and the call is refused. Only kill [-SIGNAL] with positive PIDs, pgrep or ps still runs, so a runaway job can be found and stopped by its PID. Reinstall the plugin, then start a new session.\" >&2; exit 2; }; if command -v node >/dev/null 2>&1; then printf '%s' \"$input\" | node \"$1\"; exit $?; fi; case $cmd in *commit*|*push*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; case $input in *'\"permission_mode\":\"bypassPermissions\"'*) printf '%s\\n' '{\"systemMessage\":\"onscope: node missing, secret scan could not run (bypassPermissions: not asked)\"}' ;; *) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"onscope: node missing, secret scan could not run\"}}' ;; esac; exit 0",
     'onscope-secret-scan',
     '${CLAUDE_PLUGIN_ROOT}/scripts/secret-scan.mjs',
   ],
@@ -166,6 +166,22 @@ test('a guard that crashes while it loads still refuses the call (#519)', () => 
     assert.ok(refuses(h, res), `${file}: exit ${res.status} with onFailure ${h.onFailure} lets the call through`);
     assert.ok(!refuses({ ...h, onFailure: undefined }, res), `${file}: without onFailure block the same crash would let the call through`);
   }
+});
+
+// #1366: on Windows node quotes an argument one way and Git's sh reads it another: of two backslashes side by side it
+// keeps one, so a wrapper holding them ran as another text and let g\it commit through.
+test('every sh wrapper reaches sh as it is written, on Windows too (#1366)', () => {
+  for (const h of handlers.filter((x) => x.command === 'sh')) {
+    assert.ok(!h.args[1].includes('\\\\'), `${script(h)}: two backslashes side by side`);
+    const res = spawnSync('sh', ['-c', 'printf %s "$1"', 'x', h.args[1]], { encoding: 'utf8' });
+    assert.equal(res.stdout, h.args[1], script(h));
+  }
+});
+
+// #1366: with no sh on PATH (a default Git for Windows) the guard cannot start, onFailure block refuses the call, and
+// Claude Code prints the wrapper's text as the reason, so what to install stands first in it.
+test('every guard wrapper starts with what to install when there is no sh (#1366)', () => {
+  for (const h of handlers.filter((x) => x.command === 'sh' && x.onFailure === 'block')) assert.match(h.args[1], /^: 'onscope: this guard needs sh\. On Windows install Git for Windows, add its bin folder [^']*'; /, script(h));
 });
 
 const hookInput = (command, { permission_mode = 'default', description = 'Run it' } = {}) => JSON.stringify({ session_id: 's1', transcript_path: '/tmp/git/t.jsonl', cwd: '/', hook_event_name: 'PreToolUse', tool_name: 'Bash', permission_mode, tool_input: { command, description }, tool_use_id: 'toolu_git' });

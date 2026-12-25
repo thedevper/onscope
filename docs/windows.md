@@ -1,8 +1,12 @@
 # onscope on Windows
 
-Windows is not supported yet, and **the guards do not hold there**: do not count on onscope to stop a commit with a
-secret, a push, a delete or a kill on Windows. This page says what the first CI runs on `windows-latest` showed
-(2026-12-25, Node 26, Git for Windows). Nothing here was tried in a live Claude Code session on Windows.
+Windows is not supported yet. The guards on commands hold there, or refuse: a commit with a secret, a kill, and a
+safety switch loosened by command without the owner's yes. **An edit of the switch file itself is not stopped** (gap 6), and
+most of the rest of onscope was never run there. A folder tree deleted by inline code, `cmd` or PowerShell is refused too;
+other deletes are held only as far as the list below says. This page says what CI runs on `windows-latest` showed
+(2026-12-25 and 26, Node 26, Git for Windows). The guards were also tried in `claude -p` there, against a stand-in for the
+API ([run 51843398098](https://github.com/thedevper/onscope/actions/runs/51843398098), on the scripts and hooks of commit
+5b0beeb3); no person has used it in a live session.
 
 ## What works
 
@@ -20,31 +24,45 @@ These were run on Windows and passed:
   `CLAUDE_CONFIG_DIR` it is refused, as `HOME` the account's own home is used.
 - Writing a JSON settings or data file while another process reads it.
 - Telling a running process from an ended one.
-- The safety switches for `global` and for a domain. Not for a repo (gap 2). Unverified: that a `global` switch nobody
-  confirmed falls back to the default; its two tests failed, as they set a repo switch too.
-- The secret scan and the delete matcher when their script is started directly. Not through their hook (gap 1).
+- The safety switches for `global`, a domain and a repo. A `global` switch nobody confirmed falls back to the default;
+  for a repo's switch that is unverified, since its test stops earlier. Loosening one by command without the owner's yes is refused.
+- The kill guard through its hook. A kill by name (`taskkill /IM`, `pkill`, `killall`, `tskill`, and `Stop-Process`,
+  `kill`, `wmic … delete` and the like handed to PowerShell, `cmd` or `wmic`, on the line, by a pipe or in a here-document)
+  is refused, since nothing there lists what it reaches. So is `powershell -EncodedCommand`, which no guard can read. A
+  script file they run (`powershell -File x.ps1`) is not read, as on macOS and Linux. `kill <pid>` and `taskkill /PID <pid>`
+  run unless the process is a claude, belongs to another user or has an owner that cannot be read; `taskkill /T` is
+  refused too when a claude runs below it. The process list is read once per command, in 11 s at most; past the hook's
+  15 s Claude Code refuses the call (seen with a hook that slept). A word that ends a process counts only as a word of its
+  own, so `npm run kill-port` and a URL that ends in `/kill` run.
+- The secret scan through its hook, for quoted, escaped (`g\it`) and nested spellings of `git` too, `git.exe` by name or by
+  path, and a `git` handed to `cmd` or PowerShell.
+- The delete matcher, through its mod: a folder tree deleted by the inline code of `python.exe`,
+  `node.exe` and the like, by `cmd /c rmdir /s` or by `powershell -c Remove-Item -Recurse`. A delete of single files or in
+  a script file is not held, and `pwsh` is not read. A plain `rm` in the Bash tool is
+  left to Claude Code and to `/setup`'s deny rule, as on macOS; a delete in the PowerShell tool asks (gap 4). The refusal
+  gives a PowerShell line that moves a folder to the Recycle Bin (run there).
+- A write to a switch file from Bash is refused, by `cp.exe`, `mv.exe`, `tee.exe` or `dd.exe` too, and for a quoted
+  `C:\…` path.
 
 ## What does not
 
 Each gap, with its cause. "Seen" was measured on the runner; "read" comes from the code or from Claude Code's docs.
 
-1. **A commit can get past the secret scan** (seen). The hook runs `sh -c <text>`, and Git's `sh` on Windows changes the
-   backslashes and quotes in that text, so its first check misreads the command. `g\it commit` with a key staged passed
-   with no question. The same command given straight to `secret-scan.mjs` was stopped. The kill, here-document and skill
-   guards start the same way.
-2. **A switch cannot be set for a repo** (seen). `safety.mjs` (`SCOPE_KEY`) takes only a repo path that starts with `/`, so
-   it refuses every `C:\` path, with a wrong reason ("has a line break"). Nothing is loosened by it.
-3. **The kill guard cannot read processes** (seen in
-   [run 51819158343](https://github.com/thedevper/onscope/actions/runs/51819158343), job `windows system`, with
-   `kill-guard.mjs` started directly, not through its hook). It needs `ps -A`, `pgrep` and a user id, which Windows lacks. It
-   crashes on a plain `kill` and on `killall`, and denies `pkill`. Its hook is set to block when it fails, so all of
-   these should be refused, a kill of the session's own process too (read). It does not look at `taskkill` or `Stop-Process` (read).
-4. **The PowerShell tool is not guarded** (read). Claude Code on Windows can also run commands through a tool named
-   `PowerShell`. onscope's hooks match only `Bash`, so no guard sees those commands.
-5. **With a default Git install the guards may not start** (seen in part). Git puts only `Git\cmd` on PATH, and there is no
-   `sh` in it. The guards that block on failure should then refuse every Bash command.
+1. Closed (#1366): Git's `sh` changed the text of the hook wrappers, so `g\it commit` with a key staged passed. The
+   wrappers now hold no two backslashes side by side, and a test checks that each reaches `sh` as written.
+2. Closed (#1366): `safety.mjs` refused every `C:\` repo path.
+3. Closed (#1366): the kill guard needed `ps -A`, `pgrep` and a user id, which Windows lacks, and did not look at
+   `taskkill` or `Stop-Process`. It now reads the Windows process list; each such check starts one PowerShell. What is left:
+   the owner's kill grant does not work there, so a kill the guard refuses stays refused.
+4. Closed (#1366): no guard saw a command run through Claude Code's `PowerShell` tool. None can read PowerShell, so on Windows
+   every such command now asks, and is refused in `bypassPermissions` and in a skill, where nobody can be asked (Claude Code
+   names the tool `PowerShell` for a skill's command too: seen). The refusal
+   says to use the Bash tool, and that `CLAUDE_CODE_USE_POWERSHELL_TOOL=0` turns the PowerShell tool off.
+5. **With a default Git install every command is refused** (seen). Git puts only `Git\cmd` on PATH, and there is no `sh` in
+   it, so the guards cannot start. Bash and PowerShell calls are then refused, and the message starts with what to do: add
+   Git's `bin` folder to PATH.
 6. **The switch files are not protected from edits** (read). The mods accept only a path that starts with `/`, so they find
-   no data folder and let an edit of `safety.json` through. The status band and the master pane draw nothing for the same reason.
+   no data folder and let an Edit or Write of `safety.json` through; a write from Bash is refused. The status band and the master pane draw nothing for the same reason.
 7. **Files are not private by mode** (seen). Windows ignores modes such as 0600; a file is as private as its folder.
 8. **A thread or map file may fail to save while another process reads it** (read). Windows refuses the rename that puts
    the new file in place; `scripts/lib/io.mjs` tries again, `skills/map/scripts/store.mjs` does not yet.
@@ -57,7 +75,7 @@ Each gap, with its cause. "Seen" was measured on the runner; "read" comes from t
 **Not checked at all: `scripts/broker.mjs`**, which answers the permission asks of a `git push` or a merge. No test of it is
 in the core list, so how it behaves on Windows is unknown.
 
-Fixing gaps 1 to 6 and 8 is the next step, in a change of its own.
+Fixing gaps 6 and 8 is the next step, in a change of its own.
 
 ## What a worker on Windows still needs
 
@@ -92,7 +110,6 @@ its row out when you fix it.
 | `tests/hooks.test.mjs` | a worker session is refused a whole Read of a text file over 50 KB, and nothing else (#1214) | Test-side: it imports a script by its `D:\` path; `import()` takes only a `file://` URL there. |
 | `tests/hooks.test.mjs` | the pane watch runs node only when ONSCOPE_MASTER is set or in a desktop session (#591) | Cannot run: it runs `sh` with a PATH of `/usr/bin:/bin` or of links, where Windows finds no `sh`. |
 | `tests/hooks.test.mjs` | the secret-scan wrapper runs the scan when it cannot read the command field (#541) | Cannot run: it runs `sh` with a PATH of `/usr/bin:/bin` or of links, where Windows finds no `sh`. |
-| `tests/hooks.test.mjs` | the secret-scan wrapper starts node only for a call that could commit or push, read from the command field (#527) | Gap 1: `sh` gets the wrapper's text changed. |
 | `tests/hooks.test.mjs` | with no node on PATH the kill guard lets a plain kill run and still refuses pkill (#1025) | Cannot run: it runs `sh` with a PATH of `/usr/bin:/bin` or of links, where Windows finds no `sh`. |
 | `tests/io-append.test.mjs` | #1122 appendLine starts a missing file, ends a torn last line first, and adds no blank line after a whole one | Cannot run: it needs file modes, and chmod there cannot make a file private or unreadable (gap 7). |
 | `tests/io-append.test.mjs` | #1122 appendLine throws when the last line cannot be read (not missing): it never appends blind | Cannot run: it needs file modes, and chmod there cannot make a file private or unreadable (gap 7). |
@@ -133,27 +150,21 @@ its row out when you fix it.
 | `tests/safety-show.test.mjs` | a preview whose request cannot be recorded still gives the undo wording, and no command | Cannot run: it needs file modes, and chmod there cannot make a file private or unreadable (gap 7). |
 | `tests/safety-show.test.mjs` | preview still shows the change and the undo line when settings.json cannot be read | Cannot run: it needs file modes, and chmod there cannot make a file private or unreadable (gap 7). |
 | `tests/safety-show.test.mjs` | removing a switch always needs the owner's yes, keeps the other lines and the domain snapshot, and never reads domain.md | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
-| `tests/safety-show.test.mjs` | set --yes with an unusable marks file prints the refusal once, not at every poll | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
 | `tests/safety-show.test.mjs` | show lists the history | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
-| `tests/safety-show.test.mjs` | when the value set is already in force, the undo removes this scope's switch, and following it restores the state before | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
-| `tests/safety-switches.test.mjs` | a case-swapped path gives the same repo key and the same HOME check | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
+| `tests/safety-show.test.mjs` | when the value set is already in force, the undo removes this scope's switch, and following it restores the state before | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
+| `tests/safety-switches.test.mjs` | a case-swapped path gives the same repo key and the same HOME check | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
 | `tests/safety-switches.test.mjs` | a loosening entry counts only with the owner-yes mark for its request; a log line alone is ignored | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
-| `tests/safety-switches.test.mjs` | a narrower push ask with no global switch keeps the user's own push ask rule and adds no push allow | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
-| `tests/safety-switches.test.mjs` | a stored repo key whose folder was moved can still be named by --scope: unset removes its switch and its prose | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
-| `tests/safety-switches.test.mjs` | an unconfirmed global switch falls back to the default for every line: commit and production as before, and push auto keeps a push allow rule the user had first | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
-| `tests/safety-switches.test.mjs` | an unconfirmed global switch falls back to the default: a hand-written global push off keeps the push allow rule | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
-| `tests/safety-switches.test.mjs` | later yes marks never push out the mark that proves a live switch | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
-| `tests/safety-switches.test.mjs` | repo scopes are keyed by the real git common dir: worktrees share it, a same-named clone does not | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
-| `tests/safety-switches.test.mjs` | the mirror: a repo or project push auto keeps the machine-wide ask rule, adds no push allow, and names its folder in auto-mode prose | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
+| `tests/safety-switches.test.mjs` | a stored repo key whose folder was moved can still be named by --scope: unset removes its switch and its prose | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
+| `tests/safety-switches.test.mjs` | later yes marks never push out the mark that proves a live switch | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
+| `tests/safety-switches.test.mjs` | repo scopes are keyed by the real git common dir: worktrees share it, a same-named clone does not | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
+| `tests/safety-switches.test.mjs` | the mirror: a repo or project push auto keeps the machine-wide ask rule, adds no push allow, and names its folder in auto-mode prose | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
 | `tests/safety-switches.test.mjs` | the most specific scope wins: repo over domain over global | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
-| `tests/safety-switches.test.mjs` | the owner flow stores the switch, logs the confirmed request by its id, and prints a quoted absolute undo line | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
-| `tests/safety-switches.test.mjs` | the printed undo line is one shell command whose words are exactly the values, even for odd folder names | Gap 2: `safety.mjs` refuses a repo path that starts with a drive letter. |
+| `tests/safety-switches.test.mjs` | the owner flow stores the switch, logs the confirmed request by its id, and prints a quoted absolute undo line | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
+| `tests/safety-switches.test.mjs` | the printed undo line is one shell command whose words are exactly the values, even for odd folder names | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
 | `tests/secret-scan-bypass-mode.test.mjs` | git merge-base and other read-only plumbing are reads; git -C ~/folder is read as the folder (#794) | Test-side: it cuts the home folder off a path at a `/`. |
 | `tests/secret-scan-bypass.test.mjs` | a git add through a case-swapped path still counts for the commit (native real path) | Test-side: it writes an unquoted `C:\` path in a shell line, where the backslashes are lost. |
 | `tests/secret-scan-bypass.test.mjs` | every git call of the scan and of safety.mjs scopes starts with the shared GIT_SAFE options | Cannot run: it puts a stand-in program on PATH as a `#!/bin/sh` file, which Windows does not start. |
 | `tests/secret-scan-bypass.test.mjs` | git -C, --git-dir and --work-tree expand a bare ~ the way the shell does (#794) | Test-side: it expects a path with `/`; the code gives the same path with `\`. |
-| `tests/secret-scan-bypass.test.mjs` | git built in a shell -c body, script -c, a variable from a substitution or after env -S scans everything (#334) | Gap 1: `sh` gets the wrapper's text changed. |
-| `tests/secret-scan-bypass.test.mjs` | quoted or escaped spellings of git are scanned | Gap 1: `sh` gets the wrapper's text changed. |
 | `tests/secret-scan-readings.test.mjs` | a merge ended in another repo leaves this repo's merge for its commit | Test-side: it writes an unquoted `C:\` path in a shell line, where the backslashes are lost. |
 | `tests/secret-scan-unfinished-cap.test.mjs` | #1280: with a budget past the hook timeout, the second scan gets only what the hook has left | Cannot run: it puts a stand-in program on PATH as a `#!/bin/sh` file, which Windows does not start. |
 | `tests/secret-scan-unfinished.test.mjs` | #1280: a fetch whose remote never answers the scan passes; a commit beside it does not | Cannot run: it puts a stand-in program on PATH as a `#!/bin/sh` file, which Windows does not start. |
@@ -184,7 +195,6 @@ its row out when you fix it.
 | `tests/secret-scan.test.mjs` | push asks per scope; no second ask while the native ask rule matches | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
 | `tests/secret-scan.test.mjs` | the safety defaults read no /setup record: commit and push pass under the default preset | Test-side: it imports a script by its `D:\` path; `import()` takes only a `file://` URL there. |
 | `tests/secret-scan.test.mjs` | the secret-scan switch: off skips the scan, auto lets it through with a warning | Test-side: it names the repo `…/.git`; onscope calls it `…\.git`. |
-| `tests/secret-scan.test.mjs` | update-index --add, an abbreviated --force and a forcing alias take an ignored file; a look-alike that adds none passes | Gap 11: the scan asks where it should pass. Not traced yet. |
 | `tests/secret-scan.test.mjs` | wrapped and redirected forms of git commit are scanned | Test-side: it writes an unquoted `C:\` path in a shell line, where the backslashes are lost. |
 | `tests/session-start.test.mjs` | a newer tag on the remote adds one line with the releases behind and what to say, once per session | Test-side: its marketplace address is `file://C:\…`, which is no valid URL. |
 | `tests/session-start.test.mjs` | a remote slower than the check's timeout says nothing and caches the failure; within it, the line comes | Cannot run: it puts a stand-in program on PATH as a `#!/bin/sh` file, which Windows does not start. |
@@ -193,5 +203,4 @@ its row out when you fix it.
 | `tests/session-start.test.mjs` | the version check's timeout: unset or empty is the default 3000 ms; a bad value falls back to it and says so once (#814) | Cannot run: it puts a stand-in program on PATH as a `#!/bin/sh` file, which Windows does not start. |
 | `tests/sessions.test.mjs` | liveSessions on a real-shape sessions folder: live, EPERM and unstamped sessions count; ended, reused and broken files do not | Cannot run: it needs a `ps` that lists processes the macOS and Linux way. |
 | `tests/sessions.test.mjs` | liveSessions: a ps past its timeout counts every file by pid, a reused one too; one that answers leaves it out | Cannot run: it needs a `ps` that lists processes the macOS and Linux way. |
-| `tests/skill-shell-guard.test.mjs` | a plain kill of a pid never killed is refused in a skill command too, on its own line or after a backslash-newline (#1033) | Gap 3: the kill guard crashes, so the command is refused, but not for the reason the test looks for. |
 | `tests/skill-shell-guard.test.mjs` | with no node on PATH a skill command runs, but a line a guard reads (commit, push, a kill by name, <<) is refused | Cannot run: it runs `sh` with a PATH of `/usr/bin:/bin` or of links, where Windows finds no `sh`. |

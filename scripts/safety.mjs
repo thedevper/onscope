@@ -16,11 +16,10 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
-import { configDir, dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
+import { configDir, dataDir, home as homeDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
 import { centsOf, usdText } from './lib/usd.mjs';
 import { argsKey, bindMark, confirmText, marked, marksPath, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
@@ -100,14 +99,8 @@ const real = (p) => {
     return p;
   }
 };
+const WIN = process.platform === 'win32';
 const within = (dir, root) => dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep);
-
-// The home folder by the rule of scripts/lib/paths.mjs: an absolute HOME (root allowed), else
-// the account's home. Never '' (that would turn ~/x into /x).
-export function homeDir() {
-  const abs = (v) => (v && isAbsolute(v) ? resolve(v) : undefined);
-  return abs(process.env.HOME) ?? abs(homedir()) ?? userInfo().homedir;
-}
 
 // A domain's bound folders from domains/<d>/domain.md, checked: ~ expanded, absolute, not / or
 // the home folder, and no ':' or line break (they are pasted into auto-mode prose). Throws on a
@@ -120,8 +113,8 @@ export function domainFolders(name) {
   const home = real(homeDir());
   const folders = [...block.matchAll(/^[ \t]+-[ \t]*(.*?)[ \t]*$/gm)].map((m) => {
     const raw = m[1].replace(/^(["'])(.*)\1$/, '$2');
-    const path = raw.replace(/^~(?=\/|$)/, homeDir());
-    if (/[:\r\n]/.test(raw) || !isAbsolute(path)) throw new Error(`domain "${name}": folder "${raw}" must be an absolute path (or ~/...) without ':'`);
+    const path = raw.replace(WIN ? /^~(?=[\\/]|$)/ : /^~(?=\/|$)/, () => homeDir());
+    if (/[:\r\n]/.test(WIN ? raw.replace(/^[A-Za-z]:(?=[\\/])/, '') : raw) || !isAbsolute(path)) throw new Error(`domain "${name}": folder "${raw}" must be an absolute path (or ~/...) without ':'`);
     const abs = real(resolve(path));
     if (abs === dirname(abs) || abs === home) throw new Error(`domain "${name}": folder "${raw}" is / or the home folder; bind a project folder instead`);
     return abs;
@@ -530,10 +523,11 @@ const cli = (line, value, scope, until, { money = 0, send = [] } = {}) => `node 
 // The scope key for --scope: global, repo (the repo at --cwd), repo:<absolute folder in it>
 // (a stored key repo:<common dir> names itself; to remove a switch, the key as show prints it is taken
 // as is, so a switch whose folder was moved or deleted can still be removed) or domain:<name>.
-export const SCOPE_KEY = /^(global|repo:\/[^\r\n]*|domain:[A-Za-z0-9][\w.-]*)$/;
+// On Windows a repo's path starts with its drive or share (C:\work\shop\.git), never with / (#1366).
+export const SCOPE_KEY = WIN ? /^(global|repo:(?:[A-Za-z]:|\\)\\[^\r\n]*|domain:[A-Za-z0-9][\w.-]*)$/ : /^(global|repo:\/[^\r\n]*|domain:[A-Za-z0-9][\w.-]*)$/;
 function scopeKey(args, state, unset) {
   const scope = args.scope;
-  if (unset && scope.startsWith('repo:/') && SCOPE_KEY.test(scope) && Object.hasOwn(state.switches, scope)) return scope;
+  if (unset && scope.startsWith('repo:') && SCOPE_KEY.test(scope) && Object.hasOwn(state.switches, scope)) return scope;
   if (scope === 'repo' || /^repo:/.test(scope)) {
     const dir = scope === 'repo' ? args.cwd || process.cwd() : scope.slice(5);
     if (!isAbsolute(dir) || /[\r\n]/.test(dir)) throw new Error(`repo scope "${scope}" must name a folder by its absolute path (show prints it)`);

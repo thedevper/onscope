@@ -102,7 +102,7 @@ const denied = (res) => res.status === 0 && JSON.parse(res.stdout || '{}').hookS
 test('hooks.json runs the kill guard on Bash, failing closed', () => {
   assert.ok(entry, 'a PreToolUse entry runs scripts/kill-guard.mjs');
   assert.equal(entry.onFailure, 'block');
-  assert.equal(hooks.PreToolUse.find((g) => g.hooks.includes(entry)).matcher, 'Bash');
+  assert.equal(hooks.PreToolUse.find((g) => g.hooks.includes(entry)).matcher, 'Bash|PowerShell');
 });
 
 test('a claude started by its versions path is a claude process, though Linux names it by its version (#938)', async (t) => {

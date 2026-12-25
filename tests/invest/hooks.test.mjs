@@ -36,7 +36,9 @@ test('a guard whose script is missing refuses with a reason, but lets kill <pid>
     const args = h.args.map((x) => x.replace('${CLAUDE_PLUGIN_ROOT}', join(tempDir(), 'gone')));
     const go = (command) => spawnSync(h.command, args, { env: { PATH: process.env.PATH }, input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8' });
     // The check is pasted into each wrapper (a missing script cannot load a shared one): every copy stays the same.
-    const check = (a) => a.match(/\[ -f "\$1" \] \|\| \{.*?exit 2; \};/)?.[0];
+    // #1366: onscope's copies write a backslash as [\], since Git's sh on Windows turns two side by side into one; invest's
+    // still write \\. sed reads both alike, so only that spelling is levelled here.
+    const check = (a) => a.match(/\[ -f "\$1" \] \|\| \{.*?exit 2; \};/)?.[0].replace(String.raw`([^"\\]|\\.)`, String.raw`([^"\]|[\].)`);
     const own = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse.flatMap((x) => x.hooks).map((x) => check(x.args?.[1] ?? '')).filter(Boolean);
     // No count pinned (#837): a new onscope guard adds a copy, and the loop below holds every copy to this one.
     assert.ok(own.length > 0, "onscope's own guards hold the check");
