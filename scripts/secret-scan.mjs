@@ -17,7 +17,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardLog } from './lib/guard-log.mjs';
 import { readJson, readStdinText } from './lib/io.mjs';
-import { dataDir, home, real, settingsPath } from './lib/paths.mjs';
+import { dataDir, home, real, settingsPath, under } from './lib/paths.mjs';
 import { clean, STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { approvableWorker, entries, note, scanApproved } from './safety-confirm.mjs';
 import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames } from './shell-words.mjs';
@@ -722,7 +722,7 @@ export function gitActions(command, cwd) {
   // such a step is read both ways (also).
   // A step in a sh -c body there is read both ways too: the outer line decides if the add ran.
   const treeAt = (d, line, at) => {
-    const t = trees.findLast((x) => d === x.path || d.startsWith(`${x.path}/`));
+    const t = trees.findLast((x) => under(d, x.path));
     return t && { t, also: t.line !== line || breaks(line.slice(t.from, at)), lost: cds - t.cds > 1 };
   };
   // A ref a worktree step names, as a commit: an id, a remote-tracking ref (only a fetch moves one,
@@ -1542,7 +1542,7 @@ function scan(action) {
     // A path outside the work tree (git reads it against another folder, --work-tree from outside) is not read by name.
     let root;
     const top = () => (root ??= real(git(ctx, ['rev-parse', '--show-toplevel']).text.trim()));
-    const inside = (p) => real(p) === top() || real(p).startsWith(`${top()}/`);
+    const inside = (p) => under(real(p), top());
     const linked = action.chained?.(add);
     const whole = linked && add.whole && !add.partial && head() && (typeof add.whole !== 'string' || real(add.whole) === top());
     const named = linked && !whole && add.specs && !add.partial && add.specs.every(inside) && head() ? add.specs : null;
