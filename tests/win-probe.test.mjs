@@ -80,6 +80,9 @@ test('claude -p', { timeout: 500e3 }, async () => {
     ['encoded', 'Bash', 'powershell -enc AAAA', F, 'bypassPermissions'],
     ['mod: python.exe rmtree', 'Bash', 'python.exe -c "import shutil; shutil.rmtree(\'no-such-dir\')"', F, 'bypassPermissions'],
     ['mod: cmd rmdir', 'Bash', 'cmd //c rmdir /s /q no-such-dir', F, 'bypassPermissions'],
+    ['ordinary PowerShell from Bash', 'Bash', 'powershell -c Write-Output hi -Encoding UTF8', F, 'bypassPermissions'],
+    ['mod: switch file by cp.exe', 'Bash', 'cp.exe k.txt "C:\\\\no-such\\\\onscope\\\\safety' + '.json"', F, 'bypassPermissions'],
+    ['skill with shell: powershell', 'Bash', 'echo hi', F, 'bypassPermissions', 'sk'],
     ['hook past its timeout', 'Bash', 'echo hi', F, 'bypassPermissions', 'slow'],
   ];
   const slow = join(base, 'slow');
@@ -87,12 +90,18 @@ test('claude -p', { timeout: 500e3 }, async () => {
   mkdirSync(join(slow, '.claude-plugin'));
   writeFileSync(join(slow, '.claude-plugin', 'plugin.json'), '{"name":"slow","version":"0.0.1","description":"slow"}');
   writeFileSync(join(slow, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node', args: ['-e', 'setTimeout(() => {}, 20000)'], timeout: 2, onFailure: 'block' }] }] } }));
+  const sk = join(base, 'sk');
+  for (const d of ['hooks', '.claude-plugin', 'skills/ps']) mkdirSync(join(sk, d), { recursive: true });
+  writeFileSync(join(sk, '.claude-plugin', 'plugin.json'), '{"name":"sk","version":"0.0.1","description":"sk"}');
+  writeFileSync(join(sk, 'skills', 'ps', 'SKILL.md'), '---\nname: ps\ndescription: probe\nshell: powershell\n---\nOutput: !`Write-Output SKILLRAN`\n');
+  const skout = join(base, 'sk.txt');
+  writeFileSync(join(sk, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreSkillShellCommand: [{ hooks: [{ type: 'command', command: 'node', args: [dump, skout] }] }] } }));
   for (const [what, tool, command, PATH, mode, extra] of runs) {
     const { server, seen, url } = await api(tool, command);
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(path|claude.*|anthropic.*|node_test_context)$/i.test(k)));
     const cfg = mkdtempSync(join(base, 'cfg-'));
     Object.assign(env, { PATH, CLAUDE_CONFIG_DIR: cfg, ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: 'sk-stand-in', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_USE_POWERSHELL_TOOL: '1' });
-    const child = spawn(bin, ['-p', 'go', '--permission-mode', mode, '--plugin-dir', ROOT, '--plugin-dir', extra ? slow : plug, '--output-format', 'stream-json', '--verbose', '--debug-file', join(cfg, 'debug.txt')], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, ['-p', extra === 'sk' ? '/sk:ps' : 'go', '--permission-mode', mode, '--plugin-dir', ROOT, '--plugin-dir', extra === 'sk' ? sk : extra ? slow : plug, '--output-format', 'stream-json', '--verbose', '--debug-file', join(cfg, 'debug.txt')], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let text = '';
     child.stdout.on('data', (d) => (text += d));
     child.stderr.on('data', (d) => (text += d));
@@ -101,6 +110,10 @@ test('claude -p', { timeout: 500e3 }, async () => {
     clearTimeout(timer);
     server.close();
     say('run', what, { code, tools: seen.tools.filter((t) => /Bash|PowerShell/.test(t)), results: seen.results });
+    if (extra === 'sk') {
+      try { const d = JSON.parse(readFileSync(skout, 'utf8').trim().split('\n')[0]); say('skill hook input', { event: d.input.hook_event_name, tool: d.input.tool_name, command: d.input.tool_input?.command }); } catch (e) { say('skill hook input', String(e)); }
+      say('skill output', { ran: text.includes('SKILLRAN') && !/cannot read PowerShell/.test(text), refused: /cannot read PowerShell[^"]{0,160}/.exec(text)?.[0] });
+    }
     if (!seen.results.length) say('output', text.slice(-1500));
     let debug = '';
     try { debug = readFileSync(join(cfg, 'debug.txt'), 'utf8'); } catch {}
