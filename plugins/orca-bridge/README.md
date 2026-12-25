@@ -70,7 +70,11 @@ with onscope's `restart.mjs --self --thread <name>`, which checks the handoff no
 3. It reads the input box of the master's tab (`orca terminal list` and `terminal read --screen`) and opens nothing while
    an unsent draft or a message still waiting its turn is there (#1239), or, without `--owner-asked`, when the box cannot be read. The draft's text is never
    printed or stored. Text typed in the old tab after this look, in the about 2 s before step 4 ends it, is still lost;
-   the new tab takes the focus.
+   the new tab takes the focus. The master's own tab is the one whose pane is its `ORCA_PANE_KEY`, which the clean line
+   keeps as `ONSCOPE_ORCA_PANE`; only that tab is read. When it cannot be told (no key, no such tab, or `TMUX`, `STY` or
+   `ZELLIJ` is set), every tab of the master folder that runs a claude is read, and a draft in any stops the restart
+   (#1345). The refusal names the title of each tab that holds a draft. onscope's own Orca tabs (`worker.mjs --open`) keep it too. A
+   master opened before the key was kept is told apart only from its next restart on.
 4. It opens a tab named `onscope master` in Orca's project for the master folder. The tab's command waits 2 s so the
    master can end its turn, sends its claude TERM (KILL after 10 s more), and waits while that pid still runs with
    the same start time (or while ps prints nothing for a pid that still runs). Only then does it clean Orca's variables, as below, and start the master. A pid that runs

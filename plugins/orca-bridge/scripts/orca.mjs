@@ -84,6 +84,8 @@ const CLEAN = [
   'while [ "${o%/}" != "$o" ] && [ -n "${o%/}" ]; do o=${o%/}; done',
   'for d in $PATH; do case "$d" in ""|*/Orca.app/*|cmux-cli-shims|cmux-cli-shims/*|*/cmux-cli-shims|*/cmux-cli-shims/*) ;; *) e=$d; while [ "${e%/}" != "$e" ] && [ -n "${e%/}" ]; do e=${e%/}; done; [ "$e" = "$o" ] || p="${p:+$p:}$d" ;; esac; done',
   'unset IFS; set +f; PATH=$p; export PATH',
+  // The tab's pane key, under a name the unset leaves: a restart finds the master's own tab by it (#1345).
+  'ONSCOPE_ORCA_PANE=${ORCA_PANE_KEY-}; export ONSCOPE_ORCA_PANE',
   "unset CLAUDE_CODE_PLUGIN_DIRS $(/usr/bin/env | /usr/bin/sed -En 's/^((ORCA|CMUX)_[A-Za-z0-9_]*)=.*/\\1/p')",
 ].join('; ');
 // The command for the tab: a POSIX shell, whatever the owner's shell is, that cleans and then becomes `start`. `cfg`,
@@ -320,13 +322,22 @@ export function boxState(lines, screen) {
   return /^Try "[^"]*["…]$/.test(text) ? 'maybe' : 'draft';
 }
 
-// The input box of the master in `folder` (#1239), as boxState says it. Orca cuts what is typed there out of the screen
-// it gives and names it `draft` (Orca 1.4.316, 2026-12-22); a hint and a shell-mode draft stay in the screen. The master's
-// tab carries no ORCA_* name to find it by, so every tab of the folder that still runs a claude counts (Orca drops
-// agentIdentity once it ended): a draft in any is a draft, and it is empty only when each one's box is.
-function masterBox(folder) {
+// The pane of the tab this master runs in, as Orca's terminal list names one (<tabId>:<leafId>): Orca's ORCA_PANE_KEY,
+// or the copy the clean line keeps, since it unsets the ORCA_* names. Unknown inside a multiplexer, whose server may
+// hand on the key of the tab it was started in.
+const ownPane = (env) => (env.TMUX || env.STY || env.ZELLIJ ? undefined : env.ORCA_PANE_KEY || env.ONSCOPE_ORCA_PANE || undefined);
+
+// The input box of the master in `folder` (#1239), as boxState says it, and the titles of the tabs that hold a draft.
+// Orca cuts what is typed there out of the screen it gives and names it `draft` (Orca 1.4.316, 2026-12-22); a hint and a
+// shell-mode draft stay in the screen. Only the tabs of the folder that still run a claude count (Orca drops
+// agentIdentity once it ended). The restart ends only the master, so when exactly one of them is the master's own pane
+// only that one is read (#1345); else any of them may be it: a draft in any is a draft, and it is empty only when each
+// one's box is.
+function masterBox(folder, pane) {
   try {
-    const tabs = orca(['terminal', 'list']).terminals.filter((t) => t?.connected && t.agentIdentity === 'claude' && typeof t.worktreePath === 'string' && real(t.worktreePath) === real(folder));
+    const all = orca(['terminal', 'list']).terminals.filter((t) => t?.connected && t.agentIdentity === 'claude' && typeof t.worktreePath === 'string' && real(t.worktreePath) === real(folder));
+    const own = all.filter((t) => pane && `${t.tabId}:${t.leafId}` === pane);
+    const tabs = own.length === 1 ? own : all;
     const states = tabs.map(({ handle }) => {
       try {
         const s = orca(['terminal', 'read', '--terminal', handle, '--screen']).terminal;
@@ -335,9 +346,12 @@ function masterBox(folder) {
         return 'unread'; // this tab only: a draft in another still counts
       }
     });
-    return states.includes('draft') ? 'draft' : states.length && states.every((s) => s === 'empty') ? 'empty' : 'unread';
+    const box = states.includes('draft') ? 'draft' : states.length && states.every((s) => s === 'empty') ? 'empty' : 'unread';
+    // A title only, with control and format characters out: it goes to a terminal.
+    const drafts = tabs.filter((_, i) => states[i] === 'draft').map((t) => `tab "${String(t.title || 'untitled').replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 80)}"`);
+    return { box, drafts };
   } catch {
-    return 'unread'; // Orca did not answer
+    return { box: 'unread' }; // Orca did not answer
   }
 }
 
@@ -368,8 +382,8 @@ export function restart({ dryRun = false, ownerAsked = false, fresh = false } = 
   if (!/^[A-Za-z0-9: ]+$/.test(start)) throw new Error(`the start time of this master's process (pid ${own.pid}) could not be read, so it cannot be ended safely; nothing was opened`);
   // Read before anything is written, and again just before the tab opens: onscope's start line takes a while.
   const look = () => {
-    const box = dryRun ? 'empty' : masterBox(folder);
-    if (box === 'draft') throw new Error('the input box holds an unsent draft, text that looks like one, or a sent message still waiting its turn, and a restart would lose it; nothing was opened. Ask the owner to send, copy or clear it, then restart on their next message');
+    const { box, drafts } = dryRun ? { box: 'empty' } : masterBox(folder, ownPane(process.env));
+    if (box === 'draft') throw new Error(`the input box holds an unsent draft, text that looks like one, or a sent message still waiting its turn, in ${drafts.join(' and ')}, and a restart could lose it; nothing was opened. Ask the owner to send, copy or clear it there, then restart on their next message`);
     if (box === 'unread' && !ownerAsked) throw new Error('the input box could not be read, so an unsent draft there could be lost; nothing was opened. Tell the owner in one line, and once they answer with a yes run it again with --owner-asked');
   };
   look();

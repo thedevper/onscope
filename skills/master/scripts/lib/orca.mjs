@@ -30,6 +30,8 @@ export const CLEAN = [
   'while [ "${o%/}" != "$o" ] && [ -n "${o%/}" ]; do o=${o%/}; done',
   'for d in $PATH; do case "$d" in ""|*/Orca.app/*|cmux-cli-shims|cmux-cli-shims/*|*/cmux-cli-shims|*/cmux-cli-shims/*) ;; *) e=$d; while [ "${e%/}" != "$e" ] && [ -n "${e%/}" ]; do e=${e%/}; done; [ "$e" = "$o" ] || p="${p:+$p:}$d" ;; esac; done',
   'unset IFS; set +f; PATH=$p; export PATH',
+  // The tab's pane key, under a name the unset leaves: orca-bridge's restart finds the master's own tab by it (#1345).
+  'ONSCOPE_ORCA_PANE=${ORCA_PANE_KEY-}; export ONSCOPE_ORCA_PANE',
   "unset CLAUDE_CODE_PLUGIN_DIRS $(/usr/bin/env | /usr/bin/sed -En 's/^((ORCA|CMUX)_[A-Za-z0-9_]*)=.*/\\1/p')",
 ].join('; ');
 

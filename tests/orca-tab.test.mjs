@@ -14,6 +14,11 @@ test('a tab cleans its environment exactly as orca-bridge\'s master tab does, an
   assert.equal(tabLine('claude', undefined, true), `${cleanLine('claude')}; exit`);
 });
 
+test("an onscope tab keeps its pane key for orca-bridge's restart, as the master opened by worker.mjs --open needs (#1345)", () => {
+  const r = spawnSync('/bin/sh', ['-c', tabLine('/usr/bin/printenv ONSCOPE_ORCA_PANE')], { env: { PATH: '/usr/bin:/bin', ORCA_PANE_KEY: 'tab:own' }, encoding: 'utf8' });
+  assert.equal(r.stdout.trim(), 'tab:own', r.stderr);
+});
+
 test('an Orca answer: its result, its error code and message, unreadable output, and no answer at all', () => {
   const args = ['terminal', 'create', '--worktree', 'path:/x'];
   assert.deepEqual(answerOf(args, { exitCode: 0, stdout: '{"ok":true,"result":{"terminal":{"handle":"term_1"}}}', stderr: '' }), { ok: true, result: { terminal: { handle: 'term_1' } } });

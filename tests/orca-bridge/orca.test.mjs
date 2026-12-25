@@ -8,6 +8,7 @@ import { boxState, cleanLine, keptFlags, resumeTarget, startLineIn, waitOld } fr
 import { ROOT, run, tempDir } from '../helpers.mjs';
 
 const SCRIPT = 'plugins/orca-bridge/scripts/orca.mjs';
+const KEEP_PANE = '; ONSCOPE_ORCA_PANE=${ORCA_PANE_KEY-}; export ONSCOPE_ORCA_PANE; unset CLAUDE_CODE_PLUGIN_DIRS ';
 
 // What an Orca terminal had when read with Orca 1.4.273 (names real, values made up).
 const ORCA_TAB = {
@@ -90,6 +91,10 @@ test('open adds the master folder to Orca as a folder project when it has none, 
   assert.match(line, /^\/bin\/sh -c 'set -f; .*; exec claude --strict-mcp-config .*--settings '\\''[^']+master-settings\.json'\\'' --name onscope-master' sh '[^']+'$/);
   assert.ok(line.endsWith(` sh '${s.cfg}'`), line);
   assert.equal(readFileSync(join(s.home, 'shim-cwd'), 'utf8'), s.desk, 'the start line is onscope\'s own, for the master folder');
+  // The tab's line, run as its shell runs it: the master's claude gets the tab's pane key (#1345).
+  writeFileSync(join(s.home, 'bin', 'claude'), '#!/bin/sh\nprintf %s "$ONSCOPE_ORCA_PANE"\n', { mode: 0o755 });
+  const tab = spawnSync('/bin/sh', ['-c', line], { env: { PATH: `${join(s.home, 'bin')}:/usr/bin:/bin`, ORCA_PANE_KEY: 'tab:own' }, encoding: 'utf8' });
+  assert.equal(tab.stdout, 'tab:own', tab.stderr);
 });
 
 test('open uses the Orca project the master folder already has', () => {
@@ -280,9 +285,52 @@ test("restart opens a tab that resumes this conversation as the master, with Orc
   const line = t[t.indexOf('--command') + 1];
   assert.ok(line.startsWith(`/bin/sh -c 'o() { set -- $(LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p ${process.pid} 2>/dev/null);`), line);
   assert.ok(line.includes('; set -f; p=; IFS=:;'), "Orca's variables are cleaned");
+  // Never run here: it would end this process. After the wait, the new master's tab keeps its pane key (#1345).
+  assert.ok(line.slice(line.indexOf('; while o; do')).includes(KEEP_PANE), line);
   assert.ok(line.includes('exec claude --strict-mcp-config '), line);
   assert.ok(line.endsWith(`--settings '\\''${join(s.cfg, 'onscope', 'master-settings.json')}'\\'' --resume ${SID} --name onscope-master' sh '${s.cfg}'`), line);
   assert.equal(readFileSync(join(s.home, 'shim-cwd'), 'utf8'), s.desk);
+});
+
+// onscope #1345: the restart ends only the master, so a draft in another tab of its folder is not lost by it.
+test("restart reads only the master's own tab when its pane can be told, and else names each tab that holds a draft (#1345)", () => {
+  const EMPTY = { terminal: { source: 'screen', tail: BOX('❯') } };
+  const DRAFT = { terminal: { source: 'screen', tail: BOX('❯'), draft: 'mock' } };
+  const at = (own, other, env = {}, args = []) => {
+    const s = setup((desk) => {
+      const tab = (handle, leafId, title) => ({ handle, tabId: 'tab', leafId, title, connected: true, agentIdentity: 'claude', worktreePath: desk });
+      return { ...READY, 'repo list': { repos: [{ path: desk }] }, ...TERMINAL, 'terminal list': { terminals: [tab('t-1', 'own', 'onscope master'), tab('t-2', 'two', 'nightly\u001b[31m run')] }, 't-1': own, 't-2': other };
+    });
+    const r = s.open({ ...asMaster(s), ...env }, ['restart', ...args]);
+    const calls = s.calls().map((c) => c.a);
+    return { ...r, opened: calls.some((a) => a[1] === 'create'), read: [...new Set(calls.filter((a) => a[1] === 'read').map((a) => a[a.indexOf('--terminal') + 1]))] };
+  };
+  // The pane key of the tab the master runs in: Orca's own name, or the copy the clean line keeps.
+  for (const env of [{ ORCA_PANE_KEY: 'tab:own' }, { ORCA_PANE_KEY: '', ONSCOPE_ORCA_PANE: 'tab:own' }]) {
+    const r = at(EMPTY, DRAFT, env);
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(r.opened);
+    assert.deepEqual(r.read, ['t-1'], 'another tab is not read');
+    const mine = at(DRAFT, EMPTY, env, ['--owner-asked']);
+    assert.match(mine.stderr, /holds an unsent draft.*tab "onscope master".*nothing was opened/);
+    assert.ok(!mine.opened);
+    const unread = at(null, EMPTY, env);
+    assert.match(unread.stderr, /could not be read/);
+    assert.ok(!unread.opened);
+  }
+  // Not told: no pane key, one that names no listed tab, or a multiplexer, whose server may hand on another tab's key.
+  for (const env of [{ ORCA_PANE_KEY: '' }, { ORCA_PANE_KEY: 'gone:pane' }, { ORCA_PANE_KEY: 'tab:own', TMUX: '/x' }, { ORCA_PANE_KEY: 'tab:own', STY: '1.x' }, { ORCA_PANE_KEY: 'tab:own', ZELLIJ: '0' }]) {
+    const r = at(EMPTY, DRAFT, env, ['--owner-asked']);
+    assert.match(r.stderr, /holds an unsent draft.*tab "nightly \[31m run", and.*nothing was opened/, JSON.stringify(env));
+    assert.ok(!r.stderr.includes('mock') && !r.stderr.includes('\u001b') && !r.stderr.includes('tab "onscope master"'), r.stderr);
+    assert.ok(!r.opened);
+  }
+});
+
+test("the clean line keeps the tab's pane key under a name of its own, and none from an earlier tab (#1345)", () => {
+  const got = (env) => spawnSync('/bin/sh', ['-c', cleanLine('/usr/bin/printenv ONSCOPE_ORCA_PANE')], { env: { PATH: '/usr/bin:/bin', ...env }, encoding: 'utf8' }).stdout.trim();
+  assert.equal(got({ ORCA_PANE_KEY: 'tab:pane' }), 'tab:pane');
+  assert.equal(got({ ONSCOPE_ORCA_PANE: 'old:pane' }), '', 'a tab with no pane key keeps no earlier one');
 });
 
 // onscope #1278: the same restart as a new session.
@@ -297,6 +345,7 @@ test('restart --fresh opens the same tab without --resume, and stops for a draft
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, new RegExp(`it ends this master \\(pid ${process.pid}\\) and starts it there again as a fresh session; this turn ends here`));
   assert.ok(!r.line.includes('--resume') && r.line.includes(waitOld(process.pid, lstart(process.pid)).slice(0, 40)), r.line);
+  assert.ok(r.line.slice(r.line.indexOf('; while o; do')).includes(KEEP_PANE), r.line);
   assert.ok(r.line.endsWith(`--settings '\\''${join(r.s.cfg, 'onscope', 'master-settings.json')}'\\'' --name onscope-master' sh '${r.s.cfg}'`), r.line);
   for (const args of [[], ['--owner-asked']]) {
     const d = at({ draft: 'mock' }, args, TERMINAL);
