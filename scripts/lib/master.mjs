@@ -115,6 +115,9 @@ export function sessionRefusal(env, self, argv) {
   const line = argv === undefined ? '' : claudeHeadless(argv);
   return line ? `this is ${line} by its command line` : '';
 }
+// Whether recorded session `sid` runs, by the live session files `sessions` (sessions.mjs liveSessions): one that could
+// be recorded, so a headless resume or a background run under its id is not it, and the one master has its workers then.
+export const sessionRuns = (sessions, sid) => sessions.some((x) => x?.sessionId === sid && sessionRefusal({}, x) === '');
 // A claude command line (`argv`, argv[0] the program) that says headless or background, as the reason, or ''. A plain
 // look for the -p, --print and --bg spellings in every word before `--`: no table of claude's options (one went stale
 // with a release and refused the desktop app's --args-from-env), so an option onscope does not know is no refusal, and
@@ -160,7 +163,7 @@ export function grantRefusal(D, env, read) {
 }
 // What such a session reads on first use and after a compaction: the master page (rules/master.md with the registered
 // repos, `page`) under the lines that say where it differs from the one master.
-export const sessionPage = (page) => `This session hands work to onscope workers (worker.mjs --session-master recorded it). It is not the one onscope master, so read the page below with these changes: it was not started with the master settings and has no pane, so every question, report and approval is said and answered in this chat; the work the owner gives this session itself stays its own, and rule 1 holds only for work the owner orders handed to a worker; it never opens, restarts or ends the master; the workers it starts are its own, and it reads their reports with worker.mjs --inbox master; a project's merge and deploy rule it reads (--rule) and never sets (--rule-set with a rule is the master's: with no rule its --go takes --deploys).\n\n${page}`;
+export const sessionPage = (page) => `This session hands work to onscope workers (worker.mjs --session-master recorded it). It is not the one onscope master, so read the page below with these changes: it was not started with the master settings and has no pane, so every question, report and approval is said and answered in this chat; the work the owner gives this session itself stays its own, and rule 1 holds only for work the owner orders handed to a worker; it never opens, restarts or ends the master; the workers it starts are its own, and it reads their reports with worker.mjs --inbox master; a hook tells it their news at a prompt and as a turn ends, and while a worker of its runs it keeps one broker.mjs --watch --once in the background (with --fresh for the first one after it was closed or crashed and is resumed, which says again all that is still open), which goes by its own workers and wakes it between turns; a project's merge and deploy rule it reads (--rule) and never sets (--rule-set with a rule is the master's: with no rule its --go takes --deploys).\n\n${page}`;
 // The permission mode a transcript last records (a permission-mode entry, or the mode on a prompt), or undefined.
 // Quotes inside a message's text are escaped in JSONL, so only a key matches.
 export const lastPermissionMode = (text) => [...String(text ?? '').matchAll(/"permissionMode":"([A-Za-z]+)"/g)].at(-1)?.[1];

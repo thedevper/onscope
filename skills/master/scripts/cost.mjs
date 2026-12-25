@@ -171,13 +171,13 @@ export const contextLine = (n) => (n === null ? 'context unknown: no usage line 
 // than the tokens a restart saves. The master's own line stays at about 150k (SKILL.md).
 export const CONTEXT_LIMIT = 200_000;
 export const YOUNG_MINUTES = 30;
-export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id), images = (id) => imagesOf(id), prev = [], now = Date.now() }) {
+export function contextWatch({ D, limit = CONTEXT_LIMIT, read = (id) => contextOf(id), images = (id) => imagesOf(id), prev = [], mine = () => true, now = Date.now() }) {
   const max = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : CONTEXT_LIMIT; // #1122: true is no 1
   const k = `${Math.round(max / 1000)}k`;
   const kept = (name = '') => (Array.isArray(prev) ? prev : []).filter((p) => String(p?.[0]).startsWith(name ? `context:${name}:` : 'context:'));
   let workers;
   try {
-    workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string');
+    workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string' && mine(w));
   } catch (err) {
     return [['context-read-failed', `the watch could not read workers.json (${String(err.message).split('\n')[0].slice(0, 160)}): no worker's context is checked against ${k} until it reads`], ...kept()];
   }

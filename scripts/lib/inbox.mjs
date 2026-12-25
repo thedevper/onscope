@@ -5,8 +5,7 @@
 //   master (no worker name starts with a dot; worker.mjs refuses a worker named master, the master's box on the
 //   command line). The master pane appends its answers outside the
 //   lock (a mod has no node:fs; each line starts on a line of its own, so a torn line never eats it).
-// - A message line: {"id", "at", "from", "text", "session"?, "question"?, "kind"?}; a read line: {"read": "<id>", "at",
-//   "session"?}. Nothing is rewritten: a message is unread while no read line names its id.
+// - A message line: {id, at, from, text, session?, question?, kind?}; a read line: {read: "<id>", at, session?}. Nothing is rewritten: a message is unread while no read line names its id.
 // - #628: an answer the master pane writes names the questions it answers (`question`, a list). A later message from
 //   the same sender naming every one of them supersedes it: unread, it is never handed to a reader; read, it stays read.
 // - #1278: `kind` says what a message is, apart from its words: a report's plan, blocked or note (none: done), or the
@@ -96,6 +95,13 @@ export function messages(D, to) {
   const list = all.filter((x) => isMessage(x) && !seen.has(x.id) && seen.add(x.id));
   return list.map((m, i) => ({ ...m, read: read.get(m.id) ?? null, supersededBy: list.slice(i + 1).findLast((n) => covers(n, m))?.id ?? null }));
 }
+// A report that asks for a fresh restart (brief.md): `restart me fresh` alone or ending it after `:`, `;`, `.` or `,`,
+// so a report that only mentions the words (an Understanding quoting the brief) asks nothing (#1130, the master).
+export const asksFresh = (text) => /(?:^|[:;.,]\s*)restart me fresh\s*[.!]?\s*$/i.test(String(text ?? '').trim());
+// #1278: a plan or note needs no answer, so no reader is woken for it before HOLD_MS: the time it is held until, or undefined.
+export const HOLD_MS = 300_000;
+export const isQuiet = (m) => m.kind === 'plan' || m.kind === 'note';
+export const heldUntil = (m) => (isQuiet(m) && !asksFresh(m.text) ? Date.parse(m.at) + HOLD_MS : undefined);
 export const unread = (D, to) => messages(D, to).filter((m) => m.read === null && m.supersededBy === null);
 
 // A torn last line (a crash mid-append) gets its own line ended first, so the next row is not glued onto it and lost.

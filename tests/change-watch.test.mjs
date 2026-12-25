@@ -507,7 +507,7 @@ test('broker --watch --once keeps a seen red key its change read has not reached
     writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [clone] }));
     writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
     writeFileSync(join(data, 'watch-seen.json'), JSON.stringify(saved));
-    const env = { PATH: `${bin}:${process.env.PATH}`, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000ab' };
+    const env = { PATH: `${bin}:${process.env.PATH}`, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000ab', ONSCOPE_MASTER: data };
     const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'broker.mjs'), '--watch', '--once', '--for', '2'], { env, encoding: 'utf8', timeout: 20_000 });
     assert.equal(r.status, 0, r.stderr);
     return JSON.parse(readFileSync(join(data, 'watch-seen.json'), 'utf8'));

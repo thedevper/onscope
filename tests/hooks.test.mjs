@@ -31,7 +31,7 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 16 planned entries', () => {
+test('hooks.json holds the 17 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
@@ -48,6 +48,7 @@ test('hooks.json holds the 16 planned entries', () => {
       'SessionStart:scripts/session-start.mjs',
       'SessionStart:skills/master/scripts/master-start.mjs',
       'Stop:scripts/journal.mjs',
+      'Stop:scripts/session-notice.mjs',
       'SubagentStart:scripts/session-start.mjs',
       'UserPromptSubmit:scripts/journal.mjs',
       'UserPromptSubmit:skills/master/scripts/pane-watch.mjs',
@@ -62,8 +63,9 @@ test('hooks.json holds the 16 planned entries', () => {
 // Run through sh: the secret scan (no node: ask before a commit or push), the pane watch (no node start outside a master),
 // the kill guard (node starts only for a line naming pkill, killall or a plain kill, #805, #1025; with no node a plain kill runs
 // as before), the here-document guard (only for a line holding <<),
+// the session notice (no node start outside a session with its own record),
 // the skill shell guard (no node: refuse a skill's line any guard reads, #772).
-const SH_GATED = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs', 'scripts/skill-shell-guard.mjs', 'skills/master/scripts/pane-watch.mjs'];
+const SH_GATED = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs', 'scripts/session-notice.mjs', 'scripts/skill-shell-guard.mjs', 'skills/master/scripts/pane-watch.mjs'];
 
 // Issue #415: the pane watch adds context every prompt, so it is sync; sh starts node only in a master
 // (ONSCOPE_MASTER set), so every other session's prompt pays no node start.

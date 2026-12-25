@@ -103,6 +103,37 @@ test('--session-master records an interactive session and prints the page; two s
   assert.equal(existsSync(join(s.data, 'master-settings.json')), false, 'no settings file');
 });
 
+test("--inbox master.<session id> is the one master's, once that session is gone", () => {
+  const s = setup();
+  for (const sid of [A, B]) asSession(s, sid, ['--session-master']);
+  workers(s, [{ ...entry('wa', A), session: 'feed0001-0000-4000-8000-0000000w0001' }]);
+  const box = `master.${A}`;
+  const add = (session) => send(s.data, box, { from: 'wa', text: 'PR open', session });
+  add('feed0001-0000-4000-8000-0000000w0001');
+  add('someone-else-0001');
+  const master = { env: { ONSCOPE_MASTER: s.data } };
+  const refused = (sid, name, opt, said) => {
+    const r = asSession(s, sid, ['--inbox', name], opt);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, said);
+    assert.equal(unread(s.data, box).length, 2, 'nothing was marked read');
+  };
+  const close = open(s, A);
+  refused('master-sid', box, master, /still runs and reads its own inbox/);
+  close();
+  refused(B, box, {}, /only the onscope master reads it/);
+  refused('plain-session-0001', box, {}, /only the onscope master reads it/);
+  refused('master-sid', `master.${C}`, master, /hands work to workers, so it has no inbox/);
+  // A headless resume of its id is not that session (master.mjs sessionRuns).
+  writeFileSync(join(s.cfg, 'sessions', 'resume.json'), JSON.stringify({ pid: process.pid, sessionId: A, kind: 'interactive', entrypoint: 'sdk-cli' }));
+  const r = asSession(s, 'master-sid', ['--inbox', box], master);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^2 unread messages/);
+  assert.match(r.stdout, /written by session someone-else-0001, not one onscope knows for wa/);
+  assert.equal(r.stdout.match(/unverified/g).length, 1, 'the sender check as for its own box');
+  assert.deepEqual(unread(s.data, box), []);
+});
+
 test('--session-master is refused for a background session, a headless run, a worker and the master', () => {
   const s = setup();
   const tree = join(s.desk, 'tree');

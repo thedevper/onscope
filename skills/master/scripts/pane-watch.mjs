@@ -5,7 +5,8 @@
 // context tells the master to tell the owner the way back. Silent in any other session, and when the pane is alive.
 // Any line counts, not only poll.alive and poll.start: each proves the mod ran then, and a pane from before the
 // heartbeat (0.4.5, which logs no poll lines) still counts while it logs anything.
-// Cheap: hooks.json runs node only when ONSCOPE_MASTER is set or in a desktop session on a machine whose
+// In a session that hands work to workers by its own record it says that session's news instead (scripts/session-notice.mjs).
+// Cheap: hooks.json runs node only when ONSCOPE_MASTER is set, in a session with its own record, or in a desktop session on a machine whose
 // master-session.json is a desktop master's (#591: it has no ONSCOPE_MASTER; masterSince tells it apart by id), and
 // only each file's last TAIL bytes are read.
 // Two live masters write the one log (#457), so the pane stamps its heartbeat with its session id (`master`): only this
@@ -169,7 +170,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
         process.stderr.write(`onscope pane-watch: the missed ledger could not be read (${err.message})\n`);
       }
     }
-    const context = [notice, missed].filter(Boolean).join('\n\n');
+    // A session with its own record has no pane: the news of its own workers instead (docs/design/any-session.md, PR 3).
+    const own = since === undefined ? (await import('../../../scripts/session-notice.mjs')).noticeText(input, { D }) : '';
+    const context = [notice, missed, own].filter(Boolean).join('\n\n');
     if (context) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context } }));
   } catch (err) {
     process.stderr.write(`onscope pane-watch: ${err.message}\n`); // never fails the prompt

@@ -49,7 +49,7 @@ const push = (command, mode = 'bypassPermissions', cwd = WT) => JSON.stringify({
 // line); a made-up master session with no subagents folder, so no stall line either.
 const MASTER_SESSION = '2ad12f4c-0000-4000-8000-0000000000aa';
 function run(args, env, input) {
-  if (args[0] === '--watch') env = { CLAUDE_CODE_SESSION_ID: MASTER_SESSION, ...env };
+  if (args[0] === '--watch') env = { CLAUDE_CODE_SESSION_ID: MASTER_SESSION, ONSCOPE_MASTER: '1', ...env };
   const child = spawn(process.execPath, [BROKER, ...args], { env });
   let stdout = '';
   let stderr = '';

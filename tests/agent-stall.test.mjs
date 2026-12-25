@@ -119,7 +119,7 @@ function brokerData(cfg, more = {}) {
 }
 
 function watch(env, args) {
-  const child = spawn(process.execPath, [BROKER, '--watch', ...args], { env });
+  const child = spawn(process.execPath, [BROKER, '--watch', ...args], { env: { ONSCOPE_MASTER: '1', ...env } });
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', (d) => (stdout += d));

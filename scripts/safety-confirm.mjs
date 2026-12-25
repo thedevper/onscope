@@ -181,7 +181,7 @@ export function worker(sid) {
 // that the owner gave it (owner, 2026-11-15: the owner's own answer in the master counts; the pane sends the
 // owner to an adopted session to answer its approvals).
 export function master(sid) {
-  return Boolean(process.env.ONSCOPE_MASTER) || desktopRecord(sid) || listed((w) => w.master === sid || (w.kind === 'adopted' && w.session === sid));
+  return Boolean(process.env.ONSCOPE_MASTER) || desktopRecord(sid) || sessionRecord(sid) || listed((w) => w.master === sid || (w.kind === 'adopted' && w.session === sid));
 }
 // A desktop master (#591) has no ONSCOPE_MASTER: D/master-session.json records its id. Read by its contract in
 // docs/formats.md, as lib/master.mjs's desktopCwd reads it: the core never imports the master (core-imports.test.mjs).
@@ -193,6 +193,10 @@ function desktopRecord(sid) {
     return false;
   }
 }
+// A session that hands work to workers by its own record (worker.mjs --session-master, docs/formats.md masters/): its
+// workers and other sessions send it prompts too. The file's presence is enough, whatever it holds: a record that cannot
+// be read asks for the proof as well.
+const sessionRecord = (sid) => /^[A-Za-z0-9-]{8,64}$/.test(sid ?? '') && existsSync(join(dataDir(), 'masters', `${sid}.json`));
 function listed(match) {
   try {
     const file = join(dataDir(), 'workers.json');

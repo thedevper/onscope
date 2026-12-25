@@ -4,7 +4,7 @@
 // ended with unread mail (cut or not) or an open PR with no report since its last commit, scripts/lib/agent-stall.mjs the
 // master's own reviewer agents.
 //
-// Files only, no claude call, and ps only to see whether a recorded session that owns a worker still runs (measured on
+// Files only, no claude call and no ps (measured on
 // Claude Code 2.1.358, 2026-12-26, docs/formats.md "Workers that stopped"):
 // - <config dir>/sessions/<pid>.json: a running session's sessionId, jobId and status: busy (a turn), shell (a background
 //   command of its own, a CI wait too, after the turn), idle.
@@ -14,10 +14,9 @@
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { finished, TAIL_BYTES } from '../../../../scripts/lib/agent-stall.mjs';
-import { boxOf, MASTER_BOX, messages, roleOf, unread } from '../../../../scripts/lib/inbox.mjs';
+import { boxOf, messages, unread } from '../../../../scripts/lib/inbox.mjs';
 import { readJson } from '../../../../scripts/lib/io.mjs';
 import { isPair, lastLive, liveAgents } from '../../../../scripts/lib/live.mjs';
-import { liveSessions } from '../../../../scripts/lib/sessions.mjs';
 import { stallLimitMs } from '../../../../scripts/lib/stall-limit.mjs';
 import { transcriptFile } from '../../../../scripts/lib/wake.mjs';
 import { threadWaits } from './ask-guard.mjs';
@@ -138,14 +137,6 @@ function lineOf({ D, configDir, stallMs, t, w, s, id, box, inboxNames }) {
   const owed = owes(D, w, box, at - stallMs);
   if (!owed || t - owed.since < stallMs) return null; // a message just sent gets its time too
   return [owed.key, `${w.name} has stood idle for ${mins} min and sent no report since its ${owed.asked ? 'last message' : 'start'}: run worker.mjs --nudge ${w.name}`];
-}
-
-// Whether the watch run with `env` looks after a worker (docs/design/any-session.md): a recorded session's its own, the
-// master's all but those of a recorded session that still runs, which the master would be refused on.
-export function watchedBy(D, env) {
-  const me = env.CLAUDE_CODE_SESSION_ID;
-  if (!env.ONSCOPE_MASTER && roleOf(D, me) === 'session') return (w) => w.master === me;
-  return (w) => boxOf(D, w) === MASTER_BOX || !liveSessions().some((s) => s.sessionId === w.master);
 }
 
 // The watch's reader: its [key, line] pairs, read once a minute. A cut's key holds its own row, so a worker cut again is a

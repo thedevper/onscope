@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 import { messages } from '../scripts/lib/inbox.mjs';
-import { watchedBy, workerStallWatch } from '../skills/master/scripts/lib/worker-stall.mjs';
+import { workerStallWatch } from '../skills/master/scripts/lib/worker-stall.mjs';
 
 const BROKER = join(ROOT, 'scripts', 'broker.mjs');
 const MASTER = '2ad12f4c-0000-4000-8000-00000000c0de';
@@ -258,7 +258,7 @@ function pushedTree(w) {
 }
 // The broker's own watch as a process, run by session `as`.
 const watching = (w, secs, as = MASTER, bin = '') => new Promise((res) => {
-  const env = { PATH: `${bin && `${bin}:`}/usr/bin:/bin`, HOME: join(w.cfg, '..'), CLAUDE_CONFIG_DIR: w.cfg, CLAUDE_CODE_SESSION_ID: as, CLAUDE_PID: String(process.pid) };
+  const env = { PATH: `${bin && `${bin}:`}/usr/bin:/bin`, HOME: join(w.cfg, '..'), CLAUDE_CONFIG_DIR: w.cfg, CLAUDE_CODE_SESSION_ID: as, CLAUDE_PID: String(process.pid), ...(as === MASTER ? { ONSCOPE_MASTER: w.D } : {}) };
   const child = spawn(process.execPath, [BROKER, '--watch', '--once', '--for', String(secs)], { env });
   let out = '';
   child.stdout.on('data', (d) => (out += d));
@@ -293,17 +293,19 @@ test('broker --watch leaves the workers of a recorded session that runs to it, a
   mkdirSync(join(w.D, 'masters'));
   writeFileSync(join(w.D, 'masters', `${other}.json`), JSON.stringify({ session: true, sessionId: other }));
   const live = join(w.cfg, 'sessions', `${process.pid}.json`);
-  writeFileSync(live, JSON.stringify({ pid: process.pid, sessionId: other, kind: 'interactive', status: 'idle' }));
+  writeFileSync(live, JSON.stringify({ pid: process.pid, sessionId: other, kind: 'interactive', entrypoint: 'cli', status: 'idle' }));
   assert.match(await watching(w, 2), /^onscope broker: watch stopped after 2 s/, 'its session runs');
   assert.match(await watching(w, 20, other), /^app-fix's turn was cut 3 min ago/, 'its own session\'s watch');
   rmSync(join(w.D, 'watch-seen.json'));
   rmSync(live);
   assert.match(await watching(w, 20), /^app-fix's turn was cut 3 min ago/, 'its session is gone');
-  assert.deepEqual(w.read({ mine: watchedBy(w.D, { CLAUDE_CODE_SESSION_ID: other }) }).length, 1);
   writeFileSync(join(w.D, 'masters', `${MASTER}.json`), JSON.stringify({ session: true, sessionId: MASTER }));
-  rmSync(join(w.D, 'master-session.json'));
-  assert.deepEqual(w.read({ mine: watchedBy(w.D, { CLAUDE_CODE_SESSION_ID: MASTER }) }), [], 'another recorded session\'s');
-  assert.equal(w.read({ mine: watchedBy(w.D, { CLAUDE_CODE_SESSION_ID: MASTER, ONSCOPE_MASTER: w.D }) }).length, 1, 'the one master, whatever record its id has');
+  rmSync(join(w.D, 'watch-seen.json'));
+  assert.match(await watching(w, 20), /^app-fix's turn was cut 3 min ago/, 'the one master, whatever record its id has');
+  const third = '4bd12f4c-0000-4000-8000-00000000c0de';
+  writeFileSync(join(w.D, 'masters', `${third}.json`), JSON.stringify({ session: true, sessionId: third }));
+  writeFileSync(live, JSON.stringify({ pid: process.pid, sessionId: third, kind: 'interactive', entrypoint: 'cli', status: 'idle' }));
+  assert.match(await watching(w, 2, third), /^onscope broker: watch stopped after 2 s/, 'another recorded session\'s');
 });
 
 // A folder with a `claude` that runs `sh`.
@@ -320,7 +322,13 @@ test('broker --watch --once that ends before its first inbox read keeps what was
   reg.workers[0].worktree = pushedTree(w);
   writeFileSync(join(w.D, 'workers.json'), JSON.stringify(reg));
   assert.match(await watching(w, 20), /^app-fix's turn was cut/);
-  assert.match(await watching(w, 1, MASTER, claudeThat(w, 'sleep 5')), /^onscope broker: watch stopped/);
+  // A claude that outlasts the watch, then ends with it: the test leaves no process behind (#468).
+  const bin = claudeThat(w, 'i=0; while [ $i -lt 100 ] && kill -0 $PPID 2>/dev/null; do sleep 0.1; i=$((i+1)); done');
+  assert.match(await watching(w, 1, MASTER, bin), /^onscope broker: watch stopped/);
+  const left = () => spawnSync('pgrep', ['-f', join(bin, 'claude')], { encoding: 'utf8' });
+  const until = Date.now() + 15_000;
+  while (left().status === 0 && Date.now() < until) await new Promise((res) => setTimeout(res, 50));
+  assert.equal(left().status, 1, 'its claude has ended');
   assert.deepEqual(JSON.parse(readFileSync(join(w.D, 'watch-seen.json'), 'utf8')), ['worker-cut:app-fix:row-1']);
 });
 

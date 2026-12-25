@@ -124,7 +124,7 @@ import { checksBlock } from '../../../scripts/lib/tested-trees.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { isModel, MODEL_HINT } from '../../../scripts/lib/model.mjs';
 import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
-import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, namedWorkers, noBackslash, quote, SESSION_ID, sessionBox, sessionPage, sessionRecordFile, sessionRefusal, WORKER_OWN } from '../../../scripts/lib/master.mjs';
+import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, namedWorkers, noBackslash, quote, SESSION_ID, sessionBox, sessionPage, sessionRecordFile, sessionRefusal, sessionRuns, WORKER_OWN } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
@@ -1049,7 +1049,7 @@ function oneMaster() {
 const goneIs = new Map();
 let liveNow;
 function sessionGone(sid) {
-  if (!goneIs.has(sid)) goneIs.set(sid, recorded(sid) && !(liveNow ??= liveSessions(CFG)).some((x) => x.sessionId === sid));
+  if (!goneIs.has(sid)) goneIs.set(sid, recorded(sid) && !sessionRuns(liveNow ??= liveSessions(CFG), sid));
   return goneIs.get(sid);
 }
 // An ask under the name master (--ship-ask, the master's own --ask) is its asker's, the `master` id it carries: a
@@ -1404,8 +1404,8 @@ async function respawnAll() {
   process.exit(0);
 }
 
-// --inbox <name>: run by a worker on its own name (its brief says when), or by the master on `master`: every unread
-// message as one batch, marked read as it is printed. A report in the master's inbox is marked unverified when the
+// --inbox <name>: run by a worker on its own name (its brief says when), or by the master on `master` (and on
+// `master.<session id>`, the box of a recorded session that is gone): every unread message as one batch, marked read as it is printed. A report in the master's inbox is marked unverified when the
 // session that wrote it is not one onscope knows for that worker (its registry id, or the last live id the pane
 // listed), or when no session wrote it (a plain shell, #628).
 // #572: a session onscope knows as one worker's never reads another's inbox (marking it read) or reports as it.
@@ -1468,9 +1468,15 @@ async function logNumbers(entries) {
 }
 async function readInbox(name) {
   const reg = readRegistry().workers ?? [];
-  if (name !== MASTER_BOX && !reg.some((x) => x.name === name)) fail(`no worker named ${name}`);
-  if (name !== MASTER_BOX) notAnothers(reg, name, 'inbox');
-  const moved = name === MASTER_BOX ? lastLiveIds() : null;
+  // master.<session id>: the box of a recorded session that is gone, which the one master reads in its place, as its own.
+  const of = name.startsWith(sessionBox('')) ? name.slice(sessionBox('').length) : '';
+  if (of && (sessionMine() || !oneMaster())) fail(`--inbox ${name} is the inbox of session ${of}: only the onscope master reads it, once that session is gone; nothing was read`);
+  if (of && !recorded(of)) fail(`no session ${of} hands work to workers, so it has no inbox; nothing was read`);
+  if (of && !sessionGone(of)) fail(`session ${of} still runs and reads its own inbox; nothing was read`);
+  const masters = name === MASTER_BOX || Boolean(of);
+  if (!masters && !reg.some((x) => x.name === name)) fail(`no worker named ${name}`);
+  if (!masters) notAnothers(reg, name, 'inbox');
+  const moved = masters ? lastLiveIds() : null;
   // The batch is written to stdout before it is marked read, under the inbox lock, so a session killed between the two
   // reads it again on its next --inbox rather than losing it.
   const deliver = (batch) => {

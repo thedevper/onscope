@@ -65,6 +65,8 @@ const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/
 // Bash guards on a skill's injected shell commands. It runs only while a skill loads, not on a tool call, so blocking stays 4.
 // B4 raised from 15 / 4 to 16 / 5: approved by the owner in the master chat 2026-12-21 (issue #1214): the read size hook is a sync
 // PreToolUse hook on Read that, in a worker session only, refuses a Read with no range of a text file over 50 KB.
+// B4 raised from 16 / 5 to 17 / 5: the master raised the cap for the owner, 2026-12-26 (docs/design/any-session.md, PR 3): the session notice is
+// a sync Stop hook, the only event that speaks as a turn ends; sh-gated so node starts only in a session with its own record. Blocking stays 5.
 // B2 lowered from 6,000 to 5,500 (rule audit, 2026-12-19): an over-cap file removes or shortens an older rule in the same PR.
 row('B2', 'rules page', '≤ 5,500 chars', String(rulesChars), rulesChars <= 5500);
 
@@ -206,7 +208,7 @@ for (const [event, groups] of Object.entries(hooks)) {
     }
   }
 }
-row('B4', 'hooks (entries / blocking)', '≤ 16 / ≤ 5', `${handlers} / ${blocking}`, handlers <= 16 && blocking <= 5);
+row('B4', 'hooks (entries / blocking)', '≤ 17 / ≤ 5', `${handlers} / ${blocking}`, handlers <= 17 && blocking <= 5);
 
 const mods = files('mods', (n) => n.endsWith('.tsx')).map((p) => p.split(sep).join('/')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
 row('B5', 'mods', '≤ 4', String(mods.length), mods.length <= 4);

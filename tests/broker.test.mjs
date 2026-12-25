@@ -332,7 +332,8 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
   // The start queue: --watch looks at it through start-gate.mjs, inside the watch only.
   // #1167: --watch reads workers' context through the master's cost.mjs contextWatch, inside the watch only.
   // #1375: --watch reads the workers that stopped through worker-stall.mjs, inside the watch only.
-  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|gate|judge|missed)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch|start-gate|worker-stall)\.mjs)$/, s);
+  // docs/design/any-session.md, PR 3: --watch reads a recorded session's own news through session-notice.mjs, inside the watch only.
+  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|gate|judge|missed|session-notice)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch|start-gate|worker-stall)\.mjs)$/, s);
   for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
     const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');
@@ -411,7 +412,7 @@ test("--watch by default stops before Monitor's 30-minute cap, and step 5 runs i
   const s = setup();
   // #545: the watch prints no start line; the run shows it starts quietly.
   // a master's Bash sets CLAUDE_CODE_SESSION_ID (#844: without it the watch prints its stall-off line)
-  const child = spawn(process.execPath, [BROKER, '--watch'], { env: { CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000aa', ...s.env } });
+  const child = spawn(process.execPath, [BROKER, '--watch'], { env: { CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000aa', ONSCOPE_MASTER: s.data, ...s.env } });
   let out = '';
   child.stdout.on('data', (d) => (out += d));
   const closed = new Promise((r) => child.on('close', (code) => r(code)));
@@ -666,7 +667,7 @@ test('#1362: a --once that ends before its first PR read lands keeps the PR line
   writeFileSync(join(s.data, 'watch-seen.json'), JSON.stringify(['pr-event:m-1', 'pr-red:refund:abc']));
   mkdirSync(join(s.data, 'inbox'));
   writeFileSync(join(s.data, 'inbox', '.master.jsonl'), `${JSON.stringify({ id: 'm-2', at: '2026-01-01T00:00:00.000Z', from: 'other', text: 'done' })}\n`);
-  const child = spawn(process.execPath, [BROKER, '--watch', '--once', '--for', '10'], { env: { ...s.env, PATH: `${bin}:${s.env.PATH}` } });
+  const child = spawn(process.execPath, [BROKER, '--watch', '--once', '--for', '10'], { env: { ONSCOPE_MASTER: s.data, ...s.env, PATH: `${bin}:${s.env.PATH}` } });
   let out = '';
   child.stdout.on('data', (d) => (out += d));
   await new Promise((r) => child.on('close', r));
@@ -678,7 +679,7 @@ test('#1362: a --once that ends before its first PR read lands keeps the PR line
 test('#1362: a --once whose PR read landed drops the saved key of a PR line that is no more', async () => {
   const s = setup({ config: FAST });
   writeFileSync(join(s.data, 'watch-seen.json'), JSON.stringify(['pr-event:gone']));
-  const child = spawn(process.execPath, [BROKER, '--watch', '--once', '--for', '3'], { env: s.env });
+  const child = spawn(process.execPath, [BROKER, '--watch', '--once', '--for', '3'], { env: { ONSCOPE_MASTER: s.data, ...s.env } });
   await new Promise((r) => child.on('close', r));
   const seen = JSON.parse(readFileSync(join(s.data, 'watch-seen.json'), 'utf8'));
   assert.ok(!seen.includes('pr-event:gone'), JSON.stringify(seen));
@@ -691,7 +692,7 @@ const queued = (s, more = {}, runner = null) => {
   writeFileSync(join(s.data, 'start-queue.json'), JSON.stringify({ version: 1, runner, entries: [{ id: 'q1', name: 'refund', priority: 'normal', argv: [], cwd: s.home, script: '/nowhere.mjs', mode: 'bypass', at, why: 'free memory is 9%' }] }));
 };
 const queueOf = (s) => JSON.parse(readFileSync(join(s.data, 'start-queue.json'), 'utf8'));
-const watchOnce = (s, secs, env = {}) => spawnSync(process.execPath, [BROKER, '--watch', '--once', '--for', String(secs)], { env: { CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000aa', ...s.env, ONSCOPE_START_LOAD: '0', ONSCOPE_START_POLL_MS: '100', ...env }, encoding: 'utf8', timeout: 30_000 });
+const watchOnce = (s, secs, env = {}) => spawnSync(process.execPath, [BROKER, '--watch', '--once', '--for', String(secs)], { env: { CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000aa', ONSCOPE_MASTER: s.data, ...s.env, ONSCOPE_START_LOAD: '0', ONSCOPE_START_POLL_MS: '100', ...env }, encoding: 'utf8', timeout: 30_000 });
 const drain = async (s) => {
   const pid = queueOf(s).runner?.pid;
   const file = join(s.data, 'start-queue.json');

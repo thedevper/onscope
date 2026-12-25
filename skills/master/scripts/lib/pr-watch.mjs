@@ -15,7 +15,7 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { appendFileSync, mkdirSync, renameSync } from 'node:fs';
 import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
-import { MASTER_BOX, messages, send, unread } from '../../../../scripts/lib/inbox.mjs';
+import { boxOf, messages, send, unread } from '../../../../scripts/lib/inbox.mjs';
 import { withLock } from '../../../../scripts/lib/lock.mjs';
 import { clean } from '../../../../scripts/lib/redact.mjs';
 import { MASTER_VAR } from '../../../../scripts/lib/wake.mjs';
@@ -243,8 +243,8 @@ function load(file, out, t) {
 // The watcher: `prLines()` runs one pass when its time has come and returns [key, line] pairs for the master (a failed
 // read, an event its worker did not read, red checks after done: an event that reached its worker costs nothing). `gh(repo,
 // branch)` returns gh's GraphQL answer or throws; `ghAs(account, repo, branch, D)` the same read as a broker.json
-// prAccounts account; `wake(name)` returns { code, out } from worker.mjs --nudge.
-export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], bots = [], now = Date.now, everyMs = 180_000, pushed = pushedTree }) {
+// prAccounts account; `mine(w)` picks the workers this watch looks after (all by default); `wake(name)` returns { code, out } from worker.mjs --nudge.
+export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], bots = [], mine: isMine = () => true, now = Date.now, everyMs = 180_000, pushed = pushedTree }) {
   let at = 0;
   let mine; // the owners, read once per watch
   const file = join(D, PR_STATE);
@@ -255,7 +255,7 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
     const out = [];
     let workers = [];
     try {
-      workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string' && typeof w.worktree === 'string');
+      workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string' && typeof w.worktree === 'string' && isMine(w));
     } catch {} // a registry being rewritten: the next pass reads it
     const before = withLock(file, () => load(file, out, t));
     const [accounts, badMap] = workers.length ? accountsOf(D) : [Object.create(null), null];
@@ -356,11 +356,11 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
     return e && unread(D, name).some((m) => m.id === e.id) ? e : undefined;
   }
 
-  // A report that says done (no --kind, or done) in the master's inbox, sent before `at` and since worker `w` started
+  // A report that says done (no --kind, or done) in the inbox it reports to, sent before `at` and since worker `w` started
   // (an earlier worker may have had its name).
   function reportedDoneBefore(w, at) {
     const from = Date.parse(w.started) || 0;
-    return messages(D, MASTER_BOX).some((m) => m.from === w.name && (m.kind ?? 'done') === 'done' && !asksFresh(m.text) && Date.parse(m.at) >= from && Date.parse(m.at) < at);
+    return messages(D, boxOf(D, w)).some((m) => m.from === w.name && (m.kind ?? 'done') === 'done' && !asksFresh(m.text) && Date.parse(m.at) >= from && Date.parse(m.at) < at);
   }
 
   // Looks after a worker's unread event: wakes the worker until the master's line is due, then says it every pass while

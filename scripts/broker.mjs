@@ -1543,7 +1543,12 @@ async function serve(input, worker, D) {
 // (default a day) for a request this master has not been shown, prints it (with any others within a second) and
 // exits, so the master wakes once per request, not every 30 minutes. A re-armed --once skips the ids an earlier --once
 // printed that still wait (D/watch-seen.json), else it would wake at once on the same request. `--once --fresh`, at a
-// master start, ignores that file: a new master was shown nothing yet.
+// master start, ignores that file: a new master was shown nothing yet. In a recorded session it forgets what was said to
+// it: a line printed just before a crash reached nobody, and the session resumed under the same id hears it again.
+// Any session (docs/design/any-session.md, PR 3): the watch goes by its caller. Run by a recorded session it watches that
+// session's own workers and box (scripts/session-notice.mjs has the lines, and the keys already said, which the
+// session's hooks share); run by the master, every worker but those of a recorded session that still runs, which the
+// master would be refused on.
 const WATCH_SECONDS = 1790;
 const ONCE_SECONDS = 86400;
 async function watch(args) {
@@ -1559,8 +1564,51 @@ async function watch(args) {
   const D = dataDir();
   const seenFile = join(D, 'watch-seen.json');
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
+  const { claim, isSession, notices, toldKeys } = await import('./session-notice.mjs');
+  const { boxOf, inboxFile, MASTER_BOX, roleOf } = await import('./lib/inbox.mjs');
+  const me = process.env.CLAUDE_CODE_SESSION_ID;
+  // Whose watch this is: the one master's (its settings' variable, or the desktop master's recorded id) or a recorded
+  // session's. Any other caller would mark lines as said to a master that never saw them.
+  const role = process.env.ONSCOPE_MASTER ? 'master' : roleOf(D, me);
+  if (role !== 'master' && role !== 'session') {
+    process.stderr.write('onscope broker: this session is not the onscope master and has no readable record of its own (worker.mjs --session-master writes one), so nothing is watched: the master runs the watch, or a session that hands work to workers\n');
+    process.exit(2);
+  }
+  const sid = role === 'session' ? me : '';
+  if (sid && !isSession(D, sid)) {
+    process.stderr.write('onscope broker: this command does not run in the recorded session itself (a headless, background or worker run under its id), so nothing is watched\n');
+    process.exit(2);
+  }
+  const { liveSessions } = await import('./lib/sessions.mjs');
+  const { sessionBox, sessionRuns } = await import('./lib/master.mjs');
+  let live5 = { at: -Infinity };
+  const runs = (id) => {
+    if (Date.now() - live5.at > 5000) live5 = { list: liveSessions(), at: Date.now() };
+    return sessionRuns(live5.list, id);
+  };
+  // For the master's watch: the recorded sessions with an inbox that no longer run.
+  const goneSessions = () => {
+    let ids = [];
+    try {
+      ids = readdirSync(join(D, 'masters')).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5));
+    } catch {} // no session was ever recorded
+    return ids.filter((id) => roleOf(D, id) === 'session' && existsSync(inboxFile(D, sessionBox(id))) && !runs(id));
+  };
+  // Whether this watch looks after worker `w` (or a waiting start, by its owner as `master`).
+  const mine = (w) => (sid ? w.master === sid : boxOf(D, w) === MASTER_BOX || !runs(w.master));
+  const registry = () => {
+    try {
+      return readJson(join(D, 'workers.json'))?.workers ?? [];
+    } catch {
+      return []; // being rewritten: a request is shown, never hidden, by a registry that cannot be read
+    }
+  };
+  const forMaster = (all) => {
+    const reg = all.length ? registry() : [];
+    return all.filter((r) => mine(reg.find((w) => w?.name === r.worker) ?? {}));
+  };
   // [key, line]
-  const lines = () => queued(D).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`]);
+  const lines = () => forMaster(queued(D)).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`]);
   // #572: the inboxes' lines (skills/master/scripts/lib/inbox-watch.mjs), read every inboxPollMs (broker.json, default 30 s), not every pass.
   let cfg = {};
   try {
@@ -1570,7 +1618,20 @@ async function watch(args) {
   const g = Number(cfg.inboxGraceSeconds ?? 90);
   const grace = Math.min(Math.max(Number.isFinite(g) ? g : 90, 0), 86_400) * 1000;
   const { due, inboxWatch, lastReports, watchBeat } = await import('../skills/master/scripts/lib/inbox-watch.mjs');
-  const live = watchBeat(D); // #1278: while it beats, a worker's --report leaves the wake to this watch
+  // #1278: while it beats, a worker's --report leaves the wake to this watch. The beat is the master's watch only: a
+  // session's would take its place in the one file.
+  const live = sid ? { at: Infinity, beat() {}, stop() {} } : watchBeat(D);
+  let news = [];
+  let newsAt = 0;
+  const ownLines = () => {
+    if (Date.now() >= newsAt) {
+      try {
+        news = notices(D, sid, { graceMs: grace });
+      } catch {} // an inbox that cannot be read: the inbox watch's own line says so
+      newsAt = Date.now() + Math.min(boxEvery, 2000);
+    }
+    return news;
+  };
   const { which } = await import('./lib/tools.mjs');
   let claude = null;
   try {
@@ -1586,7 +1647,7 @@ async function watch(args) {
         res(err && typeof err.code !== 'number' ? undefined : { exitCode: err ? err.code : 0, stdout: stdout ?? '', stderr: stderr ?? '' }),
       ),
     );
-  const inboxLines = inboxWatch({ D, claude, run, graceMs: grace, everyMs: boxEvery, since: live.at });
+  const inboxLines = inboxWatch({ D, claude, run, graceMs: grace, everyMs: boxEvery, since: live.at, mine, ...(sid ? { box: sessionBox(sid) } : { gone: goneSessions }) });
   // PR care: each background worker's open PR, read with gh every prPollMs (default 3 minutes, 30 s to an hour); an
   // event goes to the worker's inbox and wakes it (worker.mjs --nudge, with the master's own environment, which --nudge
   // checks); what the master still hears of is pr-watch.mjs's prWatch. prWatch: false in broker.json turns it off.
@@ -1611,7 +1672,7 @@ async function watch(args) {
     if (!r || r.exitCode !== 0 || !r.stdout.trim()) throw new Error(r ? String(r.stderr).trim().split('\n')[0] || `gh exited ${r.exitCode}` : 'gh did not run or ran past 20 s');
     return [...list, r.stdout.trim()];
   };
-  const prLines = cfg.prWatch === false ? async () => [] : prWatch({ D, gh, wake, owners, bots: Array.isArray(cfg.prBots) ? cfg.prBots.map(String) : [], everyMs: prEvery });
+  const prLines = cfg.prWatch === false ? async () => [] : prWatch({ D, gh, wake, owners, mine, bots: Array.isArray(cfg.prBots) ? cfg.prBots.map(String) : [], everyMs: prEvery });
   let pr = [];
   let prReading = null;
   let prLanded = false; // as changeLanded below, for the PR lines' saved keys
@@ -1641,13 +1702,13 @@ async function watch(args) {
   const { configDir } = await import('./lib/paths.mjs');
   const readStalls = stallWatch({ configDir: configDir(), session: process.env.CLAUDE_CODE_SESSION_ID, pid: process.env.CLAUDE_PID, stallMinutes: cfg.stallMinutes });
   // #1375: a worker cut by an API error, or idle for stallMinutes with no report (skills/master/scripts/lib/worker-stall.mjs), read every minute.
-  const { watchedBy, workerStallWatch } = await import('../skills/master/scripts/lib/worker-stall.mjs');
+  const { workerStallWatch } = await import('../skills/master/scripts/lib/worker-stall.mjs');
   const inboxNames = (name) => box.some(([k]) => k.startsWith(`noreport:${name}:`) || k.startsWith(`noreport-unread:${name}:`));
-  const readWorkerStalls = workerStallWatch({ D, configDir: configDir(), stallMinutes: cfg.stallMinutes, mine: watchedBy(D, process.env), inboxNames });
+  const readWorkerStalls = workerStallWatch({ D, configDir: configDir(), stallMinutes: cfg.stallMinutes, mine, inboxNames });
   // Change watch (skills/master/scripts/lib/change-watch.mjs): the registered repos' default-branch CI red and workers
   // that died mid-turn with nothing to wake them, read every changePollMs (broker.json, 60 s to an hour, default 5 minutes).
   const { changeWatch } = await import('../skills/master/scripts/lib/change-watch.mjs');
-  const changeLines = changeWatch({ D, run, claude, repos: cfg.repos, everyMs: cfg.changePollMs });
+  const changeLines = changeWatch({ D, run, claude, mine, repos: sid ? [] : cfg.repos, everyMs: cfg.changePollMs });
   let change = [];
   let changeLanded = false; // a change read finished in this run: until then its saved keys are kept, never pruned
   let changeReading = null;
@@ -1669,7 +1730,7 @@ async function watch(args) {
     if (Date.now() < ctxAt) return;
     ctxAt = Date.now() + ctxEvery;
     try {
-      ctx = contextWatch({ D, limit: cfg.contextLimitTokens, prev: ctx });
+      ctx = contextWatch({ D, limit: cfg.contextLimitTokens, prev: ctx, mine });
     } catch (err) {
       // #1122: as a failed read inside it, a pass that throws keeps the workers already named.
       ctx = [...ctx.filter(([k]) => k.startsWith('context:')), ['context-watch-failed', `the context watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): a worker past its context limit may go unseen`]];
@@ -1685,8 +1746,25 @@ async function watch(args) {
     if (Date.now() < startsAt) return;
     startsAt = Date.now() + boxEvery;
     starts = queueLines();
+    if (!starts.some(([k]) => k.startsWith('start-late:'))) return;
+    let waits = [];
+    try {
+      waits = readJson(join(D, 'start-queue.json'))?.entries ?? [];
+    } catch {} // being rewritten: its owner is unknown, so only the master is told
+    const ownerOf = (k) => waits.find((e) => `start-late:${e?.id}` === k);
+    starts = starts.filter(([k]) => !k.startsWith('start-late:') || mine({ master: ownerOf(k)?.session === true ? ownerOf(k).owner : null }));
   };
-  const allLines = () => [...lines(), ...box, ...pr, ...change, ...ctx, ...starts, ...readStalls(), ...(boxLanded ? readWorkerStalls() : [])];
+  // A session's line is said once by whichever comes first, this watch or a hook; one that cannot be marked is said.
+  const toSay = (key, line) => {
+    if (!sid) return true;
+    try {
+      return claim(D, sid, [[key, line]]).length > 0;
+    } catch (err) {
+      process.stderr.write(`onscope broker: could not mark a line as said (${err.message}); it may be shown again\n`);
+      return true;
+    }
+  };
+  const allLines = () => [...(sid ? ownLines() : lines()), ...box, ...pr, ...change, ...ctx, ...starts, ...readStalls(), ...(boxLanded ? readWorkerStalls() : [])];
   const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
   // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
@@ -1694,17 +1772,34 @@ async function watch(args) {
   readBoxes();
   readContexts();
   readStarts();
-  if (once && !fresh) {
+  if (sid && fresh) {
+    try {
+      claim(D, sid, [], { drop: () => true });
+    } catch (err) {
+      process.stderr.write(`onscope broker: could not forget what was said (${err.message}); a line said before may not be said again\n`);
+    }
+  }
+  if (sid || (once && !fresh)) {
     let old;
     try {
-      old = readJson(seenFile);
+      old = sid ? toldKeys(D, sid) : readJson(seenFile);
     } catch {} // a damaged seen file only means a request may be shown twice
     const open = openIds();
     for (const id of Array.isArray(old) ? old : []) (open.has(id) ? seen : late).add(id);
   }
   const end = Date.now() + secs * 1000;
   let doneAt = Infinity; // --once: a second after its first request
-  while (Date.now() < end && Date.now() < doneAt) {
+  // A session's watch can outlive it (a crash, /clear): what it prints then reaches nobody who asked, so it says and marks
+  // nothing and ends, and the master or the resumed session hears it. Three passes, since the session file may be caught
+  // while it is rewritten.
+  let lost = 0;
+  while (Date.now() < end && Date.now() < doneAt && lost < 3) {
+    if (sid && !isSession(D, sid)) {
+      lost += 1;
+      await new Promise((res) => setTimeout(res, 500));
+      continue;
+    }
+    lost = 0;
     live.beat();
     readBoxes();
     readPrs();
@@ -1712,6 +1807,7 @@ async function watch(args) {
     readContexts();
     readStarts();
     const all = allLines();
+    if (sid) for (const key of toldKeys(D, sid)) late.add(key); // said by the session's hooks meanwhile
     for (const [key] of all) if (late.has(key)) seen.add(key);
     // #1278: a held line (a plan or note, a worker told to carry on) waits, unseen, for a line that wakes the master.
     const { wake, print } = due(all.filter(([key]) => !seen.has(key)), doneAt !== Infinity);
@@ -1721,16 +1817,21 @@ async function watch(args) {
     }
     for (const [key, line] of print) {
       if (seen.has(key)) continue;
+      if (sid && !isSession(D, sid)) break; // the next pass counts it
       seen.add(key);
-      process.stdout.write(`${line}\n`);
+      if (toSay(key, line)) process.stdout.write(`${line}\n`);
     }
     await new Promise((res) => setTimeout(res, 500));
   }
   live.stop();
+  if (sid && !isSession(D, sid)) {
+    process.stdout.write(`onscope broker: watch stopped: session ${sid}, whose workers it looked after, no longer runs here (it ended, or /clear gave it a new id)\n`);
+    process.exit(0);
+  }
   // #1278: a report sent since the last inbox read, while this watch still beat, got no nudge: named now, held or not.
   let last = [];
   try {
-    last = lastReports(D, { graceMs: grace, since: live.at });
+    if (!sid) last = lastReports(D, { graceMs: grace, since: live.at });
   } catch (err) {
     process.stdout.write(`the watch could not read the master's inbox as it ended (${String(err.message).split('\n')[0].slice(0, 160)}): read it now with worker.mjs --inbox master\n`);
   }
@@ -1747,9 +1848,13 @@ async function watch(args) {
     const notRead = changeLanded ? [] : [...late].filter((id) => /^(?:(?:main-red|main-norun|dead|main-read-failed):|dead-list-failed$)/.test(id));
     if (!prLanded) notRead.push(...[...late].filter((id) => /^pr-(?:event|red):/.test(id))); // #1362
     notRead.push(...[...late].filter((id) => /^worker-(?:cut|idle|stall-failed)/.test(id) && (!boxLanded || open.has(id))));
+    // A session's own news stays said; the watch's other lines are said again when they come back, as the master's are.
     // #1375: an owed report told once stays told while its worker runs again.
-    const owed = [...seen, ...late].filter((id) => !open.has(id) && readWorkerStalls.owed(id));
-    writeJsonAtomic(seenFile, [...new Set([...[...seen].filter((id) => open.has(id)), ...notRead, ...owed])]);
+    if (sid) claim(D, sid, [], { drop: (k) => !/^(?:(?:inbox|ask|headless):|\d+-\d+$)/.test(k) && !open.has(k) && !notRead.includes(k) && !readWorkerStalls.owed(k) });
+    else {
+      const owed = [...seen, ...late].filter((id) => !open.has(id) && readWorkerStalls.owed(id));
+      writeJsonAtomic(seenFile, [...new Set([...[...seen].filter((id) => open.has(id)), ...notRead, ...owed])]);
+    }
   } catch (err) {
     process.stderr.write(`onscope broker: could not save ${seenFile} (${err.message}); the next --once may show these again\n`);
   }

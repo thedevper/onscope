@@ -77,7 +77,7 @@ function setup(tokens) {
   const transcript = join(cfg, 'projects', '-tmp-example-app', `${S1}.jsonl`);
   const set = (n) => writeFileSync(transcript, usage(n));
   set(tokens);
-  return { set, env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000aa' } };
+  return { set, env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000aa', ONSCOPE_MASTER: D } };
 }
 const watch = (env, secs) =>
   new Promise((res) => {

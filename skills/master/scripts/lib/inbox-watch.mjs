@@ -11,9 +11,10 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
-import { inboxFile, MASTER_BOX, messages, send, unread } from '../../../../scripts/lib/inbox.mjs';
+import { asksFresh, boxOf, heldUntil, HOLD_MS, inboxFile, isQuiet, MASTER_BOX, messages, send, unread } from '../../../../scripts/lib/inbox.mjs';
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
 import { ended, listAgents, stalled } from '../../../../scripts/lib/wake.mjs';
+import { sessionBox } from '../../../../scripts/lib/master.mjs';
 import { adapterRuns, supervisorRuns } from './harness-start.mjs';
 import { git } from './worktrees.mjs';
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
@@ -109,17 +110,13 @@ async function openPr(run, D, repo, branch) {
   }
 }
 
-// A report that asks for a fresh restart (brief.md): `restart me fresh` alone or ending it after `:`, `;`, `.` or `,`,
-// so a report that only mentions the words (an Understanding quoting the brief) asks nothing (#1130, the master).
-export const asksFresh = (text) => /(?:^|[:;.,]\s*)restart me fresh\s*[.!]?\s*$/i.test(String(text ?? '').trim());
+export { asksFresh, HOLD_MS };
 // What the master does instead for an adopted worker that asks (#1136): the owner's own open session is never restarted.
 export const adoptedFresh = (name) => `${name} is an adopted session, which --fresh never restarts: tell it to carry on; Claude Code compacts its context itself`;
 
 // #1278: --report --kind, the message's own `kind` field (lib/inbox.mjs), never read from its words; none is done. A plan
-// or note needs no answer, so the watch holds it for up to HOLD_MS for the next event.
+// or note needs no answer, so the watch holds it for up to HOLD_MS for the next event (lib/inbox.mjs heldUntil).
 export const KINDS = ['plan', 'done', 'blocked', 'note'];
-export const HOLD_MS = 300_000;
-const isQuiet = (m) => m.kind === 'plan' || m.kind === 'note';
 
 // #1278: a worker past its context limit soon after its start is told so once, in its own inbox, by the watch. Nobody has
 // to wake it for that note: unread, it is no reason for the master to act.
@@ -199,7 +196,8 @@ export function due(lines, waking, now = Date.now()) {
 }
 
 // The unread reports of the master's inbox as watch lines, of its messages `box`: past the grace, or sent since `since`.
-function reportLines(D, box, { t, graceMs, since }) {
+// `of`: the recorded session, gone now, whose inbox `box` is instead.
+function reportLines(D, box, { t, graceMs, since = Infinity, of = '' }) {
   let all = [];
   try {
     all = readJson(join(D, 'workers.json'))?.workers ?? [];
@@ -213,7 +211,7 @@ function reportLines(D, box, { t, graceMs, since }) {
   };
   return box
     .filter((m) => m.read === null && (t - Date.parse(m.at) >= graceMs || Date.parse(m.at) >= since))
-    .map((m) => [`inbox:${m.id}`, `report ${m.id} from ${m.from} waits in the master's inbox (sent ${hhmm(m.at)}): read it now with worker.mjs --inbox ${MASTER_BOX}${fresh(m)}`, ...(isQuiet(m) && !asksFresh(m.text) ? [Date.parse(m.at) + HOLD_MS] : [])]);
+    .map((m) => [`inbox:${m.id}`, `report ${m.id} from ${m.from} waits in ${of ? `the inbox of session ${of}, which started it and is gone,` : "the master's inbox"} (sent ${hhmm(m.at)}): read it now with worker.mjs --inbox ${of ? sessionBox(of) : MASTER_BOX}${fresh(m)}`, ...(heldUntil(m) ? [heldUntil(m)] : [])]);
 }
 // #1278: a watch's last read, after its heartbeat ended: a report told "send no nudge" since the read before is still named.
 export const lastReports = (D, opts) => reportLines(D, messages(D, MASTER_BOX), { t: Date.now(), ...opts });
@@ -222,30 +220,45 @@ export const lastReports = (D, opts) => reportLines(D, messages(D, MASTER_BOX), 
 // report sent since `since` (the watch's start) got no nudge (watchRuns), so it is named with no grace. `claude` is the found claude (or null), `run` stopAndWake's runner
 // (argv, timeout, cwd). `pr` is cached per worker and head, so gh runs once per commit, not once a pass; a "no PR"
 // only for 10 minutes, so a PR opened later on the same head is still seen, and a failed read not at all.
-export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000, now = Date.now, since = Infinity, gh = (repo, branch) => openPr(run, D, repo, branch) }) {
+// Any session: `mine(w)` picks the registry entries this watch looks after (all by default), and `box` is the inbox its
+// reader reads. A session's own reports come from scripts/session-notice.mjs; the master's are named here, and those in
+// the box of each recorded session `gone()` lists, which nobody else reads: a report there also counts as its worker's.
+export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000, now = Date.now, since = Infinity, mine: isMine = () => true, box: own = MASTER_BOX, gone: goneSessions = () => [], gh = (repo, branch) => openPr(run, D, repo, branch) }) {
   const prs = new Map();
   const streaks = failStreaks(join(D, 'inbox-watch-reads.json'), everyMs); // #1122: the listing's failures
   return async function inboxLines() {
     const t = now();
     const old = (m) => t - Date.parse(m.at) >= graceMs;
     const out = [];
-    let box = [];
-    let boxRead = true; // unread, no worker counts as unreported: its report may be in there
-    try {
-      box = messages(D, MASTER_BOX);
-    } catch (err) {
-      boxRead = false;
-      out.push([`inbox-unread:${err.code ?? 'error'}`, `the master's inbox could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): reports may wait there unseen; check ${inboxFile(D, MASTER_BOX)}`]);
-    }
+    // Each box read once a pass. One that cannot be read is null and said once, and stops no other box or worker: none of
+    // its own workers counts as unreported then, since the report may be in there.
+    const boxes = new Map();
+    const read = (name) => {
+      if (boxes.has(name)) return boxes.get(name);
+      let list = null;
+      try {
+        list = messages(D, name);
+      } catch (err) {
+        const whose = name !== own ? `the inbox of session ${name.slice(sessionBox('').length)}, which is gone,` : `${own === MASTER_BOX ? "the master's" : "this session's"} inbox`;
+        out.push([`inbox-unread:${name === own ? '' : `${name}:`}${err.code ?? 'error'}`, `${whose} could not be read (${String(err.message).split('\n')[0].slice(0, 160)}): reports may wait there unseen; check ${inboxFile(D, name)}`]);
+      }
+      boxes.set(name, list);
+      return list;
+    };
+    const box = read(own) ?? [];
     let all = [];
     try {
-      all = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && typeof w.name === 'string');
+      all = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && typeof w.name === 'string' && isMine(w));
     } catch {} // a registry being rewritten: the next pass reads it
-    out.push(...reportLines(D, box, { t, graceMs, since }));
+    if (own === MASTER_BOX) out.push(...reportLines(D, box, { t, graceMs, since }));
+    for (const sid of goneSessions()) out.push(...reportLines(D, read(sessionBox(sid)) ?? [], { t, graceMs, of: sid }));
+    // A worker of a session that is gone left its reports in that session's box, not in the one this watch reads.
+    const boxFor = (w) => read(boxOf(D, w));
     // #1240: a headless worker's supervisor reports whatever way its run ends, but not when it is killed outright.
     for (const w of all) {
-      if (w.kind !== 'headless' || w.state !== 'running' || !w.supervisor || !boxRead || box.some((m) => m.session === w.run) || supervisorRuns(w) !== false) continue;
-      if (messages(D, MASTER_BOX).some((m) => m.session === w.run)) continue; // it reported since the first read
+      if (w.kind !== 'headless' || w.state !== 'running' || !w.supervisor || !boxFor(w) || boxFor(w).some((m) => m.session === w.run) || supervisorRuns(w) !== false) continue;
+      boxes.delete(boxOf(D, w));
+      if (boxFor(w)?.some((m) => m.session === w.run) ?? true) continue; // it reported since the first read
       out.push([`headless:${w.name}:${w.run}`, `${w.name}'s ${w.harness} ${adapterRuns(w) === false ? `run ended with no report (its supervisor is gone): look at its worktree ${w.worktree}, then --end ${w.name} (it names a process that still works there)` : `supervisor is gone, so no report will come, but its run goes on in ${w.worktree}: --end ${w.name} stops it; look at that worktree`} and start it again`]);
     }
     const workers = all.filter((w) => w.kind === 'bg');
@@ -262,8 +275,8 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000,
       try {
         mine = unread(D, w.name).filter((m) => old(m) && !isCarryOn(m) && !cared(w.name, m));
       } catch {} // a name no inbox can have: it has no inbox
-      const p = boxRead && typeof w.worktree === 'string' ? pushed(w.worktree) : null;
-      const reported = p && box.some((m) => m.from === w.name && !isQuiet(m) && Date.parse(m.at) >= p.time);
+      const p = boxFor(w) && typeof w.worktree === 'string' ? pushed(w.worktree) : null;
+      const reported = p && boxFor(w).some((m) => m.from === w.name && !isQuiet(m) && Date.parse(m.at) >= p.time);
       if (mine.length || (p && !reported)) cands.push({ w, mine, p: reported ? null : p });
     }
     if (!cands.length) return out;
@@ -286,7 +299,7 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000,
       let pr = prs.get(key);
       if (!pr || (pr.none && t - pr.at >= 600_000)) prs.set(key, (pr = { ...(await gh(p.repo, p.branch)), at: t }));
       if (pr.error) prs.delete(key);
-      if (pr.url) out.push([key, `${w.name}'s session ${gone} with its PR open (${pr.url}) and no report in the master's inbox since its last commit ${p.head.slice(0, 8)}: wake it now with worker.mjs --nudge ${w.name}`]);
+      if (pr.url) out.push([key, `${w.name}'s session ${gone} with its PR open (${pr.url}) and no report in ${own === MASTER_BOX ? "the master's" : "this session's"} inbox since its last commit ${p.head.slice(0, 8)}: wake it now with worker.mjs --nudge ${w.name}`]);
       else if (pr.error) out.push([`noreport-unread:${w.name}:${p.head}`, `${w.name}'s session ${gone} with branch ${p.branch} pushed and no report since ${p.head.slice(0, 8)}, but gh could not read its PR (${pr.error}): check it, and if a PR is open, wake it with worker.mjs --nudge ${w.name}`]);
     }
     return out;

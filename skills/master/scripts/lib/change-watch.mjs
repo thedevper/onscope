@@ -53,7 +53,8 @@ export async function repoOf(run, dir) {
 // One watcher: `changeLines()` returns the pairs now, reading at most every `everyMs` (the last pairs in between).
 // `run` is the watch's runner (argv, timeout, cwd) -> { exitCode, stdout, stderr } or undefined; `repos` the registered
 // clones' paths (broker.json `repos`, unchecked); `claude` the found claude or null.
-export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, repoOf: of = repoOf }) {
+// `mine(w)`: the workers this watch looks after (all by default).
+export function changeWatch({ D, run, claude, repos, everyMs, mine = () => true, now = Date.now, repoOf: of = repoOf }) {
   everyMs = Math.min(Math.max(Number(everyMs) || CHANGE_POLL_MS, 60_000), 3_600_000);
   const dirs = Array.isArray(repos) ? repos.filter((r) => typeof r === 'string') : [];
   const where = new Map(); // dir -> { repo, branch } or null: a clone's remote does not move while the watch runs
@@ -132,7 +133,7 @@ export function changeWatch({ D, run, claude, repos, everyMs, now = Date.now, re
   const deadWorkers = async (t) => {
     let workers = [];
     try {
-      workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string');
+      workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string' && mine(w));
     } catch {} // a registry being rewritten: the next read
     if (!workers.length) return [];
     const list = claude ? await listAgents(run, claude) : undefined;
