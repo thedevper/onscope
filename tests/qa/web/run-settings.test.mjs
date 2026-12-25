@@ -357,8 +357,11 @@ test('init --refresh names bug tests outside qa/bugs/; a run and its comment nam
   writeFileSync(join(dir, 'qa', 'bugs', 'BUG-101-example.md'), report.replace('id: BUG-1', 'id: BUG-101').replace('test: e2e/booking.spec.ts', 'test: e2e/bug-101-example.spec.ts'));
   writeFileSync(join(dir, 'playwright.qa-web.config.mjs'), '// written by an older qa-web\nexport default {};\n');
 
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-team-1-unread.md'), report);
+  const unread = (json) => json.skipped?.map((s) => s.file);
   const refreshed = cli(dir, 'init', '--refresh');
   assert.equal(refreshed.code, 0, refreshed.stderr);
+  assert.deepEqual(unread(refreshed.json), ['qa/bugs/BUG-team-1-unread.md'], 'init reads the list, so it names it (#1347)');
   assert.match(refreshed.json.notes[0], /^2 open bug tests are outside qa\/bugs\/ \(e2e\/booking\.spec\.ts, e2e\/bug-101-example\.spec\.ts\)\. With `bug-tests: own`/);
   assert.match(refreshed.json.notes[0], /set `bug-tests: expected-fail`.*move it to qa\/bugs\/BUG-<n>-<slug>\.qa\.ts with no test\.fail\(\) and its assertion in `test\.step\('check', …\)`/);
   assert.equal(cli(dir, 'init', '--refresh').json.notes, undefined, 'said once, with the refresh, not by every init');
@@ -368,6 +371,8 @@ test('init --refresh names bug tests outside qa/bugs/; a run and its comment nam
   assert.deepEqual(r.json.run.notRun.map((n) => [n.id, n.test]), [['BUG-101', 'e2e/bug-101-example.spec.ts']], 'BUG-1 ran in the repo\'s suite');
   assert.match(r.json.run.notRun[0].why, /^with `bug-tests: own` \(the default\) the bug run takes only qa\/bugs\/\*\.qa\.ts, and the repo's suite does not pick this file up\. .*set `bug-tests: expected-fail`/);
   const fits = cli(dir, 'report').json;
+  assert.deepEqual([unread(r.json), unread(fits)], [['qa/bugs/BUG-team-1-unread.md'], ['qa/bugs/BUG-team-1-unread.md']]);
+  assert.match(fits.body, /### Bug reports not read\n[\s\S]*`qa\/bugs\/BUG-team-1-unread\.md`/);
   assert.match(fits.body, /⚠️ BUG-101's test \(`e2e\/bug-101-example\.spec\.ts`\) did not run: with `bug-tests: own`/);
   assert.deepEqual([fits.warnings, fits.fullReport, fits.chars], [undefined, undefined, fits.body.length]);
   // #539 at the CLI: a comment too long for GitHub is shortened, says so, and keeps the whole report beside it; the
@@ -378,6 +383,7 @@ test('init --refresh names bug tests outside qa/bugs/; a run and its comment nam
   assert.ok(long.chars <= 65536 && readFileSync(join(dir, '.qa-web', 'comment.md'), 'utf8').length === long.chars, String(long.chars));
   assert.match(long.warnings.join('\n'), /more than one GitHub comment holds[\s\S]*cut at \d+/);
   assert.match(readFileSync(long.fullReport, 'utf8'), /y{70000}/);
+  assert.match(long.body, /BUG-team-1-unread\.md/, 'a shortened comment still names it');
   writeFileSync(notes, '- short\n');
   assert.equal(cli(dir, 'report').json.fullReport, undefined);
   assert.equal(existsSync(long.fullReport), false);

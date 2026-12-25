@@ -15,6 +15,7 @@ import { dirname, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
+import { REPORT_NAME, scanBugs, skippedSection } from '../../scripts/lib/skipped-bugs.mjs';
 import { addHistory, bugOutcome, count, parseHistory, readReport, replayed, requestCount, testIds, trend } from './lib/hurl.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -70,7 +71,7 @@ function bugs() {
   if (!existsSync(dir)) return [];
   const num = (f) => Number(/^BUG-(\d+)/.exec(f)[1]);
   const seen = new Map();
-  return readdirSync(dir).filter((f) => /^BUG-\d+.*\.md$/.test(f)).sort((a, b) => num(a) - num(b) || a.localeCompare(b)).map((f) => {
+  return readdirSync(dir).filter((f) => REPORT_NAME.test(f)).sort((a, b) => num(a) - num(b) || a.localeCompare(b)).map((f) => {
     const { data, problems } = parseBug(readFileSync(join(dir, f), 'utf8'));
     const id = data.meta.id;
     if (id && id !== `BUG-${num(f)}`) problems.push(`id ${id} does not match the file name ${f}`);
@@ -85,7 +86,8 @@ function bugs() {
     return { file: join(dir, f), ...data, api: typeof t === 'string' && /\.hurl$/.test(t), problems };
   });
 }
-const nextBug = (list) => Math.max(0, ...list.map((b) => Number(/BUG-(\d+)/.exec(b.file.split(/[/\\]/).pop())[1]))) + 1;
+// The reports bugs() does not read, and the next free number over read and unread alike (#1347).
+const scan = () => scanBugs(root, resolve(root, opt.dir ?? 'qa/bugs'), resolve(root, BUG_DIR));
 
 function init() {
   const written = [];
@@ -249,7 +251,8 @@ async function run() {
   const record = { ...ctx.where, date: today(), hurl: ctx.hurl, started: ctx.started, checks, bugTests, orphans, layers: contract, summary };
   writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
   writeFileSync(historyFile, addHistory(history(), { date: record.date, sha: record.sha, pr: record.pr, ...summary, untested: replay.none.length }).map((e) => JSON.stringify(e)).join('\n') + '\n');
-  return { ok: true, summary, replayed: replay, failing: [...checks.filter((t) => t.status !== 'passed'), ...bugTests.filter((b) => ['regressed', 'broken', 'resolved'].includes(b.outcome))], ...(orphans.length && { orphans }), layers: contract };
+  const { skipped } = scan();
+  return { ok: true, ...(skipped.length && { skipped }), summary, replayed: replay, failing: [...checks.filter((t) => t.status !== 'passed'), ...bugTests.filter((b) => ['regressed', 'broken', 'resolved'].includes(b.outcome))], ...(orphans.length && { orphans }), layers: contract };
 }
 
 // An explorer's check of the tests it wrote, alone: a bug's test must fail at its check; a kept check must pass.
@@ -298,9 +301,11 @@ function report() {
   const layer = (k, l) => (l.on ? `- ${k}: ${k === 'breaking' ? `${l.breaks ? '**breaks a client**' : 'no breaking change'} against the default branch's contract (oasdiff, ${l.file})` : `Schemathesis ${l.exitCode === 0 ? 'found nothing' : `found failures (${l.report}); each real one becomes a bug with its own test`}`}` : `- ${k}: not run, ${l.why}`);
   lines.push('', '### Contract', ...Object.entries(r.layers).map(([k, l]) => layer(k, l)));
   for (const [f, title] of [['review.md', 'Against the requirements'], ['explore.md', 'Explored by hand'], ['proposed.md', 'Proposed criteria (for the requirements owner)']]) if (read(f)) lines.push('', `### ${title}`, '', read(f));
+  const { skipped } = scan();
+  lines.push(...skippedSection(skipped));
   const body = lines.join('\n') + '\n';
   writeFileSync(join(out, 'comment.md'), body);
-  return { ok: true, comment: join(out, 'comment.md'), summary: s, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), body };
+  return { ok: true, ...(skipped.length && { skipped }), comment: join(out, 'comment.md'), summary: s, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), body };
 }
 
 const commands = {
@@ -311,7 +316,8 @@ const commands = {
   // rerun: the line that runs an API bug's test as qa-backend does (base_url, variables), for a developer's check.
   bugs: () => {
     const b = bugs();
-    return { ok: b.every((x) => !x.problems.length), next: `BUG-${nextBug(b)}`, bugs: b.map(({ file, meta, api, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(api && !problems.some((p) => p.startsWith('test ')) && { rerun: `node ${shellQuote(SELF)} bug-test ${shellQuote(meta.test)}` }) })) };
+    const { next, skipped } = scan();
+    return { ok: !skipped.length && b.every((x) => !x.problems.length), next: `BUG-${next}`, ...(skipped.length && { skipped }), bugs: b.map(({ file, meta, api, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(api && !problems.some((p) => p.startsWith('test ')) && { rerun: `node ${shellQuote(SELF)} bug-test ${shellQuote(meta.test)}` }) })) };
   },
   init,
   target: () => target(existsSync(reqFile) ? requirements().meta : {}),

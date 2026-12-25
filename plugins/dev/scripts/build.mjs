@@ -3,7 +3,7 @@
 //   build.mjs check [--timeout <minutes>]  run the repo's own lint, typecheck, build and test scripts from package.json
 //   build.mjs bugs [--dir qa/bugs]         list QA's bug reports and whether each regression test is still marked to fail
 // Each prints JSON on stdout. check exits 0 when every step it found passed, 1 when one failed, 2 with no package.json,
-// 3 when package.json has no test script (nothing proves the change); bugs exits 0. A build that stops once on Next.js's
+// 3 when package.json has no test script (nothing proves the change); bugs exits 0, or 1 when it names a report it did not read (skipped). A build that stops once on Next.js's
 // upgrade nudge runs once more, marked retried: 'next-upgrade-nudge', the nudge's text kept as nudge. A wrong option exits 64.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -14,6 +14,8 @@ import { parseArgs } from 'node:util';
 import { parseBug } from './lib/formats.mjs';
 import { pmEnv } from './lib/linked.mjs';
 import { takeSlot } from './lib/slot.mjs';
+// qa's copy too, for the same reason: it names the bug reports this reader does not read (#1347).
+import { REPORT_NAME, scanBugs } from './lib/skipped-bugs.mjs';
 
 // The script names each step answers to, first found wins.
 const STEPS = [
@@ -141,7 +143,7 @@ export function marked(text, id) {
 
 function bugs(root, dir) {
   const at = resolve(root, dir);
-  const files = existsSync(at) && statSync(at).isDirectory() ? readdirSync(at).filter((f) => /^BUG-\d+.*\.md$/.test(f)).sort((a, b) => parseInt(a.slice(4)) - parseInt(b.slice(4))) : [];
+  const files = existsSync(at) && statSync(at).isDirectory() ? readdirSync(at).filter((f) => REPORT_NAME.test(f)).sort((a, b) => parseInt(a.slice(4)) - parseInt(b.slice(4))) : [];
   const list = [];
   const problems = [];
   for (const f of files) {
@@ -155,7 +157,9 @@ function bugs(root, dir) {
     if (bad.length) bug.problems = bad;
     list.push(bug);
   }
-  return done(0, { dir, open: list.filter((b) => b.status === 'open').length, bugs: list, problems });
+  // A report kept beside one surface's bug tests is left out too.
+  const { skipped } = scanBugs(root, at, ...['api', 'app', 'cli'].map((s) => join(root, 'qa', s, 'bugs')));
+  return done(skipped.length ? 1 : 0, { dir, open: list.filter((b) => b.status === 'open').length, bugs: list, problems, ...(skipped.length && { ok: false, skipped }) });
 }
 
 function done(code, value) {

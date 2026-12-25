@@ -184,8 +184,11 @@ test('run with no simulator of the pinned name: not run, naming it', () => {
 
 test('run: records missing baselines on the pinned simulator, then runs the suite and the bug flows apart', () => {
   const { dir, qa, calls } = repo();
+  // A report put beside the flows is not read, so the run and its comment name it (#1347).
+  writeFileSync(join(dir, 'qa', 'app', 'bugs', 'BUG-2-misplaced.md'), '');
   const r = qa(['run', '--pr', '7'], { FAKE_FAIL: '^(AC1\\.2|BUG-1)' });
   assert.equal(r.status, 0, JSON.stringify(r.json) + r.stderr);
+  assert.deepEqual(r.json.skipped.map((s) => s.file), ['qa/app/bugs/BUG-2-misplaced.md']);
   assert.equal(r.json.summary, 'passed 1, failed 1; bug flows: 1 still failing, 0 passing');
   assert.deepEqual(r.json.device, { name: 'iPhone 16', os: '26.0', udid: 'U26' });
   assert.deepEqual(r.json.replayed, { passed: ['AC1.1'], failing: ['AC1.2', 'AC1.3'], none: ['P1/staff', 'P1/patient'] });
@@ -215,6 +218,7 @@ test('run: records missing baselines on the pinned simulator, then runs the suit
   assert.match(text, /\| BUG-1 \(new\) \| high \| AC1\.3 \| A booking with no phone number is confirmed \|/);
   assert.match(text, /Bug flows that now pass .*: BUG-1\./);
   assert.match(text, /### Not tested[\s\S]*A simulator cannot show real purchases/);
+  assert.match(text, /### Bug reports not read\n[\s\S]*`qa\/app\/bugs\/BUG-2-misplaced\.md`/);
 
   // Maestro dies without a report: "not run" replaces the last results, so the report never posts the old pass.
   const dead = qa(['run', '--pr', '7'], { FAKE_NOREPORT: '1' });

@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadFeatureMap, mapSection } from './lib/feature-map.mjs';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
+import { REPORT_NAME, scanBugs, skippedSection } from '../../scripts/lib/skipped-bugs.mjs';
 import { a11yFindings, bugId, parseFlow, parseJunit, pickDevice, recordCopy, replayed } from './lib/app.mjs';
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -63,7 +64,7 @@ function bugs() {
   const dir = resolve(root, opt.dir ?? 'qa/bugs');
   if (!existsSync(dir)) return [];
   const seen = new Map();
-  return readdirSync(dir).filter((f) => /^BUG-\d+.*\.md$/.test(f)).sort((a, b) => bugNum(a) - bugNum(b) || a.localeCompare(b)).map((f) => {
+  return readdirSync(dir).filter((f) => REPORT_NAME.test(f)).sort((a, b) => bugNum(a) - bugNum(b) || a.localeCompare(b)).map((f) => {
     const { data, problems } = parseBug(readFileSync(join(dir, f), 'utf8'));
     const { id, test: t, status, device } = data.meta;
     if (id && id !== `BUG-${bugNum(f)}`) problems.push(`id ${id} does not match the file name ${f}`);
@@ -79,7 +80,8 @@ function bugs() {
     return { file: join(dir, f), ...data, ...(rerun && { rerun }), problems };
   });
 }
-const nextBug = (list) => Math.max(0, ...list.map((b) => bugNum(basename(b.file)))) + 1;
+// The reports bugs() does not read, and the next free number over read and unread alike (#1347).
+const scan = () => scanBugs(root, resolve(root, opt.dir ?? 'qa/bugs'), resolve(root, BUG_FLOWS));
 
 // The feature map (formats.md), shared with qa-web, checked against the requirements when there is a file.
 const featureMap = () => loadFeatureMap(root, { checks: existsSync(reqFile) ? requirements().checks : null, today: today(), on: 'app' });
@@ -266,8 +268,10 @@ function run() {
   const regressed = bugCases.filter((c) => c.status === 'regressed').map((c) => c.bug ?? c.name);
   const count = (cs, s) => cs.filter((c) => c.status === s).length;
   const summary = `passed ${count(suite, 'passed')}, failed ${count(suite, 'failed') + regressed.length}${regressed.length ? ` (regressed: ${regressed.join(', ')})` : ''}${count(suite, 'skipped') ? `, skipped ${count(suite, 'skipped')}` : ''}; bug flows: ${count(bugCases, 'known-bug')} still failing, ${count(bugRun, 'passed')} passing`;
+  const { skipped } = scan();
   const res = {
     ok: true,
+    ...(skipped.length && { skipped }),
     ran: true,
     summary,
     // The failed count in the summary, as a number for qa's entry script, which adds up the surfaces.
@@ -342,6 +346,8 @@ function report() {
     L.push('');
     for (const b of open) L.push(`<details><summary>${b.meta.id}: ${b.meta.title}</summary>`, '', `Device: ${b.meta.device ?? 'not given'}`, '', '**Steps**', b.sections.steps, '', '**Expected**', b.sections.expected, '', '**Actual**', b.sections.actual, '', '</details>', '');
   } else L.push('No open bugs.', '');
+  const { skipped } = scan();
+  if (skipped.length) L.push(...skippedSection(skipped), '');
   if (res.replayed) {
     const r = res.replayed;
     L.push('### Checks', '', `Replayed and passing: ${r.passed.length}. Failing or a known bug: ${r.failing.join(', ') || 'none'}. No flow yet: ${r.none.join(', ') || 'none'}.`, '');
@@ -357,7 +363,7 @@ function report() {
   const comment = L.join('\n');
   mkdirSync(out, { recursive: true });
   writeFileSync(join(out, 'comment.md'), comment);
-  print({ ok: true, comment: join(out, 'comment.md'), attach, missingImages, invalidBugs: invalid.map((b) => ({ file: relative(root, b.file), problems: b.problems })) });
+  print({ ok: true, ...(skipped.length && { skipped }), comment: join(out, 'comment.md'), attach, missingImages, invalidBugs: invalid.map((b) => ({ file: relative(root, b.file), problems: b.problems })) });
 }
 
 const cmd = positionals[0];
@@ -368,8 +374,10 @@ if (cmd === 'requirements') {
   process.exit(r.problems.length ? 1 : 0);
 } else if (cmd === 'bugs') {
   const list = bugs();
-  print({ ok: list.every((b) => !b.problems.length), next: nextBug(list), bugs: list.map((b) => ({ ...b, file: relative(root, b.file) })) });
-  process.exit(list.every((b) => !b.problems.length) ? 0 : 1);
+  const { next, skipped } = scan();
+  const ok = !skipped.length && list.every((b) => !b.problems.length);
+  print({ ok, next, ...(skipped.length && { skipped }), bugs: list.map((b) => ({ ...b, file: relative(root, b.file) })) });
+  process.exit(ok ? 0 : 1);
 } else if (cmd === 'map') {
   const m = featureMap();
   print({ ok: !m.problems.length, ...m });

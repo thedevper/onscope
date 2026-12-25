@@ -20,7 +20,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadFeatureMap } from './lib/feature-map.mjs';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
-import { addHistory, bugTitle, parseHistory, compose, count, flatten, historyEntry, openBugFailure, platforms, replayed, UI_LAYERS } from './lib/report.mjs';
+import { addHistory, bugTitle, parseHistory, compose, COMMENT_LIMIT, count, flatten, historyEntry, openBugFailure, platforms, replayed, UI_LAYERS } from './lib/report.mjs';
+import { REPORT_NAME, scanBugs, skippedSection } from '../../scripts/lib/skipped-bugs.mjs';
 import { envFor, findPreview, localTarget, optionalLayers, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -85,7 +86,7 @@ function bugs() {
   if (!existsSync(dir)) return [];
   const num = (f) => Number(/^BUG-(\d+)/.exec(f)[1]);
   const seen = new Map();
-  return readdirSync(dir).filter((f) => /^BUG-\d+.*\.md$/.test(f)).sort((a, b) => num(a) - num(b) || a.localeCompare(b)).map((f) => {
+  return readdirSync(dir).filter((f) => REPORT_NAME.test(f)).sort((a, b) => num(a) - num(b) || a.localeCompare(b)).map((f) => {
     const { data, problems } = parseBug(readFileSync(join(dir, f), 'utf8'));
     const id = data.meta.id;
     if (id && id !== `BUG-${num(f)}`) problems.push(`id ${id} does not match the file name ${f}`);
@@ -107,8 +108,8 @@ function bugs() {
 }
 // The feature map (formats.md), checked against the requirements when there is a file.
 const featureMap = () => loadFeatureMap(root, { checks: existsSync(reqFile) ? requirements().checks.map((c) => c.id) : null, today: today(), on: 'site' });
-// The next free bug number, from the file names (a report with a broken front matter still holds its number).
-const nextBug = (list) => Math.max(0, ...list.map((b) => Number(/BUG-(\d+)/.exec(b.file.split(/[/\\]/).pop())[1]))) + 1;
+// The reports bugs() does not read, and the next free number over read and unread alike (#1347).
+const scan = () => scanBugs(root, resolve(root, opt.dir ?? 'qa/bugs'));
 
 // The generated files older than this qa-web writes.
 const older = () => Object.entries(VERSION).flatMap(([file, re]) => {
@@ -155,7 +156,8 @@ function init() {
   const mode = replaced?.length && existsSync(reqFile) ? parseRequirements(readFileSync(reqFile, 'utf8')).data.meta?.['bug-tests'] ?? 'own' : null;
   const elsewhere = mode === 'own' ? bugs().filter((b) => b.meta.status === 'open' && typeof b.meta.test === 'string' && !ownPlace(b.meta.test)).map((b) => b.meta.test) : [];
   const notes = elsewhere.length ? [`${elsewhere.length} open bug test${elsewhere.length === 1 ? ' is' : 's are'} outside qa/bugs/ (${elsewhere.slice(0, 3).join(', ')}${elsewhere.length > 3 ? ', …' : ''}). With \`bug-tests: own\` (the default) the bug run takes only qa/bugs/*.qa.ts, so ${elsewhere.length === 1 ? 'it runs' : 'they run'} only where the repo's own suite picks ${elsewhere.length === 1 ? 'it' : 'them'} up. For specs marked test.fail() in the repo's e2e folder, set \`bug-tests: expected-fail\` in the requirements front matter; or for each, ${MOVE}. \`qa.mjs run\` names any open bug whose test ran nowhere (run.notRun).`] : [];
-  return { written, ...(replaced && { replaced }), baseConfig: repoConfig(root), ...(notes.length && { notes }) };
+  const { skipped } = scan();
+  return { written, ...(replaced && { replaced }), baseConfig: repoConfig(root), ...(notes.length && { notes }), ...(skipped.length && { skipped }) };
 }
 
 function target(meta) {
@@ -371,7 +373,8 @@ function run() {
     const errors = [...(JSON.parse(readFileSync(main.results, 'utf8')).errors ?? []).map((e) => plainText(e.message ?? e.stack ?? '')), main.stderr].filter(Boolean).join('\n');
     const lines = [...new Set(errors.split('\n').map((l) => l.trim()).filter(Boolean))].slice(-8).join(' | ');
     const server = /webServer|\[WebServer\]/.test(errors) ? 'the web server did not start, so no test ran' : 'no test ran';
-    return { ok: false, ran: false, summary: `not run: ${server}${lines ? `. Last output: ${lines}` : ' (Playwright reported no error: check that the config finds tests)'}`, pr: where.pr ?? null, date: today(), exitCode: main.exitCode };
+    const { skipped } = scan();
+    return { ok: false, ran: false, ...(skipped.length && { skipped }), summary: `not run: ${server}${lines ? `. Last output: ${lines}` : ' (Playwright reported no error: check that the config finds tests)'}`, pr: where.pr ?? null, date: today(), exitCode: main.exitCode };
   }
   // An open bug whose test ran in neither run guards nothing: named in the run and the report, never dropped unseen
   // (#534). A run that only rewrites baselines runs no test of the suite.
@@ -405,7 +408,8 @@ function run() {
   // Each failed test's trace, to read before calling it a bug or a flake (an open bug's test failing at its check is
   // that bug, already reported).
   const traces = all.filter((t) => t.status === 'failed' && t.trace && !openBugFailure(t, known)).map(({ title, project, trace }) => ({ title, project, trace }));
-  return { ok: true, run: record, summary: count(all), ...(!update && { replayed: replayed(ctx.req.checks, main.tests) }), ...(traces.length && { traces }), ...(hint && { notes: [hint] }) };
+  const { skipped } = scan();
+  return { ok: true, ...(skipped.length && { skipped }), run: record, summary: count(all), ...(!update && { replayed: replayed(ctx.req.checks, main.tests) }), ...(traces.length && { traces }), ...(hint && { notes: [hint] }) };
 }
 
 // Why an open bug's test ran in no project, by where bug-tests: says bug tests live.
@@ -475,14 +479,20 @@ function report() {
   const tests = [...withoutTrace(read1(record.results), read1(record.noTraceResults), rerunFor.main), ...withoutTrace(read1(record.bugResults), read1(record.bugNoTraceResults), rerunFor.bugs).filter((t) => t.layer === 'bugs')];
   const read = (f) => (existsSync(join(out, f)) ? readFileSync(join(out, f), 'utf8') : '');
   const all = bugs();
-  const { body, attach, missing, full, warnings } = compose({ map: featureMap(), run: record, tests, criteria: requirements().checks, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), proposed: read('proposed.md'), history: history(), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync, changed: changedReports(), blob: blobBase(record.sha) });
+  // The reports not read go under the comment, with room kept for them inside GitHub's limit.
+  const { skipped } = scan();
+  const unread = skippedSection(skipped).map((l) => `${l}\n`).join('');
+  const composed = compose({ limit: COMMENT_LIMIT - unread.length, map: featureMap(), run: record, tests, criteria: requirements().checks, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), proposed: read('proposed.md'), history: history(), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync, changed: changedReports(), blob: blobBase(record.sha) });
+  const { attach, missing, warnings } = composed;
+  const body = composed.body + unread;
+  const full = composed.full && composed.full + unread;
   const file = join(out, 'comment.md');
   writeFileSync(file, body);
   // Over GitHub's limit the comment is shortened (#539); the whole report stays beside it, and an older one goes.
   const whole = join(out, 'report.md');
   if (full) writeFileSync(whole, full);
   else rmSync(whole, { force: true });
-  return { ok: true, comment: file, chars: body.length, ...(full && { fullReport: whole }), ...(warnings.length && { warnings }), attach, missingImages: missing, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), summary: count(tests), body };
+  return { ok: true, comment: file, chars: body.length, ...(full && { fullReport: whole }), ...(warnings.length && { warnings }), attach, missingImages: missing, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), ...(skipped.length && { skipped }), summary: count(tests), body };
 }
 
 const git = (...a) => spawnSync('git', a, { cwd: root, encoding: 'utf8' });
@@ -509,7 +519,7 @@ const commands = {
   requirements: () => { const r = requirements(); return { ok: !r.problems.length, ...r }; },
   // rerun: the line that runs a bug's test as qa-web does (its config, settings, sign-in and bug project), for a
   // developer's done-check; a bare `playwright test <file>`, even with `-c playwright.qa-web.config.mjs`, lacks them.
-  bugs: () => { const b = bugs(); return { ok: b.every((x) => !x.problems.length), next: `BUG-${nextBug(b)}`, bugs: b.map(({ file, meta, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(typeof meta.test === 'string' && !problems.some((p) => p.startsWith('test ')) && { rerun: `node ${shellQuote(SELF)} bug-test ${shellQuote(meta.test)}` }) })) }; },
+  bugs: () => { const b = bugs(); const { next, skipped } = scan(); return { ok: !skipped.length && b.every((x) => !x.problems.length), next: `BUG-${next}`, ...(skipped.length && { skipped }), bugs: b.map(({ file, meta, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(typeof meta.test === 'string' && !problems.some((p) => p.startsWith('test ')) && { rerun: `node ${shellQuote(SELF)} bug-test ${shellQuote(meta.test)}` }) })) }; },
   map: () => { const m = featureMap(); return { ok: !m.problems.length, ...m }; },
   init,
   target: () => target(existsSync(reqFile) ? requirements().meta : {}),

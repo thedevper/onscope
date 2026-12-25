@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
 import { takeSlot } from '../../scripts/lib/slot.mjs';
+import { REPORT_NAME, scanBugs, skippedSection } from '../../scripts/lib/skipped-bugs.mjs';
 import { addHistory, bugOutcome, count, markWatch, parseHistory, replayed, scenarioResult, testIds, trend, usedSessions } from './lib/suite.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -114,7 +115,7 @@ function bugs() {
   const dir = resolve(root, opt.dir ?? 'qa/bugs');
   if (!existsSync(dir)) return [];
   const seen = new Map();
-  return readdirSync(dir).filter((f) => /^BUG-\d+.*\.md$/.test(f)).sort((a, b) => num(a) - num(b) || a.localeCompare(b)).map((f) => {
+  return readdirSync(dir).filter((f) => REPORT_NAME.test(f)).sort((a, b) => num(a) - num(b) || a.localeCompare(b)).map((f) => {
     const { data, problems } = parseBug(readFileSync(join(dir, f), 'utf8'));
     const id = data.meta.id;
     if (id && id !== `BUG-${num(f)}`) problems.push(`id ${id} does not match the file name ${f}`);
@@ -130,7 +131,8 @@ function bugs() {
     return { file: join(dir, f), ...data, cli: typeof t === 'string' && isBugTest(t), testOk: problems.length === before, problems };
   });
 }
-const nextBug = (list) => Math.max(0, ...list.map((b) => num(basename(b.file)))) + 1;
+// The reports bugs() does not read, and the next free number over read and unread alike (#1347).
+const scan = () => scanBugs(root, resolve(root, opt.dir ?? 'qa/bugs'), resolve(root, BUG_DIR));
 
 function init() {
   const written = [];
@@ -377,7 +379,8 @@ async function run() {
   const record = { root, sha: commit(), pr: opt.pr, date: today(), node: process.version, checks, bugTests, badReports, orphans, cost: spent, summary };
   writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
   writeFileSync(historyFile, addHistory(history(), { date: record.date, sha: record.sha, pr: record.pr, ...summary, untested: replay.none.length, sessions: spent.sessions ?? 0 }).map((e) => JSON.stringify(e)).join('\n') + '\n');
-  return { ok: true, summary, replayed: replay, failing: [...checks.filter((t) => t.status !== 'passed').map(brief), ...bugTests.filter((b) => ['regressed', 'broken', 'resolved'].includes(b.outcome)).map((b) => ({ ...brief(b), bug: b.bug, outcome: b.outcome })), ...badReports], ...(orphans.length && { orphans }), cost: spent };
+  const { skipped } = scan();
+  return { ok: true, ...(skipped.length && { skipped }), summary, replayed: replay, failing: [...checks.filter((t) => t.status !== 'passed').map(brief), ...bugTests.filter((b) => ['regressed', 'broken', 'resolved'].includes(b.outcome)).map((b) => ({ ...brief(b), bug: b.bug, outcome: b.outcome })), ...badReports], ...(orphans.length && { orphans }), cost: spent };
 }
 
 // What a run's or a bug-test's JSON gives of one scenario's result.
@@ -449,9 +452,11 @@ function report() {
     }
   }
   for (const [f, title] of [['review.md', 'Against the requirements'], ['explore.md', 'Explored by hand'], ['proposed.md', 'Proposed criteria (for the requirements owner)']]) if (read(f)) lines.push('', `### ${title}`, '', read(f));
+  const { skipped } = scan();
+  lines.push(...skippedSection(skipped));
   const body = lines.join('\n') + '\n';
   writeFileSync(join(out, 'comment.md'), body);
-  return { ok: true, comment: join(out, 'comment.md'), summary: s, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), body };
+  return { ok: true, ...(skipped.length && { skipped }), comment: join(out, 'comment.md'), summary: s, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), body };
 }
 
 const commands = {
@@ -461,7 +466,8 @@ const commands = {
   },
   bugs: () => {
     const b = bugs();
-    return { ok: b.every((x) => !x.problems.length), next: `BUG-${nextBug(b)}`, bugs: b.map(({ file, meta, cli, testOk, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(cli && testOk && { rerun: rerunLine(meta.test) }) })) };
+    const { next, skipped } = scan();
+    return { ok: !skipped.length && b.every((x) => !x.problems.length), next: `BUG-${next}`, ...(skipped.length && { skipped }), bugs: b.map(({ file, meta, cli, testOk, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(cli && testOk && { rerun: rerunLine(meta.test) }) })) };
   },
   init,
   sandbox: handSandbox,

@@ -2,7 +2,7 @@
 // gives, the sandbox each scenario runs in, and the claude shim's session cap, with a fake `claude` on PATH.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from '../../helpers.mjs';
@@ -47,8 +47,22 @@ const fixTool = (env) => edit(env, 'bin/notes.mjs', "if (cmd === 'add') {", "if 
 test('the fixture: the kept check passes, the open bug is known, failed 0, an orphan bug test listed; run.json, history and the comment', () => {
   const env = setup();
   write(env, 'qa/cli/bugs/BUG-2-orphan.sh', '# qa: BUG-2\nexit 1\n');
+  // A report put beside the tests is not read, so the run and its comment name it (#1347).
+  write(env, 'qa/cli/bugs/BUG-3-misplaced.md', '');
   const r = qa(env, ['run', '--pr', '7']);
   assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.deepEqual(r.json.skipped.map((s) => s.file), ['qa/cli/bugs/BUG-3-misplaced.md']);
+  // A link loop among the reports costs the run nothing: it is named, and the results stand.
+  if (process.platform !== 'win32') {
+    symlinkSync('loop', join(env.root, 'qa', 'bugs', 'loop'));
+    const again = qa(env, ['run', '--pr', '7']);
+    assert.equal(again.code, 0, again.stdout + again.stderr);
+    assert.deepEqual(again.json.summary, r.json.summary);
+    assert.deepEqual(again.json.skipped.map((s) => s.file), ['qa/bugs/loop', 'qa/cli/bugs/BUG-3-misplaced.md']);
+    unlinkSync(join(env.root, 'qa', 'bugs', 'loop'));
+    rmSync(join(env.root, '.qa-cli', 'history.jsonl'));
+    qa(env, ['run', '--pr', '7']);
+  }
   assert.deepEqual(r.json.summary, { passed: 1, failed: 0, known: 1, resolved: 0, regressed: 0, broken: 0 });
   assert.deepEqual(r.json.replayed, { passed: ['AC1.1'], failing: ['AC1.2'], none: ['AC1.3'] });
   assert.deepEqual(r.json.failing, []);
@@ -67,6 +81,7 @@ test('the fixture: the kept check passes, the open bug is known, failed 0, an or
   assert.match(rep.json.body, /Rerun: `node <qa>\/scripts\/qa\.mjs cli bug-test qa\/cli\/bugs\/BUG-1-add-empty\.sh`/);
   assert.ok(!rep.json.body.includes(ROOT) && !rep.json.body.includes(env.dir), 'a PR comment names no folder of this machine');
   assert.doesNotMatch(rep.json.body, /Cost:/);
+  assert.match(rep.json.body, /### Bug reports not read\n[\s\S]*`qa\/cli\/bugs\/BUG-3-misplaced\.md`/);
   assert.equal(readFileSync(join(env.root, '.qa-cli', 'comment.md'), 'utf8'), rep.json.body);
 });
 

@@ -137,8 +137,11 @@ test('run: kept checks pass, the open bug is known, failed 0; the report says so
   const env = setup();
   const url = await api(t);
   const fail = { FAKE_HURL_FAIL: JSON.stringify({ [BUG_TEST]: 4 }) };
+  // A report put beside the tests is not read, so the run and its comment name it (#1347).
+  writeFileSync(join(env.root, 'qa', 'api', 'bugs', 'BUG-2-misplaced.md'), '');
   const r = await qa(env, ['run', '--url', url, '--pr', '7'], fail);
   assert.equal(r.code, 0, r.stdout);
+  assert.deepEqual(r.json.skipped.map((s) => s.file), ['qa/api/bugs/BUG-2-misplaced.md']);
   assert.deepEqual(r.json.summary, { passed: 1, failed: 0, known: 1, resolved: 0, regressed: 0, broken: 0 });
   assert.deepEqual(r.json.replayed, { passed: ['AC2.1'], failing: ['AC2.2'], none: ['AC1.1', 'AC1.2', 'AC2.3'] });
   assert.deepEqual(r.json.layers.breaking, { on: false, why: 'oasdiff is not installed' });
@@ -147,6 +150,7 @@ test('run: kept checks pass, the open bug is known, failed 0; the report says so
   assert.match(rep.json.body, /\*\*1 passed, 0 failed\*\*, 1 known bug still open/);
   assert.match(rep.json.body, /\| BUG-1 .* \| critical \| AC2\.2 \| still there \|/);
   assert.match(rep.json.body, /oasdiff is not installed/);
+  assert.match(rep.json.body, /### Bug reports not read\n[\s\S]*`qa\/api\/bugs\/BUG-2-misplaced\.md`/);
   assert.equal(readFileSync(join(env.root, '.qa-backend', 'comment.md'), 'utf8'), rep.json.body);
   // A report for another PR's run is refused.
   assert.equal((await qa(env, ['report', '--pr', '8'])).code, 1);

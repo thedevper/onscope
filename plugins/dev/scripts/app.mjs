@@ -6,7 +6,7 @@
 // Each prints JSON on stdout. check exits 0 when every step found passed, 1 when one failed (or a project file cannot be
 // read), 2 when the root has no stack it automates (Swift or Xcode, Gradle for Kotlin or Java, or no app project at
 // all) and nothing failed: those checks are run by hand, 3 when there is no test step or it ran no tests (nothing
-// proves the change). bugs exits 0. A wrong option exits 64.
+// proves the change). bugs exits 0, or 1 when it names a report it did not read (skipped). A wrong option exits 64.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,6 +18,8 @@ import { parseBug } from './lib/formats.mjs';
 import { pmEnv } from './lib/linked.mjs';
 import { pickBase } from './lib/base.mjs';
 import { takeSlot } from './lib/slot.mjs';
+// qa's copy too, for the same reason: it names the bug reports this reader does not read (#1347).
+import { REPORT_NAME, scanBugs } from './lib/skipped-bugs.mjs';
 
 const TAIL = 30;
 const read = (f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
@@ -272,7 +274,7 @@ export function marked(text, id) {
 
 function bugs(root, dir) {
   const at = resolve(root, dir);
-  const files = existsSync(at) && statSync(at).isDirectory() ? readdirSync(at).filter((f) => /^BUG-\d+.*\.md$/.test(f)).sort((a, b) => parseInt(a.slice(4)) - parseInt(b.slice(4))) : [];
+  const files = existsSync(at) && statSync(at).isDirectory() ? readdirSync(at).filter((f) => REPORT_NAME.test(f)).sort((a, b) => parseInt(a.slice(4)) - parseInt(b.slice(4))) : [];
   const list = [];
   const problems = [];
   for (const f of files) {
@@ -286,7 +288,9 @@ function bugs(root, dir) {
     if (bad.length) bug.problems = bad;
     list.push(bug);
   }
-  return done(0, { dir, open: list.filter((b) => b.status === 'open').length, bugs: list, problems });
+  // A report kept beside one surface's bug tests is left out too.
+  const { skipped } = scanBugs(root, at, ...['api', 'app', 'cli'].map((s) => join(root, 'qa', s, 'bugs')));
+  return done(skipped.length ? 1 : 0, { dir, open: list.filter((b) => b.status === 'open').length, bugs: list, problems, ...(skipped.length && { ok: false, skipped }) });
 }
 
 function done(code, value) {
