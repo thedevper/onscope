@@ -162,7 +162,7 @@ export function setup({ register = true, trust = true, master = true } = {}) {
   gitIn(repo, 'add', '.');
   gitIn(repo, 'commit', '-qm', 'init');
   // Run as from a shell in cmux's own terminal (the env such a shell had when read on 2026-11-09, cmux 0.65).
-  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, ...CMUX_OWN, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript'), npm_config_cache: join(home, 'npm-cache') };
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, ...CMUX_OWN, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_HEAVY_SLOTS: '0', ONSCOPE_OSASCRIPT: join(bin, 'osascript'), npm_config_cache: join(home, 'npm-cache') };
   // The owner accepted Claude Code's trust dialog for the repo once (CFG/.claude.json).
   if (trust) writeFileSync(join(cfg, '.claude.json'), JSON.stringify({ projects: { [realpathSync(repo)]: { hasTrustDialogAccepted: true } } }));
   if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(repo)] }));
