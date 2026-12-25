@@ -55,18 +55,66 @@ const WIN_SHELL = new RegExp(`^(${WIN_SHELLS})$`);
 const NAMES_WIN_SHELL = new RegExp(`\\b(${WIN_SHELLS})\\b`, 'i');
 // powershell -EncodedCommand (any start of the name, -ec too) hands it a script nobody can read here. Only its own options
 // count, up to -Command, -File or the first plain word: what follows is the script's (-c Get-Content x -Encoding UTF8).
-// A switch takes no value; any other option takes the next word.
+// A switch takes no value; any other option takes the next word. scriptAt: the index of that script's first word, or -1
+// for an encoded one. It reads no word past it, so a long text is not read again for each powershell in it.
 const PS_SWITCH = /^(?:no[a-z]*|sta|mta|l|login|i|interactive|h|help|\?)$/;
-function encoded(words) {
-  for (let i = 0; i < words.length; i++) {
-    const [, o, attached] = /^(?:--?|\/\/?)([a-z?]+)(:.*)?$/i.exec(words[i]) ?? [];
-    if (!o) return false;
+function scriptAt(words) {
+  let i = -1;
+  let value = false; // the next word is an option's value
+  let script = false; // the next word is the script
+  for (const w of words) {
+    i++;
+    if (script) return i;
+    if (value) {
+      value = false;
+      continue;
+    }
+    const [, o, attached] = /^(?:--?|\/\/?)([a-z?]+)(:.*)?$/i.exec(w) ?? [];
+    if (!o) return i;
     const n = o.toLowerCase();
-    if (n === 'ec' || 'encodedcommand'.startsWith(n)) return true;
-    if ('command'.startsWith(n) || 'file'.startsWith(n)) return false;
-    if (!PS_SWITCH.test(n) && !attached) i++;
+    if (n === 'ec' || 'encodedcommand'.startsWith(n)) return -1;
+    script = 'command'.startsWith(n) || 'file'.startsWith(n);
+    value = !script && !PS_SWITCH.test(n) && !attached;
   }
-  return false;
+  return i + 1;
+}
+const encoded = (words) => scriptAt(words) < 0;
+// The same for a powershell in a command's own place in a text: its first word, after a pipe, &, ; or a bracket, behind
+// cmd /c or start, in another PowerShell's script, in what echo hands to a pipe. One that is only an argument (winget
+// install powershell -e) is none. Quotes do not hide a separator, which can only refuse more.
+const PS = /^(powershell|pwsh)$/;
+const PS_WORD = /"[^"]*"|'[^']*'|[^\s"&|;(){}<`]+/g;
+const encodedIn = (s) => /powershell|pwsh/i.test(s) && [0, ...[...s.matchAll(/[&|;(){}<\n`]/g)].map((m) => m.index + 1)].some((i) => encodedAt(s.slice(i)));
+function encodedAt(s) {
+  const m = /^[\s@]*(?:"(?="[^"\s]))?(?:"([^"]*)"|'([^']*)'|([^\s&|;(){}<`]+))/.exec(s);
+  if (!m) return false;
+  const quoted = m[1] ?? m[2] ?? '';
+  if (/\s/.test(quoted) && encodedAt(quoted)) return true; // a whole command in quotes
+  const name = progName((quoted || (m[3] ?? '')).replace(/['"]/g, ''));
+  const rest = s.slice(m[0].length);
+  const after = (re) => {
+    const r = re.exec(rest);
+    return Boolean(r) && encodedAt(rest.slice(r[0].length));
+  };
+  if (PS.test(name)) {
+    let at = 0;
+    const words = function* () {
+      for (const w of rest.matchAll(PS_WORD)) {
+        at = w.index;
+        yield w[0].replace(/['"]/g, '');
+      }
+    };
+    return encoded(words()) || encodedAt(rest.slice(at));
+  }
+  if (name === 'cmd') return after(/^(?:\s+\/{1,2}(?![ckr])\S+)*\s+\/{1,2}[ckr]/i);
+  // start ["title"] [options] program: its first quoted word is the title.
+  if (name === 'start') return after(/^(?:\s+\/{1,2}(?:(?:d|affinity|node|machine)\s+(?:"[^"]*"|\S+)|\S+))*(?:\s+"[^"]*"(?=\s))?(?:\s+\/{1,2}(?:(?:d|affinity|node|machine)\s+(?:"[^"]*"|\S+)|\S+))*/i);
+  if (name === 'wmic') return after(/^.*?\bcreate\s+(?:commandline\s*=\s*)?/i);
+  if (/^(?:call|do|else)$/.test(name)) return encodedAt(rest);
+  // What stands behind the condition of cmd's if, or in the words echo hands on, is found by its name alone.
+  if (name !== 'if' && !(/^(?:echo|printf)$/.test(name) && rest.includes('|'))) return false;
+  const words = /^[^&|;(){}<\n`]*/.exec(rest)[0].split(/[\s"'@]+/);
+  return words.some((t, i) => PS.test(progName(t)) && encoded(words.slice(i + 1)));
 }
 // What ends a process. taskkill, tskill and stop-process count anywhere in the text; kill, spps and terminate only as a word
 // of their own or a method (.Kill()), not as a part of a file name, a script's name or a URL (npm run kill-port,
@@ -478,7 +526,7 @@ export function killCommands(line, named = mentions(line)) {
     if (/^(for|select|case|break|continue)$/.test(name) || CLOSES.test(name)) continue;
     // Its script may also come from a pipe, a here-document or a file: then a kill word anywhere on the line counts.
     const words = w.map((x) => x.t);
-    if (WIN && WIN_SHELL.test(name) && ([words.join(' '), raw, ...(fed ? [line, unquote(line)] : [])].some(winKills) || name === 'tskill' || (/^(powershell|pwsh)$/.test(name) && encoded(words.slice(1))))) out.push({ ...unreadable(raw), win: true });
+    if (WIN && WIN_SHELL.test(name) && ([words.join(' '), raw, ...(fed ? [line, unquote(line)] : [])].some((s) => winKills(s) || encodedIn(s)) || name === 'tskill' || (/^(powershell|pwsh)$/.test(name) && encoded(words.slice(1))))) out.push({ ...unreadable(raw), win: true });
     else if (name === 'pkill' || name === 'killall' || (WIN && name === 'taskkill')) {
       out.push(w.slice(1).some(expands) ? unreadable(raw) : { prog: name, args: w.slice(1).map((x) => x.t) });
     } else if (isShell(name)) {

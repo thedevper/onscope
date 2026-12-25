@@ -93,7 +93,7 @@ export function checkMark(check: string): '⏳' | '✅' | '⚠️' {
   return '⏳'
 }
 
-type Fs = Pick<EngineInterface, 'fs' | 'env'>
+type Fs = Pick<EngineInterface, 'fs' | 'env' | 'plugin'>
 
 function list($: Fs, dir: string) {
   return $.fs.list(dir).catch(() => [])

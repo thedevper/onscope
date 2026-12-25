@@ -257,7 +257,7 @@ test('a band draw does not wait on its reads; the band comes when they answer', 
 // Mirrors tests/paths.test.mjs: dataDir() is <config dir>/onscope, the config dir being
 // CLAUDE_CONFIG_DIR, else three levels above a CLAUDE_PLUGIN_DATA shaped <config>/plugins/data/<id>,
 // else HOME/.claude; an empty value falls through.
-const envOf = (env: Record<string, string>) => ({ env: { get: async (name: string) => env[name] } }) as unknown as Parameters<typeof dataDir>[0]
+const envOf = (env: Record<string, string>) => ({ plugin: { root: '/plugin' }, env: { get: async (name: string) => env[name] } }) as unknown as Parameters<typeof dataDir>[0]
 
 test('dataDir: CLAUDE_CONFIG_DIR wins over HOME and CLAUDE_PLUGIN_DATA', async () => {
   const $env = envOf({ HOME: '/home/someone', CLAUDE_CONFIG_DIR: '/cfg', CLAUDE_PLUGIN_DATA: '/elsewhere/plugins/data/onscope-x' })

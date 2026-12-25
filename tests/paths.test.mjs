@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { ROOT, tempDir } from './helpers.mjs';
+import { endChild, ROOT, tempDir } from './helpers.mjs';
+import { writeText } from '../skills/map/scripts/store.mjs';
 
 const WIN = process.platform === 'win32';
 const PATHS = JSON.stringify(pathToFileURL(join(ROOT, 'scripts/lib/paths.mjs')).href); // a URL: import() takes no C:\ path
@@ -121,4 +124,22 @@ test('with no usable HOME and no passwd entry, a clear error, not a raw system e
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /no usable home folder: set HOME or CLAUDE_CONFIG_DIR/);
   assert.doesNotMatch(res.stderr, /uv_os_get_passwd/);
+});
+
+// Windows refuses to rename over a file another process holds open, even for a read (tests/io.test.mjs has the JSON files').
+test('a map file saves while other processes read it over and over', async () => {
+  const dir = tempDir();
+  const file = join(dir, 'thread.md');
+  writeText(file, 'n 0');
+  const loop = `const { readFileSync } = require('node:fs'); process.stdout.write('up'); for (;;) readFileSync(process.argv[1], 'utf8');`;
+  const readers = [1, 2].map(() => spawn(process.execPath, ['-e', loop, file], { stdio: ['ignore', 'pipe', 'inherit'] }));
+  try {
+    await Promise.all(readers.map((r) => once(r.stdout, 'data')));
+    for (let n = 1; n <= 300; n++) writeText(file, `n ${n}`);
+    assert.equal(readFileSync(file, 'utf8'), 'n 300');
+    assert.deepEqual(readers.map((r) => r.exitCode), [null, null]);
+    assert.deepEqual(readdirSync(dir), ['thread.md']);
+  } finally {
+    await Promise.all(readers.map((r) => endChild(r)));
+  }
 });

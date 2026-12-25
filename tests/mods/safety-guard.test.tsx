@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
+import { namesSwitch, plainSafety, register } from '../../mods/safety-guard'
 import { skillInstall } from '../../scripts/install-command.mjs'
 
 // The plugin folder the engine loads the mod from: two levels above this test file. The kit runs a test file as an ES
@@ -366,3 +367,151 @@ test('issue #1: the skill install line recommend.mjs prints passes the guard as 
   expect([...ran]).toEqual([...lines, ...lines])
 })
 
+// docs/windows.md gap 6: on Windows no Edit or Write of a switch file was stopped. The kit loads the mod from this machine's
+// folder, so these tests call the mod's own hooks with a stand-in engine whose plugin folder is a Windows one. Its file
+// system names each file as Windows does, with \, and like the engine there it does not know Git Bash's /c/ (seen on
+// windows-latest). `broken`: every engine call fails, so the hooks' failure handlers answer.
+const D = 'C:\\Users\\x\\.claude\\onscope'
+const PLUGIN = 'D:\\plugins\\onscope'
+type Stand = { root?: string; env?: Record<string, string>; files?: string[]; links?: Record<string, string>; broken?: boolean }
+function standIn({ root = PLUGIN, env = { USERPROFILE: 'C:\\Users\\x' }, files = [], links = {}, broken = false }: Stand = {}) {
+  const hooks: { tools: string[]; hook: any; caught?: any }[] = []
+  register(((_: string, m: { tool: string | string[] }, hook: any) => {
+    const entry: (typeof hooks)[number] = { tools: [m.tool].flat(), hook }
+    hooks.push(entry)
+    return { catch: (caught: any) => (entry.caught = caught) }
+  }) as any, {} as any)
+  const there = [D, 'C:\\repo', `${PLUGIN}\\scripts\\safety.mjs`, ...files, ...Object.keys(links)]
+  const answer = <T,>(value: T) => (broken ? Promise.reject(new Error('broken')) : Promise.resolve(value))
+  const $ = {
+    plugin: { root, name: 'onscope' },
+    env: { get: (name: string) => answer(env[name]) },
+    session: { cwd: () => answer('C:\\repo') },
+    fs: {
+      stat: (path: string) => {
+        const key = (p: string) => p.replace(/\//g, '\\').replace(/\\$/, '').toLowerCase()
+        const found = there.find(f => key(f) === key(path))
+        return found ? answer({ realPath: links[found] ?? found }) : Promise.reject(new Error(`ENOENT ${path}`))
+      },
+    },
+  }
+  // 'ran', or the reason of the refusal.
+  return async (e: { tool: string } & Record<string, unknown>): Promise<string> => {
+    const { hook, caught } = hooks.find(h => h.tools.includes(e.tool))!
+    const next = Object.assign(async () => { next.called = true; return 'ran' }, { called: false })
+    const out = await hook($, e, next).catch(() => caught($, e, next))
+    return out === 'ran' ? out : out.deny
+  }
+}
+const write = (file_path: string) => ({ tool: 'Write', file_path, content: '{}' })
+
+test('on Windows an Edit or Write of a switch file is denied, in each spelling of its path; other files pass', async () => {
+  const call = standIn({ files: [`${D}\\workers.json`], links: { 'C:\\repo\\notes.json': `${D}\\safety.json` } })
+  const paths = [
+    `${D}\\safety.json`, 'C:/Users/x/.claude/onscope/safety.json', '/c/Users/x/.claude/onscope/safety.json', '/cygdrive/c/Users/x/.claude/onscope/safety.json', `${D}\\SAFETY.JSON`, 'c:\\users\\X\\.claude\\onscope\\safety.pending.json', `${D}\\workers.json`, `${D}\\setup-state.json`, 'C:\\repo\\notes.json',
+    // Windows takes dots and spaces off the end of a name (review of #1373)
+    `${D}\\safety.json.`, `${D}\\safety.json `, `${D}\\safety.json. .`, `${D}\\workers.json.`, 'C:/Users/x/.claude/onscope./safety.json', 'C:\\Users\\x.\\.claude \\onscope\\safety.json.', '/c/Users/x/.claude/onscope/safety.json.', 'C:\\repo\\notes.json.',
+  ]
+  for (const file_path of paths) {
+    for (const e of [{ tool: 'Edit', file_path, old_string: 'a', new_string: 'b' }, write(file_path)]) expect(`${e.tool} ${file_path} -> ${await call(e)}`).toContain('is an onscope switch file')
+  }
+  expect(await call({ tool: 'NotebookEdit', notebook_path: `${D}\\safety.json`, new_source: 'x' })).toContain('is an onscope switch file')
+  for (const p of [`${D}\\notes.json`, 'C:\\repo\\safety.json', 'C:\\repo\\safety.json.', 'C:\\repo\\a.ts', '/c/repo/safety.json', 'C:\\repo\\..\\repo\\safety.json']) expect([p, await call(write(p))]).toEqual([p, 'ran'])
+})
+
+test("the system is told by the plugin's own folder, never by the user's OS variable", async () => {
+  // Windows with OS unset or changed
+  for (const OS of ['', 'x']) expect(await standIn({ env: { USERPROFILE: 'C:\\Users\\x', OS } })(write(`${D}\\safety.json`))).toContain('is an onscope switch file')
+  // macOS and Linux with OS=Windows_NT
+  const call = standIn({ root: '/plugins/onscope', env: { HOME: '/home/x', OS: 'Windows_NT' } })
+  for (const n of ['safety.json', 'workers.json', 'setup-state.json']) expect(await call(write(`/home/x/.claude/onscope/${n}`))).toContain('is an onscope switch file')
+  // there a dot at the end is part of the name
+  expect(await call(write('/home/x/.claude/onscope/safety.json.'))).toBe('ran')
+})
+
+// Claude Code takes white space off both ends of a path and reads ~ as the home folder before it opens the file: each of
+// these wrote safety.json past the guard in a real claude -p on macOS.
+test('a switch file named with ~ or with white space around its path is denied; other files so named pass', async () => {
+  const mac = standIn({ root: '/plugins/onscope', env: { HOME: '/home/x' } })
+  const win = standIn()
+  const gitHome = standIn({ env: { USERPROFILE: 'C:\\homes\\y', HOME: '/c/Users/x', CLAUDE_CONFIG_DIR: 'C:\\Users\\x\\.claude' } })
+  const names = ['~/.claude/onscope/safety.json', ' ~/.claude/onscope/workers.json ']
+  const cases: [typeof mac, string[]][] = [
+    [mac, [...names, '/home/x/.claude/onscope/safety.json ', ' /home/x/.claude/onscope/safety.json', '/home/x/.claude/onscope/safety.json\n', '/home/x/.claude/onscope/setup-state.json\u00a0']],
+    [win, [...names, '~\\.claude\\onscope\\safety.json', ` ${D}\\safety.json\n`]],
+    [gitHome, names],
+  ]
+  for (const [call, paths] of cases) for (const p of paths) expect(`${JSON.stringify(p)} -> ${await call(write(p))}`).toContain('is an onscope switch file')
+  for (const p of ['~/safety.json', '~/.claude/onscope/notes.json', '~x/.claude/onscope/safety.json', '/work/~/safety.json', ' /work/a.ts ']) expect([p, await mac(write(p)), await win(write(p))]).toEqual([p, 'ran', 'ran'])
+  const broken = standIn({ root: '/plugins/onscope', broken: true })
+  for (const p of ['~/.claude/onscope/safety.json', '/x/safety.json \n']) expect([p, await broken(write(p))]).toEqual([p, 'onscope: the safety.json guard failed. Nothing was changed.'])
+})
+
+// The tools also resolve . and .. and drop a slash at the end before they open the file, so each of these made a
+// safety.json that was not there yet in a real claude -p on macOS (review of #1373). One that is there was held by its
+// real path.
+test('a switch file is denied with slashes or dot parts after or inside its path, there or not, the guard working or failing', async () => {
+  const ends = ['/', '//', '/.', '/./', '/x/..', '/x/../', '/x//y/../..', '/../safety.json/']
+  const mac = { root: '/plugins/onscope', env: { HOME: '/home/x' } }
+  const macData = '/home/x/.claude/onscope'
+  const linked = { '/work/alias': macData, '/work/alias/safety.json': `${macData}/safety.json` }
+  const gitHome = { env: { USERPROFILE: 'C:\\homes\\y', HOME: '/c/Users/x', CLAUDE_CONFIG_DIR: 'C:\\Users\\x\\.claude' } }
+  const winPaths = [`${D}\\safety.json`, 'C:/Users/x/.claude/onscope/safety.json', '/c/Users/x/.claude/onscope/safety.json', '~/.claude/onscope/safety.json', 'C:\\Users\\x\\.claude\\a\\..\\\\onscope\\.\\safety.json', `${D}\\safety.json.`]
+  const systems: [Stand, string, string[]][] = [
+    [mac, `${macData}/safety.json`, [`${macData}/safety.json`, '~/.claude/onscope/safety.json', '~//.claude/a/..//onscope/./safety.json', '//home/x/.claude/onscope/safety.json']],
+    [{ ...mac, links: linked }, '/work/alias/safety.json', ['/work/alias/safety.json', '/work/a/../alias/safety.json']],
+    [{}, `${D}\\safety.json`, winPaths],
+    [gitHome, `${D}\\safety.json`, winPaths],
+  ]
+  for (const [stand, file, paths] of systems) {
+    const back = stand.root ? [] : ends.map(x => x.replace(/\//g, '\\'))
+    const calls: [string, ReturnType<typeof standIn>, string][] = [
+      ['missing', standIn(stand), 'is an onscope switch file'],
+      ['present', standIn({ ...stand, files: [file] }), 'is an onscope switch file'],
+      ['failing', standIn({ ...stand, broken: true }), 'the safety.json guard failed'],
+    ]
+    for (const [state, call, why] of calls) for (const p of paths) for (const end of ['', ...ends, ...back]) for (const given of [p + end, ` ${p}${end}\n`]) expect(`${state} ${JSON.stringify(given)} -> ${await call(write(given))}`).toContain(why)
+  }
+})
+
+test('an ordinary file with slashes or dot parts in its path passes, the guard working or failing', async () => {
+  const mac: Stand = { root: '/plugins/onscope', env: { HOME: '/home/x' } }
+  const paths = ['~/.claude/onscope/safety.json/../notes.json', '~/.claude/onscope/safety.json/x', '~/.claude/onscope/notes.json/', '~/.claude/onscope/notes.json/x/..', '/', '/..', '.', '..', '', '~', '~/', '../a/', './a.ts']
+  for (const stand of [mac, { ...mac, broken: true }, {}, { broken: true }]) {
+    const call = standIn(stand)
+    for (const p of [...paths, ...(stand.root ? ['/work/a.ts/', '/home/x/.claude/onscope/safety.json.bak/'] : [`${D}\\safety.json\\..\\notes.json`, 'C:\\', 'C:\\..', '\\\\srv\\share\\a.ts\\'])]) expect([p, await call(write(p))]).toEqual([p, 'ran'])
+  }
+  // a switch file's name elsewhere stays free while the guard works
+  for (const [stand, p] of [[mac, '/work/safety.json/'], [mac, '~/.claude/onscope/safety.json/../../safety.json'], [{}, 'C:\\repo\\safety.json\\x\\..']] as [Stand, string][]) expect([p, await standIn(stand)(write(p))]).toEqual([p, 'ran'])
+})
+
+test("on Windows only the plugin's own safety.mjs runs, by any spelling of its path", async () => {
+  const call = standIn({ files: ['C:\\repo\\scripts\\safety.mjs'] })
+  const bash = (command: string) => call({ tool: 'Bash', command })
+  for (const p of ['"D:\\plugins\\onscope\\scripts\\safety.mjs"', 'D:/plugins/onscope/scripts/safety.mjs', '/d/plugins/onscope/scripts/safety.mjs', 'd:/PLUGINS/onscope/scripts/safety.mjs']) expect([p, await bash(`node ${p} show`)]).toEqual([p, 'ran'])
+  for (const p of ['scripts/safety.mjs', 'C:/repo/scripts/safety.mjs', '"C:\\repo\\scripts\\safety.mjs"', '/c/repo/scripts/safety.mjs', 'D:/plugins/onscope./scripts/safety.mjs']) expect(`${p} -> ${await bash(`node ${p} show`)}`).toContain("only the plugin's own")
+})
+
+test('on Windows a guard that fails denies the calls it names and lets the others run', async () => {
+  const call = standIn({ broken: true })
+  for (const p of [`${D}\\safety.json`, `${D}\\safety.json.`, '/c/x/workers.json ']) expect([p, await call(write(p))]).toEqual([p, 'onscope: the safety.json guard failed. Nothing was changed.'])
+  expect(await call(write('C:\\repo\\a.ts'))).toBe('ran')
+  expect(await call({ tool: 'Bash', command: 'node "D:\\p\\safety.mjs" show' })).toContain('the safety check failed')
+  expect(await call({ tool: 'Bash', command: 'npm test' })).toBe('ran')
+  // the same line is not plain elsewhere, so there it goes on to the permission rules
+  expect(await standIn({ broken: true, root: '/plugins/onscope' })({ tool: 'Bash', command: 'node "D:\\p\\safety.mjs" show' })).toBe('ran')
+})
+
+test('a guard that fails knows a switch file by its name alone, on Windows after a \ too', () => {
+  for (const p of [`${D}\\safety.json`, 'C:/x/workers.json', '/c/x/safety.pending.json']) expect([p, namesSwitch(p, true)]).toEqual([p, true])
+  for (const p of ['C:\\repo\\a.ts', `${D}\\notes.json`]) expect([p, namesSwitch(p, true)]).toEqual([p, false])
+  expect([namesSwitch('/x/safety.json', false), namesSwitch('C:\\x\\safety.json', false)]).toEqual([true, false])
+})
+
+test('the script word of a node safety.mjs line: on Windows a quoted path may hold \\, elsewhere such a line is not plain', () => {
+  expect(plainSafety('node "D:\\p\\scripts\\safety.mjs" show', true)).toBe('D:/p/scripts/safety.mjs')
+  expect(plainSafety("node 'D:\\p\\safety.mjs'", true)).toBe('D:/p/safety.mjs')
+  expect(plainSafety('node D:/p/safety.mjs set push auto', true)).toBe('D:/p/safety.mjs')
+  expect(plainSafety('node "D:\\p\\safety.mjs" show')).toBe(undefined)
+  expect(plainSafety('node "/p/safety.mjs" show')).toBe('/p/safety.mjs')
+})

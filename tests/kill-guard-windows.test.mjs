@@ -17,9 +17,9 @@ const onlyWin = { skip: !WIN && 'needs Windows' };
 // The rule each line is refused under on Windows, or null.
 function rules(lines) {
   const url = pathToFileURL(join(ROOT, 'scripts', 'kill-guard.mjs')).href;
-  const code = `const { checkWhy } = await import(${JSON.stringify(url)}); console.log(JSON.stringify(JSON.parse(process.argv[1]).map((l) => checkWhy(l).rule ?? null)))`;
-  const r = spawnSync(process.execPath, [...AS_WINDOWS, '--input-type=module', '-e', code, JSON.stringify(lines)], { encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
+  const code = `import { readFileSync } from 'node:fs'; const { checkWhy } = await import(${JSON.stringify(url)}); console.log(JSON.stringify(JSON.parse(readFileSync(0, 'utf8')).map((l) => checkWhy(l).rule ?? null)))`;
+  const r = spawnSync(process.execPath, [...AS_WINDOWS, '--input-type=module', '-e', code], { input: JSON.stringify(lines), encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r.status, 0, r.stderr || String(r.error));
   return JSON.parse(r.stdout);
 }
 
@@ -38,6 +38,13 @@ test('a kill by name, or in a language the guard does not read, is refused', () 
     'cmd //c taskkill/F/IM node.exe', 'cmd //c "@taskkill /F /IM node.exe"', 'cmd //c "echo x & taskkill>nul /F /IM node.exe"', 'powershell -c "Microsoft.PowerShell.Management\\Stop-Process -Name node"',
     'powershell -c "$x=kill 12"', 'powershell -c "kill>x 12"', 'cmd //c "@kill 12"', 'wmic process where processid=12 delete/nointeractive', 'powershell -NoProfile -ExecutionPolicy Bypass -enc AAAA', 'powershell /e AAAA', "'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -enc AAAA",
     'powershell -c "Get-Process node | %{ kill $_ }"', 'powershell -c "1;kill 12"', "cmd //c 'C:\\Windows\\System32\\taskkill.exe /IM node.exe'", "X=powershell; $X -c 'kill 12'",
+    // an encoded script behind another shell or launcher (review of #1367)
+    'cmd //c powershell -EncodedCommand AAAA', 'start powershell -enc AAAA', 'cmd //c "powershell -enc AAAA"', "cmd /c 'dir&powershell.exe /ec AAAA'", 'start "" /wait pwsh -NoProfile -e AAAA', 'cmd //c start powershell -enc AAAA', "cmd //c '\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -enc AAAA'",
+    'cd x &&\ncmd //c \\\npowershell -enc AAAA', "sh -c 'cmd //c powershell -enc AAAA'", "cmd //c p'o'wershell -enc AAAA", 'echo powershell -enc AAAA | cmd', 'cmd <<EOF\npowershell -enc AAAA\nEOF', 'powershell -c "powershell -enc AAAA"', 'powershell -c "& { pwsh -ec AAAA }"', 'wmic process call create "powershell -enc AAAA"',
+    'cmd //d //s //c "cd x && powershell -enc AAAA"', 'cmd //c "dir | pwsh -enc AAAA"', 'cmd //c "call powershell -enc AAAA"', 'cmd //c "@powershell -enc AAAA"', 'cmd //c "if exist x powershell -enc AAAA"', 'cmd //c "for %i in (1) do powershell -enc AAAA"', 'start "my title" //d "C:\\my dir" pwsh -enc AAAA', "cmd //c 'start \"\" \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -enc AAAA'",
+    "powershell -c \"& 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -enc AAAA\"", 'powershell -NoProfile "powershell -enc AAAA"', 'powershell -NoProfile -Command cmd /c powershell -enc AAAA', "cmd <<< 'powershell -enc AAAA'", "printf '%s' 'powershell -enc AAAA' | cmd", 'cmd //c cmd //c powershell -enc AAAA', 'cmd //c "powershell -ExecutionPolicy Bypass -WorkingDirectory \\"C:\\a (b)\\" -enc AAAA"',
+    // an option's value in single quotes, with a space (review of #1373)
+    `powershell -c "powershell -WorkingDirectory 'C:\\a b' -enc AAAA"`, `cmd //c "powershell -ExecutionPolicy 'Bypass' -WorkingDirectory 'C:\\a (b)' -enc AAAA"`,
     'pkill -f no-such-process-anywhere', // the by-name refusal itself: a match of nothing is refused too
   ];
   const got = rules(lines);
@@ -54,9 +61,19 @@ test('a kill by pid is read inside a shell named with .exe', () => {
 
 test('a line that ends no process runs', () => {
   const lines = ['git commit -m "stop using taskkill /IM"', 'grep -rn taskkill scripts', 'echo Stop-Process', 'powershell -c "Get-Process node"', 'cmd //c dir', 'wmic process get name', 'tasklist //FI "IMAGENAME eq node.exe"', 'npm start', 'npm start; kill 12', 'powershell -c Get-Content log.txt -Encoding UTF8', 'powershell -c docker run -e FOO=1 img', 'pwsh -c dotnet test -e X=1', 'powershell -c docker -e FOO=1', 'powershell -File x.ps1 -e a','powershell -c robocopy a b /e', 'cmd //c robocopy a b /e',
+    'cmd //c powershell -c Get-Content log.txt -Encoding UTF8', 'start powershell -NoExit -File x.ps1 -e a', 'cmd //c "powershell -ep Bypass -File x.ps1"', 'cmd //c where powershell', 'powershell -c "Get-Command powershell -ErrorAction SilentlyContinue"', 'cmd //c node powershell.test.mjs -e x', 'git commit -m "cmd //c powershell -enc AAAA"', 'cmd //c dir; echo powershell -enc AAAA',
+    // a powershell that is only an argument (review of #1373)
+    'cmd //c winget install powershell -e', 'cmd //c xcopy powershell /e /i dest', 'git log --grep powershell -E | cmd //c more', `cmd //c "gh pr comment 1 --body 'powershell -enc is refused'"`, 'cmd //c "choco install powershell -e & dir"', 'start notepad powershell -e', 'powershell -c "winget install powershell -e"', 'cmd //c "echo powershell -enc AAAA"', 'cmd //c "if exist powershell xcopy a b /e"',
+    `powershell -c "powershell -WorkingDirectory 'C:\\a b' -File x.ps1 -e a"`, `powershell -c "powershell -WorkingDirectory 'C:\\a -enc b' -File x.ps1"`,
     'cmd //c npm run kill-port', 'powershell -c "npm run kill-port"', 'powershell -File scripts/kill-port.ps1', 'powershell -ep Bypass -File x.ps1 -Encoding a', 'start http://localhost:3000/kill', 'cmd //c "type docs\\kill"', '"$NODE" x.js & start http://localhost:3000; kill 12', 'wmic process get name; echo delete',
     'echo hi | powershell -', 'powershell -ExecutionPolicy Bypass -File x.ps1', 'cmd //c dir; kill 12', 'node --test tests/taskkill.test.mjs', 'ls skills/kill'];
   assert.deepEqual(rules(lines), lines.map(() => null));
+});
+
+// Each powershell in a text was once read to the end of it: 5,000 lines took over a minute, past the hook's 15 s.
+test('a long text that names powershell on every line is read in time', () => {
+  const many = (l) => `cmd <<EOF\n${`${l}\n`.repeat(2500)}EOF\ngit log -E`;
+  assert.deepEqual(rules(['echo powershell a |', 'if powershell a', 'powershell a', 'cmd /c start powershell a'].map(many)), [null, null, null, null]);
 });
 
 test('taskkill words: only /PID, /F and /T are read', () => {
@@ -107,7 +124,13 @@ test('on Windows a claude is refused by pid and in a tree, an own process is not
   const parent = spawn(process.execPath, ['-e', `const c = require('child_process').spawn(${JSON.stringify(exe)}, ['-e', ${JSON.stringify(keep)}], { stdio: ['pipe', 'ignore', 'ignore'] }); c.on('spawn', () => console.log(c.pid)); ${keep}`], { stdio: ['pipe', 'pipe', 'ignore'] });
   try {
     await new Promise((done) => parent.stdout.once('data', done));
-    for (const c of [`taskkill //F //PID ${claude.pid}`, `taskkill.exe /pid ${own.pid} /pid ${claude.pid}`, `kill -f ${claude.pid}`, `/usr/bin/kill.exe -f ${claude.pid}`, `kill ${claude.pid + 4194304}`, `taskkill //T //PID ${parent.pid}`]) assert.match(reason(c), /is a claude process/, c);
+    // The first read of the process list on a machine just started took more than the guard's 9 s on 2 of 6 busy runners:
+    // the guard then refuses, with another reason than the one tested here. So that first read is done before.
+    assert.equal(spawnSync('powershell.exe', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | Out-Null'], { stdio: 'ignore' }).status, 0);
+    for (const c of [`taskkill //F //PID ${claude.pid}`, `taskkill.exe /pid ${own.pid} /pid ${claude.pid}`, `kill -f ${claude.pid}`, `/usr/bin/kill.exe -f ${claude.pid}`, `kill ${claude.pid + 4194304}`, `taskkill //T //PID ${parent.pid}`]) {
+      const why = reason(c);
+      assert.match(why, /is a claude process/, `${c}: ${why || 'let through'}`);
+    }
     assert.match(reason('taskkill //F //PID 4'), /owner cannot be read|another user/);
     assert.match(reason('taskkill //IM node.exe'), /never by name/);
     assert.match(reason('powershell -c "Stop-Process -Name node"'), /cannot read/);

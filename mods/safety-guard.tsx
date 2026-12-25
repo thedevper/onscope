@@ -18,6 +18,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import { bare, base, commands, interpDelete, readings, segments, switchDeny } from '../scripts/delete-match.mjs'
 import { dataDir } from './lib/paths'
+import { isWin, toolPath, winSlash } from './lib/win-path.mjs'
 
 // The matcher lives in scripts/delete-match.mjs; mods/lib/requests.ts still reads these from here.
 export { bare, INTERP, readings, segments } from '../scripts/delete-match.mjs'
@@ -28,19 +29,35 @@ export { bare, INTERP, readings, segments } from '../scripts/delete-match.mjs'
 // push ask migration, safety migratePushAsk(), trust it to say which settings entries are onscope's to remove).
 const SAFETY_NAME = /^(safety\.[\w.]*json|workers\.json|setup-state\.json)$/i
 
+// Whether a path's own name is a switch file's, for when the guard fails before it can read the folder.
+export const namesSwitch = (path: string, win: boolean) => SAFETY_NAME.test(base(toolPath(path, win)))
+
 type Word = { t: string; dyn: boolean }
 
 // Path checks for the safety.json guard. Compares fold case: on a case-insensitive volume a
 // stat may keep the spelling's case, and over-guarding a same-named file elsewhere costs nothing.
+// A real path of Windows comes back with / between its parts, as dataDir() gives the data folder.
 async function real($: EngineInterface, path: string): Promise<string | undefined> {
-  return (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath
+  const found = (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath
+  return found && isWin(found) ? winSlash(found) : found
 }
 // Denied when the file's own folder is the data folder (even if the file is a link elsewhere) or
 // the file resolves to a switch file there.
-async function isSafetyFile($: EngineInterface, data: string | undefined, path: string): Promise<string | undefined> {
+async function isSafetyFile($: EngineInterface, data: string | undefined, given: string): Promise<string | undefined> {
+  if (!data) return undefined
+  const win = isWin(data)
+  // ~ is the home folder to the tool. On Windows HOME may name another one than USERPROFILE: each is tried.
+  const homes = [await $.env.get('HOME'), win ? await $.env.get('USERPROFILE') : undefined]
+  for (const path of new Set(homes.map(home => toolPath(given, win, home)))) {
+    const found = await switchFileAt($, data, path)
+    if (found) return found
+  }
+  return undefined
+}
+// The same for one path from toolPath().
+async function switchFileAt($: EngineInterface, data: string, path: string): Promise<string | undefined> {
   const cut = path.lastIndexOf('/')
   const name = path.slice(cut + 1)
-  if (!data) return undefined
   const own = await real($, path)
   // The resolved name counts too (#926): a link named notes.json to safety.json is that switch file.
   const ownName = own?.slice(own.lastIndexOf('/') + 1)
@@ -55,8 +72,9 @@ async function isSafetyFile($: EngineInterface, data: string | undefined, path: 
 
 // The script word of the one plain form `node <path>/safety.mjs …` (which the native ask rule
 // `Bash(node *safety.mjs* set *)` matches), or undefined. The hook then allows it only when that
-// path is the plugin's own scripts/safety.mjs by real path.
-export function plainSafety(command: string): string | undefined {
+// path is the plugin's own scripts/safety.mjs by real path. On Windows a quoted path may hold \ too.
+export function plainSafety(typed: string, win = false): string | undefined {
+  const command = win ? typed.replace(/"[^"]*"|'[^']*'/g, q => q.replace(/\\/g, '/')) : typed
   const cs = commands(command)
   if (cs.length !== 1 || cs[0]?.w.some(x => x.dyn) || /[;&|<>`\n#\\]|\$\(/.test(command)) return undefined
   return /^\s*node\s+("[^"]*safety\.mjs"|'[^']*safety\.mjs'|[^\s"']*safety\.mjs)(\s|$)/.test(command) ? cs[0]?.w[1]?.t : undefined
@@ -64,7 +82,9 @@ export function plainSafety(command: string): string | undefined {
 
 // Whether a script word names the plugin's own scripts/safety.mjs, by real path.
 async function ownScript($: EngineInterface, word: string, cwd: string): Promise<boolean> {
-  const path = word.startsWith('/') ? word : `${cwd}/${word}`
+  const win = isWin($.plugin.root)
+  const at = win ? winSlash(word) : word
+  const path = at.startsWith('/') || (win && isWin(at)) ? at : `${cwd}/${at}`
   const own = `${$.plugin.root}/scripts/safety.mjs`
   return ((await real($, path)) ?? path).toLowerCase() === ((await real($, own)) ?? own).toLowerCase()
 }
@@ -124,7 +144,7 @@ async function switchWaits($: EngineInterface, data: string): Promise<boolean | 
 const SAFETY_DENY = (why: string) => ({ deny: `onscope: ${why}. Nothing was changed.` })
 export const register: Register = on => {
   // Both path fields, whichever tool: a NotebookEdit carrying a stray file_path beside its notebook_path is checked on
-  // each (#889), as nothing here shows the engine drops the stray one.
+  // each (#889), as nothing here shows the engine drops the stray one. As given: toolPath() reads them.
   const pathsOf = (e: unknown) => {
     const { file_path: f, notebook_path: n } = e as { file_path?: unknown; notebook_path?: unknown }
     return [f, n].filter(p => p !== undefined && p !== null).map(String)
@@ -138,7 +158,7 @@ export const register: Register = on => {
       return SAFETY_DENY(`${file} is an onscope switch file; it changes only through ${how}`)
     }
     return next(e)
-  }).catch(($, e, next) => (next.called || !pathsOf(e).some(p => SAFETY_NAME.test(base(p))) ? next(e) : SAFETY_DENY('the safety.json guard failed')))
+  }).catch(($, e, next) => (next.called || !pathsOf(e).some(p => namesSwitch(p, isWin($.plugin.root))) ? next(e) : SAFETY_DENY('the safety.json guard failed')))
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const data = await dataDir($)
@@ -147,13 +167,13 @@ export const register: Register = on => {
     const waits = nested && (!data || (await switchWaits($, data)))
     if (waits === 'unreadable') return SAFETY_DENY(`${data}/safety.pending.json could not be read, so a switch change may be waiting for the owner's yes and a nested claude may not run; ask the owner to check that file`)
     if (waits) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
-    const script = plainSafety(e.command)
+    const script = plainSafety(e.command, isWin($.plugin.root))
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
     const deny = switchDeny(e.command) ?? interpDelete(e.command)
     if (deny) return deny
     return next(e)
   }).catch(($, e, next) =>
-    next.called || (!plainSafety(e.command) && !nestedClaude(e.command) && !switchDeny(e.command) && !interpDelete(e.command))
+    next.called || (!plainSafety(e.command, isWin($.plugin.root)) && !nestedClaude(e.command) && !switchDeny(e.command) && !interpDelete(e.command))
       ? next(e)
       : { deny: `${$.plugin.name}: the safety check failed, so this command did not run and nothing was changed. Retry it.` },
   )

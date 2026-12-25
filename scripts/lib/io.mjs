@@ -95,11 +95,22 @@ export function isDanglingLink(path) {
   }
 }
 
-// Write a temp file beside the target, check it parses back to the same JSON, then rename.
+// Rename a finished temp file over its target. On Windows a rename fails while another process has the target open, even
+// for a read; it is tried again for up to 2 s, each time after check().
+export function renameOver(tmp, target, check = () => {}) {
+  for (const until = Date.now() + 2000; ; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)) {
+    check();
+    try {
+      return renameSync(tmp, target);
+    } catch (err) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code) || Date.now() > until) throw err;
+    }
+  }
+}
+
+// Write a temp file beside the target, check it parses back to the same JSON, then rename (renameOver).
 // The target is never replaced by invalid JSON. A symlinked target keeps its link: the real
 // file behind it is replaced. A dangling link is refused. The old file's mode is kept.
-// On Windows a rename fails while another process has the target open, even for a read; it is tried again for up to 2 s,
-// each time after the checks below.
 // With unchangedSince (a fs.Stats from when the file was read), a file whose size or mtime
 // changed since then is not replaced; with unchangedSince null, a file that now exists is not.
 export function writeJsonAtomic(path, value, { unchangedSince } = {}) {
@@ -118,7 +129,7 @@ export function writeJsonAtomic(path, value, { unchangedSince } = {}) {
     }
     const back = readFileSync(tmp, 'utf8');
     if (JSON.stringify(JSON.parse(back)) !== JSON.stringify(value)) throw new Error('temp file does not match what was meant to be written');
-    for (const until = Date.now() + 2000; ; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)) {
+    renameOver(tmp, target, () => {
       if (unchangedSince === null && existsSync(target)) throw new Error(`${path} changed while it was being written; run it again`);
       if (existsSync(target)) {
         const now = statSync(target);
@@ -127,13 +138,7 @@ export function writeJsonAtomic(path, value, { unchangedSince } = {}) {
         }
         chmodSync(tmp, now.mode & 0o777);
       }
-      try {
-        renameSync(tmp, target);
-        break;
-      } catch (err) {
-        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code) || Date.now() > until) throw err;
-      }
-    }
+    });
   } catch (err) {
     if (existsSync(tmp)) unlinkSync(tmp);
     throw err;

@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
+import { renameOver } from '../../../scripts/lib/io.mjs';
 import { clean, hasCredential } from '../../../scripts/lib/redact.mjs';
 import { atOrAboveHome, dataDir, home, real } from '../../../scripts/lib/paths.mjs';
 import { gone, mtime, withLock } from '../../../scripts/lib/lock.mjs';
@@ -129,7 +130,7 @@ export function domainForSession(session, cwd) {
   return first && first.len !== second?.len ? first.d : '_unsorted'; // two domains on one folder: ambiguous
 }
 
-// Atomic text write: temp file beside the target, fsynced, then rename and fsync the folder.
+// Atomic text write: temp file beside the target, fsynced, then rename (tried again on Windows, renameOver) and fsync the folder.
 export function writeText(file, text) {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomUUID()}.tmp`);
@@ -141,7 +142,7 @@ export function writeText(file, text) {
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, file);
+    renameOver(tmp, file);
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;

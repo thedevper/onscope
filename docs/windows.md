@@ -1,12 +1,13 @@
 # onscope on Windows
 
-Windows is not supported yet. The guards on commands hold there, or refuse: a commit with a secret, a kill, and a
-safety switch loosened by command without the owner's yes. **An edit of the switch file itself is not stopped** (gap 6), and
-most of the rest of onscope was never run there. A folder tree deleted by inline code, `cmd` or PowerShell is refused too;
+Windows is not supported yet. The guards hold there, or refuse: a commit with a secret, a kill, a safety switch loosened by
+command without the owner's yes, and an edit of the switch file itself, in the spellings named below. Most of the rest of onscope was never run there. A folder tree deleted by inline code, `cmd` or PowerShell is refused too;
 other deletes are held only as far as the list below says. This page says what CI runs on `windows-latest` showed
 (2026-12-25 and 26, Node 26, Git for Windows). The guards were also tried in `claude -p` there, against a stand-in for the
 API ([run 51843398098](https://github.com/thedevper/onscope/actions/runs/51843398098), on the scripts and hooks of commit
-5b0beeb3); no person has used it in a live session.
+5b0beeb3, and [run 51848428638](https://github.com/thedevper/onscope/actions/runs/51848428638) for the mods, on commit
+793ce363, and again with more spellings in [run 51858099151](https://github.com/thedevper/onscope/actions/runs/51858099151),
+on commit b49bd347); no person has used it in a live session.
 
 ## What works
 
@@ -22,16 +23,21 @@ These were run on Windows and passed:
   test failed, on the test's own import).
 - Finding the config and data folder. A path with no drive, such as Git Bash's `/c/Users/x`, is never taken for one: as
   `CLAUDE_CONFIG_DIR` it is refused, as `HOME` the account's own home is used.
-- Writing a JSON settings or data file while another process reads it.
+- Writing a JSON settings or data file, or a thread or map file, while another process reads it.
 - Telling a running process from an ended one.
 - The safety switches for `global`, a domain and a repo. A `global` switch nobody confirmed falls back to the default;
   for a repo's switch that is unverified, since its test stops earlier. Loosening one by command without the owner's yes is refused.
 - The kill guard through its hook. A kill by name (`taskkill /IM`, `pkill`, `killall`, `tskill`, and `Stop-Process`,
   `kill`, `wmic … delete` and the like handed to PowerShell, `cmd` or `wmic`, on the line, by a pipe or in a here-document)
-  is refused, since nothing there lists what it reaches. So is `powershell -EncodedCommand`, which no guard can read. A
+  is refused, since nothing there lists what it reaches. So is `powershell -EncodedCommand`, which no guard can read, where
+  it stands as a command: behind `cmd /c`, `start`, a pipe, `&` or another PowerShell too. As an argument
+  (`winget install powershell -e`) it runs. Not read, so it runs: one behind an assignment (`$x = powershell -enc …`) or
+  a leading redirect (`>x powershell -enc …`) in a text handed to `cmd` or PowerShell, `cmd`'s caret, `Start-Process`
+  (with `-ArgumentList` or without), and a program that starts another, such as `wt` or `runas`. A
   script file they run (`powershell -File x.ps1`) is not read, as on macOS and Linux. `kill <pid>` and `taskkill /PID <pid>`
   run unless the process is a claude, belongs to another user or has an owner that cannot be read; `taskkill /T` is
-  refused too when a claude runs below it. The process list is read once per command, in 11 s at most; past the hook's
+  refused too when a claude runs below it. The process list is read once per command, in 11 s at most, else the kill is refused (seen on
+  a busy machine just started: its first PowerShell is slow, a second try works); past the hook's
   15 s Claude Code refuses the call (seen with a hook that slept). A word that ends a process counts only as a word of its
   own, so `npm run kill-port` and a URL that ends in `/kill` run.
 - The secret scan through its hook, for quoted, escaped (`g\it`) and nested spellings of `git` too, `git.exe` by name or by
@@ -43,6 +49,17 @@ These were run on Windows and passed:
   gives a PowerShell line that moves a folder to the Recycle Bin (run there).
 - A write to a switch file from Bash is refused, by `cp.exe`, `mv.exe`, `tee.exe` or `dd.exe` too, and for a quoted
   `C:\…` path.
+- An Edit or Write of a switch file is refused, by the mod: with `\` or `/`, as Git Bash's `/c/…`, in another case, by a
+  relative path, a short 8.3 name or `~`, with white space around the path, with a dot or space after a name, and with a
+  slash, `/.` or `/x/..` after the name, also when the file is not there yet (this last one seen on macOS with a real
+  `claude -p`; for Windows in `tests/mods/` only). The dot passed in the second run above; the write then made a file
+  really named `safety.json.` and left `safety.json` alone.
+  Not held, since nobody writes them by accident: a share path to the own machine, a file stream (`::$DATA`), the short
+  name of a switch file that is not there yet, and, on macOS too, a Unicode look-alike letter in its name (macOS reads
+  `ſ` as `s`). The mod also lets only the plugin's own `safety.mjs` run, with `\`, `/` or as `/c/…`. The CI job does not run the mods: this was seen in the third run above, and `tests/mods/` checks it
+  on a stand-in for Windows.
+- A mod finds the data folder and the session's thread, which is what the status band shows and the pane starts from (second
+  run). Neither was seen drawn on Windows.
 
 ## What does not
 
@@ -61,11 +78,11 @@ Each gap, with its cause. "Seen" was measured on the runner; "read" comes from t
 5. **With a default Git install every command is refused** (seen). Git puts only `Git\cmd` on PATH, and there is no `sh` in
    it, so the guards cannot start. Bash and PowerShell calls are then refused, and the message starts with what to do: add
    Git's `bin` folder to PATH.
-6. **The switch files are not protected from edits** (read). The mods accept only a path that starts with `/`, so they find
-   no data folder and let an Edit or Write of `safety.json` through; a write from Bash is refused. The status band and the master pane draw nothing for the same reason.
+6. Closed (#1373): the mods took only a path that starts with `/`, so they found no data folder: an Edit or Write of
+   `safety.json` went through, and the status band and the pane drew nothing.
 7. **Files are not private by mode** (seen). Windows ignores modes such as 0600; a file is as private as its folder.
-8. **A thread or map file may fail to save while another process reads it** (read). Windows refuses the rename that puts
-   the new file in place; `scripts/lib/io.mjs` tries again, `skills/map/scripts/store.mjs` does not yet.
+8. Closed (#1373): a thread or map file failed to save (`EPERM`) while another process read it. The rename is now tried
+   again for up to 2 s, as for the JSON files.
 9. **`map prune` has no Trash to use** (seen). It leaves the files in a folder it names.
 10. **Any file named `rodu` on PATH counts as the rodu program** (seen). Windows has no "executable" mark, so `map park` in
     a rodu workspace then names rodu and does not write the idea down.
@@ -75,8 +92,6 @@ Each gap, with its cause. "Seen" was measured on the runner; "read" comes from t
 **Not checked at all: `scripts/broker.mjs`**, which answers the permission asks of a `git push` or a merge. No test of it is
 in the core list, so how it behaves on Windows is unknown.
 
-Fixing gaps 6 and 8 is the next step, in a change of its own.
-
 ## What a worker on Windows still needs
 
 Nothing of the master, the workers or the pane was run on Windows. From the code, they need at least:
@@ -85,7 +100,7 @@ Nothing of the master, the workers or the pane was run on Windows. From the code
   given to another program counts as a live session, so nothing live is hidden or removed;
 - a way to open a session: cmux, Terminal and Orca are all started the macOS way;
 - commands that do not go through `/bin/sh` or `/usr/bin/env`, and a way to stop a whole group of processes;
-- `C:\` paths in the mods (gap 6) and in the approval rules.
+- `C:\` paths in the approval rules, and a PATH split at `;` where the pane looks for its programs.
 
 ## The CI job
 
