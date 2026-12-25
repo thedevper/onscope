@@ -97,7 +97,7 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC6.1 A worker that reported done stays in the board's done lane until the master ends it.
 - AC6.2 After its PR is merged, the master ends it with `worker.mjs --end <name>`, and the worker leaves `workers.json` and the board.
 - AC6.3 `--end` removes the worktree only when `git status --short` in it prints nothing and its branch is merged; otherwise it names the worktree and the folder is still on disk.
-- AC6.4 `--end` names each process still running whose command line holds the worktree's path, and never stops a `claude daemon run` process.
+- AC6.4 `--end` stops each process still running on the worktree that it can show is the worker's alone, checked again by start time and command before each signal, names every other one whose command line holds the worktree's path, and never stops a `claude daemon run` process.
 - AC6.5 A done worker whose report never reached the master shows `⚠ เสร็จแล้ว แต่ master ยังไม่ได้รับรายงาน` on its row.
 - AC6.6 A worker whose PR is not merged is not ended unless the owner asks or the work is abandoned: after a `--sweep` it is still in `workers.json`.
 

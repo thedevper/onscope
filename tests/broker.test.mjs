@@ -3,6 +3,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { withLock } from '../scripts/lib/lock.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const BROKER = join(ROOT, 'scripts', 'broker.mjs');
@@ -328,8 +329,9 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
   // docs/judge.md: approvals judge asks the judge through judge.mjs, inside a try that queues the request.
   // #823: a request denied unanswered is written to the missed ledger through missed.mjs, inside serve's try.
   // Change watch: --watch reads default-branch CI and dead workers through change-watch.mjs, inside the watch only.
+  // The start queue: --watch looks at it through start-gate.mjs, inside the watch only.
   // #1167: --watch reads workers' context through the master's cost.mjs contextWatch, inside the watch only.
-  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|gate|judge|missed)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch)\.mjs)$/, s);
+  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|gate|judge|missed)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch|start-gate)\.mjs)$/, s);
   for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
     const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');
@@ -679,4 +681,57 @@ test('#1362: a --once whose PR read landed drops the saved key of a PR line that
   await new Promise((r) => child.on('close', r));
   const seen = JSON.parse(readFileSync(join(s.data, 'watch-seen.json'), 'utf8'));
   assert.ok(!seen.includes('pr-event:gone'), JSON.stringify(seen));
+});
+
+// The start queue (start-gate.mjs) on the watch's pass. No room: a floor of 100 percent, so the runner starts nothing.
+const queued = (s, more = {}, runner = null) => {
+  writeFileSync(join(s.data, 'heavy-slots.json'), JSON.stringify({ floor: 100 }));
+  const at = new Date(Date.now() - (more.minutes ?? 0) * 60_000).toISOString();
+  writeFileSync(join(s.data, 'start-queue.json'), JSON.stringify({ version: 1, runner, entries: [{ id: 'q1', name: 'refund', priority: 'normal', argv: [], cwd: s.home, script: '/nowhere.mjs', mode: 'bypass', at, why: 'free memory is 9%' }] }));
+};
+const queueOf = (s) => JSON.parse(readFileSync(join(s.data, 'start-queue.json'), 'utf8'));
+const watchOnce = (s, secs, env = {}) => spawnSync(process.execPath, [BROKER, '--watch', '--once', '--for', String(secs)], { env: { CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000aa', ...s.env, ONSCOPE_START_LOAD: '0', ONSCOPE_START_POLL_MS: '100', ...env }, encoding: 'utf8', timeout: 30_000 });
+const drain = async (s) => {
+  const pid = queueOf(s).runner?.pid;
+  const file = join(s.data, 'start-queue.json');
+  withLock(file, () => writeFileSync(file, JSON.stringify({ version: 1, entries: [] }))); // a live runner writes it too
+  for (let i = 0; i < 200 && pid && spawnSync('/bin/kill', ['-0', String(pid)]).status === 0; i++) await new Promise((r) => setTimeout(r, 50));
+};
+
+test('the watch starts the start queue\'s runner again when none runs, with no worker registered and no line', async () => {
+  const s = setup({ config: FAST, workers: { version: 1, workers: [] } });
+  queued(s);
+  const { stdout } = watchOnce(s, 2);
+  const { runner } = queueOf(s);
+  try {
+    assert.match(stdout, /^onscope broker: watch stopped after 2 s/);
+    assert.ok(runner?.pid);
+    assert.equal(spawnSync('/bin/kill', ['-0', String(runner.pid)]).status, 0);
+  } finally {
+    await drain(s);
+  }
+});
+
+test('the watch names a start that has waited 30 minutes, once, and wakes the master for it', async () => {
+  const s = setup({ config: FAST, workers: { version: 1, workers: [] } });
+  queued(s, { minutes: 31 });
+  try {
+    const first = watchOnce(s, 20);
+    assert.match(first.stdout, /^refund has waited in the start queue since .*: free memory is .*--now starts it at once/m);
+    assert.doesNotMatch(first.stdout, /watch stopped/);
+    assert.doesNotMatch(watchOnce(s, 2).stdout, /refund has waited/);
+  } finally {
+    await drain(s);
+  }
+});
+
+test('the watch says when the start queue cannot be used, and when its runner does not stay up', () => {
+  const s = setup({ config: { ...FAST, inboxPollMs: 50 }, workers: { version: 1, workers: [] } });
+  mkdirSync(join(s.data, 'start-queue.json'));
+  assert.match(watchOnce(s, 20).stdout, /^the start queue could not be used \(.*\): queued starts may wait for good/m);
+  const b = setup({ config: { ...FAST, inboxPollMs: 50 }, workers: { version: 1, workers: [] } });
+  queued(b);
+  // A runner that ends at once: node itself refuses this option, in the runner alone.
+  const code = "import cp from 'node:child_process'; import { syncBuiltinESMExports } from 'node:module'; const was = cp.spawn; cp.spawn = (c, a, o) => (a?.[1] === 'run' ? was('/usr/bin/true', [], o) : was(c, a, o)); syncBuiltinESMExports();";
+  assert.match(watchOnce(b, 25, { NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(code)}` }).stdout, /^the start queue's runner does not stay up/m);
 });

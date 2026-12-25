@@ -19,7 +19,7 @@
 // a review's timed-out test runs left their workers alive, and a start at 0% free took the whole Mac down.
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants, freemem, totalmem } from 'node:os';
+import { constants, cpus, freemem, loadavg, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJsonAtomic } from './io.mjs';
@@ -210,6 +210,38 @@ export async function takeSlot({
     if (key !== told) say(line);
     told = key;
   }
+}
+
+// Is there room for one more worker session now? A look, never a wait: skills/master/scripts/lib/start-gate.mjs queues the
+// start when not. Memory: the floor above plus SESSION_BYTES for this start and for each of the `recent` ones, whose
+// memory is not in yet (so a batch does not all pass on the same reading). CPU: the 1-minute load, at most
+// ONSCOPE_START_LOAD (else 1.5) per core; 0 turns that part off, a floor of 0 the memory part, the queue off (limit 0)
+// both. `short`: why there is no room, [] when there is. `notes`: a reading that failed, which holds nothing back.
+export const SESSION_BYTES = 0.5e9; // a worker's claude measured 340 to 410 MB on 2026-12-25
+const START_LOAD = 1.5;
+const validLoad = (v) => /^\d+(\.\d+)?$/.test(String(v));
+export function startRoom({ recent = 0, freePct: readFree = freePct, load = loadavg()[0], cores = cpus().length } = {}) {
+  const file = slotFile();
+  const r = raw(file);
+  const st = { limit: validLimit(r?.limit) ? Number(r.limit) : undefined, floor: validFloor(r?.floor) ? Number(r.floor) : undefined };
+  const notes = [];
+  const short = [];
+  const say = (l) => notes.push(l);
+  if (limitOf(st, file, say).n === 0) return { short, notes };
+  const set = floorOf(st, file, say).n;
+  if (set > 0) {
+    const floor = Math.max(set, minimum(say));
+    const need = Math.min(100, floor + Math.ceil(((recent + 1) * SESSION_BYTES * 100) / totalmem()));
+    const pct = readFree();
+    if (pct === null) say('free memory could not be read, so it held nothing back');
+    else if (pct < need) short.push(`free memory is ${pct}%, and a start needs ${need}% (floor ${floor}%${recent ? `, ${recent} other start${recent > 1 ? 's' : ''} in the last minute` : ''})`);
+  }
+  const per = fromEnv('ONSCOPE_START_LOAD', validLoad, 'a number, 0 or more', { n: START_LOAD, from: 'default' }, say).n;
+  if (per > 0) {
+    if (!(cores > 0) || !Number.isFinite(load)) say('the CPU load could not be read, so it held nothing back');
+    else if (load > cores * per) short.push(`CPU load is ${load.toFixed(1)} on ${cores} cores, over ${(cores * per).toFixed(1)}`);
+  }
+  return { short, notes };
 }
 
 // The slots as text, for a person.

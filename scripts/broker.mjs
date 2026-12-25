@@ -1670,13 +1670,25 @@ async function watch(args) {
       ctx = [...ctx.filter(([k]) => k.startsWith('context:')), ['context-watch-failed', `the context watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): a worker past its context limit may go unseen`]];
     }
   };
-  const allLines = () => [...lines(), ...box, ...pr, ...change, ...ctx, ...readStalls()];
+  // The start queue (skills/master/scripts/lib/start-gate.mjs), at the inboxes' pace: its runner is started again when it is
+  // gone, and a start that waits too long is a line.
+  const { queueWatch } = await import('../skills/master/scripts/lib/start-gate.mjs');
+  const queueLines = queueWatch();
+  let starts = [];
+  let startsAt = 0;
+  const readStarts = () => {
+    if (Date.now() < startsAt) return;
+    startsAt = Date.now() + boxEvery;
+    starts = queueLines();
+  };
+  const allLines = () => [...lines(), ...box, ...pr, ...change, ...ctx, ...starts, ...readStalls()];
   const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
   // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
   const late = new Set();
   readBoxes();
   readContexts();
+  readStarts();
   if (once && !fresh) {
     let old;
     try {
@@ -1693,6 +1705,7 @@ async function watch(args) {
     readPrs();
     readChanges();
     readContexts();
+    readStarts();
     const all = allLines();
     for (const [key] of all) if (late.has(key)) seen.add(key);
     // #1278: a held line (a plan or note, a worker told to carry on) waits, unseen, for a line that wakes the master.

@@ -7,6 +7,11 @@
 //                                       (its onscope-role.json, lib/role.mjs) go into the brief
 //                                       --model: the worker's model, kept in its entry (#956: sonnet by default; none,
 //                                       the master's own, only for the riskiest rows, SKILL.md Start workers)
+//                   [--priority high|normal|low] [--now]
+//                                       a start with too little free memory or too much CPU load waits in the start
+//                                       queue and starts by itself (lib/start-gate.mjs); --now starts it at once
+//   node worker.mjs --starts            the starts that wait, in order, with why
+//   node worker.mjs --unqueue <name>    take one out
 //   node worker.mjs --adopt <session id or name> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type …] [--owns <files>] [--check <command>] [--out-of-scope <text>]
 //                   [--master <session id>] [--dry-run]
@@ -28,7 +33,8 @@
 //                                       arguments, its thread's domain and destination plus "Resume from the handoff in
 //                                       thread:<name>."; else it says why and changes nothing. A worktree on another
 //                                       <type>/… branch (stacked PRs) is reopened on it, which the brief names; one
-//                                       on no such branch or not git's worktree of its repo is refused before --end
+//                                       on no such branch or not git's worktree of its repo is refused before --end.
+//                                       Its --end stops the leftovers the old session started (a dev server) as any does
 //   node worker.mjs --sweep [--dry-run]  every Claude Code worktree of the registered repos: removes the clean, merged,
 //                                       idle ones (branches kept), names the rest with size and why
 //   node worker.mjs --checks            in a worker's worktree: print the PR body's Checks block for its HEAD (head, tree,
@@ -138,6 +144,8 @@ import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { addedLines, askTask, beyondYes, datedBack, holdTask, isAbout, isAnswer, joinTask, laterAnswer, landTask, prsIn, putBack, READY_FILE, startTask, voidRow, wordOn, SHIP_DAYS, SHIP_MS, SHIP_YES, shipOrder, shipQuestion, takesShipBack } from './lib/ship.mjs';
 import { samePr, setTeammateRows, TEAMMATE_FILE, teammateRows, teammateView } from './lib/teammate.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
+import { admit, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, resumeQueue, unqueue } from './lib/start-gate.mjs';
+import { familyOf, processes, sortLeftovers, stopLeftovers } from './lib/leftovers.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
@@ -240,31 +248,34 @@ const which = (name) => (found[name] ??= findOnPath(name, { cwd: CWD }));
 // supervisor for every session on the machine, whose --spawned-by names the cwd of whichever claude --bg started it; it
 // exits by itself a few seconds after the last background session ends, and a kill of it stopped a running worker.
 // Known by its words, not its argv0: a versioned binary path, or node and cli.js for an npm install.
+// Those provably the worker's (lib/leftovers.mjs) are stopped and named; the rest are only named. `sessions`: the ids the
+// worker ran under; `family`: what ran under its claude just before that was stopped.
 const isDaemon = (cmd) => /(^|\s)daemon\s+run\s.*--spawned-by/.test(cmd);
 const DAEMON_NOTE = "claude daemon run, Claude Code's shared background supervisor, is never the worker's: it exits by itself once no background session runs, so leave it";
-const leftoverLine = (name, tree) => {
+const leftoverLine = (name, tree, sessions, family) => {
   // An empty or root path would name every process.
   if (!/^\/[^/]/.test(tree)) return `${name}'s worktree path ${JSON.stringify(tree)} is not a folder path, so no leftover was looked for; ${DAEMON_NOTE}\n`;
   // Before the path: a start, a separator, ps's octal escape of a newline or tab (`\012`, `\011`) in a multi-line command,
   // or macOS ps's caret form of another control character (`^M` carriage return, `^L`, `^K`, `^A`, `^_`; #734), which a
   // caret typed before the path takes too. Delete's `^?` (and `^[`) end in a separator already.
   const names = new RegExp(`(^|[^\\w./-]|\\\\[0-7]{3}|\\^[@-_])${tree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^\\w.-])`);
-  // ONSCOPE_PS: tests only, a stand-in for /bin/ps (as in startingPids, whose 15 s outlasts a ps slowed by load, #478).
-  // A UTF-8 locale: under C, macOS ps escapes a non-ASCII path (a Thai folder) and the match never holds.
-  const ps = spawnSync(process.env.ONSCOPE_PS || '/bin/ps', ['-axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', timeout: 15000, maxBuffer: 16 << 20, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } });
-  if (ps.status !== 0) return `ps could not be read (${(ps.stderr || ps.error?.message || `exit ${ps.status}`).trim().split('\n')[0]}), so no leftover of ${name} was looked for: read ps -axo pid,ppid,command by hand for its worktree path; ${DAEMON_NOTE}\n`;
-  const rows = ps.stdout.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter(Boolean);
+  const { rows, error } = processes();
+  if (error) return `ps could not be read (${error}), so no leftover of ${name} was looked for: read ps -axo pid,ppid,command by hand for its worktree path; ${DAEMON_NOTE}\n`;
   // A real ps always lists itself: no row read is a failed read, never none.
   if (!rows.length) return `ps could not be read (it printed no process), so no leftover of ${name} was looked for: read ps -axo pid,ppid,command by hand for its worktree path; ${DAEMON_NOTE}\n`;
-  const left = rows.filter((m) => Number(m[1]) !== process.pid && Number(m[1]) !== process.ppid && names.test(m[3]) && !isDaemon(m[3]));
+  const { mine, others: left, unread } = sortLeftovers(rows, { tree, skip: (p) => p.pid === process.pid || p.pid === process.ppid || isDaemon(p.cmd), names: (cmd) => names.test(cmd), sessions, family });
   // The part of a command around the path: a Claude Code Bash tool's shell wrapper can fill its first 400 characters.
   const around = (cmd) => {
     const at = Math.max(0, cmd.search(names) - 120);
     return `${at ? '…' : ''}${cmd.slice(at, at + 400)}${cmd.length > at + 400 ? '…' : ''}`;
   };
-  // Only the path in a command is seen: one started by a relative path from inside the worktree is not.
-  if (!left.length) return `no process names ${name}'s worktree in its command\n`;
-  return `still running with ${name}'s worktree in its command: ${left.slice(0, 10).map(([, pid, ppid, cmd]) => `pid ${pid} (ppid ${ppid}) ${around(cmd)}`).join('; ')}${left.length > 10 ? ` and ${left.length - 10} more` : ''}. Stop each one the worker started (kill, then kill -9) and name it; the owner's own editor or shell is named, not stopped; ${DAEMON_NOTE}\n`;
+  const shown = ({ pid, ppid, cmd }) => `pid ${pid} (ppid ${ppid}) ${around(cmd)}`;
+  const doubt = unread.length ? `${unread.join(' and ')} could not be read, so a leftover ${name} started may be missing here or only named\n` : '';
+  const did = mine.length ? `leftovers ${name} started, each checked again by its start time and command before its signal: ${stopLeftovers(mine).map((p) => `${p.how}: ${shown(p)}`).join('; ')}\n` : '';
+  // Only the path in a command is seen: one started by a relative path from inside the worktree is not, unless it is
+  // provably the worker's.
+  if (!left.length) return (did || `no process names ${name}'s worktree in its command\n`) + doubt;
+  return `${did}still running with ${name}'s worktree in its command: ${left.slice(0, 10).map(shown).join('; ')}${left.length > 10 ? ` and ${left.length - 10} more` : ''}. None of these was stopped: an editor, an app, an open shell, a claude, a shared server or something on a terminal, or not shown to be ${name}'s alone. Name them to the owner and stop none yourself; ${DAEMON_NOTE}\n${doubt}`;
 };
 // node: the master's shell runs `node worker.mjs` and `node map.mjs` by bare name (the allow rules name it so),
 // so PATH's node and the one running this must both lie outside the working folder.
@@ -470,8 +481,8 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }]]),
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue'].map((k) => [k, { type: 'string' }])
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -561,6 +572,10 @@ if (o.context !== undefined) {
   process.exit(0);
 }
 if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
+if (o.starts) alone('starts', '--starts takes nothing else');
+if (o.unqueue !== undefined) alone('unqueue', '--unqueue takes only the name');
+if ((o.now || o.priority !== undefined) && o.repo === undefined) fail(`--${o.now ? 'now' : 'priority'} goes with a start (--repo)`);
+if (o.priority !== undefined && !PRIORITIES.includes(o.priority)) fail(`--priority must be ${PRIORITIES.join(', ')}`);
 if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
@@ -1309,6 +1324,7 @@ async function readInbox(name) {
   // reads it again on its next --inbox rather than losing it.
   const deliver = (batch) => {
     if (moved) for (const x of batch) {
+      if (x.from === QUEUE_FROM) continue;
       const w = reg.find((y) => y.name === x.from);
       if (!w) x.note = 'no registered worker has this name now';
       else if (!x.session) x.note = `unverified: written outside any Claude session, so not shown to be ${w.name}'s`;
@@ -1331,6 +1347,12 @@ async function readInbox(name) {
     fail(`could not read ${name === MASTER_BOX ? "the master's" : `${name}'s`} inbox: ${String(err.message).split('\n')[0].slice(0, 200)}; nothing was marked read, run it again`);
   }
   await logNumbers(read);
+  // Starts may wait with no runner left (a reboot): the master's own read starts one again.
+  if (moved) try {
+    resumeQueue();
+  } catch (err) {
+    process.stderr.write(`the start queue was not looked at: ${err.message}\n`);
+  }
   process.exit(0);
 }
 // --report <worker> "<report>", or - to read it from stdin: a worker's report into the master's inbox, where it waits
@@ -1705,7 +1727,8 @@ async function fresh(name) {
   if (refused) no(refused);
   // The start again gets a reason whenever its own check needs one, so its printed command works by hand too.
   const why = o.why || (raised ? 'raised at --fresh' : model === (w.model || 'default') ? w.why : undefined) || (tierRefusal({ model, proposal }) ? 'kept at --fresh' : undefined);
-  const args = startArgs({ ...w, domain, type: type[1], model, why, keepTools: o['keep-tools'] || w.keepTools }, destination);
+  // --now: it takes the place of the session it ends, whose memory comes back, so it never waits in the start queue.
+  const args = [...startArgs({ ...w, domain, type: type[1], model, why, keepTools: o['keep-tools'] || w.keepTools }, destination), '--now'];
   // A `reported` mark would let --end mark its thread done (closeEndedThread): the work goes on in the new session. It
   // comes back when --end fails, so a refusal still changes nothing.
   const mark = (reported) => updateRegistry((ws) => ws.map((x) => {
@@ -3387,6 +3410,13 @@ try {
     // be unregistered, with no row in the pane. One listed as the owner's own terminal (claude --resume) is left be.
     const reg = readRegistry().workers ?? [];
     const w = reg.find((x) => x.name === o.end);
+    // Not started yet: its queued start goes, or it would start after this end.
+    const waited = w ? 'none' : unqueue(o.end);
+    if (waited === 'starting') fail(`${o.end} is leaving the start queue and starts right now: run --end ${o.end} again in a minute`);
+    if (waited === 'gone') {
+      process.stdout.write(`${o.end} waited in the start queue and was taken out: it had not started, and does not\n`);
+      process.exit(0);
+    }
     // A background worker's worktree goes with it when it is clean and its work is in the default branch (#476; before,
     // only with --remove-worktree, #288, so finished worktrees filled the disk). Checked before anything stops and again
     // once stopped. One that must stay is named after the end, which still happens; --remove-worktree instead refuses
@@ -3417,6 +3447,7 @@ try {
     const run = bgOf();
     if (live && !live.read && !run) process.stderr.write(`claude agents --json could not be read, so a session ${o.end} moved to was not looked for: stop any job named ${o.end} in claude agents by hand\n`);
     const job = run && (run.jobId || run.sessionId.slice(0, 8));
+    const family = familyOf(run?.pid, run?.procStart);
     if (run) {
       const stop = spawnSync(which('claude'), ['stop', job], { encoding: 'utf8', timeout: 15000 });
       for (let i = 0; i < 20 && bgOf(); i++) sleep(250); // gone within a second when measured
@@ -3494,7 +3525,7 @@ try {
     const open = ended && ended.kind !== 'headless' && (ended.kind !== 'bg' || (live?.read && live.of(ended)));
     const unknown = ended && !open && live && !live.read && !run;
     if (ended?.worktree && unknown) process.stdout.write(`${o.end}'s session could not be shown as gone (claude agents --json could not be read), so no leftover was looked for: none is to be stopped until it is\n`);
-    else if (ended?.worktree && !open) process.stdout.write(leftoverLine(o.end, ended.worktree));
+    else if (ended?.worktree && !open) process.stdout.write(leftoverLine(o.end, ended.worktree, [...new Set([ended.session, run?.sessionId, lastLive(lastLiveIds(), ended)].filter((x) => SESSION_ID.test(x ?? '')))], family));
     else if (ended?.worktree) process.stdout.write(`${o.end}'s session stays open, so the processes in its worktree are its own: none was looked for or is to be stopped\n`);
     if (ended) process.stdout.write(closeEndedThread(ended, readRegistry().workers ?? [], Boolean(run) || Boolean(live?.read && !live.of(ended))));
     if (ledger) {
@@ -3514,7 +3545,7 @@ try {
     const at = new Date().toISOString();
     updateRegistry((ws) => ws.map((w) => (w.name === o.reported ? ((found = true), { ...w, reported: at }) : w)));
     if (!found) fail(`no worker named ${o.reported}`);
-    process.stdout.write(`marked ${o.reported} as reported. Once its PR is merged, end it: --end ${o.reported} (its worktree goes when clean and merged, else it is named), and stop each process it names that the worker started (the owner's own editor or shell is named, not stopped); claude daemon run is Claude Code's shared background supervisor, never the worker's: leave it\n`);
+    process.stdout.write(`marked ${o.reported} as reported. Once its PR is merged, end it: --end ${o.reported} (its worktree goes when clean and merged, else it is named), which stops the processes it can show are the worker's alone; one it only names is never yours to stop: tell the owner; claude daemon run is Claude Code's shared background supervisor, never the worker's: leave it\n`);
     process.exit(0);
   }
   if (o.scope) {
@@ -3614,6 +3645,16 @@ try {
   if (o.wake !== undefined) await wakeWorker(o.wake, positionals);
   if (o.nudge !== undefined) await wakeWorker(o.nudge, [], { record: false });
   if (o['respawn-all']) await respawnAll();
+  if (o.starts) {
+    process.stdout.write(describeQueue());
+    process.exit(0);
+  }
+  if (o.unqueue !== undefined) {
+    const was = unqueue(o.unqueue);
+    if (was !== 'gone') fail(was === 'starting' ? `${o.unqueue} is starting now: --end ${o.unqueue} once it runs` : `${o.unqueue} does not wait in the start queue`);
+    process.stdout.write(`${o.unqueue} left the start queue: it does not start\n`);
+    process.exit(0);
+  }
   if (o.inbox !== undefined) await readInbox(o.inbox);
   if (o.report !== undefined) await report(o.report, positionals);
   if (o.approved !== undefined) approvedCheck(o.approved, positionals);
@@ -4019,7 +4060,7 @@ const offPlugins = pluginsOff(repo, startRoles, Boolean(role));
 // #784: a plugin the destination names by its name that this start turns off is said, with the way to keep it.
 const offNamed = offPlugins.filter((id) => new RegExp(`(?<![\\w-])${id.split('@')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(o.destination));
 // No mode flag: the master settings' defaultMode, bypassPermissions (a start runs only in a master, checked above).
-const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(callerMode());
+const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(process.env[QUEUED_VAR] === 'ask' ? ['ask'] : callerMode());
 // #562: a worker that ends its turn on a question to the owner in its own session is told, once, to put it where the
 // pane draws it (lib/ask-guard.mjs, copied to D at each start). With no node it lets the stop through.
 const ASK_GUARD_SH = 'if command -v node >/dev/null 2>&1 && [ -f "$1" ]; then exec node "$1"; fi; exit 0';
@@ -4606,6 +4647,23 @@ async function adopt(s) {
   const linked = o.parent ? linkParent() : '';
   process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${base.note}${deps}`);
   process.exit(0);
+}
+
+// The start gate (lib/start-gate.mjs): every check above passed, nothing is written yet. A queue that cannot be used says
+// so and holds no start back.
+if (!process.env[QUEUED_VAR]) {
+  let r;
+  try {
+    r = admit({ name: o.name, priority: o.priority ?? 'normal', argv: process.argv.slice(2), cwd: CWD, script: existsSync(WORKER_CMD) && installedRoot(CFG) ? WORKER_CMD : SELF, mode: masterBypass ? 'bypass' : 'ask', owner: o.master || ownSession().sid || null }, { now: o.now });
+  } catch (err) {
+    if (err.waits) fail(err.message);
+    r = { go: true, notes: [`the start queue could not be used (${err.message}), so it held nothing back`] };
+  }
+  for (const n of r.notes) process.stderr.write(`${n}\n`);
+  if (!r.go) {
+    process.stdout.write(`${o.name} is not started yet: it waits in the start queue, place ${r.place} of ${r.waiting}, because ${r.why}. It starts by itself once there is room, and the master's inbox says so (keep the broker watch running). --starts shows the queue, --unqueue ${o.name} takes it out, the same command with --now starts it at once\n`);
+    process.exit(0);
+  }
 }
 
 // The parent link in the worker's thread, once the worker is bound: a map.mjs note, which leaves the thread's owner
