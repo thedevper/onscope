@@ -3705,24 +3705,42 @@ function ownSession() {
 // master settings and no restart. It writes D/masters/<its id>.json and prints its rules (rules/session.md), so a session
 // that never delegates never pays for them. Refused for a worker, a background session and a headless run, which would then
 // act as a master; the one master (ONSCOPE_MASTER) needs none.
-if (o['session-master']) {
-  if (process.env.ONSCOPE_MASTER) fail('this session is the onscope master already (ONSCOPE_MASTER is set): nothing was written, go on as the master');
+// The session that asks, checked before anything is written for it: an interactive one by its session file and command
+// line, and no worker. Every road that makes a session hand work on starts here: --session-master, and in the desktop
+// app --master-settings --open, whose CLAUDE_CODE_ENTRYPOINT any child inherits.
+function askingSession() {
   const { self, proc, no } = ownRefusal();
-  if (no) fail(`${no}, and only an interactive session the owner types in hands work to workers: nothing was written. A worker asks its master in its report`);
+  if (no) {
+    // The step by the cause, never by the refusal's words, which quote the owner's command line.
+    let step = '';
+    if (process.env.ONSCOPE_CLAIM || process.env.CLAUDE_JOB_DIR || self?.kind === 'bg') step = '. A worker asks its master in its report';
+    else if (!self) {
+      const asks = process.env.CLAUDE_CODE_SESSION_ID ?? '';
+      step = `. Tell the owner in one line: quit and reopen this session, then ask again${SESSION_ID.test(asks) && roleOf(D, asks) === 'master' ? '. The record of this session as the onscope master stands' : ''}`;
+    }
+    fail(`${no}. Only an interactive session the owner types in hands work to workers: nothing was written${step}`);
+  }
   const sid = self.sessionId;
-  // The one master first (inbox.mjs roleOf): the id D/master-session.json names. A desktop master (#591) has no
-  // ONSCOPE_MASTER and goes on as the master. A session resumed from the master's conversation outside the master
-  // settings carries that id too: recorded, it would read no box, since its workers report to the master's.
-  if (roleOf(D, sid) === 'master') {
-    const record = quiet(() => readJson(join(D, 'master-session.json')));
-    if (desktopMaster(record, sid, (typeof self.cwd === 'string' && quiet(() => real(self.cwd))) || CWD)) fail('this session is the onscope master already (the recorded desktop master): nothing was written, go on as the master');
+  const home = (typeof self.cwd === 'string' && quiet(() => real(self.cwd))) || CWD;
+  // The one master first (inbox.mjs roleOf): the id D/master-session.json names.
+  const isMaster = roleOf(D, sid) === 'master';
+  // A worker by its id, or by its worktree: the Bash tool's folder (CWD) or the session's own (its file's cwd), since
+  // an adopted worker's Bash may have left the worktree. A folder alone never makes the master a worker.
+  const worker = (readRegistry().workers ?? []).find((w) => w?.session === sid || (!isMaster && typeof w?.worktree === 'string' && [CWD, home].some((dir) => quiet(() => under(dir, real(w.worktree)), false))));
+  if (worker || lstatSync(join(D, 'sessions', sid), { throwIfNoEntry: false })) fail(`this session is ${worker ? `onscope worker ${worker.name}` : 'marked as an onscope worker'}, and a worker never hands work on: nothing was written. Ask your master in your report`);
+  return { sid, home, proc, isMaster };
+}
+// `lead`: a line said first, once it is recorded (a desktop session asked to open the master, below).
+function recordSession(lead = '') {
+  if (process.env.ONSCOPE_MASTER) fail('this session is the onscope master already (ONSCOPE_MASTER is set): nothing was written, go on as the master');
+  const { sid, home, proc, isMaster } = askingSession();
+  // A desktop master (#591) has no ONSCOPE_MASTER and goes on as the master. A session resumed from the master's
+  // conversation outside the master settings carries that id too: recorded, it would read no box, since its workers
+  // report to the master's.
+  if (isMaster) {
+    if (desktopMaster(quiet(() => readJson(join(D, 'master-session.json'))), sid, home)) fail('this session is the onscope master already (the recorded desktop master): nothing was written, go on as the master');
     fail(`this session's id is the one the onscope master is recorded under (${join(D, 'master-session.json')}), and it does not run as the master now, so a record here would read no reports: nothing was written. Tell the owner in one line: open it as the master again (the restart skill), or hand the work on from a new session`);
   }
-  // A worker by its id, or by its worktree: the Bash tool's folder (CWD) or the session's own (its file's cwd), since
-  // an adopted worker's Bash may have left the worktree.
-  const home = (typeof self.cwd === 'string' && quiet(() => real(self.cwd))) || CWD;
-  const worker = (readRegistry().workers ?? []).find((w) => w?.session === sid || (typeof w?.worktree === 'string' && [CWD, home].some((dir) => quiet(() => under(dir, real(w.worktree)), false))));
-  if (worker || lstatSync(join(D, 'sessions', sid), { throwIfNoEntry: false })) fail(`this session is ${worker ? `onscope worker ${worker.name}` : 'marked as an onscope worker'}, and a worker never hands work on: nothing was written. Ask your master in your report`);
   try {
     notInstalled();
     checkNode();
@@ -3731,31 +3749,44 @@ if (o['session-master']) {
     writeRecord(D, sid, { cwd: home, proc });
     const repos = quiet(() => readJson(join(D, 'broker.json'))?.repos, []);
     const page = `${readFileSync(join(ROOT, 'rules', 'session.md'), 'utf8').trim()}\n\nRegistered repos (workers start only here):\n${Array.isArray(repos) && repos.length ? repos.map((r) => `- ${r}`).join('\n') : '- none yet'}`;
-    process.stdout.write(`recorded this session (${sid}) in ${file}: it starts workers, reads their reports and answers for them from now on, in this chat. Follow this, with the onscope:master skill:\n\n${page}\n`);
+    process.stdout.write(`${lead}recorded this session (${sid}) in ${file}: it starts workers, reads their reports and answers for them from now on, in this chat. Follow this, with the onscope:master skill:\n\n${page}\n`);
   } catch (err) {
     fail(err.message);
   }
   process.exit(0);
 }
+if (o['session-master']) recordSession();
 
 try {
   if (o['master-settings']) {
     // In a Claude Code desktop session (#591) the master is this session, recorded: the app starts claude itself, so no
     // settings can be given and nothing restarts it. Workers' messages are held there unless the modes match, so only in
-    // bypass, checked first.
+    // bypass, checked first. Where it cannot be the master (one runs, or no bypass) it is recorded as a session with its
+    // own workers instead, as --session-master does, so the owner has nothing to solve (docs/design/any-session.md PR 5).
     const desktop = o.open && desktopEntry(process.env.CLAUDE_CODE_ENTRYPOINT);
     if (desktop && o.tmux) fail("--tmux opens the master in cmux's local-tmux, and a desktop master is this session itself: ask again without --tmux, or from a terminal");
-    const { sid, home } = desktop ? ownSession() : { sid: process.env.CLAUDE_CODE_SESSION_ID ?? '', home: CWD };
+    const { sid, home } = desktop ? askingSession() : { sid: process.env.CLAUDE_CODE_SESSION_ID ?? '', home: CWD };
     // A master that already runs (its recorded id a live session, not this one) is reached as before, never replaced.
     const running = o.open ? quiet(() => readJson(join(D, 'master-session.json'))?.sessionId) : undefined;
     const live = typeof running === 'string' && running !== sid && liveSessions(CFG).some((x) => x.sessionId === running);
     if (desktop) {
-      if (live) fail(`the master already runs (session ${running}), so this desktop session was not recorded in its place: nothing was written. Tell the owner in one line to use that master, or quit it and ask for the master here again`);
-      if (!SESSION_ID.test(sid)) fail("this desktop session's id (CLAUDE_CODE_SESSION_ID) is unknown, so it cannot be recorded as the master");
+      const own = (why) => recordSession(`tell the owner in one line: this chat hands work to its own workers from now on, and their reports, questions and approvals come here; it has no master pane, since ${why}\n`);
+      if (live) own(`the master already runs in another session (${running}) and keeps it (to have the pane here: quit that master, then ask for the master again)`);
       const file = transcriptOf(sid);
       const tail = file ? spawnSync('/usr/bin/tail', ['-c', String(TAIL_BYTES), file], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES, timeout: 10000 }) : undefined;
       const mode = tail?.status === 0 ? lastPermissionMode(tail.stdout) : undefined;
-      if (mode !== 'bypassPermissions') fail(`a desktop master must run in bypass permissions mode, as workers do: Claude Code holds their messages to a session in another mode. This session ${mode ? `runs in ${mode}` : file ? `has a transcript that shows no permission mode (${tail?.status === 0 ? 'none recorded' : firstLine(tail)})` : `has no transcript under ${join(CFG, 'projects')}`}. Nothing was written. Tell the owner in one line: switch this session to bypass permissions, then ask for the master again`);
+      if (mode !== 'bypassPermissions') {
+        const is = mode ? `runs in ${mode}` : file ? `has a transcript that shows no permission mode (${tail?.status === 0 ? 'none recorded' : firstLine(tail)})` : `has no transcript under ${join(CFG, 'projects')}`;
+        // Its id is the master's by master-session.json: a session record under it would not be read (roleOf).
+        if (running === sid) {
+          if (!desktopMaster(quiet(() => readJson(join(D, 'master-session.json'))), sid, home)) fail(`this session's id is the one the onscope master is recorded under, and a desktop session is the master only in bypass permissions mode; this one ${is}. Nothing was written. Tell the owner in one line: switch this session to bypass permissions and ask again, or hand the work on from a new session`);
+          process.stdout.write(`this desktop session is the onscope master already, and stays it: nothing was written. It ${is}, not bypass permissions, so Claude Code holds its workers' messages: read --inbox master and --pending at each turn, and tell the owner in one line that bypass permissions brings the messages back\n`);
+          process.exit(0);
+        }
+        // An ended master's workers report to the master's box, and only the next master takes them (below).
+        const left = typeof running === 'string' ? (readRegistry().workers ?? []).filter((w) => w?.master === running).map((w) => w.name) : [];
+        own(`a desktop session gets it only in bypass permissions mode and this one ${is} (to have the pane: switch, then ask for the master again)${left.length ? `. Not this chat's: ${left.join(', ')}, started by the master that ended; their reports do not come here until this session is switched to bypass permissions and asks for the master again, which takes them` : ''}`);
+      }
     }
     writeShims(ROOT, SHIMS);
     // #1113: the master's repair (checked above to be the recorded master session): its own folder, as the master

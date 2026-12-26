@@ -245,17 +245,21 @@ test('the SessionStart hook gives a recorded session its page again, and no othe
 
 // Round 2 on PR #1359 (1): no table of claude's options. Only the -p, --print and --bg spellings before -- refuse, so an
 // option onscope does not know (the desktop app's --args-from-env) is no refusal, and a prompt before -p still is one.
-test('a claude command line is headless or background by the -p, --print and --bg spellings before --', () => {
+test('a claude command line is headless or background by the -p, --print, --input-format, --output-format and --bg spellings before --, and the word is named', () => {
   for (const argv of [
     ['claude'], ['claude', '--args-from-env'], ['claude', '--some-new-flag', 'x'], ['claude', '--dangerously-skip-permissions', '--name', 'bg-spare'], ['claude', '-nplan'], ['claude', '-nwork'], ['claude', '--name=-p'],
     ['claude', '--mcp-config', 'a.json', 'b.json', '--strict-mcp-config', '--settings', '/s.json', '--resume'], ['claude', '--resume', 'abcd', '--permission-mode', 'bypassPermissions'], ['claude', '--', '-p'], ['/opt/x/claude', '-d', 'hooks', '-w'],
-    ['claude', '--printer'], ['claude', '--bgx'],
+    ['claude', '--printer'], ['claude', '--bgx'], ['claude', '--output-formats', 'x'], ['claude', '--input-formatted'], ['claude', '--', '--output-format', 'json'],
   ]) assert.equal(claudeHeadless(argv), '', argv.join(' '));
-  for (const argv of [['claude', '-p'], ['claude', '--print'], ['claude', '-cp'], ['claude', '-pc'], ['claude', '--print=true'], ['claude', '-p=x'], ['claude', 'x', '-p'], ['claude', '--name', 'x', '--print', 'hi'], ['claude', '--model', 'opus', '-r', 'abcd', '-p']]) {
-    assert.equal(claudeHeadless(argv), 'a headless run', argv.join(' '));
+  for (const argv of [['claude', '-p'], ['claude', '--print'], ['claude', '-cp'], ['claude', '-pc'], ['claude', '--print=true'], ['claude', '-p=x'], ['claude', 'x', '-p'], ['claude', '--name', 'x', '--print', 'hi'], ['claude', '--model', 'opus', '-r', 'abcd', '-p'],
+    ['claude', '--input-format', 'stream-json'], ['claude', '--input-format=stream-json'], ['claude', '--output-format', 'json'], ['claude', '--output-format=json'], ['claude', 'explain', 'what', '--output-format', 'does']]) {
+    assert.equal(claudeHeadless(argv).what, 'a headless run', argv.join(' '));
   }
-  for (const argv of [['claude', 'bg-spare', '--bg-spare'], ['claude', '--bg-spare'], ['claude', '--bg', 'do it'], ['claude', '--background'], ['claude', '--bg=1'], ['claude', '--name', 'w', '--bg']]) assert.equal(claudeHeadless(argv), 'a background session', argv.join(' '));
-  for (const argv of [undefined, [], ['claude', 7]]) assert.match(claudeHeadless(argv), /cannot be read/);
+  for (const argv of [['claude', 'bg-spare', '--bg-spare'], ['claude', '--bg-spare'], ['claude', '--bg', 'do it'], ['claude', '--background'], ['claude', '--bg=1'], ['claude', '--name', 'w', '--bg']]) assert.equal(claudeHeadless(argv).what, 'a background session', argv.join(' '));
+  for (const argv of [undefined, [], ['claude', 7]]) assert.match(claudeHeadless(argv).what, /cannot be read/);
+  assert.deepEqual([['claude', '--output-format=secret'], ['claude', 'x', '-cp']].map((argv) => claudeHeadless(argv).word), ['--output-format', '-cp'], 'the word, never its value');
+  const said = sessionRefusal({}, { kind: 'interactive', entrypoint: 'cli', sessionId: A }, ['claude', 'explain', 'what', '--output-format', 'does']);
+  assert.match(said, /holds the word "--output-format"\. If the owner typed that word .*start claude again without it on the command line, then give the order/);
 });
 
 // (1): every string option of worker.mjs is in one of three lists, so a new one fails here until it is classed.
@@ -762,6 +766,9 @@ test('only a measured interactive entrypoint is a session: any other is refused 
   for (const e of INTERACTIVE_ENTRY) assert.equal(sessionRefusal({}, { ...self, entrypoint: e }, ['claude']), '', e);
   assert.deepEqual(INTERACTIVE_ENTRY, ['cli', 'claude-desktop', 'claude-desktop-3p']);
   for (const e of ['claude-vscode', 'local-agent', 'orca', 'CLI', 'cli ']) assert.match(sessionRefusal({}, { ...self, entrypoint: e }, ['claude']), new RegExp(`entrypoint "${e}", which onscope has not seen an interactive session write \\(it knows cli, claude-desktop, claude-desktop-3p\\)`), e);
+  // An Orca chat: a headless run that inherits its variable writes the same value, so it is refused with the way on.
+  assert.match(sessionRefusal({}, { ...self, entrypoint: 'orca' }, ['claude']), /open a terminal tab there, run claude in it/);
+  assert.doesNotMatch(sessionRefusal({}, { ...self, entrypoint: 'claude-vscode' }, ['claude']), /Orca/);
   assert.match(sessionRefusal({}, { ...self, entrypoint: 'sdk-ts' }, ['claude']), /a headless run \(its session file says entrypoint sdk-ts\)/);
   const s = setup();
   const r = asSession(s, A, ['--session-master'], { entrypoint: 'claude-vscode' });
@@ -769,6 +776,157 @@ test('only a measured interactive entrypoint is a session: any other is refused 
   assert.match(r.stderr, /entrypoint "claude-vscode".*nothing was written/);
   assert.equal(existsSync(join(s.data, 'masters')), false);
   assert.equal(asSession(s, A, ['--session-master'], { entrypoint: 'claude-desktop-3p', argv0: 'claude --args-from-env' }).status, 0);
+});
+
+// PR 5: "open the master" in a desktop session that cannot be it records the session with its own workers instead.
+const openDesk = (s, sid, opt = {}) => asSession(s, sid, ['--master-settings', '--open'], { entrypoint: 'claude-desktop', argv0: 'claude --args-from-env', ...opt, env: { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', ...opt.env } });
+const deskMode = (s, sid, mode) => {
+  mkdirSync(join(s.cfg, 'projects', 'desk'), { recursive: true });
+  writeFileSync(join(s.cfg, 'projects', 'desk', `${sid}.jsonl`), `${JSON.stringify({ type: 'permission-mode', permissionMode: mode, sessionId: sid })}\n`);
+};
+
+test('a desktop session asked to open the master hands work to its own workers when a master runs or it is not in bypass, and says so in one line', () => {
+  const s = setup();
+  const masterFile = join(s.data, 'master-session.json');
+  const own = (r, sid, why) => {
+    assert.equal(r.status, 0, r.stderr);
+    const [first, second] = r.stdout.split('\n');
+    assert.match(first, /^tell the owner in one line: this chat hands work to its own workers from now on, .*it has no master pane, since /);
+    assert.match(first, why);
+    assert.match(second, /^recorded this session/);
+    assert.match(r.stdout, /You still work yourself/, "the session's own rules");
+    assert.equal(record(s, sid).session, true);
+    assert.equal(roleOf(s.data, sid), 'session');
+    assert.equal(existsSync(join(s.data, 'master-settings.json')), false, "the master's settings are not touched");
+  };
+  deskMode(s, A, 'default');
+  own(openDesk(s, A), A, /only in bypass permissions mode and this one runs in default/);
+  own(openDesk(s, C), C, /has no transcript under/);
+  assert.equal(existsSync(masterFile), false, 'no master is recorded');
+  // In bypass, but a master runs: it keeps its record.
+  writeFileSync(masterFile, JSON.stringify({ sessionId: DESK }));
+  const close = open(s, DESK, 'onscope-master');
+  deskMode(s, B, 'bypassPermissions');
+  own(openDesk(s, B), B, new RegExp(`the master already runs in another session \\(${DESK}\\) and keeps it \\(to have the pane here: quit that master, then ask for the master again\\)`));
+  assert.deepEqual(JSON.parse(readFileSync(masterFile, 'utf8')), { sessionId: DESK });
+  // With that master gone, the same session becomes the desktop master as before.
+  close();
+  const r = openDesk(s, B);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /is now the onscope master of/);
+  assert.equal(JSON.parse(readFileSync(masterFile, 'utf8')).desktop, true);
+  assert.equal(roleOf(s.data, B), 'master');
+});
+
+test('the recorded desktop master out of bypass stays the master; its id elsewhere, a worker, a background or a headless run is never recorded by that road', () => {
+  const s = setup();
+  const masterFile = join(s.data, 'master-session.json');
+  const rec = JSON.stringify({ sessionId: DESK, cwd: s.desk, desktop: true });
+  writeFileSync(masterFile, rec);
+  deskMode(s, DESK, 'default');
+  const stays = openDesk(s, DESK);
+  assert.equal(stays.status, 0, stays.stderr);
+  assert.match(stays.stdout, /is the onscope master already, and stays it: nothing was written\. It runs in default/);
+  assert.equal(readFileSync(masterFile, 'utf8'), rec);
+  writeFileSync(masterFile, JSON.stringify({ sessionId: DESK }));
+  const other = openDesk(s, DESK);
+  assert.equal(other.status, 1);
+  assert.match(other.stderr, /recorded under.*switch this session to bypass permissions and ask again, or hand the work on from a new session/);
+  workers(s, [{ ...entry('w1', null), session: B }]);
+  for (const [sid, opt, said] of [
+    [B, {}, /onscope worker w1/],
+    [A, { env: { CLAUDE_JOB_DIR: '/j' } }, /background session/],
+    [A, { kind: 'bg' }, /a background session/],
+    [A, { entrypoint: 'sdk-cli' }, /a headless run/],
+    [A, { argv0: 'claude -p' }, /a headless run/],
+    // As the Agent SDK runs it from a desktop session's Bash: no -p, and the app's entrypoint in its file.
+    [A, { argv0: 'claude --output-format stream-json --verbose --input-format stream-json' }, /a headless run by its command line/],
+  ]) {
+    const r = openDesk(s, sid, opt);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, said);
+  }
+  assert.equal(existsSync(join(s.data, 'masters')), false);
+});
+
+test('a refusal names the step of its cause: a worker asks its master, a session that cannot be read is reopened, and a master record stands', () => {
+  const s = setup();
+  const masterFile = join(s.data, 'master-session.json');
+  const rec = JSON.stringify({ sessionId: DESK, cwd: s.desk, desktop: true });
+  writeFileSync(masterFile, rec);
+  for (const sid of [A, DESK]) deskMode(s, sid, 'bypassPermissions');
+  const asks = /A worker asks its master in its report/;
+  const reopen = /quit and reopen this session, then ask again/;
+  const stands = /The record of this session as the onscope master stands/;
+  for (const [why, sid, opt, yes, no] of [
+    ['a claimed worker', A, { env: { ONSCOPE_CLAIM: 't' } }, [asks], [reopen]],
+    ['a job folder', A, { env: { CLAUDE_JOB_DIR: '/j' } }, [asks], [reopen]],
+    ['kind bg', A, { kind: 'bg' }, [asks], [reopen]],
+    ['an Orca chat, whose refusal says workers', A, { entrypoint: 'orca' }, [/open a terminal tab there/], [asks, reopen]],
+    ['a prompt that holds --background', A, { argv0: 'claude run it in --background please' }, [/holds the word "--background"/], [asks, reopen]],
+    ['no session file', A, { kind: null }, [reopen], [asks, stands]],
+    ['the recorded desktop master with no session file', DESK, { kind: null }, [reopen, stands], [asks]],
+  ]) {
+    const r = openDesk(s, sid, opt);
+    assert.equal(r.status, 1, why);
+    for (const re of yes) assert.match(r.stderr, re, why);
+    for (const re of no) assert.doesNotMatch(r.stderr, re, why);
+    assert.equal(readFileSync(masterFile, 'utf8'), rec, why);
+  }
+  // The recorded desktop master with its Bash in a worker's worktree is the master still, not that worker.
+  const tree = join(s.desk, 'tree');
+  mkdirSync(tree);
+  workers(s, [{ ...entry('w1', DESK), session: B, worktree: tree }]);
+  const r = asSession(s, DESK, ['--session-master'], { cwd: tree });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /master already \(the recorded desktop master\)/);
+});
+
+test('in bypass with no master running, a worker, a background, a headless or an SDK run with the desktop variable never becomes the desktop master or takes its workers', () => {
+  const s = setup();
+  const tree = join(s.desk, 'tree');
+  mkdirSync(tree);
+  mkdirSync(join(s.data, 'sessions'), { recursive: true });
+  writeFileSync(join(s.data, 'sessions', C), '');
+  const masterFile = join(s.data, 'master-session.json');
+  writeFileSync(masterFile, JSON.stringify({ sessionId: DESK }));
+  workers(s, [{ ...entry('w1', DESK), session: B }, { ...entry('w2', DESK), session: 'feed0002-0000-4000-8000-0000000w0002', worktree: tree }]);
+  for (const sid of [A, B, C]) deskMode(s, sid, 'bypassPermissions');
+  const before = [masterFile, join(s.data, 'workers.json')].map((f) => readFileSync(f, 'utf8'));
+  for (const [sid, opt, said] of [
+    [B, {}, /onscope worker w1/],
+    [C, {}, /marked as an onscope worker/],
+    [A, { cwd: tree }, /onscope worker w2/],
+    [A, { home: tree }, /onscope worker w2/],
+    [A, { env: { CLAUDE_JOB_DIR: '/j' } }, /background session/],
+    [A, { env: { ONSCOPE_CLAIM: 't' } }, /onscope worker/],
+    [A, { kind: 'bg' }, /a background session/],
+    [A, { kind: null }, /no Claude Code session file is found/],
+    [A, { entrypoint: 'sdk-cli' }, /a headless run/],
+    [A, { argv0: 'claude -p' }, /a headless run/],
+    [A, { argv0: 'claude --output-format stream-json --verbose --input-format stream-json' }, /a headless run/],
+  ]) {
+    const r = openDesk(s, sid, opt);
+    assert.equal(r.status, 1, `${said}: ${r.stdout}`);
+    assert.match(r.stderr, said);
+    assert.deepEqual([masterFile, join(s.data, 'workers.json')].map((f) => readFileSync(f, 'utf8')), before, String(said));
+    assert.deepEqual(['masters', 'master-settings.json'].map((f) => existsSync(join(s.data, f))), [false, false], String(said));
+  }
+});
+
+test("a desktop session out of bypass is told of an ended master's workers and what takes them; in bypass it takes them", () => {
+  const s = setup();
+  writeFileSync(join(s.data, 'master-session.json'), JSON.stringify({ sessionId: DESK }));
+  workers(s, [entry('wa', DESK), entry('wb', DESK), entry('wc', B)]);
+  deskMode(s, A, 'default');
+  const [first] = openDesk(s, A).stdout.split('\n');
+  assert.match(first, /Not this chat's: wa, wb, started by the master that ended; .*switched to bypass permissions and asks for the master again, which takes them$/);
+  deskMode(s, A, 'bypassPermissions');
+  assert.equal(openDesk(s, A).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(s.data, 'workers.json'), 'utf8')).workers.map((w) => w.master), [A, A, B]);
+  deskMode(s, C, 'default');
+  writeFileSync(join(s.data, 'master-session.json'), JSON.stringify({ sessionId: DESK }));
+  assert.doesNotMatch(openDesk(s, C).stdout.split('\n')[0], /Not this chat's/, 'none left');
 });
 
 // Main's --rule-set (#1364) by the same ownership idea: a project's rule is every session's, so a recorded session,

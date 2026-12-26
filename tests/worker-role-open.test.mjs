@@ -1125,33 +1125,35 @@ test('--tmux that cmux cannot carry out opens nothing else and says why; --tmux 
   }
 });
 
-test('a desktop session outside bypass is refused as the master with its mode named, and nothing is written', () => {
+// --open as the desktop app's claude runs it: under a process named claude, whose session file names this id.
+const openDesk = (s, sid = DESK_SID) => {
+  const dir = join(s.cfg, 'sessions');
+  mkdirSync(dir, { recursive: true });
+  const write = `f='${dir}'/$$.json; printf '{"pid":%s,"sessionId":"${sid}","kind":"interactive","entrypoint":"claude-desktop","cwd":"${s.cwd}"}' $$ > "$f"; "$0" "$@"; r=$?; rm -f "$f"; exit $r`;
+  const r = spawnSync('/bin/sh', ['-c', write, process.execPath, WORKER, '--master-settings', '--open'], { argv0: 'claude --args-from-env', env: { ...s.env, ...deskEnv(sid) }, cwd: s.cwd, encoding: 'utf8' });
+  return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+};
+// Recorded as a session with its own workers instead, when Claude Code's session file proves it: tests/any-session.test.mjs.
+test('a desktop session outside bypass, or beside a master that runs, never takes the master\'s record, and opens nothing', () => {
   const s = setup();
   const before = readFileSync(join(s.data, 'master-session.json'), 'utf8');
-  const none = run(s, ['--master-settings', '--open'], deskEnv());
-  assert.equal(none.code, 1);
-  assert.match(none.stderr, /must run in bypass permissions mode.*has no transcript under/);
+  const open = (sid) => run(s, ['--master-settings', '--open'], deskEnv(sid));
   deskTranscript(s, ['bypassPermissions', 'default']);
-  const r = run(s, ['--master-settings', '--open'], deskEnv());
-  assert.equal(r.code, 1);
-  assert.match(r.stderr, /This session runs in default\. Nothing was written\. Tell the owner in one line: switch this session to bypass permissions/);
-  assert.equal(readFileSync(join(s.data, 'master-session.json'), 'utf8'), before);
-  assert.deepEqual([s.calls(), s.osaCalls()], [[], []], 'nothing opened');
-  assert.match(run(s, ['--master-settings', '--open'], deskEnv('$(x)')).stderr, /id \(CLAUDE_CODE_SESSION_ID\) is unknown/);
+  assert.match(open().stderr, /Only an interactive session the owner types in hands work to workers: nothing was written/);
+  assert.match(openDesk(s, 'x').stderr, /holds no session id/);
   // In bypass, but the recorded master runs: it is never taken over.
   deskTranscript(s, ['bypassPermissions']);
   s.session(process.pid, { sessionId: 'master-sid', name: 'onscope-master', kind: 'interactive', pid: process.pid, cwd: s.cwd });
-  const taken = run(s, ['--master-settings', '--open'], deskEnv());
-  assert.equal(taken.code, 1);
-  assert.match(taken.stderr, /the master already runs \(session master-sid\), so this desktop session was not recorded in its place: nothing was written/);
+  assert.equal(open().code, 1);
   assert.equal(readFileSync(join(s.data, 'master-session.json'), 'utf8'), before);
+  assert.deepEqual([s.calls(), s.osaCalls()], [[], []], 'nothing opened');
 });
 
 test('a desktop session in bypass is recorded as the master, takes the last master\'s workers, and its master commands run by that record', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   deskTranscript(s, ['default', 'bypassPermissions']);
-  const r = run(s, ['--master-settings', '--open'], deskEnv());
+  const r = openDesk(s);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, new RegExp(`this desktop session \\(${DESK_SID}\\) is now the onscope master of .*Read .*rules/master\\.md now.*/rename onscope-master`));
   const rec = JSON.parse(readFileSync(join(s.data, 'master-session.json'), 'utf8'));
@@ -1177,7 +1179,7 @@ test('a desktop master is recorded by Claude Code\'s record of its claude: its i
   // Run under a process named claude whose session file names DESK_SID and the session's folder; the variable is stale.
   const file = join(s.cfg, 'sessions', 'self.json');
   mkdirSync(join(s.cfg, 'sessions'), { recursive: true });
-  const body = `printf '{"pid":%s,"sessionId":"${DESK_SID}","kind":"interactive","cwd":"${s.cwd}"}' $$ > '${file}'; "$@"`;
+  const body = `printf '{"pid":%s,"sessionId":"${DESK_SID}","kind":"interactive","entrypoint":"claude-desktop","cwd":"${s.cwd}"}' $$ > '${file}'; "$@"`;
   const asClaude = (args, cwd) => spawnSync('/bin/bash', ['-c', `exec -a claude /bin/sh -c '${body.replace(/'/g, "'\\''")}' sh "$@"`, 'bash', process.execPath, WORKER, ...args], { env: { ...s.env, ...deskEnv('8b2c3d4e-0000-4000-8000-00000000d351') }, cwd, encoding: 'utf8' });
   const r = asClaude(['--master-settings', '--open'], sub);
   assert.equal(r.status, 0, r.stderr);

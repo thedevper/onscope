@@ -97,11 +97,13 @@ export const sessionBox = (sid) => `master.${sid}`;
 // command runs under), `argv` that claude's command line. The file tells them apart, as measured on Claude Code
 // 2.1.358 (docs/design/any-session.md "What a session file says"): a terminal session is kind interactive, entrypoint
 // cli; the desktop app interactive, claude-desktop (its command line is `claude --args-from-env`); `claude -p`
-// interactive, sdk-cli, whatever CLAUDE_CODE_ENTRYPOINT its environment holds; `claude --bg` kind bg. A file with no
+// interactive, sdk-cli, or an app's value it inherited in CLAUDE_CODE_ENTRYPOINT (claude-desktop, orca; not cli); `claude --bg` kind bg. A file with no
 // entrypoint cannot say which, so it is refused too. The command line is the second signal (claudeHeadless).
 // The entrypoints an interactive session was measured to write: a terminal's and the desktop app's, with the app's
 // spelling on a third-party API (desktopEntry). A few values, unlike claude's options, so any other is refused and
-// named in the refusal (an IDE extension's or another host's is added here once its session file is measured).
+// named in the refusal (an IDE extension's or another host's is added here once its session file is measured). An Orca
+// terminal tab writes cli. An Orca chat writes orca, which stays out: a `claude -p` that inherits the chat's
+// CLAUDE_CODE_ENTRYPOINT writes orca too, so the value does not tell the two apart (measured, docs/design/any-session.md).
 export const INTERACTIVE_ENTRY = ['cli', 'claude-desktop', 'claude-desktop-3p'];
 export function sessionRefusal(env, self, argv) {
   if (env.CLAUDE_JOB_DIR) return 'this is a background session';
@@ -110,25 +112,30 @@ export function sessionRefusal(env, self, argv) {
   if (self.kind !== 'interactive') return `this is ${self.kind === 'bg' ? 'a background session' : 'no interactive session'} (its session file says kind ${String(self.kind).slice(0, 40)})`;
   if (typeof self.entrypoint !== 'string' || !self.entrypoint) return 'its Claude Code session file names no entrypoint, so a headless run cannot be told from an interactive session (Claude Code 2.1.358 writes it: update Claude Code)';
   if (self.entrypoint.startsWith('sdk-')) return `this is a headless run (its session file says entrypoint ${self.entrypoint.slice(0, 40)})`;
-  if (!INTERACTIVE_ENTRY.includes(self.entrypoint)) return `its session file says entrypoint ${JSON.stringify(self.entrypoint.slice(0, 40))}, which onscope has not seen an interactive session write (it knows ${INTERACTIVE_ENTRY.join(', ')}), so it cannot be told from a headless run`;
+  if (!INTERACTIVE_ENTRY.includes(self.entrypoint)) return `its session file says entrypoint ${JSON.stringify(self.entrypoint.slice(0, 40))}, which onscope has not seen an interactive session write (it knows ${INTERACTIVE_ENTRY.join(', ')}), so it cannot be told from a headless run${self.entrypoint === 'orca' ? '. An Orca chat cannot hand work to workers, a claude in an Orca terminal tab can: tell the owner in one line to open a terminal tab there, run claude in it and give the order in that session' : ''}`;
   if (!SESSION_ID.test(self.sessionId ?? '')) return 'its Claude Code session file holds no session id';
   const line = argv === undefined ? '' : claudeHeadless(argv);
-  return line ? `this is ${line} by its command line` : '';
+  return line && (line.word ? `this reads as ${line.what} by its command line, which holds the word ${JSON.stringify(line.word)}. If the owner typed that word in a first prompt or as an option's value, tell them in one line: start claude again without it on the command line, then give the order` : `this is ${line.what}`);
 }
 // Whether recorded session `sid` runs, by the live session files `sessions` (sessions.mjs liveSessions): one that could
 // be recorded, so a headless resume or a background run under its id is not it, and the one master has its workers then.
 export const sessionRuns = (sessions, sid) => sessions.some((x) => x?.sessionId === sid && sessionRefusal({}, x) === '');
-// A claude command line (`argv`, argv[0] the program) that says headless or background, as the reason, or ''. A plain
+// A claude command line (`argv`, argv[0] the program) that says headless or background, as `{what, word}` (the word that
+// says so), or ''. A plain
 // look for the -p, --print and --bg spellings in every word before `--`: no table of claude's options (one went stale
 // with a release and refused the desktop app's --args-from-env), so an option onscope does not know is no refusal, and
-// `claude "x" -p` is one. A short cluster counts when p comes before a letter that takes a value (-cp; not -nplan). A
-// ps line loses its quoting, so a prompt that holds the word -p reads as headless: the refusing side.
+// `claude "x" -p` is one. --input-format and --output-format count as well: only a headless run takes them, the Agent
+// SDK starts claude with them and no -p, and one started in a desktop session writes the app's entrypoint (measured).
+// A short cluster counts when p comes before a letter that takes a value (-cp; not -nplan). A
+// ps line loses its quoting, so a prompt that holds such a word reads as headless: the refusing side, and the
+// refusal names the word.
 export function claudeHeadless(argv) {
-  if (!Array.isArray(argv) || !argv.length || argv.some((a) => typeof a !== 'string')) return 'a command line that cannot be read';
+  if (!Array.isArray(argv) || !argv.length || argv.some((a) => typeof a !== 'string')) return { what: 'a claude whose command line cannot be read' };
   for (const a of argv.slice(1)) {
     if (a === '--') break;
-    if (/^-[chv]*p/.test(a) || /^--print(=|$)/.test(a)) return 'a headless run';
-    if (/^--(bg|background)(=|$)|^--bg-/.test(a)) return 'a background session';
+    const word = a.split('=')[0].slice(0, 40);
+    if (/^-[chv]*p/.test(a) || /^--(print|input-format|output-format)(=|$)/.test(a)) return { what: 'a headless run', word };
+    if (/^--(bg|background)(=|$)|^--bg-/.test(a)) return { what: 'a background session', word };
   }
   return '';
 }
