@@ -25,6 +25,7 @@ import { sameStart } from '../../../../scripts/lib/proc.mjs';
 import { which } from '../../../../scripts/lib/tools.mjs';
 import { ended } from '../../../../scripts/lib/wake.mjs';
 import { readRegistry } from '../registry.mjs';
+import { claudePointer, claudeTypesOnly } from '../../../../scripts/lib/claude-types.mjs';
 
 let GIT;
 let GIT_ENV;
@@ -51,9 +52,22 @@ export function git(args, raw = false, timeout = TIMEOUT, env = gitEnv(), input 
     let i = 0;
     while (i < args.length && args[i].startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
     const reason = res.error?.code === 'ETIMEDOUT' ? `git timed out after ${Math.ceil(timeout / 1000)} s` : (res.stderr || res.error?.message || '').trim();
-    throw Object.assign(new Error(`git ${args[i] ?? ''} failed: ${reason}`), { reason });
+    throw Object.assign(new Error(`git ${args[i] ?? ''} failed: ${reason}`), { reason, status: res.status, stdout: res.stdout });
   }
   return raw ? res.stdout : res.stdout.trim();
+}
+// The 3-way merge of `ours` and `theirs` over `base`: the tree it gives and the files it could not merge. Exit 1 is a
+// conflict; any other failure is thrown, such as a git older than 2.40, which takes no --merge-base.
+export function mergeTree(repo, base, ours, theirs) {
+  let out;
+  try {
+    out = git(['-C', repo, 'merge-tree', '--write-tree', '--name-only', '-z', `--merge-base=${base}`, ours, theirs], true);
+  } catch (err) {
+    if (err.status !== 1 || !err.stdout) throw err;
+    out = err.stdout;
+  }
+  const [tree, ...rest] = out.split('\0');
+  return { tree, conflicts: rest.slice(0, rest.indexOf('')) };
 }
 const first = (err) => (err.reason || err.message).split('\n')[0].slice(0, 160);
 
@@ -103,9 +117,48 @@ export function uncommitted(top, { all = false } = {}) {
     const e = parts[i];
     if (!e) continue;
     const paths = [e.slice(3), ...(/^(?:[RC].|.[RC])/.test(e) ? [parts[++i] ?? ''] : [])];
+    if (e.startsWith('?? ') && claudePointer(top, paths[0])) continue; // #1386: Claude Code wrote it
     if (all || !paths.every((p) => p.startsWith('.claude/worktrees/'))) out.push(e.slice(0, 3) + paths.join(' <- '));
   }
   return out;
+}
+// #1387: what `a..b` changes, per file, as the merge script compares a squash with its PR: the added and removed lines
+// of git diff -U0 without line numbers and blob ids, which a moved base changes. Modes and the kind of change count too;
+// a file that is not text (binary, a submodule) has no lines, so its blobs before and after count instead. A rename is a
+// delete and an add.
+export function changedLines(repo, a, b) {
+  const raw = git(['-C', repo, 'diff-tree', '-r', '-z', '--no-renames', '--no-abbrev', '--ignore-submodules=none', a, b], true).split('\0');
+  const files = new Map();
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const [oldMode, newMode, oldBlob, newBlob, status] = raw[i].slice(1).split(' ');
+    const path = raw[i + 1];
+    const diff = git(['-C', repo, '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', '--inter-hunk-context=0', '--ignore-submodules=none', '-U0', a, b, '--', path], true);
+    const binary = oldMode === '160000' || newMode === '160000' || /^Binary files .* differ$/m.test(diff);
+    const all = diff.split('\n');
+    const hunk = all.findIndex((l) => l.startsWith('@@'));
+    files.set(path, {
+      kind: `${status} ${oldMode} ${newMode}`,
+      blobs: binary ? `${oldBlob} ${newBlob}` : '',
+      lines: binary || hunk < 0 ? [] : all.slice(hunk).filter((l) => !/^(@@|index )/.test(l)),
+    });
+  }
+  return files;
+}
+// The first thing by which change `got` (changedLines) is not the reviewed change `own`, '' when they are equal.
+export function firstDifference(own, got) {
+  const short = (l) => (l === undefined ? 'nothing' : JSON.stringify(l.slice(0, 80)));
+  for (const path of [...new Set([...own.keys(), ...got.keys()])].sort()) {
+    const name = JSON.stringify(path);
+    const [x, y] = [own.get(path), got.get(path)];
+    if (!x) return `it also changes ${name}`;
+    if (!y) return `it does not change ${name}`;
+    if (x.kind !== y.kind) return `${name} differs in mode or kind of change (reviewed ${x.kind}, merged ${y.kind})`;
+    if (x.blobs !== y.blobs) return `${name} is not text and its content before or after differs`;
+    for (let i = 0; i < Math.max(x.lines.length, y.lines.length); i++) {
+      if (x.lines[i] !== y.lines[i]) return `${name}: the reviewed head has ${short(x.lines[i])} where it has ${short(y.lines[i])}`;
+    }
+  }
+  return '';
 }
 // Folders an install or build makes again, when a package.json sits beside them (no .cache: tokens live there).
 const REMADE = new Set(['node_modules', '.next', '.nuxt', '.svelte-kit', '.turbo', 'dist', 'build', 'out', 'coverage', '.parcel-cache']);
@@ -147,6 +200,7 @@ export function ignoredLost(top, main = quiet(() => mainTree(top), '')) {
     if (dirs.some((d) => PY_CACHE.has(d)) || (/\.py[co]$/.test(p) && quiet(() => lstatSync(join(top, p.slice(0, -1))).isFile(), false))) continue;
     if (main && main !== top && !p.endsWith('/') && sameFile(join(top, p), join(main, p))) continue;
     if (p.endsWith('/') && !holdsFile(join(top, p))) continue; // an empty folder loses nothing
+    if (claudeTypesOnly(top, p)) continue;
     out.push(p);
   }
   return out;
@@ -457,6 +511,13 @@ export function judge(repo, e, { base, live = [], workers = [] }) {
   return { remove: true, ...(base.failed ? { stale: base.failed } : {}) };
 }
 
+// #1386: the untracked tsconfig.json files Claude Code wrote would make git worktree remove refuse: they go first, each
+// read again as it goes. Its types are ignored files, which the removal takes with it.
+export function dropPointers(at) {
+  for (const e of git(['-C', at, 'status', '--porcelain', '-z', '--untracked-files=all'], true).split('\0')) {
+    if (e.startsWith('?? ') && claudePointer(at, e.slice(3))) rmSync(join(at, e.slice(3)));
+  }
+}
 // Removes worktree `e` of `repo` that judge passed: a stale session lock is cleared first, re-read so a session that
 // started meanwhile keeps it, then plain git worktree remove, so git itself refuses anything left. {} when removed,
 // else { keep }.
@@ -480,6 +541,7 @@ export function removeTree(repo, e, live = readLive()) {
     } catch {}
   }
   try {
+    dropPointers(at);
     git(['-C', repo, 'worktree', 'remove', e.path]);
     return {};
   } catch (err) {

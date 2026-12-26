@@ -366,12 +366,19 @@ for (const how of ['ff', 'merge commit', 'merge commit on a moved main', 'rebase
     assert.equal(workers(s).length, 0);
   });
 }
-for (const [how, after, subject] of [['ff', 'its file', 'edit refund.md'], ['squash', 'its file', 'edit refund.md'], ['squash', 'a revert', 'Revert'], ['merge commit', 'its file', 'edit refund.md']]) {
-  test(`--land after a ${how} ends nothing when a later commit changes its files: ${after}`, () => {
-    const { s, sha } = shape(how, after);
-    kept(s, run(s, ['--land', 'refund']), new RegExp(`later commits? change.* ${sha.slice(0, 7)}[0-9a-f]* .*${subject}`));
+for (const how of ['ff', 'merge commit', 'squash']) {
+  test(`--land after a ${how} takes a later commit on its files, and lists it (#1387)`, () => {
+    const { s, sha } = shape(how, 'its file');
+    const r = run(s, ['--land', 'refund']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, new RegExp(`later on origin/main, on its files: ${sha.slice(0, 7)}[0-9a-f]* edit refund\\.md\n`));
+    assert.equal(workers(s).length, 0);
   });
 }
+test('--land ends nothing when a later commit reverts the merge', () => {
+  const { s, sha } = shape('squash', 'a revert');
+  kept(s, run(s, ['--land', 'refund']), new RegExp(`later commit on .* took the change, or part of it, back out of .* ${sha.slice(0, 7)}[0-9a-f]* Revert`));
+});
 
 test('--land marks the worker reported before it ends it', () => {
   const { s } = merged();

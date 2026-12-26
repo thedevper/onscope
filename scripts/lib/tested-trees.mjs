@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { GIT_SAFE } from '../safety-lines.mjs';
 import { configDir, home, real } from './paths.mjs';
+import { claudePointer } from './claude-types.mjs';
 
 const LEDGER = 'onscope-tested-trees';
 const PROBE = 'onscope-mutation-probe';
@@ -34,7 +35,12 @@ export const treeOf = (dir, rev) => git(dir, 'rev-parse', '--verify', '--quiet',
 // ls-files -v; skip-worktree, S, as sparse checkout sets it), since its edits would not show.
 // the whole repo's index, also from a subfolder (-C <sub>): ls-files alone lists only below it
 export const hidesEdits = (dir) => git(dir, 'ls-files', '-v', '-z', '--', ':/').split('\0').some((l) => /^([a-z]|S) /.test(l));
-export const isClean = (dir) => git(dir, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none') === '' && !hidesEdits(dir);
+// The status lines of the worktree at `dir`, without the tsconfig.json Claude Code writes there by itself (#1386).
+export function changes(dir) {
+  const top = git(dir, 'rev-parse', '--show-toplevel');
+  return git(dir, 'status', '--porcelain', '-z', '--untracked-files=all', '--ignore-submodules=none').split('\0').filter((l) => l && !(l.startsWith('?? ') && claudePointer(top, l.slice(3))));
+}
+export const isClean = (dir) => !changes(dir).length && !hidesEdits(dir);
 
 function lines(file) {
   let text;

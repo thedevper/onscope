@@ -29,7 +29,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:os';
 import { resolve } from 'node:path';
 import { GATE, endedRun, gateRepo, localRuns, neededHere, patient, readRun, shownHere, testSources, unread, verify } from './lib/ci-run.mjs';
-import { ciOnly, cleanEnv, git, hidesEdits, isClean, ledgerPath, mutantsOf, newestRun, record, recordCi, recordMutant, redHere, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
+import { changes, ciOnly, cleanEnv, git, hidesEdits, isClean, ledgerPath, mutantsOf, newestRun, record, recordCi, recordMutant, redHere, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
 
 const argv = process.argv.slice(2);
 const dash = argv.indexOf('--');
@@ -176,7 +176,7 @@ async function end(code) {
   process.exit(stoppedBy ? 128 + constants.signals[stoppedBy] : code);
 }
 // The mutant: the worktree's diff from HEAD, staged or not, and its hash; null when the files equal HEAD's.
-const untracked = () => git(dir, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none').split('\n').some((l) => l.startsWith('??'));
+const untracked = () => changes(dir).some((l) => l.startsWith('??'));
 const diffHash = () => {
   const d = git(dir, 'diff', 'HEAD', '--no-ext-diff', '--binary', '--ignore-submodules=none');
   return d ? createHash('sha1').update(d).digest('hex') : null;

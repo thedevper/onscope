@@ -11,6 +11,7 @@ import { isAbsolute, join, posix } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitDirs } from '../gate.mjs';
 import { GIT_SAFE } from '../safety-lines.mjs';
+import { claudePointer } from './claude-types.mjs';
 import { cleanEnv, newestRun } from './tested-trees.mjs';
 
 // Objects as they are: a refs/replace entry, which a worker can write, would show another commit under a merged id.
@@ -175,8 +176,12 @@ export function pinOf(dir, d, deadline) {
 }
 
 // Whether a worktree is clean, as tested-trees.mjs isClean but with a time limit (`git`: a read of it that ends by the
-// deadline): no change, no untracked file, no file git is told to skip.
-export const cleanTree = (git) => git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none') === '' && !git('ls-files', '-v', '-z').split('\0').some((l) => /^([a-z]|S) /.test(l));
+// deadline): no change, no untracked file (the tsconfig.json Claude Code writes aside, #1386), no file git is told to skip.
+export function cleanTree(git) {
+  const top = git('rev-parse', '--show-toplevel').trim();
+  const changed = git('status', '--porcelain', '-z', '--untracked-files=all', '--ignore-submodules=none').split('\0').some((l) => l && !(l.startsWith('?? ') && claudePointer(top, l.slice(3))));
+  return !changed && !git('ls-files', '-v', '-z').split('\0').some((l) => /^([a-z]|S) /.test(l));
+}
 
 // The newest recorded run of the declared tests on a commit's tree: { exit, time, … }, { none: why } for a --ci record
 // (#1323) that GitHub does not bear out now, or null. A --ci record is read by done-check.mjs --tested, in a process of its

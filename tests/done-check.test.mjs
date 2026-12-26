@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { alive } from '../scripts/lib/sessions.mjs';
 import { verdict } from '../skills/review/scripts/checks-head.mjs';
 import { ROOT, endChild, run, tempDir } from './helpers.mjs';
+import { claudeTypes } from './lib/claude-types.mjs';
 
 const SCRIPT = 'scripts/done-check.mjs';
 const git = (dir, ...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
@@ -791,4 +792,14 @@ test('#898: worker.mjs --checks names cancelled and todo tests when there are an
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /^- `npm test` exit 1: 7 pass, 1 fail, 2 cancelled, 0 skipped, 3 todo \(at /m);
   assert.match(r.stdout, /^- `make lint` exit 1: no test totals in its output \(at /m);
+});
+
+test('#1386: the files Claude Code writes in a plugin repo do not stop the record; a tsconfig.json of the worker\'s does', () => {
+  const s = setup();
+  claudeTypes(s.repo);
+  assert.match(s.dc().stdout, /exit 0 recorded for tree/);
+  write(s.repo, 'src.mjs', 'export const x = 3;\n');
+  git(s.repo, 'commit', '-qm', 'change', 'src.mjs');
+  write(s.repo, 'tsconfig.json', '{ "extends": "./.claude-plugin/types/tsconfig.json", "compilerOptions": {} }\n');
+  assert.match(s.dc().stdout, /uncommitted or untracked files; .* not recorded/);
 });

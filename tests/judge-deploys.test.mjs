@@ -7,6 +7,7 @@ import { delimiter, join } from 'node:path';
 import { after, test } from 'node:test';
 import { checkDeploys, deployFacts, deployOf, pinOf } from '../scripts/lib/judge-deploys.mjs';
 import { record, recordCi } from '../scripts/lib/tested-trees.mjs';
+import { claudeTypes } from './lib/claude-types.mjs';
 
 const dirs = [];
 after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -83,6 +84,15 @@ test('deploys: every fact must hold, and a missing one is named', () => {
   write(s.wt, { 'src/a.js': '2' });
   git(s.wt, 'update-index', '--assume-unchanged', 'src/a.js');
   assert.match(s.facts().missing, /changes that are not committed/, 'an edit git is told to skip');
+});
+
+test('deploys: the tsconfig.json Claude Code writes is no change, another is', () => {
+  const s = setup();
+  s.tested();
+  claudeTypes(s.wt);
+  assert.match(s.facts().text, /the worktree is clean/);
+  write(s.wt, { 'tsconfig.json': '{}\n' });
+  assert.match(s.facts().missing, /changes that are not committed/);
 });
 
 test('deploys: only the default branch\'s head, by the remote\'s own word', () => {

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
+import { claudeTypes, POINTER, TYPES } from './lib/claude-types.mjs';
 import { readStarts } from '../scripts/lib/sessions.mjs';
-import { cloneDeps, ignoredLost, lockHeld, pruneBuilt, readLive, removeTree, sessionLock, sweep, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
+import { cloneDeps, ignoredLost, lockHeld, pruneBuilt, readLive, removeTree, sessionLock, sweep, uncommitted, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
 
 const LIB = join(ROOT, 'skills/master/scripts/lib/worktrees.mjs');
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=/dev/null'];
@@ -630,4 +631,56 @@ test('sweep keeps the build output of a worktree a session started in after it w
   const failed = sweep([r], { read: (() => { let n = 0; return () => (++n === 1 ? [] : { error: 'unreadable' }); })() });
   assert.equal(failed[0].built, undefined);
   assert.deepEqual(sweep([r], { read: none })[0].built?.folders, ['node_modules/']);
+});
+
+test('#1386: the files Claude Code writes are no work, only by their content', () => {
+  const r = repo();
+  const w = add(r, 'plugin');
+  claudeTypes(w);
+  claudeTypes(join(w, 'plugins', 'sub'));
+  assert.deepEqual(uncommitted(w), []);
+  assert.deepEqual(ignoredLost(w), []);
+  // Changed, added beside them or staged, each counts.
+  for (const [file, text] of [['tsconfig.json', `${POINTER}\n`], ['.claude-plugin/types/tsconfig.json', '{}\n'], ['.claude-plugin/types/.gitignore', '*\n!x\n'],
+    ['.claude-plugin/types/claude-code/index.d.ts', 'mine\n'], ['.claude-plugin/types/notes.md', 'mine\n']]) {
+    claudeTypes(w);
+    writeFileSync(join(w, file), text);
+    assert.equal(uncommitted(w).length + ignoredLost(w).length, 1, file);
+    if (file.endsWith('notes.md')) rmSync(join(w, file));
+  }
+  claudeTypes(w);
+  git(w, 'add', 'tsconfig.json');
+  assert.deepEqual(uncommitted(w), ['A  tsconfig.json']);
+});
+
+test('#1386: an include that leaves the folder, a link and a pointer with no .claude-plugin are work', () => {
+  const r = repo();
+  const w = add(r, 'plugin');
+  const config = '.claude-plugin/types/tsconfig.json';
+  const including = (include) => `${JSON.stringify({ ...JSON.parse(TYPES['tsconfig.json']), include }, null, 2)}\n`;
+  claudeTypes(w);
+  writeFileSync(join(w, config), including(['../../hooks', '../../mods/index.tsx']));
+  assert.deepEqual(ignoredLost(w), [], 'the shapes Claude Code writes');
+  for (const p of ['../../..', '../../../x', '../../a/../../x', '../../', '../../**/*', '/etc', 'hooks']) {
+    writeFileSync(join(w, config), including([p]));
+    assert.equal(ignoredLost(w).length, 1, p);
+  }
+  claudeTypes(w);
+  writeFileSync(join(r, 'pointer.json'), POINTER);
+  rmSync(join(w, 'tsconfig.json'));
+  symlinkSync(join(r, 'pointer.json'), join(w, 'tsconfig.json'));
+  assert.equal(uncommitted(w).length, 1, 'a link');
+  rmSync(join(w, 'tsconfig.json'));
+  mkdirSync(join(w, 'bare'));
+  writeFileSync(join(w, 'bare', 'tsconfig.json'), POINTER);
+  assert.deepEqual(uncommitted(w), ['?? bare/tsconfig.json']);
+});
+
+test('#1386: sweep removes a merged worktree that holds only those files', () => {
+  const r = repo();
+  const w = add(r, 'plugin');
+  claudeTypes(w);
+  const e = worktreeList(r).find((x) => x.path === w);
+  assert.deepEqual(removeTree(r, e, []), {});
+  assert.equal(existsSync(w), false);
 });

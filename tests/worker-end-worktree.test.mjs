@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSyn
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { WORKER, gitIn, setup, BASE, run, start, workers, terminalWorker, listAgents, stops, dropStartTree, realTree, branches, fakeTrash, lockTree, startOf, skill, plugins, roles, briefOf, fitLine, withOrca, orcaCalls } from './lib/worker-fixture.mjs';
+import { claudeTypes } from './lib/claude-types.mjs';
 
 test('#510: a tmp/ git tracks files in, and nothing else, does not keep a merged worktree', () => {
   const s = setup();
@@ -992,4 +993,19 @@ test('--bind ties a worker left with session null to the live session of its nam
   assert.equal(res.code, 0, res.stderr);
   assert.equal(workers(s)[0].session, 'live-refund');
   assert.ok(existsSync(join(s.data, 'sessions', 'live-refund')), 'the broker marker');
+});
+
+test('#1386: --end removes a merged worktree that holds what Claude Code wrote, and keeps one with a tsconfig.json of its own', () => {
+  for (const own of [false, true]) {
+    const s = setup();
+    assert.equal(start(s, 'refund').code, 0);
+    const tree = realTree(s, { push: true, merged: true });
+    claudeTypes(tree);
+    if (own) writeFileSync(join(tree, 'tsconfig.json'), '{}\n');
+    listAgents(s, []);
+    const res = run(s, ['--end', 'refund']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(existsSync(tree), own, res.stdout);
+    if (own) assert.match(res.stdout, /stays: it holds 1 uncommitted or untracked change \(\?\? tsconfig\.json\)/);
+  }
 });

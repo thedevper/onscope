@@ -85,7 +85,7 @@
 //                                       the worker as --wake sends it (exit 3: SendMessage the printed nudge)
 //   node worker.mjs --pr <worker>       its PR in one block (#1278): head, draft, checks, size, issues, default branch held,
 //                                       review depth, then every unread report as --inbox master prints them
-//   node worker.mjs --land <worker>     after its merge report (#1278): the merge holds the reviewed tree, the main clone is
+//   node worker.mjs --land <worker>     after its merge report (#1278): the merge holds the reviewed change, the main clone is
 //                                       fast-forwarded, then --reported and --end; any doubt ends nothing
 //   node worker.mjs --report <worker> "<report>" [--kind plan|done|blocked|note]   into the master's inbox (none: done)
 //   node worker.mjs --scope <name> [--owns <files>] [--shares <files>] [--replace]   add to the files an existing worker
@@ -133,7 +133,7 @@ import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaAr
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { adoptedFresh, asksFresh, githubRepo, isCarryOn, KINDS, watchRuns } from './lib/inbox-watch.mjs';
-import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, foreignRepo, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
+import { builtText, pruneBuilt, changedLines, cloneDeps, firstDifference, mergeTree, defaultBase, depsText, DETACHED, dirtyLine, dropPointers, foreignRepo, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { missingTool, STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
@@ -2302,7 +2302,7 @@ async function prBlock(name) {
   await readInbox(MASTER_BOX);
 }
 // #1278: --land <name>: the steps after a worker's merge report, in one call: a commit on origin's default branch brought
-// exactly the reviewed change, no later one touched its files (others are listed), the main clone is fast-forwarded, then --reported and --end run as their own commands, with
+// exactly the reviewed change, no later one took it back out (later commits are listed), the main clone is fast-forwarded, then --reported and --end run as their own commands, with
 // their own checks. Everything is read before anything changes, and any doubt ends nothing.
 function land(name) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
@@ -2333,39 +2333,80 @@ function land(name) {
     if (def.note || !def.ref.startsWith('origin/')) no(`origin's default branch could not be told (${def.note.trim() || def.ref})`);
     ref = def.ref;
     // The PR's own change: from its merge base, or the one the go recorded when the reviewed commits are on the default
-    // branch themselves (a fast-forward, a merge commit). Compared by file, mode and blob.
+    // branch themselves (a fast-forward, a merge commit). Compared by its changed lines (#1387: changedLines).
     const from = at('merge-base', go.head, ref);
     const held = from === go.head;
     const base = held ? go.mergeBase : from;
     if (!base) no(`${go.head.slice(0, 12)} is on ${ref} already and its go names no merge base to read the PR's change from: check it by hand`);
-    const change = (a, b) => at('diff', '--no-ext-diff', '--no-renames', '--raw', '--no-abbrev', a, b);
-    const own = change(base, go.head);
-    const files = git(['-C', main, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, go.head], true).split('\0').filter(Boolean);
+    const own = changedLines(main, base, go.head);
+    const files = [...own.keys()];
     if (!files.length) no(`the reviewed head ${go.head.slice(0, 12)} changes no file against ${base.slice(0, 12)}`);
-    const line = at('log', '--first-parent', '--format=%H %T', `${base}..${ref}`).split('\n').filter(Boolean).reverse().map((l) => l.split(' ')); // oldest first
+    const merge = (under, ours, theirs) => {
+      try {
+        return mergeTree(main, under, ours, theirs);
+      } catch (err) {
+        return no(`git could not tell where the change is: git merge-tree failed (${plain(String(err.reason ?? err.message).split('\n')[0])}); it needs git 2.40 or newer`);
+      }
+    };
+    // Equal lines do not say where they are: the commit must also be the reviewed head merged into its parent. On the
+    // PR's own base that merge is the reviewed tree, so no merge-tree is run.
+    const placed = (c) => {
+      const tree = at('rev-parse', `${c}^{tree}`);
+      if (at('rev-parse', `${c}^1`) === at('rev-parse', base)) return tree === at('rev-parse', `${go.head}^{tree}`);
+      const m = merge(base, `${c}^1`, go.head);
+      return !m.conflicts.length && m.tree === tree;
+    };
+    const differs = (c) => firstDifference(own, changedLines(main, `${c}^1`, c)) || (placed(c) ? '' : 'its tree is not the reviewed head merged into its parent');
+    const line = at('log', '--first-parent', '--format=%H %T %s', `${base}..${ref}`).split('\n').filter(Boolean).reverse().map((l) => { const [c, tree, ...subject] = l.split(' '); return [c, tree, subject.join(' ')]; }); // oldest first
     const names = (list) => `${list.slice(0, 5).map(plain).join(', ')}${list.length > 5 ? ` and ${list.length - 5} more` : ''}`;
     if (held && line.some(([c]) => c === go.head)) merged = go.head;
     else if (held) {
       // A merge commit: the oldest one on the default branch that holds the head, and it brought the PR's change alone.
       const by = at('rev-list', '--first-parent', '--ancestry-path', `${go.head}..${ref}`).split('\n').at(-1);
-      if (change(`${by}^1`, by) !== own) no(`the merge commit ${by.slice(0, 12)} did not bring exactly the PR's change: compare them by hand`);
+      const not = differs(by);
+      if (not) no(`the merge commit ${by.slice(0, 12)} did not bring exactly the PR's change (${plain(not)}): compare them by hand`);
       merged = by;
     } else {
       const tree = at('rev-parse', `${go.head}^{tree}`);
       const same = line.filter(([, x]) => x === tree).map(([c]) => c);
-      if (!same.length) no(`no commit in ${from.slice(0, 12)}..${ref} has the tree of the reviewed head ${go.head.slice(0, 12)}: compare them by hand`);
-      // A squash changes exactly what the PR does; a rebase leaves only the PR's own commits before it. Anything else that
-      // landed in between is undone by the reviewed tree, which never held it.
-      const others = (c) => (change(`${c}^1`, c) === own ? [] : at('cherry', go.head, c, from).split('\n').filter((l) => l.startsWith('+ ') && l.slice(2) !== c).map((l) => at('log', '-1', '--format=%h %s', l.slice(2))));
-      merged = same.find((c) => !others(c).length);
-      if (!merged) no(`${names(others(same[0]))} landed before its merge ${same[0].slice(0, 12)} and the reviewed head never held it, so this merge may have undone it: tell the owner, and have ${name} send the fix`);
+      if (same.length) {
+        // A squash changes exactly what the PR does; a rebase leaves only the PR's own commits before it. Anything else
+        // that landed in between is undone by the reviewed tree, which never held it.
+        const others = (c) => (differs(c) ? at('cherry', go.head, c, from).split('\n').filter((l) => l.startsWith('+ ') && l.slice(2) !== c).map((l) => at('log', '-1', '--format=%h %s', l.slice(2))) : []);
+        merged = same.find((c) => !others(c).length);
+        if (!merged) no(`${names(others(same[0]))} landed before its merge ${same[0].slice(0, 12)} and the reviewed head never held it, so this merge may have undone it: tell the owner, and have ${name} send the fix`);
+      } else {
+        // #1387: main moved between the review and the merge. The newest commit that changes the same files by the same lines.
+        const sameFiles = (c) => git(['-C', main, 'diff-tree', '-r', '-z', '--no-renames', '--name-only', '--ignore-submodules=none', `${c}^1`, c], true).split('\0').filter(Boolean).join('\0') === files.join('\0');
+        merged = line.findLast(([c]) => sameFiles(c) && !differs(c))?.[0];
+        if (!merged) {
+          const named = go.pr && line.findLast(([, , subject]) => subject.endsWith(`(#${go.pr})`))?.[0];
+          const why = named ? `its merge ${named.slice(0, 12)} (#${go.pr}) did not bring exactly the PR's change (${plain(differs(named))})` : `no commit in ${from.slice(0, 12)}..${ref} has the tree of the reviewed head ${go.head.slice(0, 12)} or its changed lines`;
+          no(`${why}: compare them by hand`);
+        }
+      }
     }
     if (!spent) when = new Date(Math.max(Date.parse(go.at), 1000 * Number(at('log', '-1', '--format=%ct', merged)))).toISOString();
     const after = (...paths) => git(['-C', main, '--literal-pathspecs', 'log', '--first-parent', '--format=%h %s', `${merged}..${ref}`, ...paths]).split('\n').filter(Boolean);
+    // A later commit on the same files is no reason to refuse (#1387), unless it took the change, or part of it, back out:
+    // merging the merged change into the default branch again then changes a file, or the file is deleted. A file that
+    // conflicts has later edits on the same lines, which this cannot judge: named, to be read.
     const touched = after('--', ...files);
-    if (touched.length) no(`later commit${touched.length > 1 ? 's change' : ' changes'} its files on ${ref}: ${names(touched)}: read them first`);
-    const later = after();
-    if (later.length) note = `later on ${ref}, on other files: ${names(later)}\n`;
+    let edited = [];
+    if (touched.length) {
+      const has = (rev) => new Set(git(['-C', main, '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', '--name-only', rev, '--', ...files], true).split('\0').filter(Boolean));
+      const [now, then] = [ref, merged].map(has);
+      // A commit that is not the whole change by itself (a fast-forward, a rebase) is judged from the PR's base.
+      const again = merge(differs(merged) ? base : `${merged}^1`, ref, merged);
+      edited = files.filter((f) => again.conflicts.includes(f));
+      const back = git(['-C', main, '--literal-pathspecs', 'diff-tree', '-r', '-z', '--no-renames', '--name-only', '--ignore-submodules=none', ref, again.tree, '--', ...files], true).split('\0').filter(Boolean);
+      const gone = files.filter((f) => (then.has(f) && !now.has(f)) || (back.includes(f) && !edited.includes(f)));
+      if (gone.length) no(`later commit${touched.length > 1 ? 's' : ''} on ${ref} took the change, or part of it, back out of ${names(gone)}, or deleted it: ${names(touched)}: read them first`);
+      note += `later on ${ref}, on its files: ${names(touched)}\n`;
+    }
+    if (edited.length) note += `later commits edit the same lines of ${names(edited)}: check they kept the change\n`;
+    const later = after().filter((c) => !touched.includes(c));
+    if (later.length) note += `later on ${ref}, on other files: ${names(later)}\n`;
     const dirty = uncommitted(main);
     if (dirty.length) no(`the main clone ${main} has ${dirty.length} uncommitted file${dirty.length > 1 ? 's' : ''} (${dirty.slice(0, 3).join(', ')})`);
     const on = at('branch', '--show-current');
@@ -5029,6 +5070,7 @@ function removeWorktree(w, { at, head }) {
     trashed = true;
   }
   try {
+    dropPointers(at);
     git(['-C', w.repoPath, 'worktree', 'remove', at]);
     return { trashed };
   } catch (err) {
