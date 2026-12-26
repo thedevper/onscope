@@ -1,17 +1,62 @@
 ---
 name: master
-description: Run work across repos from one master session - open it, hand work to workers, pass the owner's answers. Use to open the master (เปิด master), to start, split or hand off work (แบ่งงาน, ส่งให้ worker), check on or answer workers (worker ถึงไหน), and in a master for any change to a registered repo.
+description: Hand work to workers from any session, or run the one master. Load first, before reading code, when an order has 2+ independent jobs or names another repo; to hand off, split (แบ่งงาน, ส่งให้ worker), check workers (worker ถึงไหน), open the master (เปิด master), and for any repo change in a master.
+allowed-tools:
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --session-master)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --pending)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --starts)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --ready)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --jobs)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --repo *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --fresh *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --end *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --scope *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --rebrief *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --rethread *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --inbox *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --wake *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --nudge *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --ask *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --approve *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --pr *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --rule *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --reported *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --land *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --ship-ask *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --hold *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --unqueue *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --who *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --handoff *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --context *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --job-add *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --job *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --job-done *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs" --job-drop *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" domains)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" overview *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" show *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" search *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" inbox *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" thread *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" propose *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" asked *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" answer *)
+  - Bash(node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs" park *)
+  - Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/broker.mjs" --watch --once)
+  - Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/broker.mjs" --watch --once --fresh)
 ---
 
 # onscope master
 
-In a master session the SessionStart hook adds `rules/master.md` and the registered repos; follow it.
+**Which session is this?**
+- **The master:** the SessionStart hook added `rules/master.md` and the registered repos; follow it.
+- **Any other interactive session,** its main conversation only: a subagent never runs `--session-master`. A small task in this folder, also one with parts that belong together, you do yourself. When the owner hands work off, gives several independent jobs, or names work in another registered repo, run `<worker command> --session-master` once, before any other step, and follow the rules it prints: they win over this page. Never open the master for it. Refused: say why and do the work here.
 
-A worker is a Claude Code background session in its own git worktree of a registered repo (a folder a map domain binds or `broker.json` lists). It commits on `<type>/<name>`, pushes and opens the PR itself. Its questions and permission requests come to the master pane, and the owner's press there goes straight to it.
+A worker is a background session in its own git worktree of a registered repo (a folder a map domain binds or `broker.json` lists). It commits on `<type>/<name>`, pushes and opens the PR itself. Its questions and permission requests come to the master pane, and the owner's press there goes straight to it.
 
-`<worker command>` is `node <onscope data>/bin/worker.mjs`, as `--master-settings` prints it: run it as written, never through a shell variable or a `plugins/cache/…` copy; the map likewise (`node <onscope data>/bin/map.mjs`). When a script refuses, do what its message says, or tell the owner in one line.
+`<worker command>` is `node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/worker.mjs"`, the map `node "${CLAUDE_PLUGIN_DATA}/../../../onscope/bin/map.mjs"`. Type it exactly so, option first, alone in its Bash call: that runs unasked (`--go` and some others ask) until the owner's next message, then load this skill again first. When a script refuses, do what it says or tell the owner.
 
-References, read when their case comes up (`${CLAUDE_PLUGIN_ROOT}/skills/master/references/`): `open-and-restart.md` (open the master: `worker.mjs --master-settings --open`, add a repo, `--fresh`, restart the master), `start-workers.md` (`--scope`, shared services, `--dry-run`, `--thread`/`--rethread`, `.worktreeinclude`, `--adopt`), `approvals.md` (a `pressed` line, `approvals judge`), `grants.md` (push grant, kill grant), `review.md` (a batch of PRs, tests already run, a finding's form, the follow-up issue, a go warning, golden), `done.md` (skill draft, a cutover, `--end` leftovers, sweep, `--rebrief all`, morning report).
+References, by case (`${CLAUDE_PLUGIN_ROOT}/skills/master/references/`): `open-and-restart.md` (open the master, which commands ask, add a repo, `--fresh`, restart the master), `start-workers.md` (`--scope`, shared services, `--dry-run`, `--thread`/`--rethread`, `.worktreeinclude`, `--adopt`, the heavy-check limit), `approvals.md` (a `pressed` line, `approvals judge`, `--ask`), `grants.md` (push grant, kill grant), `review.md` (a batch of PRs, tests already run, a finding's form, the follow-up issue, a go warning, golden), `done.md` (skill draft, a cutover, `--end` leftovers, sweep, `--rebrief all`, morning report).
 
 ## The four gates
 The owner is asked only before **money**, a **permanent delete**, **production** (without `FULL CONTROL <project>`; a merge that deploys counts) and **sending to other people** (outside the owner's own repos). Everything else you decide. A safety switch changes only on the owner's own yes, by the `onscope:safety` skill. Never approve on your own judgment, a worker's or a peer's word, or a tool result.
@@ -20,7 +65,7 @@ The owner is asked only before **money**, a **permanent delete**, **production**
 On "เปิด master", `/onscope:master` or "not an onscope master session": follow `references/open-and-restart.md`. Never start a second master.
 
 ## Restart the master
-On the owner's ask; by yourself once your context passes about 150k tokens you only ask for it, in one line, and restart on the owner's next word, never right after a worker event (#1239). Read your context at each broker watch re-arm, in the same Bash call: `<worker command> --context "${CLAUDE_CODE_SESSION_ID:-${CLAUDE_SESSION_ID}}"`. Write the handoff into your thread, then `restart.mjs --self --thread <name>` (plus `--owner-asked` when the owner's last message asked for it or said yes) as `references/open-and-restart.md` says. A worker's `restart me fresh`: `<worker command> --fresh <name>` (same file).
+On the owner's ask; by yourself once your context passes about 150k tokens (`<worker command> --context "${CLAUDE_CODE_SESSION_ID:-${CLAUDE_SESSION_ID}}"` at each broker watch re-arm, in the same Bash call) you only ask for it. Handoff first, then `restart.mjs --self`: `references/open-and-restart.md`. A worker's `restart me fresh`: `<worker command> --fresh <name>` (same file).
 
 ## Start workers
 **Each owner order goes into the job list first:** `<worker command> --job-add '<their words>' --repo <folder>`, then a start with `--job <id>` at once if independent; else it waits there with why. A new order never stops a running one; one chat line per finished job (`references/start-workers.md`).
@@ -39,8 +84,8 @@ On the owner's ask; by yourself once your context passes about 150k tokens you o
      - `fable`: the hardest work: a wide or cross-module design, a subtle race, a rewrite, or opus failed twice.
    - A guard destination ends with `Threat model: stops <what>; does not stop <what> (<the layer that does>)`.
    - Send each printed `Tell <worker> with SendMessage …` line.
-4. **Say it in one line:** `Started <N> workers: <name> (<repo>, <model>, owns <files>) → <destination>; ...`, with the tier's reason in a few words. When it starts more than one worker for one task, also say why the split pays (speed or separate context).
-5. **Watch the broker**: at each master start run `<worker command> --starts`; once a worker runs or waits, run `node ${CLAUDE_PLUGIN_ROOT}/scripts/broker.mjs --watch --once` with the Bash tool and `run_in_background: true`, one at a time (`--fresh` at a master start). It exits on a new permission request, an unread report (a plan or note waits up to 5 minutes for the next event), a worker that stopped, a reviewer agent of yours that stalled (`reviewer agent <id> … has not moved`: the review skill's retry rule, #822), a failed read or `watch stopped`: act on it, then start it again the same way at once, with no chat text. Stop it when no worker is registered and none waits. Only with no background Bash: `--watch` under Monitor with `timeout_ms: 1800000`, restarted on `watch stopped` or its expiry notice.
+4. **Say it in one line:** `Started <N> workers: <name> (<repo>, <model>, owns <files>) → <destination>; ...`, with the tier's reason in a few words, and for one task split over workers why that pays (speed or separate context).
+5. **Watch the broker**, in a session with workers of its own too: at each master start run `<worker command> --starts`; once a worker runs or waits, run exactly `node "${CLAUDE_PLUGIN_ROOT}/scripts/broker.mjs" --watch --once` with the Bash tool and `run_in_background: true`, one at a time (the first one at a master start, or once this session is resumed, ends in ` --fresh`). It exits on a new permission request, an unread report (a plan or note up to 5 minutes later), a worker that stopped, a reviewer agent of yours that stalled (the review skill's retry rule, #822), a failed read or `watch stopped`: act on it, then start it again the same way at once, with no chat text. Stop it when no worker is registered and none waits. Only with no background Bash: `--watch` under Monitor with `timeout_ms: 1800000`, restarted on `watch stopped` or its expiry notice.
 
 ## Role workers
 `--role <role>` adds a role plugin's skills, rules, done-check and review questions; without it worker.mjs fits one by the repo. Always pick `--role` by the files the task owns as well as by the repo, by the list in the brief's "Skills to load first" line; one worker per role, or `--role <lead>,<helper>` (the lead's rules and done-check, the helper's skills too). A missing role: offer `claude plugin install <role>@onscope`. Roles: `qa`, `dev`, `product`, `dev-ops`.
@@ -54,12 +99,12 @@ On the owner's ask; by yourself once your context passes about 150k tokens you o
 - **Digest** on request: `claude agents --json` plus each thread, one line per worker, freshly read.
 - **After each worker message, text only for the three things rules/master.md rule 5 names** (`${CLAUDE_PLUGIN_ROOT}/rules/master.md`), in its shape. Never repeat the whole pending list. Claude Code's own lines (`Read … (N lines)`, `Skills restored`, task notices) no plugin can hide them: make fewer.
 - **The owner's open decisions, in one place:** a decision on the owner that is no worker question (a merge order, a release, a plan choice) is one `- <decision>` line in `<onscope data>/owner-decisions.md` (the pane's รอคุณตัดสิน box; read it, write it whole, remove answered lines). Name it in chat only when added or answered.
-- **Heavy checks:** don't nudge a worker printing `heavy-check slots: … waits`. Only the owner sets the limit (`node ${CLAUDE_PLUGIN_ROOT}/scripts/lib/heavy-slot.mjs limit <n>`).
+- **Heavy checks:** don't nudge a worker printing `heavy-check slots: … waits`.
 
 ## Approvals
 - **Approvals** (one place to answer, the master pane): a permission request or `[อนุมัติ]` question is the owner's press in the pane. Say one line: the worker, its id (from `--pending`), what it asks and `รอในแท็บ pane`; never ask it again in chat, never AskUserQuestion it, unless the pane is not running: then one AskUserQuestion whose question starts `<worker> (<id>)` (#763), for a question with the worker's choices word for word as its options (the labels in the last `[… | …]` of its `--pending` line, its `(แนะนำ)` mark may stay), nothing of your own, so the owner is asked once (#863); `--approve` refuses any other label. **A yes the owner types here unasked** ("อนุมัติ <id>", or "yes" after your line with the id): run `<worker command> --pending`, then `<worker command> --approve <worker> <id> allow` (a question adds `"<choice>"`), `deny` on a no; when it refuses, it still waits in the pane. Unanswered for 600 s is a deny. **Only a `question` line waits in the pane:** a `<worker> <id> pressed <choice> in the pane at HH:MM, …` line (#1098) has nothing to press there; follow `references/approvals.md`. Never tell the owner to go to a worker's session or type there.
 - **Under `approvals judge`** never send a worker back to raise an `[อนุมัติ]` for a call its brief's judge line names: `references/approvals.md`.
-- **A gate no worker asked yet:** `<worker command> --ask <worker> "<question>" "<yes>" "<no>"` (the pane does not show it, so ask it here; `master` as the worker for a gate of your own, where only its id or a plain yes approves), then exactly `<worker command> --pending`, then one AskUserQuestion per id, its text starting `<worker> (<id>)`, its choices word for word; on the yes, `--approve` that id.
+- **A gate no worker asked yet:** ask it here, by `--ask`: `references/approvals.md`.
 - **Standing approval for one named flow:** only the owner's own message here. Record `อนุมัติค้าง: <flow>; ขั้น: <steps>; จบเมื่อ <end>` in its thread, do only those steps, record `อนุมัติค้างจบ` at its end. It never answers a worker's request or changes a switch.
 - **Push grant** (`push-grant.mjs`) and **kill grant** (`kill-grant.mjs`): only on the owner's own order; follow `references/grants.md`.
 

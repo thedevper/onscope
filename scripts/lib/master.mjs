@@ -139,6 +139,19 @@ export function claudeHeadless(argv) {
 // thread, a session id, free text).
 export const WORKER_READS = ['who', 'handoff', 'context'];
 export const WORKER_TEXTS = ['repo', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'check', 'out-of-scope', 'trust', 'parent', 'role', 'shares', 'model', 'deploys', 'tag', 'kind', 'send', 'keep-tools', 'harness', 'why', 'seen', 'rule', 'rule-set', 'priority', 'job-add', 'job', 'job-done', 'job-drop', 'after'];
+// The master skill's allowed-tools (skills/master/SKILL.md) let these worker.mjs commands run unasked in any permission
+// mode, by their first option: UNASKED takes a value, UNASKED_BARE nothing after it. ASKED are left out, so each asks:
+// a master in bypass mode, a push to the default branch, a repo's merge rule, a removal or respawn of many, a session
+// or folder of the owner's. worker.mjs refuses an ASKED one behind an unasked first option, where no question would show.
+export const UNASKED = ['repo', 'fresh', 'end', 'scope', 'rebrief', 'rethread', 'inbox', 'wake', 'nudge', 'ask', 'approve', 'pr', 'rule', 'reported', 'land', 'ship-ask', 'hold', 'unqueue', 'who', 'handoff', 'context', 'job-add', 'job', 'job-done', 'job-drop'];
+export const UNASKED_BARE = ['session-master', 'pending', 'starts', 'ready', 'jobs'];
+export const ASKED = ['master-settings', 'go', 'ship', 'rule-set', 'sweep', 'respawn-all', 'trust', 'adopt', 'bind'];
+// The same for map.mjs, by its command: the reads and what a thread or the memory inbox needs. init, bind, unbind and
+// prune ask: init --folder registers a folder, where a start would then launch a worker.
+export const MAP_UNASKED = ['overview', 'show', 'search', 'inbox', 'thread', 'propose', 'asked', 'answer', 'park'];
+export const MAP_UNASKED_BARE = ['domains'];
+// The ASKED option that rides behind an unasked first one in `argv` (the words after the script; `o` its values), or ''.
+export const ridesUnasked = (argv, o) => ([...UNASKED, ...UNASKED_BARE].includes(/^--([a-z-]+)/.exec(argv[0] ?? '')?.[1]) && ASKED.find((k) => o[k] !== undefined)) || '';
 // What a worker runs on its own name, so its own session may: the rest are its session's (or the master's) to run.
 export const WORKER_OWN = ['report', 'inbox', 'approved', 'missed-done', 'after-merge'];
 // The worker names command line `o` (parseArgs values) acts on, each with its option.
@@ -161,9 +174,6 @@ export function grantRefusal(D, env, read) {
   }
   return sessionMaster(record, sid) ? "this session hands work to workers by its own record (worker.mjs --session-master), and a grant is proved in the one onscope master's transcript, so a session cannot give one yet (docs/design/any-session.md): nothing was written. Tell the owner in one line: the grant is given from the onscope master" : '';
 }
-// What such a session reads on first use and after a compaction: the master page (rules/master.md with the registered
-// repos, `page`) under the lines that say where it differs from the one master.
-export const sessionPage = (page) => `This session hands work to onscope workers (worker.mjs --session-master recorded it). It is not the one onscope master, so read the page below with these changes: it was not started with the master settings and has no pane, so every question, report and approval is said and answered in this chat; the work the owner gives this session itself stays its own, and rule 1 holds only for work the owner orders handed to a worker; it never opens, restarts or ends the master; the workers it starts are its own, and it reads their reports with worker.mjs --inbox master; a hook tells it their news at a prompt and as a turn ends, and while a worker of its runs it keeps one broker.mjs --watch --once in the background (with --fresh for the first one after it was closed or crashed and is resumed, which says again all that is still open), which goes by its own workers and wakes it between turns; a project's merge and deploy rule it reads (--rule) and never sets (--rule-set with a rule is the master's: with no rule its --go takes --deploys).\n\n${page}`;
 // The permission mode a transcript last records (a permission-mode entry, or the mode on a prompt), or undefined.
 // Quotes inside a message's text are escaped in JSONL, so only a key matches.
 export const lastPermissionMode = (text) => [...String(text ?? '').matchAll(/"permissionMode":"([A-Za-z]+)"/g)].at(-1)?.[1];

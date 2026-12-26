@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { boxOf, boxOfName, dropSession, foldMaster, inboxFile, MASTER_BOX, messages, roleOf, send, take, unread } from '../scripts/lib/inbox.mjs';
 import { withLock } from '../scripts/lib/lock.mjs';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
-import { claudeHeadless, grantRefusal, INTERACTIVE_ENTRY, namedWorkers, sessionBox, sessionMaster, sessionPage, sessionRecordFile, sessionRefusal, WORKER_OWN, WORKER_READS, WORKER_TEXTS } from '../scripts/lib/master.mjs';
+import { claudeHeadless, grantRefusal, INTERACTIVE_ENTRY, namedWorkers, sessionBox, sessionMaster, sessionRecordFile, sessionRefusal, WORKER_OWN, WORKER_READS, WORKER_TEXTS } from '../scripts/lib/master.mjs';
 import { questionId } from '../skills/master/scripts/lib/approve.mjs';
 import { contextOf, ROOT, run, tempDir } from './helpers.mjs';
 import { adopt, BASE, gitIn, listAgents, ownSession, PUSH_Q, realTree, run as masterRun, setup as fixture, threadFile, withOrigin, workers as registered } from './lib/worker-fixture.mjs';
@@ -45,13 +45,6 @@ test('only an interactive session is recorded: no worker, background session or 
   assert.match(sessionRefusal({}, self, ['claude', 'x', '-p']), /a headless run by its command line/);
   assert.match(sessionRefusal({}, self, ['claude', 'bg-spare', '--bg-spare', '/s.sock']), /a background session by its command line/);
   assert.match(sessionRefusal({}, self, [7]), /cannot be read/);
-});
-
-test('the session page says where it differs from the one master, above the page', () => {
-  const text = sessionPage('PAGE');
-  assert.match(text, /not the one onscope master/);
-  assert.match(text, /in this chat/);
-  assert.equal(text.endsWith('\n\nPAGE'), true);
 });
 
 function setup() {
@@ -94,7 +87,7 @@ test('--session-master records an interactive session and prints the page; two s
   assert.equal(a.status, 0, a.stderr);
   assert.deepEqual({ ...record(s, A), at: 0 }, { sessionId: A, at: 0, cwd: s.desk, session: true });
   assert.match(a.stdout, /not the one onscope master/);
-  assert.match(a.stdout, /Repo changes go to workers/, 'the master page, read on first use');
+  assert.match(a.stdout, /You still work yourself/, "the session's own rules, read on first use");
   assert.match(a.stdout, /Registered repos/);
   assert.equal(asSession(s, B, ['--session-master']).status, 0);
   assert.equal(record(s, A).sessionId, A, 'the first session keeps its record');
@@ -239,7 +232,7 @@ test('the SessionStart hook gives a recorded session its page again, and no othe
   assert.equal(hook(A), '', 'no record: nothing');
   mkdirSync(join(s.data, 'masters'));
   writeFileSync(sessionRecordFile(s.data, A), JSON.stringify({ sessionId: A, cwd: s.desk, session: true }));
-  assert.match(hook(A), /not the one onscope master[\s\S]*Repo changes go to workers/);
+  assert.match(hook(A), /not the one onscope master[\s\S]*You still work yourself/);
   assert.doesNotMatch(hook(A), /Job list/);
   writeFileSync(join(s.data, 'jobs.json'), JSON.stringify({ version: 1, jobs: [{ id: 'j1', repoPath: '/work/shop', text: 'refunds', priority: 'normal' }] }));
   assert.match(hook(A), /Job list: 1 open order of the owner[^]*- not started: j1 \(shop, normal\) "refunds"/);

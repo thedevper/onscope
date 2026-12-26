@@ -9,12 +9,13 @@ import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { foldMaster, roleOf } from '../../../scripts/lib/inbox.mjs';
-import { desktopEntry, desktopMaster, quote, SESSION_ID, sessionPage } from '../../../scripts/lib/master.mjs';
+import { desktopEntry, desktopMaster, quote, SESSION_ID } from '../../../scripts/lib/master.mjs';
 import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { installedRoot, TARGETS, writeShims } from './shim.mjs';
 
-function masterPage(D) {
-  const page = readFileSync(join(pluginRoot(), 'rules', 'master.md'), 'utf8').trim();
+// The master's rules, or a recorded session's own (rules/session.md), with the registered repos.
+function masterPage(D, rules = 'master.md') {
+  const page = readFileSync(join(pluginRoot(), 'rules', rules), 'utf8').trim();
   let repos = [];
   try {
     repos = JSON.parse(readFileSync(join(D, 'broker.json'), 'utf8')).repos ?? [];
@@ -397,7 +398,7 @@ const parts = [];
 try {
   if (process.env.ONSCOPE_MASTER) parts.push(masterPage(process.env.ONSCOPE_MASTER));
   else if (DESKTOP) parts.push(masterPage(dataDir()));
-  else if (SESSION) parts.push(sessionPage(masterPage(dataDir())));
+  else if (SESSION) parts.push(masterPage(dataDir(), 'session.md'));
 } catch {}
 // The owner's open orders (lib/jobs.mjs), a few lines, only when one is open; loaded only when there is a list.
 try {

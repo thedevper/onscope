@@ -23,7 +23,8 @@ test('--approved: an ask made again after its decision is not approved by that d
 });
 
 test('an ask made before --pending ran does not stop a reworded question\'s carry; one made after it does (#371)', () => {
-  for (const after of [false, true]) {
+  // The command as --master-settings prints it, and as the master skill gives it (quoted, from the plugin's data folder).
+  for (const [after, bin] of [[false, (s) => join(s.cfg, 'onscope', 'bin', 'worker.mjs')], [true, (s) => join(s.cfg, 'onscope', 'bin', 'worker.mjs')], [false, (s) => `"${s.cfg}/plugins/data/onscope-onscope/../../../onscope/bin/worker.mjs"`]]) {
     const s = setup();
     const a = approvals(s, { question: RUN_Q });
     listAgents(s, []);
@@ -33,7 +34,7 @@ test('an ask made before --pending ran does not stop a reworded question\'s carr
     const listed = run(s, ['--pending']).stdout;
     const old = a.qid.exec(listed)[1];
     if (after) assert.equal(ask().code, 0);
-    a.say([...pendingRows(listed, `node ${join(s.cfg, 'onscope', 'bin', 'worker.mjs')} --pending`, ranAt), ...pressRows(`refund (${old}): run the migration on the test database?`, 'run it', { labels: ['run it', 'skip'] })]);
+    a.say([...pendingRows(listed, `node ${bin(s)} --pending`, ranAt), ...pressRows(`refund (${old}): run the migration on the test database?`, 'run it', { labels: ['run it', 'skip'] })]);
     writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^waiting_on_owner: .*$/m, 'waiting_on_owner: [อนุมัติ] run the  migration on the test database? [run it | skip]'));
     const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
     assert.notEqual(id, old);

@@ -57,6 +57,10 @@ A plugin cannot ship permission rules, so `/setup` writes them into your own `se
 
 The rules stay in your settings if you remove the plugin; delete them by hand or restore the backup. onscope's own data lives in `onscope/` in the config dir; delete that folder to remove it.
 
+## Hand work off from any session
+
+In any interactive session say what you want, for example "fix the refund bug in the shop repo and add a report page". The session hands the work to workers and answers for them in the same chat; a small task it still does itself. Claude Code may ask once whether Claude may use the `onscope:master` skill: pick "don't ask again" there and the everyday worker commands run without a question. The ones with a wide effect, such as the go for a merge, still ask. Each worker a start launches runs in `bypassPermissions`, whatever mode the session is in: it works without asking, and what still comes to this chat is a merge on GitHub, a push your push setting does not allow, and its questions before money, production, a permanent delete or sending to others. The master below adds the pane.
+
 ## Start the master
 
 1. Open Claude Code in a project folder of its own, not your home folder (for example `~/work/master-session`).

@@ -252,7 +252,8 @@ const isHead = (q, name, id) => { const [w, x] = headOf(q); return w === name &&
 // change the rows it printed (`| tail -1` drops a worker's row).
 const pendingRun = (paths = []) => {
   const runs = new Set(paths.flatMap((p) => (p.startsWith('~') ? [p] : [p, `"${p}"`, `'${p}'`])).flatMap((p) => [`node ${p} --pending`, `node ${p} --pending 2>&1`]));
-  return (command) => runs.has(command.replace(/^[ \t]+|[ \t]+$/g, ''));
+  // The master skill gives the same file from the plugin's data folder (<config>/plugins/data/<id>/../../../onscope/…).
+  return (command) => runs.has(command.replace(/^[ \t]+|[ \t]+$/g, '').replace(/plugins\/data\/[A-Za-z0-9][\w.-]*\/\.\.\/\.\.\/\.\.\/(?=onscope\/bin\/)/, ''));
 };
 // The master's own last `--pending` run (`isRun`) before entry `at`: when it started (the entry that ran it) and its
 // rows `<worker> <id> question <text>`, each kept only when its text hashes to its id, so it was that worker's question

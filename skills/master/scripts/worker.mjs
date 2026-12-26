@@ -124,7 +124,7 @@ import { checksBlock } from '../../../scripts/lib/tested-trees.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { isModel, MODEL_HINT } from '../../../scripts/lib/model.mjs';
 import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
-import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, namedWorkers, noBackslash, quote, SESSION_ID, sessionBox, sessionPage, sessionRecordFile, sessionRefusal, sessionRuns, WORKER_OWN } from '../../../scripts/lib/master.mjs';
+import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, namedWorkers, noBackslash, quote, ridesUnasked, SESSION_ID, sessionBox, sessionRecordFile, sessionRefusal, sessionRuns, WORKER_OWN } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
@@ -627,6 +627,11 @@ if (o.go !== undefined) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'go' && k !== 'deploys' && k !== 'tag' && k !== 'send' && k !== 'seen');
   if (extra.length) fail(`--go takes only the worker, the reviewed head and --deploys: --${extra[0]} goes on a run of its own. Nothing was changed`);
 }
+// The master skill's allowed-tools match a command's first option: one that asks never runs behind an unasked one.
+{
+  const rides = ridesUnasked(process.argv.slice(2), o);
+  if (rides) fail(`--${rides} goes on a run of its own, as the first option: behind another command it would run without the question it asks. Nothing was changed`);
+}
 // #1364: any session may read the rule, so this runs before the master's own check.
 if (o.rule !== undefined) {
   alone('rule', '--rule takes only the repo folder');
@@ -759,6 +764,18 @@ async function tellPeers(peers, name) {
 // only when known.
 // #572: brief.md's {{inbox}} line.
 const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints, if it prints one.`;
+// Who the brief names as the worker's master: the one master by its fixed name, or the recorded session that started it
+// (`sid`, docs/design/any-session.md) by its id, and by its name now when it has one of its own. Such a session has no
+// pane, and may end or be renamed, so the brief says where a report waits when the name reaches nobody.
+function briefMaster(sid) {
+  if (!recorded(sid)) return { master: `"${MASTER_NAME}"`, masterLine: `Your master is the session "${MASTER_NAME}", a fixed name that survives a master restart; the owner watches you in its pane.` };
+  const live = liveSessions(CFG);
+  const name = ownName(live, sid);
+  return {
+    master: name ? `"${name}"` : 'the session that started you',
+    masterLine: `Your master is the interactive session that started you, ${name ? `"${name}" now, ` : ''}session id ${sid}. It is not "${MASTER_NAME}", though inbox and wake texts use that name for it: send "${MASTER_NAME}" nothing unless --report names it. It has no pane: where a rule says the pane, the owner answers in that session's chat. Send it a SendMessage only when --report prints one: it prints none when that session has no name of its own in plain Latin letters and digits (a Thai name is one), and then you send nothing. Your report is not lost when no nudge goes or the name reaches nobody: it waits in that session's inbox, so send it to no other session and go on with what needs no answer.`,
+  };
+}
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
   return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods|asks|record|off|ship)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
@@ -1249,6 +1266,11 @@ function lastLiveIds() {
 // The SendMessage address of live session `s`: its name, or its id when another open session has that name too
 // (SendMessage to a shared name reaches either; owner 2026-11-03: two sessions shared one name).
 const sendTo = (s, live = liveSessions(CFG)) => (s.name && !live.some((x) => x.sessionId !== s.sessionId && x.name === s.name) ? s.name : s.sessionId);
+// The name a worker may send session `sid` a nudge by: plain, and carried by that one running session only; else ''.
+function ownName(live, sid) {
+  const to = live.find((x) => x.sessionId === sid)?.name;
+  return typeof to === 'string' && /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$/.test(to) && live.filter((x) => x.name === to).length === 1 ? to : '';
+}
 // An adopted session the owner cleared (/clear) or resumed runs under a new id: bound again by hand.
 const rebindHint = (name) => `If the owner's session runs on under a new id (after /clear), bind it: --bind ${name} --adopt <its new session id>`;
 
@@ -1538,9 +1560,8 @@ async function report(name, words) {
   // the nudge goes by its name only when one live session carries it, else none is sent.
   if (box !== MASTER_BOX) {
     const live = liveSessions(CFG);
-    const to = live.find((x) => x.sessionId === owner.master)?.name;
-    const nudge = typeof to === 'string' && /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$/.test(to) && live.filter((x) => x.name === to).length === 1;
-    process.stdout.write(`report ${m.id} is in the inbox of the session that started you (${owner.master}), which reads it with worker.mjs --inbox ${MASTER_BOX}. ${nudge ? `Nudge it with SendMessage to "${to}", word for word: Report ${m.id} from ${name} waits in your inbox: read it with worker.mjs --inbox ${MASTER_BOX}` : 'It has no name of its own to send to, or is not running: send no nudge'}\n`);
+    const to = ownName(live, owner.master);
+    process.stdout.write(`report ${m.id} is in the inbox of the session that started you (${owner.master}), which reads it with worker.mjs --inbox ${MASTER_BOX}. ${to ? `Nudge it with SendMessage to "${to}", word for word: Report ${m.id} from ${name} waits in your inbox: read it with worker.mjs --inbox ${MASTER_BOX}` : 'It has no name of its own to send to, or is not running: send no nudge'}\n`);
     process.exit(0);
   }
   // #1278: one wake per report: the master's running watch names it, so the nudge would be a second one.
@@ -3629,8 +3650,8 @@ function ownSession() {
 }
 
 // --session-master (docs/design/any-session.md): this interactive session hands work to workers from now on, with no
-// master settings and no restart. It writes D/masters/<its id>.json and prints the master page, so a session that never
-// delegates never pays for the page. Refused for a worker, a background session and a headless run, which would then
+// master settings and no restart. It writes D/masters/<its id>.json and prints its rules (rules/session.md), so a session
+// that never delegates never pays for them. Refused for a worker, a background session and a headless run, which would then
 // act as a master; the one master (ONSCOPE_MASTER) needs none.
 if (o['session-master']) {
   if (process.env.ONSCOPE_MASTER) fail('this session is the onscope master already (ONSCOPE_MASTER is set): nothing was written, go on as the master');
@@ -3657,8 +3678,8 @@ if (o['session-master']) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     writeJsonAtomic(file, { sessionId: sid, at: new Date().toISOString(), cwd: home, session: true });
     const repos = quiet(() => readJson(join(D, 'broker.json'))?.repos, []);
-    const page = `${readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8').trim()}\n\nRegistered repos (workers start only here):\n${Array.isArray(repos) && repos.length ? repos.map((r) => `- ${r}`).join('\n') : '- none yet'}`;
-    process.stdout.write(`recorded this session (${sid}) in ${file}: it starts workers, reads their reports and answers for them from now on, in this chat. Follow this, with the onscope:master skill:\n\n${sessionPage(page)}\n`);
+    const page = `${readFileSync(join(ROOT, 'rules', 'session.md'), 'utf8').trim()}\n\nRegistered repos (workers start only here):\n${Array.isArray(repos) && repos.length ? repos.map((r) => `- ${r}`).join('\n') : '- none yet'}`;
+    process.stdout.write(`recorded this session (${sid}) in ${file}: it starts workers, reads their reports and answers for them from now on, in this chat. Follow this, with the onscope:master skill:\n\n${page}\n`);
   } catch (err) {
     fail(err.message);
   }
@@ -4088,7 +4109,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(w.repoPath), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, ...briefMaster(w.master), inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(w.repoPath), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         ship: shipLine(wordsOf(ready(), seenAt(w)).map((s) => s.x)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
@@ -4474,8 +4495,10 @@ const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${q
 // #995: a GitHub-side merge raises one too, so it runs only on the master's go (broker.mjs goMerge) or the owner's press.
 // Live workers get these rules when a worker start rewrites their settings file and they are started or woken again.
 const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)'];
+// A recorded session has no such settings, and its own mode is not on its command line: its workers always accept.
+const sessionStart = recorded(o.master);
 const WORKER_SETTINGS = {
-  ...(masterBypass ? {} : { crossSessionInbound: 'accept' }),
+  ...(masterBypass && !sessionStart ? {} : { crossSessionInbound: 'accept' }),
   permissions: { ask: [...PUSH_ASKS, ...askRules(startForms())] },
   hooks: { ...STOP_HOOK },
   ...(offPlugins.length ? { enabledPlugins: Object.fromEntries(offPlugins.map((id) => [id, false])) } : {}),
@@ -4495,7 +4518,7 @@ if (o.harness) Object.assign(entry, { kind: 'headless', harness: o.harness, run:
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
-  const next = o['dry-run'] ? `The owner opens Claude Code in ${repo} once and accepts it.` : await openTrust();
+  const next = sessionStart ? `Run worker.mjs --trust ${quote(repo)} next, on its own: it asks, then opens a session there where the owner accepts the dialog.` : o['dry-run'] ? `The owner opens Claude Code in ${repo} once and accepts it.` : await openTrust();
   fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. ${next} Then start the worker again`);
 }
 
@@ -4548,11 +4571,18 @@ function startBackground() {
   const rest = Object.fromEntries(Object.entries(WORKER_SETTINGS).filter(([k]) => k !== 'enabledPlugins' && !LEAN_KEYS.includes(k)));
   const ownKeys = (old) => Object.fromEntries(['enabledPlugins', ...LEAN_KEYS].filter((k) => k in old).map((k) => [k, old[k]]));
   const shared = { ...rest, permissions: { ask: PUSH_ASKS } };
+  // crossSessionInbound goes by the worker's own master: a recorded session's workers always accept, and a session's start
+  // leaves the one master's as they were.
+  const inbound = (old, owner) => {
+    const v = recorded(owner) ? 'accept' : sessionStart ? old?.crossSessionInbound : shared.crossSessionInbound;
+    return { ...Object.fromEntries(Object.entries(shared).filter(([k]) => k !== 'crossSessionInbound')), ...(v === undefined ? {} : { crossSessionInbound: v }) };
+  };
   const notRewritten = (file, why) => process.stderr.write(`onscope worker: ${file} was not rewritten (${String(why?.message ?? why).split('\n')[0].slice(0, 160)}); a worker woken on it keeps its old settings.\n`);
   withLock(SETTINGS_LOCK, () => {
     // Each worker keeps the judge's ask rules of its own start, whatever this start's repo has: its brief rests on them.
     // Read under the lock: a worker is registered before its file is written, so each file found below has its entry here.
     const askOf = Object.fromEntries((readRegistry().workers ?? []).map((w) => [`${w.name}.json`, askRules(formsOf(w))]));
+    const ownerOf = Object.fromEntries((readRegistry().workers ?? []).map((w) => [`${w.name}.json`, w.master]));
     writeJsonAtomic(workerSettings, WORKER_SETTINGS);
     for (const f of quiet(() => readdirSync(dirname(workerSettings)), [])) {
       const file = join(dirname(workerSettings), f);
@@ -4569,7 +4599,7 @@ function startBackground() {
         continue;
       }
       try {
-        writeJsonAtomic(file, { ...shared, permissions: { ask: [...PUSH_ASKS, ...(askOf[f] ?? [])] }, ...ownKeys(old) });
+        writeJsonAtomic(file, { ...inbound(old, ownerOf[f]), permissions: { ask: [...PUSH_ASKS, ...(askOf[f] ?? [])] }, ...ownKeys(old) });
       } catch (err) {
         notRewritten(file, err);
       }
@@ -4577,7 +4607,7 @@ function startBackground() {
     const older = (readRegistry().workers ?? []).some((w) => w.kind === 'bg' && w.name !== o.name && !existsSync(join(dirname(workerSettings), `${w.name}.json`)));
     for (const legacy of older ? ['worker-settings.json', 'worker-settings-unsandboxed.json'].map((f) => join(D, f)).filter((f) => existsSync(f)) : []) {
       try {
-        writeJsonAtomic(legacy, shared);
+        writeJsonAtomic(legacy, inbound(quiet(() => readJson(legacy))));
       } catch (err) {
         notRewritten(legacy, err);
       }
@@ -4750,7 +4780,7 @@ function briefFor(where, kind, refuse = fail) {
   } catch (err) {
     refuse(err.message);
   }
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(repo), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
+  const fill = { name: o.name, ...briefMaster(o.master), inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(repo), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
   fill.asks = kind === 'adopted' ? '' : judgeLine(startForms());
   // Only a background start has its tools turned off (WORKER_SETTINGS); filled here so every brief written has the line.
