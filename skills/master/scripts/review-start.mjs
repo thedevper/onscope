@@ -375,6 +375,7 @@ const notRead = (w, reason) => {
   for (const x of reported) if (x.name === w.name && !answers.has(x.id)) answers.set(x.id, reason);
 };
 const done = {};
+const deferredRetries = new Map(); // an old review to forget only while it is still at this head
 const seen = new Map();
 const waiting = [];
 const blocks = []; // printed once the lenses of every PR are counted
@@ -420,6 +421,7 @@ for (const w of workers) {
         if (kept?.state === 'listed') answers.set(id, 'it was listed to start before');
         else answers.set(id, runsSecond ? 'none was kept when its lens started: start it by hand if the diff needs one' : second);
       } else if (lenses >= limit.n) {
+        if (again.has(w.name)) deferredRetries.set(key, pr.head);
         waiting.push(`${w.name} #${pr.number}`);
         answers.set(id, 'its lens is not listed in this run, for want of room');
       } else {
@@ -480,12 +482,17 @@ console.log(`start now, all in one message, before reading any diff: ${lenses} l
 if (waiting.length) console.log(`waiting for memory or load, run this again when any reviewer has reported, a second reviewer too: ${waiting.join(', ')}`);
 if (held.length) console.log(`second reviewers waiting, run this again when any reviewer has reported, a second reviewer too, with --reported <worker>#<PR>@<head> for each lens that has: ${held.join(', ')}`);
 if (skipped.length) console.log(`not listed: ${skipped.join('; ')}`);
-if (Object.keys(done).length) {
+if (Object.keys(done).length || deferredRetries.size) {
   try {
     let now = {};
     try {
       now = readJson(startedFile) ?? {};
     } catch {} // unreadable: said above, and written afresh
+    for (const [key, head] of deferredRetries) {
+      if (now[key] === head) delete now[key];
+      const secondKey = `second ${key}`;
+      if (now[secondKey]?.head === head) delete now[secondKey];
+    }
     writeJsonAtomic(startedFile, { ...now, ...done });
   } catch (err) {
     console.log(`not remembered (${why(err)}): these heads are listed again next run`);
