@@ -24,6 +24,7 @@ import { boxOf, send } from '../../../../scripts/lib/inbox.mjs';
 import { ownerFiles } from '../../../../scripts/lib/judge-merges.mjs';
 import { dataDir, real, under } from '../../../../scripts/lib/paths.mjs';
 import { parseStarts, psStartArgv, sameStart } from '../../../../scripts/lib/proc.mjs';
+import { alive } from '../../../../scripts/lib/sessions.mjs';
 import { readRegistry, updateRegistry } from '../registry.mjs';
 import { globsOf, ownsMatcher } from './globs.mjs';
 import { proposeTier } from './model-tier.mjs';
@@ -172,7 +173,8 @@ const setEntry = (name, run, more) => updateRegistry((ws) => ws.map((x) => (x.na
 export const supervisorRuns = (w, starts) => runs(w.supervisor, starts);
 export const adapterRuns = (w, starts) => runs(w.adapter, starts);
 function runs({ pid, start } = {}, starts = startsOf) {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
+  // A pid that no process has needs no ps: a ps cut off under load would leave an ended run's --end in doubt (#1380).
+  if (!Number.isInteger(pid) || pid <= 1 || !alive(pid)) return false;
   // This process is in every good reading, so a failed ps is never read as "ended".
   const now = starts([pid, process.pid]);
   if (!now.has(process.pid)) return undefined;

@@ -16,10 +16,23 @@ import { agyBrief, agyRefusal, codeRefusal, counts, notMechanical, outcome, supe
 // The owner's own git config is no part of these tests.
 Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
 const MAC = { skip: !existsSync('/usr/bin/sandbox-exec') && 'sandbox-exec is macOS only' };
-const until = async (f, ms = 30_000) => {
-  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) if (f()) return true;
+// Waits for f, as long as what brings it still goes on (`going`, read before f, so the last thing it did is seen): a run starts
+// dozens of processes, and on a loaded machine no short limit fits it (#1379, #1380). With no `going` f is sure to come.
+// The 10 minutes only make a run that hangs fail in its own test, not at the suite's limit, which names the file alone.
+const until = async (f, going = () => true) => {
+  const end = Date.now() + 600_000;
+  for (let on = true; on; await new Promise((r) => setTimeout(r, 100))) {
+    if (Date.now() > end) throw new Error(`still waiting after 10 min for ${f}`);
+    on = going();
+    if (f()) return true;
+  }
   return false;
 };
+const within = (ms, end = Date.now() + ms) => () => Date.now() < end;
+// The run of worker `name` (the only one when not given): its supervisor lives, and its entry says it ended.
+const entry = (s, name) => workers(s).find((w) => !name || w.name === name);
+const going = (s, name) => () => alive(entry(s, name).supervisor.pid);
+const ended = (s, name) => until(() => entry(s, name).state !== 'running', going(s, name));
 const reports = (s) => {
   const f = join(s.data, 'inbox', '.master.jsonl');
   return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((m) => m.text) : [];
@@ -73,7 +86,7 @@ test('a docs task runs on agy, its branch is pushed and its report is verified; 
   const res = START(s, 'typo', FIX);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /started typo on agy \(supervisor pid \d+\)/);
-  assert.ok(await until(() => workers(s)[0].state !== 'running'), 'the run ends');
+  assert.ok(await ended(s), 'the run ends');
   const [w] = workers(s);
   assert.equal(existsSync(join(w.worktree, '.env')), false, 'no ignored file is copied for agy');
   const [r] = reports(s);
@@ -92,6 +105,7 @@ test('a docs task runs on agy, its branch is pushed and its report is verified; 
     assert.match(x.stderr, why);
   }
   assert.equal(existsSync(join(s.data, 'inbox', 'typo.jsonl')), false);
+  assert.ok(await until(() => !alive(w.supervisor.pid)), 'its supervisor ends after it wrote how'); // --end needs no ps for it then (#1380)
   const end = run(s, ['--end', 'typo']);
   assert.equal(end.code, 0, end.stderr);
   assert.match(end.stdout, /worktree .* stays: its work is not merged/);
@@ -106,7 +120,7 @@ test('a --check of blanks is none: a docs task stays a docs task', MAC, async ()
   const res = START(s, 'blank', FIX, ['--check', '  ']);
   assert.equal(res.code, 0, res.stderr);
   assert.doesNotMatch(res.stdout, /then its check/);
-  assert.ok(await until(() => workers(s)[0].state !== 'running'));
+  assert.ok(await ended(s));
   assert.equal(workers(s)[0].check, undefined);
   assert.match(readFileSync(workers(s)[0].brief, 'utf8'), /one docs-only change/);
   assert.match(reports(s)[0].text, /^agy run done .*is pushed; agy opens no PR and cannot merge\. Read its diff/);
@@ -122,7 +136,7 @@ test('a code task is pushed only when its check passed on the commit; a failed o
     writeFileSync(brain('prompt'), '');
     const res = START(s, name, task, ['--owns', owns, '--check', CHECK]);
     assert.equal(res.code, 0, res.stderr);
-    assert.ok(await until(() => workers(s).find((w) => w.name === name).state !== 'running'));
+    assert.ok(await ended(s, name));
     return { text: reports(s).find((m) => m.from === name).text, prompt: readFileSync(brain('prompt'), 'utf8'), w: workers(s).find((w) => w.name === name) };
   };
   const pushed = (name) => gitIn(s.remote, 'show', `feat/${name}:src/a.js`).stdout;
@@ -155,7 +169,7 @@ test('a refused call, or a file the worker does not own, is a failed run', MAC, 
   const at = async (name, task) => {
     const res = START(s, name, task);
     assert.equal(res.code, 0, res.stderr);
-    assert.ok(await until(() => reports(s).some((m) => m.from === name)));
+    assert.ok(await ended(s, name));
     return reports(s).find((m) => m.from === name);
   };
   const denied = await at('denied', 'RUN rm README.md');
@@ -175,7 +189,7 @@ const agyRuns = (s) => spawnSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { 
 test('--end stops the adapter and agy of a run whose supervisor was killed outright, and the watch says it goes on', MAC, async () => {
   const s = world();
   assert.equal(START(s, 'slow', 'hang').code, 0);
-  assert.ok(await until(() => agyRuns(s).length > 0), 'agy runs');
+  assert.ok(await until(() => agyRuns(s).length > 0, going(s)), 'agy runs');
   const [w] = workers(s);
   assert.notEqual(w.adapter.pid, w.supervisor.pid);
   process.kill(w.supervisor.pid, 'SIGKILL');
@@ -185,14 +199,14 @@ test('--end stops the adapter and agy of a run whose supervisor was killed outri
   const end = run(s, ['--end', 'slow']);
   assert.equal(end.code, 0, end.stderr);
   assert.equal(alive(w.adapter.pid), false);
-  assert.ok(await until(() => agyRuns(s).length === 0, 5000), 'agy is gone');
+  assert.ok(await until(() => agyRuns(s).length === 0, within(5000)), 'agy is gone');
   assert.deepEqual(workers(s), []);
 });
 
 test('a run that ends clean after its supervisor was killed outright pushes nothing', MAC, async () => {
   const s = world();
   assert.equal(START(s, 'alone', `hold ${FIX}`).code, 0);
-  assert.ok(await until(() => agyRuns(s).length > 0), 'agy runs');
+  assert.ok(await until(() => agyRuns(s).length > 0, going(s)), 'agy runs');
   const [w] = workers(s);
   process.kill(w.supervisor.pid, 'SIGKILL');
   assert.ok(await until(() => supervisorRuns(w) === false));
@@ -210,7 +224,7 @@ test('a check that passes after its supervisor was killed outright pushes nothin
   const task = 'RUN mkdir -p src && echo good > src/a.js && git add src/a.js && git commit -q -m "feat: a"';
   // It waits for a file only this test writes, then says that it passed.
   assert.equal(START(s, 'late', task, ['--owns', 'src/a.js', '--check', 'touch "$TMPDIR/on"; while [ ! -e "$TMPDIR/go" ]; do sleep 0.1; done']).code, 0);
-  assert.ok(await until(() => temp() && existsSync(join(temp(), 'on'))), 'the check runs');
+  assert.ok(await until(() => temp() && existsSync(join(temp(), 'on')), going(s)), 'the check runs');
   const [w] = workers(s);
   process.kill(w.supervisor.pid, 'SIGKILL');
   assert.ok(await until(() => supervisorRuns(w) === false));
@@ -234,10 +248,10 @@ test('a commit or push switch that asks, or cannot be read, stops the start, and
   }
   unlinkSync(file);
   assert.equal(START(s, 'later', `hold ${FIX}`).code, 0);
-  assert.ok(await until(() => agyRuns(s).length > 0), 'agy runs');
+  assert.ok(await until(() => agyRuns(s).length > 0, going(s)), 'agy runs');
   set({ global: { commit: 'ask' } });
   writeFileSync(join(workers(s)[0].worktree, 'go'), '');
-  assert.ok(await until(() => workers(s)[0].state !== 'running'));
+  assert.ok(await ended(s));
   assert.match(reports(s)[0].text, /later is not pushed \(the commit switch asks/);
   assert.equal(gitIn(s.remote, 'for-each-ref', 'refs/heads/feat/later').stdout, '');
 });
@@ -249,10 +263,10 @@ test('a switch set to ask during a check that fails gives agy no second turn, so
   const check = 'touch "$TMPDIR/on"; while [ ! -e "$TMPDIR/go" ]; do sleep 0.1; done; exit 1';
   assert.equal(START(s, 'once', put('bad'), ['--owns', 'src/a.js', '--check', check]).code, 0);
   const temp = () => join(s.data, 'harness', 'agy', workers(s)[0].checkDir ?? 'none', 'tmp');
-  assert.ok(await until(() => existsSync(join(temp(), 'on'))), 'the check runs');
+  assert.ok(await until(() => existsSync(join(temp(), 'on')), going(s)), 'the check runs');
   writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ switches: { global: { commit: 'ask' } }, log: [] }));
   writeFileSync(join(temp(), 'go'), '');
-  assert.ok(await until(() => workers(s)[0].state !== 'running'));
+  assert.ok(await ended(s));
   assert.match(reports(s)[0].text, /once is not pushed \(the check failed .*; no second run: the commit switch asks/);
   assert.equal(gitIn(workers(s)[0].worktree, 'show', 'HEAD:src/a.js').stdout, 'bad\n', 'its first commit is its last');
 });
@@ -263,7 +277,7 @@ test('--end stops a check whose supervisor and adapter were killed outright, and
   const task = 'RUN mkdir -p src && echo good > src/a.js && git add src/a.js && git commit -q -m "feat: a"';
   assert.equal(START(s, 'lost', task, ['--owns', 'src/a.js', '--check', 'mkdir shut && chmod 000 shut; echo $$ > "$TMPDIR/pid"; sleep 300; true']).code, 0);
   const pidFile = () => workers(s)[0].checkDir && join(logs, workers(s)[0].checkDir, 'tmp', 'pid');
-  assert.ok(await until(() => pidFile() && existsSync(pidFile()) && readFileSync(pidFile(), 'utf8').trim()), 'the check runs');
+  assert.ok(await until(() => pidFile() && existsSync(pidFile()) && readFileSync(pidFile(), 'utf8').trim(), going(s)), 'the check runs');
   const [w] = workers(s);
   const pid = Number(readFileSync(pidFile(), 'utf8'));
   for (const p of [w.supervisor, w.adapter]) process.kill(p.pid, 'SIGKILL');
@@ -271,7 +285,7 @@ test('--end stops a check whose supervisor and adapter were killed outright, and
   assert.equal(alive(pid), true, 'control: the check outlives them');
   const end = run(s, ['--end', 'lost']);
   assert.equal(end.code, 0, end.stderr);
-  assert.ok(await until(() => !alive(pid), 3000), 'the check is gone');
+  assert.ok(await until(() => !alive(pid), within(3000)), 'the check is gone');
   assert.equal(existsSync(join(logs, w.checkDir)), false, 'its folder is gone');
   assert.deepEqual(workers(s), []);
 });
@@ -281,7 +295,7 @@ test('--end refuses while agy still works in the worktree of a run whose supervi
   const kill = () => agyRuns(s).forEach((l) => process.kill(parseInt(l, 10), 'SIGKILL'));
   t.after(kill);
   assert.equal(START(s, 'left', 'hang').code, 0);
-  assert.ok(await until(() => agyRuns(s).length > 0), 'agy runs');
+  assert.ok(await until(() => agyRuns(s).length > 0, going(s)), 'agy runs');
   const [w] = workers(s);
   for (const p of [w.supervisor, w.adapter]) process.kill(p.pid, 'SIGKILL');
   assert.ok(await until(() => !alive(w.supervisor.pid) && !alive(w.adapter.pid)));
@@ -303,13 +317,13 @@ test('--end stops a running agy, which leaves no process and reports; until then
   assert.equal(START(s, 'slow', 'hang').code, 0);
   const [w] = workers(s);
   const running = () => spawnSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' }).stdout.split('\n').filter((l) => l.includes(join(s.bin, 'agy')));
-  assert.ok(await until(() => running().length > 0), 'agy runs');
+  assert.ok(await until(() => running().length > 0, going(s)), 'agy runs');
   assert.equal(threadHolder(w.thread, { workers: [{ ...w, started: '2020-01-01T00:00:00Z', starter: 1 }], live: () => [] })?.worker.name, 'slow', 'held long after its starter ended');
   assert.match(START(s, 'other', FIX, ['--thread', 'slow']).stderr, /agy worker, held until --end/);
   const end = run(s, ['--end', 'slow']);
   assert.equal(end.code, 0, end.stderr);
   assert.equal(alive(w.supervisor.pid), false);
-  assert.ok(await until(() => running().length === 0, 5000), 'agy is gone');
+  assert.ok(await until(() => running().length === 0, within(5000)), 'agy is gone');
   assert.match(reports(s)[0].text, /^agy run stopped \(SIGTERM\)/);
   assert.deepEqual(workers(s), []);
 });
@@ -491,7 +505,7 @@ test('a planted repo whose git dir hides inside the clone runs nothing, at --end
   const s = world();
   const ran = join(s.home, 'ran');
   assert.equal(START(s, 'plant', FIX).code, 0);
-  assert.ok(await until(() => workers(s)[0].state !== 'running'));
+  assert.ok(await ended(s));
   const [w] = workers(s);
   const sub = join(w.worktree, 'sub');
   mkdirSync(sub);
@@ -518,9 +532,10 @@ test('a planted repo whose git dir hides inside the clone runs nothing, at --end
   assert.ok(existsSync(ran), 'control: a plain git status runs it');
 });
 
-test('the watch names a run whose supervisor was killed outright, once it has no report', async () => {
+test('the watch names a run whose supervisor was killed outright, once it has no report', async (t) => {
   const D = tempDir();
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  t.after(() => child.kill('SIGKILL')); // a check that fails leaves no process the file then waits for
   await new Promise((r) => child.once('spawn', r));
   const w = { name: 'typo', kind: 'headless', harness: 'agy', session: null, run: 'run-1', state: 'running', worktree: '/w/typo', supervisor: { pid: child.pid, start: null } };
   const { psStartArgv, parseStarts } = await import('../scripts/lib/proc.mjs');
@@ -531,6 +546,8 @@ test('the watch names a run whose supervisor was killed outright, once it has no
   assert.deepEqual(await lines(), [], 'it runs');
   assert.equal(supervisorRuns({ supervisor: { ...w.supervisor, start: 'Mon Jan 1 00:00:00 2001' } }), false, 'the pid given out again');
   assert.equal(supervisorRuns(w, () => new Map()), undefined, 'a failed ps is not "ended"');
+  const { pid } = spawnSync(process.execPath, ['-e', '']);
+  assert.equal(supervisorRuns({ supervisor: { ...w.supervisor, pid } }, () => new Map()), false, 'a pid that no process has needs no ps (#1380)');
   child.kill('SIGKILL');
   await new Promise((r) => child.once('exit', r));
   const [[key, line]] = await lines();

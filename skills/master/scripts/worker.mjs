@@ -160,7 +160,7 @@ import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/mod
 import { switchAsks } from '../../../scripts/harness/agy.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
-import { CREDENTIAL_SHAPES, stripPrivate } from '../../../scripts/lib/redact.mjs';
+import { CREDENTIAL_SHAPES, dropPrivateSpans, PRIVATE_TAG, stripPrivate } from '../../../scripts/lib/redact.mjs';
 import { defaults, effective, judgeOf, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mjs';
 import { configOf, historyOf, judgeMerge } from '../../../scripts/judge.mjs';
@@ -2813,8 +2813,8 @@ async function jobList() {
   // hide words the owner meant or store private ones, so it is refused. Credentials are looked for as typed and as stored:
   // a key and its value on two lines meet only there.
   const keep = (t = '') => {
-    const open = t.replace(/<\s*private(?:[\s/][^>]*)?>[\s\S]*?<\s*\/\s*private(?:\s[^>]*)?>/gi, '');
-    if (/<\s*\/?\s*private(?:[\s/][^>]*)?>/i.test(open)) fail('the text holds a <private> tag without its other half: close it, or leave those words out. Nothing was changed');
+    const open = dropPrivateSpans(t);
+    if (PRIVATE_TAG.test(open)) fail('the text holds a <private> tag without its other half: close it, or leave those words out. Nothing was changed');
     const said = oneLine(open);
     const shape = shapeOf(t) || shapeOf(said);
     if (shape) fail(`the text holds ${shape}: give it without that. Nothing was changed`);

@@ -19,10 +19,28 @@ async function child(t, args, { env = {}, cwd, bin = process.execPath } = {}) {
   // detached: no terminal, as Claude Code's Bash tool gives its commands none, also when the tests run in one.
   const k = spawn(bin, args, { cwd, env: { ...clean, ...env }, stdio: ['ignore', 'pipe', 'ignore'], detached: true });
   t.after(() => k.kill('SIGKILL'));
-  await new Promise((r) => k.stdout.once('data', r));
+  // Its own "up", not the first output: script(1) echoes a ^D before the command under it runs (#1380).
+  let said = '';
+  await new Promise((r, no) => {
+    k.stdout.on('data', (d) => (said += d).includes('up') && r());
+    k.once('error', no).once('exit', () => no(new Error(`it ended before it said "up": ${JSON.stringify(said)}`)));
+  });
   return k;
 }
 const node = (t, more, opts) => child(t, ['-e', `${opts?.js ?? ''}process.stdout.write('up');${WAIT}`, ...more], opts);
+// The process list once `f` takes a row of it, and that row, read again while `k` runs: one ps that fails, or a child that
+// starts late, under load is no missing process (#1380). After 10 minutes it fails here, not at the suite's limit.
+async function listed(k, f = (p) => p.pid === k.pid) {
+  const end = Date.now() + 600_000;
+  while (up(k)) {
+    if (Date.now() > end) throw new Error(`no row for pid ${k.pid} after 10 min`);
+    const { rows } = processes();
+    const row = rows.find(f);
+    if (row) return { row, rows };
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`pid ${k.pid} ended before its row was seen`);
+}
 const settled = (k) => new Promise((r) => (up(k) ? k.once('exit', r) : r()));
 
 test("--end stops a process with the worker's session id in its environment, and only names one without it", async (t) => {
@@ -57,9 +75,7 @@ test("--end stops what ran under the worker's own claude, with no session id to 
   const [w] = workers(s);
   // The worker's claude, and a child of it; the fake `claude stop` only removes the session file.
   const claude = await node(t, [], { js: `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(WAIT)}, ${JSON.stringify(`${w.worktree}/server.mjs`)}], { stdio: 'ignore' });` });
-  const kid = () => processes().rows.find((p) => p.ppid === claude.pid);
-  for (let i = 0; i < 100 && !kid(); i++) await new Promise((r) => setTimeout(r, 50));
-  const { pid } = kid();
+  const { pid } = (await listed(claude, (p) => p.ppid === claude.pid)).row;
   s.session(claude.pid, { sessionId: w.session, jobId: 'ab12cd34', cwd: w.worktree, kind: 'bg', name: 'refund', status: 'idle', procStart: readStarts([claude.pid]).get(claude.pid) });
   const res = run(s, ['--end', 'refund']);
   assert.equal(res.code, 0, res.stderr);
@@ -82,7 +98,7 @@ test('an editor, an open shell and a claude are never stopped, whatever the proo
 
 test('a pid whose start time or command differs at the second check gets no signal, and one that ignores SIGTERM is killed', async (t) => {
   const k = await node(t, ['/w/refund/a']);
-  const row = processes().rows.find((p) => p.pid === k.pid);
+  const { row } = await listed(k);
   const start_ = readStarts([k.pid]).get(k.pid);
   assert.ok(start_);
   assert.deepEqual(stopLeftovers([{ ...row, start: 'Thu Jan 1 00:00:00 1970' }]).map((p) => p.how), ['gone by itself']);
@@ -90,14 +106,14 @@ test('a pid whose start time or command differs at the second check gets no sign
   await new Promise((r) => setTimeout(r, 100));
   assert.ok(up(k));
   const deaf = await node(t, ['/w/refund/b'], { js: "process.on('SIGTERM', () => {});" });
-  const deafRow = { ...processes().rows.find((p) => p.pid === deaf.pid), start: readStarts([deaf.pid]).get(deaf.pid) };
+  const deafRow = { ...(await listed(deaf)).row, start: readStarts([deaf.pid]).get(deaf.pid) };
   assert.deepEqual(stopLeftovers([deafRow], { graceMs: 300 }).map((p) => p.how), ['stopped with SIGKILL']);
 });
 
 test("a process on a terminal is only named, whatever the proof", { skip: process.platform === 'linux' && "script(1) takes other arguments there" }, async (t) => {
   // script(1) gives its command a terminal of its own.
   const k = await child(t, ['-q', '/dev/null', process.execPath, '-e', `process.stdout.write('up');${WAIT}`, '/w/refund/a'], { bin: '/usr/bin/script' });
-  const row = processes().rows.find((p) => p.ppid === k.pid);
+  const { row } = await listed(k, (p) => p.ppid === k.pid);
   t.after(() => quietKill(row.pid));
   const { mine, others } = sortLeftovers([row], { tree: '/w/refund', names: () => true, sessions: [], family: readStarts([row.pid]) });
   assert.deepEqual([mine.length, others.length], [0, 1]);
@@ -133,7 +149,7 @@ function badPs(t, word) {
 
 test('a ps that fails at the second check is said, never read as ended, and the process gets no signal', async (t) => {
   const k = await node(t, ['/w/refund/a']);
-  const row = { ...processes().rows.find((p) => p.pid === k.pid), start: readStarts([k.pid]).get(k.pid) };
+  const row = { ...(await listed(k)).row, start: readStarts([k.pid]).get(k.pid) };
   badPs(t, '-ww');
   assert.deepEqual(stopLeftovers([row]).map((p) => p.how), ['not stopped (ps could not be read)']);
   await new Promise((r) => setTimeout(r, 200));
@@ -157,9 +173,7 @@ async function served(t, kid) {
   const env = { CLAUDE_CODE_SESSION_ID: 'the-worker' };
   const js = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(WAIT)}], { stdio: 'ignore', env: ${kid ? JSON.stringify(kid) : 'process.env'} });`;
   const k = await node(t, ['/w/refund/server.mjs'], { env, js });
-  let rows;
-  for (let i = 0; i < 100 && !(rows = processes().rows).some((p) => p.ppid === k.pid); i++) await new Promise((r) => setTimeout(r, 50));
-  const child_ = rows.find((p) => p.ppid === k.pid);
+  const { row: child_, rows } = await listed(k, (p) => p.ppid === k.pid);
   t.after(() => quietKill(child_.pid));
   return sortLeftovers(rows, { tree: '/w/refund', names: (c) => c.includes('/w/refund/server.mjs'), sessions: ['the-worker'], family: new Map() }).mine.map((p) => p.pid).includes(k.pid);
 }
@@ -177,7 +191,7 @@ test('a server that runs something for another session, or for no session, is on
 
 test('a process that carries another session\'s id is not the worker\'s, though it ran under its claude', async (t) => {
   const k = await node(t, ['/w/refund/a'], { env: { CLAUDE_CODE_SESSION_ID: 'another' } });
-  const rows = processes().rows.filter((p) => p.pid === k.pid);
+  const rows = [(await listed(k)).row];
   const sort = (sessions) => sortLeftovers(rows, { tree: '/w/refund', names: () => true, sessions, family: readStarts([k.pid]) }).mine.length;
   assert.equal(sort(['the-worker']), 0);
   assert.equal(sort(['another']), 1);
@@ -185,7 +199,7 @@ test('a process that carries another session\'s id is not the worker\'s, though 
 
 test('a failed reading of the terminals, the folders or the start times is said, and stops nothing', async (t) => {
   const k = await node(t, ['server.mjs'], { env: { CLAUDE_CODE_SESSION_ID: 'the-worker' }, cwd: ROOT });
-  const rows = processes().rows.filter((p) => p.pid === k.pid);
+  const rows = [(await listed(k)).row];
   const sort = (names) => sortLeftovers(rows, { tree: ROOT, names: () => names, sessions: ['the-worker'], family: new Map() });
   assert.deepEqual([sort(true), sort(false)].map((r) => [r.mine.length, r.unread]), [[1, []], [1, []]]);
   if (process.platform !== 'linux') {
@@ -214,7 +228,7 @@ test('a wrapper with a shared server, an editor or a claude under it is only nam
 
 test('a look that outlasts the wait is not the last word: one more follows it', async (t) => {
   const k = await node(t, ['/w/refund/a'], { js: "process.on('SIGTERM', () => {});" });
-  const row = processes().rows.find((p) => p.pid === k.pid);
+  const { row } = await listed(k);
   const dir = tempDir();
   // The command look of the 4th call (the first after SIGKILL) takes longer than the 2 s wait and still shows the process.
   writeFileSync(join(dir, 'row'), `${k.pid} ${row.cmd}\n${process.pid} node\n`);

@@ -99,10 +99,50 @@ export function hasCredential(text) {
   return CREDENTIAL_SHAPES.some((r) => r.test(text));
 }
 
-// Remove <private>…</private> spans (spaces and line breaks allowed inside the tags);
-// an unclosed <private> hides everything after it.
+// A <private> tag, opening or closing: spaces, line breaks and up to 1000 characters of attributes allowed inside it (#1381;
+// the limit keeps a text full of unclosed tags linear to read), but no longer name (<private-beta>).
+const TAG = '<\\s*(?:(/)\\s*)?private([\\s/][^>]{0,1000})?>';
+export const PRIVATE_TAG = new RegExp(TAG, 'i');
+// What makes an opening tag a real one and not a placeholder (<private key>) or code (level < private && n > 0): nothing in
+// it, a lone /, or only name=value. A value's quote may be escaped (JSON), or left open by a > inside it. An unquoted value
+// never begins with a quote, escaped or not: each text then has one reading, and a bad tag costs no more than a good one.
+const ATTRIBUTES = /^(?:[\w:.-]+\s*=\s*(?:\\?"[^"]*(?:"|$)|\\?'[^']*(?:'|$)|(?!\\?["'])[^\s=]\S*)(?:\s+|$))*$/;
+const isReal = (inside = '') => ATTRIBUTES.test(inside.trim().replace(/\/$/, '').trim());
+
+// The <private>…</private> spans of text as [start, end], and where a real tag that is never closed starts. A span goes from
+// the first real tag before its closing tag, or from the first placeholder when there is no real one. Never closed, a tag that
+// holds something and has white space after its < is a shell redirect (wc -l < private a=b > out), and hides nothing.
+function privateParts(text) {
+  const spans = [];
+  let real;
+  let loose;
+  let open;
+  for (const m of text.matchAll(new RegExp(TAG, 'gi'))) {
+    if (!m[1]) {
+      if (isReal(m[2])) {
+        real ??= m.index;
+        if (!m[2]?.trim() || !/^<\s/.test(m[0])) open ??= m.index;
+      } else loose ??= m.index;
+      continue;
+    }
+    const start = real ?? loose;
+    if (start !== undefined) spans.push([start, m.index + m[0].length]);
+    real = loose = open = undefined;
+  }
+  return { spans, open };
+}
+const without = (text, spans) => {
+  let at = 0;
+  return spans.map(([start, end]) => [text.slice(at, start), (at = end)][0]).join('') + text.slice(at);
+};
+
+// Remove the closed spans only (worker.mjs --job-add refuses a tag left over).
+export const dropPrivateSpans = (text) => without(text, privateParts(text).spans);
+
+// Remove <private>…</private> spans; an unclosed real <private> hides everything after it.
 export function stripPrivate(text) {
-  return text.replace(/<\s*private\s*>[\s\S]*?(?:<\s*\/\s*private\s*>|$)/gi, '');
+  const { spans, open } = privateParts(text);
+  return without(text, open === undefined ? spans : [...spans, [open, text.length]]);
 }
 
 // A PEM private key spans many lines: drop BEGIN…END as one span, an unclosed one hides the rest.

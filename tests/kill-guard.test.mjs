@@ -52,13 +52,14 @@ after(async () => {
   await endChild(peer);
 });
 
-// Each hook call gets the timeout hooks.json gives it, as Claude Code does. The harness stops at the first call that
-// times out, and as a whole gets that much per call up to HARNESS_CAP_MS: the bad list alone holds ~160 calls, and
-// 160 * 15 s is past the suite's 1800 s run limit (tests/lib/isolated.mjs), which would cut a hanging file naming only
-// the file (#845 item 4). The file's guard() calls together stay under that limit: 2 lists * 600 s + the rest.
+// A hook call has hung when it is past the timeout hooks.json gives it and then CONTROLS runs of a node and a ps, one after
+// the other, end before it does: a call starts only a few processes, so on a loaded machine, where both are slow, it ends
+// first (#1379). The harness stops at the first call that hangs, and as a whole gets HARNESS_CAP_MS: two lists
+// of ~160 calls at 15 s each are past the suite's 3600 s run limit (tests/lib/isolated.mjs), which would cut a hanging file
+// naming only the file (#845 item 4). The file's guard() calls together stay under that limit: 2 lists * 600 s + the rest.
 const callMs = entry.timeout * 1000;
 const HARNESS_CAP_MS = 600_000;
-const harnessMs = (n) => Math.min(n * callMs + 10000, HARNESS_CAP_MS);
+const CONTROLS = 20;
 
 // The harness: from inside the fake session, starts the helper, runs each command through the hook entry and prints
 // each hook's { status, stdout, stderr }. args: [entry, inBin, inTag, commands, mode, pluginRoot, callMs].
@@ -66,16 +67,38 @@ function harness() {
   const file = join(dir, 'harness.mjs');
   writeFileSync(
     file,
-    `${titled('claude')}import { spawn, spawnSync } from 'node:child_process';
+    `${titled('claude')}import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+const control = () => new Promise((r) => spawn('sh', ['-c', 'node -e 0; ps -A'], { stdio: 'ignore' }).once('error', r).once('close', r));
+const call = (input) => new Promise((done) => {
+  const p = spawn(h.command, h.args.map((a) => a.replace('\${CLAUDE_PLUGIN_ROOT}', root)));
+  let stdout = '', stderr = '', over = false;
+  const end = (more) => {
+    if (over) return;
+    over = true;
+    clearTimeout(timer);
+    done({ status: null, stdout, stderr, timedOut: false, ...more });
+  };
+  const timer = setTimeout(async () => {
+    for (let i = 0; i < ${CONTROLS} && !over; i++) await control();
+    if (over) return;
+    p.kill('SIGKILL');
+    for (const s of p.stdio) s.destroy();
+    end({ timedOut: true, error: 'hung' });
+  }, callMs);
+  p.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
+  p.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
+  p.on('error', (e) => end({ error: e.message })).on('close', (status) => end({ status }));
+  p.stdin.on('error', () => {}).end(input); // a hook may end before it reads
+});
 const [h, inBin, inTag, cmds, mode, root, callMs] = JSON.parse(process.argv[2]);
 const child = spawn(inBin, ['-e', ${JSON.stringify(keep)}, inTag], { stdio: ['pipe', 'ignore', 'ignore'] });
 await once(child, 'spawn');
 const out = [];
 for (const command of cmds) {
   const input = JSON.stringify({ session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', permission_mode: mode, tool_input: { command, description: 'x' } });
-  const r = spawnSync(h.command, h.args.map((a) => a.replace('\${CLAUDE_PLUGIN_ROOT}', root)), { input, encoding: 'utf8', timeout: callMs });
-  out.push({ status: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: r.error?.code === 'ETIMEDOUT', error: r.error?.message });
+  const r = await call(input);
+  out.push(r);
   if (r.error) break; // a hook that hangs once fails here, not after every other call has hung too
 }
 child.kill('SIGKILL');
@@ -89,12 +112,11 @@ const harnessArgs = (commands, mode, h = entry, ms = callMs) => JSON.stringify([
 // Runs each command through the hook entry from inside the fake session and gives each hook's stdout.
 function guard(commands, mode = 'default') {
   const [root, file] = harness();
-  const ms = harnessMs(commands.length);
-  const r = spawnSync(root, [file, harnessArgs(commands, mode)], { encoding: 'utf8', timeout: ms });
-  assert.equal(r.status, 0, r.error?.code === 'ETIMEDOUT' ? `the harness ran past its ${ms} ms cap` : r.stderr);
+  const r = spawnSync(root, [file, harnessArgs(commands, mode)], { encoding: 'utf8', timeout: HARNESS_CAP_MS });
+  assert.equal(r.status, 0, r.error?.code === 'ETIMEDOUT' ? `the harness ran past its ${HARNESS_CAP_MS} ms cap` : r.stderr);
   const out = JSON.parse(r.stdout);
   const bad = out.findIndex((x) => x.error);
-  assert.equal(bad, -1, `the hook call failed (${out[bad]?.timedOut ? `timed out after ${callMs} ms` : out[bad]?.error}) on ${JSON.stringify(commands[bad])}`);
+  assert.equal(bad, -1, `the hook call failed (${out[bad]?.timedOut ? `hung: past ${callMs} ms, then outlasted ${CONTROLS} runs of a node and a ps` : out[bad]?.error}) on ${JSON.stringify(commands[bad])}`);
   return out;
 }
 const denied = (res) => res.status === 0 && JSON.parse(res.stdout || '{}').hookSpecificOutput?.permissionDecision === 'deny';
@@ -588,30 +610,34 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
 // #835: the session's helper outlived a harness its timeout killed, and was then a process outside the session's tree.
 test('the harness stops at the first hook call that times out (#845 item 4)', () => {
   const [root, file] = harness();
-  const hang = { command: 'sleep', args: ['30'] };
-  const t0 = Date.now();
-  const r = spawnSync(root, [file, harnessArgs(['true', 'true', 'true', 'true'], 'default', hang, 500)], { encoding: 'utf8', timeout: 20000 });
+  const hang = { command: 'sleep', args: ['600'] };
+  const r = spawnSync(root, [file, harnessArgs(['true', 'true', 'true', 'true'], 'default', hang, 500)], { encoding: 'utf8', timeout: HARNESS_CAP_MS });
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout);
   assert.equal(out.length, 1, 'no call after the one that hung');
   assert.equal(out[0].timedOut, true);
-  assert.ok(Date.now() - t0 < 15000, `took ${Date.now() - t0} ms`);
+  // One past its limit that still gets on is slow, not hung (#1379).
+  const slow = { command: 'sh', args: ['-c', 'node -e 0; node -e 0; echo done'] };
+  const s = spawnSync(root, [file, harnessArgs(['true'], 'default', slow, 1)], { encoding: 'utf8', timeout: HARNESS_CAP_MS });
+  assert.equal(s.status, 0, s.stderr);
+  assert.deepEqual(JSON.parse(s.stdout), [{ status: 0, stdout: 'done\n', stderr: '', timedOut: false }]);
 });
 
 test('a harness killed mid-run leaves no helper running', async () => {
   const [root, file] = harness();
   const h = spawn(root, [file, harnessArgs(Array(200).fill(`pkill -f ${OUT}`), 'default')], { stdio: 'ignore' });
   const helper = () => spawnSync('pgrep', ['-f', `${IN}$`], { encoding: 'utf8' }).stdout.trim(); // its argv ends with the tag
-  const until = async (ok, ms) => {
-    for (const end = Date.now() + ms; !ok() && Date.now() < end;) await new Promise((r) => setTimeout(r, 100));
+  const until = async (ok, going) => {
+    while (!ok() && going()) await new Promise((r) => setTimeout(r, 100));
     return ok();
   };
   try {
-    assert.ok(await until(() => helper() !== '', 30000), 'the harness started its helper');
+    assert.ok(await until(() => helper() !== '', () => h.exitCode === null && h.signalCode === null), 'the harness started its helper');
   } finally {
     await endChild(h);
   }
-  assert.ok(await until(() => helper() === '', 20000), `the helper outlived its harness: pid ${helper()}`);
+  const end = Date.now() + 20000;
+  assert.ok(await until(() => helper() === '', () => Date.now() < end), `the helper outlived its harness: pid ${helper()}`);
 });
 
 test('pkill words become pgrep words without the signal', () => {

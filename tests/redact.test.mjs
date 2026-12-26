@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clean, hasCredential, stripPrivate } from '../scripts/lib/redact.mjs';
+import { runInNewContext } from 'node:vm';
+import { clean, dropPrivateSpans, hasCredential, PRIVATE_TAG, stripPrivate } from '../scripts/lib/redact.mjs';
 
 // Fake credentials are assembled at run time so no credential-shaped literal sits in the repo.
 const fill = (n, ch = 'A') => ch.repeat(n);
@@ -32,6 +33,72 @@ test('<private> spans are removed, an unclosed one hides the rest', () => {
   assert.equal(stripPrivate('a <private>hidden</private> b'), 'a  b');
   assert.equal(stripPrivate('a <PRIVATE>x\ny</PRIVATE> b'), 'a  b');
   assert.equal(stripPrivate('keep <private>everything after'), 'keep ');
+});
+
+test('a <private> tag with attributes is stripped too, closed or not; a longer tag name is no private tag (#1381)', () => {
+  assert.equal(stripPrivate('a <private reason=x>secret</private> b'), 'a  b');
+  assert.equal(stripPrivate('a < private\nreason="x" >secret</ private x> b'), 'a  b');
+  assert.equal(stripPrivate('a <PRIVATE reason=x>one</PRIVATE> b <private/>two</private> c'), 'a  b  c');
+  assert.equal(stripPrivate('a <private>x</private/> b'), 'a  b');
+  assert.ok(['<private>', '<private x>', '<private/>', '</private>', '</private x>', '</private/>'].every((tag) => PRIVATE_TAG.test(tag)));
+  assert.equal(stripPrivate('keep <private reason=x>everything after'), 'keep ');
+  assert.equal(clean('keep <private reason=x>one\ntwo'), 'keep ');
+  for (const text of ['a <private-beta>b</private-beta> c', 'a <privateer>b</privateer> c', 'private > public']) assert.equal(stripPrivate(text), text);
+});
+
+test('a placeholder or a comparison with no closing tag is ordinary text; an unclosed real tag still hides the rest (#1381)', () => {
+  for (const text of ['ssh -i <private key> user@host. Then fix the login bug', 'if (level < private && count > 0) run(); // then more', 'use <private key> and <private repo url> here', '<private a=1 b>x']) {
+    assert.equal(stripPrivate(text), text);
+    assert.equal(clean(text), text);
+  }
+  for (const tag of ['<private>', '< private\n>', '<private/>', '<private />', '<private why=x>', '<private why="x y" by=\'z\' n = 1 />', '<private why="a > b">', String.raw`<private why=\"x y\">`]) assert.equal(stripPrivate(`keep ${tag}the rest`), 'keep ', tag);
+});
+
+test('a closed span starts at the first real tag before its close, at a placeholder only when there is none (#1381)', () => {
+  assert.equal(stripPrivate('ssh <private key> host, <private>x</private> b'), 'ssh <private key> host,  b');
+  assert.equal(stripPrivate('a <private why=x>b <private key> c</private> d'), 'a  d');
+  assert.equal(stripPrivate('a <private my note>b</private> c'), 'a  c');
+  assert.equal(stripPrivate('a <private>x</private> <private key> b <private>rest'), 'a  <private key> b ');
+  assert.equal(dropPrivateSpans('a <private>x</private> b <private>rest'), 'a  b <private>rest');
+});
+
+test('private tags are read in linear time, whatever the text', () => {
+  const n = 40000;
+  for (const l of ['<private '.repeat(n), '<private>'.repeat(n), '</private>'.repeat(n), '<private x>'.repeat(n), `<${' '.repeat(9 * n)}`, '<private a="'.repeat(n), `<private${' '.repeat(990)}x>`.repeat(n / 100), `<private ${'a=b '.repeat(240)}x>`.repeat(n / 100)]) {
+    const t = process.cpuUsage(); // this process's own time, so a loaded machine does not count
+    stripPrivate(l);
+    PRIVATE_TAG.test(l);
+    const ms = process.cpuUsage(t).user / 1000;
+    assert.ok(ms < 3000, `${ms} ms: ${l.slice(0, 20)}`);
+  }
+});
+
+test('the attributes of a private tag are read without going back, whatever they are made of (#1381)', () => {
+  const pieces = ['a=', '\\', '"', "'", ' ', '=', '/'];
+  let units = [''];
+  const all = [];
+  for (let i = 0; i < 4; i++) all.push(...(units = units.flatMap((u) => pieces.map((p) => u + p))));
+  let at;
+  const search = () => {
+    for (const unit of ['a=\\" ', ...all]) {
+      for (const tail of ['"x', "'x", ' x', '=']) {
+        at = `<private ${unit.repeat(Math.floor(990 / unit.length))}${tail}>`;
+        stripPrivate(at);
+      }
+    }
+  };
+  // The deadline stops a pattern that runs away, which would else hang the test; the whole search takes well under a second.
+  try {
+    runInNewContext('search()', { search }, { timeout: 10_000 });
+  } catch (e) {
+    assert.fail(`${e.code ?? e}: ${at.slice(0, 40)}`);
+  }
+});
+
+test('a shell redirect from a file named private is no unclosed tag (#1381)', () => {
+  for (const text of ['wc -l < private a=b > /tmp/x', 'cat < private / > /tmp/x', 'cat <\nprivate a=b > /tmp/x']) assert.equal(stripPrivate(text), text);
+  assert.equal(stripPrivate('cat < private a=b > /tmp/x; keep <private>rest'), 'cat < private a=b > /tmp/x; keep ');
+  assert.equal(stripPrivate('a < private why=x >b</private> c'), 'a  c');
 });
 
 test('clean drops credential lines and private text, keeps the rest', () => {
