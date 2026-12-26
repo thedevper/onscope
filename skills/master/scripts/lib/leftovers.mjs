@@ -7,6 +7,15 @@
 // Who uses it now, since a server outlives the one who started it: it is on the worktree today (named in its command, or its
 // current folder; the PWD in its environment is only where it started), it and all that runs under it are the worker's by
 // one of those proofs, and none of them is on a terminal.
+// Never what a hook started (#1390: a SessionEnd hook's push got the signal half way). It would pass both proofs, so
+// (measured on real SessionStart and SessionEnd hooks with Claude Code 2.1.358):
+// - Claude Code gives a hook CLAUDE_PROJECT_DIR, the worktree, and a Bash command none of its own: with it a process, what
+//   runs under it and what it runs under are only named, a SessionStart hook's job too. Another folder there came
+//   down from whoever started the claude, and is no sign. It is seen only where the environment can be read.
+// - where it cannot, the second proof leaves the hook out: the claude runs a Bash command in a shell that first reads its
+//   /shell-snapshots/ file, and a hook in one that does not (familyOf).
+// - what was not there when the claude was told to stop (`before`), and no older process of the worker's started, is only
+//   named.
 // Never stopped, whatever the proof: anything on a terminal (someone may be typing in it; Claude Code's Bash tool gives its
 // commands none), a shell with neither a script nor -c, an editor or app with a window of its own, a server made to be
 // shared (tmux, a build daemon, a database), any claude.
@@ -61,7 +70,9 @@ const SHARED = /^(?:\S*\/)?(?:tmux|screen|zellij|dtach|abduco|adb|gpg-agent|dirm
 const neverStop = (cmd) => SHARED.test(cmd) || WINDOWED.some((re) => re.test(cmd)) || openShell(cmd) || CLAUDE_JS.test(cmd) || splitCommand(cmd) !== null;
 
 // The pids under `pid`, the worker's claude started at `start`, with their start times, as a Map. Empty when that process no
-// longer runs (or its record names no start, so the pid may be another's by now), undefined when ps failed.
+// longer runs (or its record names no start, so the pid may be another's by now), undefined when ps failed. Left out: a
+// child that may be a hook's, and all under it. That is one with a hook's variable, or with its environment not read and no
+// Bash tool's snapshot in its command.
 export function familyOf(pid, start) {
   if (!Number.isInteger(pid) || pid <= 1 || !start) return new Map();
   const now = readStarts([pid]);
@@ -69,7 +80,13 @@ export function familyOf(pid, start) {
   if (now.get(pid) !== startWords(start)) return new Map();
   const { rows } = processes();
   if (!rows.length) return undefined;
-  return readStarts(below(rows, pid).map((r) => r.pid));
+  const kids = rows.filter((r) => r.ppid === pid);
+  const env = environments(kids);
+  const hook = ({ pid: kid, cmd }) => {
+    const text = env?.get(kid)?.trim();
+    return text ? ` ${text}`.includes(' CLAUDE_PROJECT_DIR=') : !/\/shell-snapshots\/snapshot-/.test(cmd);
+  };
+  return readStarts(kids.filter((r) => !hook(r)).flatMap((r) => [r, ...below(rows, r.pid)]).map((r) => r.pid));
 }
 // The rows under `pid`: its children, theirs and so on.
 function below(rows, pid) {
@@ -80,6 +97,12 @@ function below(rows, pid) {
     next = new Set(kids.map((r) => r.pid));
   }
   return [...found];
+}
+
+// Every process now with its start time, read right before the worker's claude is told to stop; undefined when ps failed.
+export function startedBefore() {
+  const { rows } = processes();
+  return rows.length ? readStarts(rows.map((r) => r.pid)) : undefined;
 }
 
 // Each process's environment as one text, by pid: what `ps -E` prints after the command, or /proc on Linux.
@@ -121,26 +144,41 @@ function folders(pids) {
 // Splits `rows` (every process) into { mine, others, unread }: `mine` the worker's alone and on its worktree, with `start`;
 // `others` on it too, only named. `names(cmd)` says whether a command names the worktree; one with the worker's id may
 // instead work in it, which a dev server run by a relative path shows no other way. A row `skip` picks is in neither list, but
-// counts as what runs under another.
-export function sortLeftovers(rows, { tree, names, sessions, family, skip = () => false }) {
-  const env = sessions.length ? environments(rows) : new Map();
+// counts as what runs under another. `before`: startedBefore's answer (undefined, a failed
+// read, stops nothing), left out or null when no claude was stopped.
+export function sortLeftovers(rows, { tree, repo, names, sessions, family, skip = () => false, ...more }) {
+  const before = 'before' in more ? more.before : null;
+  const env = environments(rows);
   const ids = (pid) => [...(env?.get(pid) ?? '').matchAll(/ CLAUDE_CODE_SESSION_ID=(\S*)/g)].map((m) => m[1]);
   const holds = (pid) => ids(pid).some((id) => sessions.includes(id));
   const holders = rows.filter(({ pid, cmd }) => !names(cmd) && holds(pid)).map((r) => r.pid);
   const cwd = holders.length ? folders(holders) : new Map();
   const near = rows.filter((r) => !skip(r) && (names(r.cmd) || (cwd?.has(r.pid) && under(cwd.get(r.pid), real(tree)))));
   const under_ = new Map(near.map((r) => [r.pid, below(rows, r.pid)]));
-  const pids = [...new Set([...near, ...[...under_.values()].flat()].map((r) => r.pid))];
+  const byPid = new Map(rows.map((r) => [r.pid, r]));
+  const above = (r) => {
+    const found = new Set();
+    for (let p = byPid.get(r.ppid); p && p.pid > 1 && p !== r && !found.has(p); p = byPid.get(p.ppid)) found.add(p);
+    return [...found];
+  };
+  const above_ = new Map(near.map((r) => [r.pid, above(r)]));
+  const pids = [...new Set([...near, ...[...under_.values(), ...above_.values()].flat()].map((r) => r.pid))];
   const starts = pids.length ? readStarts(pids) : new Map();
   const tty = pids.length ? terminals(pids) : new Map();
-  const unread = [...(env ? [] : ["the processes' environments"]), ...(family ? [] : ['what ran under its claude']), ...(cwd ? [] : ["the processes' folders"]), ...(starts ? [] : ["the processes' start times"]), ...(tty ? [] : ["the processes' terminals"])];
+  const unread = [...(env ? [] : ["the processes' environments"]), ...(family ? [] : ['what ran under its claude']), ...(cwd ? [] : ["the processes' folders"]), ...(starts ? [] : ["the processes' start times"]), ...(tty ? [] : ["the processes' terminals"]), ...(before === undefined ? ['what ran before its claude was stopped'] : [])];
+  const proven = ({ pid }) => Boolean(starts?.get(pid)) && (holds(pid) || family?.get(pid) === starts.get(pid));
   // The worker's by a proof, no other session's, and on no terminal.
-  const its = ({ pid }) => Boolean(starts?.get(pid)) && tty?.get(pid) === '' && ids(pid).every((id) => sessions.includes(id)) && (holds(pid) || family?.get(pid) === starts.get(pid));
+  const its = (r) => proven(r) && tty?.get(r.pid) === '' && ids(r.pid).every((id) => sessions.includes(id));
+  const roots = [...new Set([tree, repo].filter(Boolean).flatMap((dir) => [dir, real(dir)]))];
+  // With no environment read at all, no process can be shown not to be a hook's.
+  const hooks = ({ pid }) => !env || roots.some((dir) => [' ', '/'].some((end) => env.get(pid)?.includes(` CLAUDE_PROJECT_DIR=${dir}${end}`)));
+  const old = ({ pid }) => before === null || (Boolean(starts?.get(pid)) && before?.get(pid) === starts.get(pid));
   const mine = [];
   const others = [];
   for (const r of near) {
     // What runs under it too: a wrapper passes the signal on.
-    if ([r, ...under_.get(r.pid)].every((x) => !neverStop(x.cmd) && its(x))) mine.push({ ...r, start: starts.get(r.pid) });
+    const over = above_.get(r.pid).filter(proven);
+    if ([r, ...under_.get(r.pid)].every((x) => !neverStop(x.cmd) && its(x) && !hooks(x)) && !over.some(hooks) && [r, ...over].some(old)) mine.push({ ...r, start: starts.get(r.pid) });
     else others.push(r);
   }
   return { mine, others, unread };

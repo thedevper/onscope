@@ -155,7 +155,7 @@ import { samePr, setTeammateRows, TEAMMATE_FILE, teammateRows, teammateView } fr
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
 import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, queuedStart, releaseStarts, resumeQueue, startsOf, unqueue } from './lib/start-gate.mjs';
 import { gone as goneSessions, hadText, knownIds, newestAsks, orderRefusal, refusal, settle, takeOver, takeOwnLate, writeRecord } from './lib/takeover.mjs';
-import { familyOf, processes, sortLeftovers, stopLeftovers } from './lib/leftovers.mjs';
+import { familyOf, processes, sortLeftovers, startedBefore, stopLeftovers } from './lib/leftovers.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
 import { switchAsks } from '../../../scripts/harness/agy.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
@@ -260,10 +260,11 @@ const which = (name) => (found[name] ??= findOnPath(name, { cwd: CWD }));
 // exits by itself a few seconds after the last background session ends, and a kill of it stopped a running worker.
 // Known by its words, not its argv0: a versioned binary path, or node and cli.js for an npm install.
 // Those provably the worker's (lib/leftovers.mjs) are stopped and named; the rest are only named. `sessions`: the ids the
-// worker ran under; `family`: what ran under its claude just before that was stopped.
+// worker ran under; `family`: what ran under its claude just before that was stopped; `before`: all that ran then, null when
+// none was stopped.
 const isDaemon = (cmd) => /(^|\s)daemon\s+run\s.*--spawned-by/.test(cmd);
 const DAEMON_NOTE = "claude daemon run, Claude Code's shared background supervisor, is never the worker's: it exits by itself once no background session runs, so leave it";
-const leftoverLine = (name, tree, sessions, family) => {
+const leftoverLine = (name, { worktree: tree, repoPath: repo }, sessions, family, before) => {
   // An empty or root path would name every process.
   if (!/^\/[^/]/.test(tree)) return `${name}'s worktree path ${JSON.stringify(tree)} is not a folder path, so no leftover was looked for; ${DAEMON_NOTE}\n`;
   // Before the path: a start, a separator, ps's octal escape of a newline or tab (`\012`, `\011`) in a multi-line command,
@@ -274,7 +275,7 @@ const leftoverLine = (name, tree, sessions, family) => {
   if (error) return `ps could not be read (${error}), so no leftover of ${name} was looked for: read ps -axo pid,ppid,command by hand for its worktree path; ${DAEMON_NOTE}\n`;
   // A real ps always lists itself: no row read is a failed read, never none.
   if (!rows.length) return `ps could not be read (it printed no process), so no leftover of ${name} was looked for: read ps -axo pid,ppid,command by hand for its worktree path; ${DAEMON_NOTE}\n`;
-  const { mine, others: left, unread } = sortLeftovers(rows, { tree, skip: (p) => p.pid === process.pid || p.pid === process.ppid || isDaemon(p.cmd), names: (cmd) => names.test(cmd), sessions, family });
+  const { mine, others: left, unread } = sortLeftovers(rows, { tree, repo, before, skip: (p) => p.pid === process.pid || p.pid === process.ppid || isDaemon(p.cmd), names: (cmd) => names.test(cmd), sessions, family });
   // The part of a command around the path: a Claude Code Bash tool's shell wrapper can fill its first 400 characters.
   const around = (cmd) => {
     const at = Math.max(0, cmd.search(names) - 120);
@@ -286,7 +287,7 @@ const leftoverLine = (name, tree, sessions, family) => {
   // Only the path in a command is seen: one started by a relative path from inside the worktree is not, unless it is
   // provably the worker's.
   if (!left.length) return (did || `no process names ${name}'s worktree in its command\n`) + doubt;
-  return `${did}still running with ${name}'s worktree in its command: ${left.slice(0, 10).map(shown).join('; ')}${left.length > 10 ? ` and ${left.length - 10} more` : ''}. None of these was stopped: an editor, an app, an open shell, a claude, a shared server or something on a terminal, or not shown to be ${name}'s alone. Name them to the owner and stop none yourself; ${DAEMON_NOTE}\n${doubt}`;
+  return `${did}still running with ${name}'s worktree in its command: ${left.slice(0, 10).map(shown).join('; ')}${left.length > 10 ? ` and ${left.length - 10} more` : ''}. None of these was stopped: an editor, an app, an open shell, a claude, a shared server, something on a terminal or what a hook may have started, or not shown to be ${name}'s alone. Name them to the owner and stop none yourself; ${DAEMON_NOTE}\n${doubt}`;
 };
 // node: the master's shell runs `node worker.mjs` and `node map.mjs` by bare name (the allow rules name it so),
 // so PATH's node and the one running this must both lie outside the working folder.
@@ -3962,6 +3963,7 @@ try {
     if (live && !live.read && !run) process.stderr.write(`claude agents --json could not be read, so a session ${o.end} moved to was not looked for: stop any job named ${o.end} in claude agents by hand\n`);
     const job = run && (run.jobId || run.sessionId.slice(0, 8));
     const family = familyOf(run?.pid, run?.procStart);
+    const before = run ? startedBefore() : null;
     if (run) {
       const stop = spawnSync(which('claude'), ['stop', job], { encoding: 'utf8', timeout: 15000 });
       for (let i = 0; i < 20 && bgOf(); i++) sleep(250); // gone within a second when measured
@@ -4039,7 +4041,7 @@ try {
     const open = ended && ended.kind !== 'headless' && (ended.kind !== 'bg' || (live?.read && live.of(ended)));
     const unknown = ended && !open && live && !live.read && !run;
     if (ended?.worktree && unknown) process.stdout.write(`${o.end}'s session could not be shown as gone (claude agents --json could not be read), so no leftover was looked for: none is to be stopped until it is\n`);
-    else if (ended?.worktree && !open) process.stdout.write(leftoverLine(o.end, ended.worktree, [...new Set([ended.session, run?.sessionId, lastLive(lastLiveIds(), ended)].filter((x) => SESSION_ID.test(x ?? '')))], family));
+    else if (ended?.worktree && !open) process.stdout.write(leftoverLine(o.end, ended, [...new Set([ended.session, run?.sessionId, lastLive(lastLiveIds(), ended)].filter((x) => SESSION_ID.test(x ?? '')))], family, before));
     else if (ended?.worktree) process.stdout.write(`${o.end}'s session stays open, so the processes in its worktree are its own: none was looked for or is to be stopped\n`);
     if (ended) process.stdout.write(jobsAtEnd(ended, Boolean(tree) && !tree.keep && !tree.gone));
     if (ended) process.stdout.write(closeEndedThread(ended, readRegistry().workers ?? [], Boolean(run) || Boolean(live?.read && !live.of(ended))));

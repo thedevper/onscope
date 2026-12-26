@@ -7,7 +7,7 @@ import { MASTER_VAR, withoutMaster } from '../scripts/lib/wake.mjs';
 
 const MASTER = {
   ONSCOPE_MASTER: '/tmp/data', ONSCOPE_CWD: '/tmp/master', ONSCOPE_X_Y: '1', CMUX_SOCKET_PATH: '/tmp/s',
-  CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_CODE_SSE_PORT: '123',
+  CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_CODE_SSE_PORT: '123', CLAUDE_PROJECT_DIR: '/r',
 };
 const KEPT = { PATH: process.env.PATH, HOME: '/tmp/home', CLAUDE_CONFIG_DIR: '/tmp/config', ONSCOPEX: 'kept', MY_ONSCOPE_CWD: 'kept' };
 

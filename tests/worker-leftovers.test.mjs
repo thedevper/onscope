@@ -3,10 +3,11 @@
 // Real processes and the real ps: the proof is what ps shows.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { familyOf, processes, sortLeftovers, stopLeftovers } from '../skills/master/scripts/lib/leftovers.mjs';
+import { familyOf, processes, sortLeftovers, startedBefore, stopLeftovers } from '../skills/master/scripts/lib/leftovers.mjs';
+import { real } from '../scripts/lib/paths.mjs';
 import { readStarts } from '../scripts/lib/sessions.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import { run, setup, start, workers } from './lib/worker-fixture.mjs';
@@ -15,7 +16,7 @@ const WAIT = 'setTimeout(() => {}, 600000)'; // longer than any test here takes,
 const up = (k) => k.exitCode === null && k.signalCode === null;
 // A process that waits, as the test's own child: it ends with the test whatever happens. It says "up" once its `js` ran.
 async function child(t, args, { env = {}, cwd, bin = process.execPath } = {}) {
-  const { CLAUDE_CODE_SESSION_ID: _, ...clean } = process.env;
+  const { CLAUDE_CODE_SESSION_ID: _, CLAUDE_PROJECT_DIR: _dir, ...clean } = process.env;
   // detached: no terminal, as Claude Code's Bash tool gives its commands none, also when the tests run in one.
   const k = spawn(bin, args, { cwd, env: { ...clean, ...env }, stdio: ['ignore', 'pipe', 'ignore'], detached: true });
   t.after(() => k.kill('SIGKILL'));
@@ -67,6 +68,120 @@ test("--end stops a process with the worker's session id in its environment, and
   const [named] = /^still running .*$/m.exec(res.stdout) ?? [''];
   assert.deepEqual([...named.matchAll(/pid (\d+) \(/g)].map((m) => Number(m[1])).sort(), [owners.pid, looksLike.pid].sort(), res.stdout);
   assert.match(named, /None of these was stopped/);
+});
+
+// #1390: a hook's job carries the session id and works in the worktree, as a leftover does. Claude Code gives a hook
+// CLAUDE_PROJECT_DIR, and a Bash command none of its own (measured with 2.1.358).
+test("--end only names what a hook of the user's started, before the stop or by it, and still stops the worker's server", async (t) => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  const env = { CLAUDE_CODE_SESSION_ID: w.session };
+  const server = await node(t, ['server.mjs'], { env, cwd: w.worktree });
+  // The worker's claude was started from another folder's hook: its commands carry that folder's marker.
+  const inherited = await node(t, ['server.mjs'], { env: { ...env, CLAUDE_PROJECT_DIR: s.home }, cwd: w.worktree });
+  const atStart = await node(t, ['sync.mjs', 'pull'], { env: { ...env, CLAUDE_PROJECT_DIR: w.worktree }, cwd: w.worktree });
+  const claude = await node(t, []);
+  s.session(claude.pid, { sessionId: w.session, jobId: 'ab12cd34', cwd: w.worktree, kind: 'bg', name: 'refund', status: 'idle', procStart: readStarts([claude.pid]).get(claude.pid) });
+  // `claude stop` runs the SessionEnd hook: a detached job, here with no marker, so only its start after the stop tells.
+  const pidFile = join(tempDir(), 'pid');
+  const fake = join(s.bin, 'claude');
+  const hook = join(tempDir(), 'claude.mjs');
+  writeFileSync(hook, `import { spawn, spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+if (process.argv[2] === 'stop') {
+  const k = spawn(process.execPath, ['-e', ${JSON.stringify(WAIT)}, 'push'], { cwd: ${JSON.stringify(w.worktree)}, env: { ...process.env, CLAUDE_CODE_SESSION_ID: ${JSON.stringify(w.session)} }, stdio: 'ignore', detached: true });
+  writeFileSync(${JSON.stringify(pidFile)}, String(k.pid));
+  k.unref();
+}
+process.exit(spawnSync(${JSON.stringify(`${fake}.real`)}, process.argv.slice(2), { stdio: 'inherit' }).status ?? 1);
+`);
+  renameSync(fake, `${fake}.real`);
+  writeFileSync(fake, `#!/bin/sh\nexec '${process.execPath}' '${hook}' "$@"\n`);
+  chmodSync(fake, 0o755);
+  const res = run(s, ['--end', 'refund']);
+  const atEnd = Number(readFileSync(pidFile, 'utf8'));
+  t.after(() => quietKill(atEnd));
+  assert.equal(res.code, 0, res.stderr);
+  await Promise.all([settled(server), settled(inherited)]);
+  assert.ok(up(atStart), res.stdout);
+  assert.doesNotThrow(() => process.kill(atEnd, 0), res.stdout);
+  const [named] = /^still running .*$/m.exec(res.stdout) ?? [''];
+  assert.deepEqual([...named.matchAll(/pid (\d+) \(/g)].map((m) => Number(m[1])).sort(), [atStart.pid, atEnd].sort(), res.stdout);
+});
+
+test("what runs under a hook's job is only named, and a child an old server starts after the stop is the server's", async (t) => {
+  const k = await node(t, []);
+  const hook = await node(t, [], { env: { CLAUDE_PROJECT_DIR: '/w/refund' } });
+  const kid = await node(t, []);
+  const family = readStarts([k.pid, hook.pid, kid.pid]);
+  const [real_, hooks] = [(await listed(k)).row, (await listed(hook)).row];
+  const sort = (parent, more) => sortLeftovers([parent, { pid: kid.pid, ppid: parent.pid, cmd: 'node /w/refund/a.mjs' }], { tree: '/w/refund', repo: '/w/main', names: (c) => c.includes('/w/refund/'), sessions: [], family, ...more }).mine.map((p) => p.pid);
+  assert.deepEqual(sort(hooks), []);
+  assert.deepEqual(sort(real_), [kid.pid]);
+  const old = new Map([[k.pid, family.get(k.pid)]]);
+  assert.deepEqual(sort(real_, { before: old }), [kid.pid]);
+  assert.deepEqual(sort(real_, { before: new Map() }), []);
+  const failed = sortLeftovers([real_], { tree: '/w/refund', names: () => true, sessions: [], family, before: undefined });
+  assert.deepEqual([failed.mine.length, failed.unread], [0, ['what ran before its claude was stopped']]);
+  assert.equal(startedBefore().get(k.pid), family.get(k.pid));
+  badPs(t, '-axww');
+  assert.equal(startedBefore(), undefined, 'a failed ps is no empty list');
+});
+
+// Apple's own shells, whose environment macOS hides. Measured on a real claude (2.1.358): a Bash command's shell first reads
+// a snapshot, an async hook's does not, and each is the claude's own child.
+test("a hook's job still under the claude at the stop is only named, its environment hidden or not, and a Bash command's is stopped", async (t) => {
+  const tree = real(tempDir());
+  writeFileSync(join(tree, 'hook.sh'), 'sleep 600; :\n');
+  const hook = { CLAUDE_PROJECT_DIR: tree };
+  const jobs = {
+    script: [['/bin/bash', join(tree, 'hook.sh')], hook],
+    inline: [['/bin/sh', '-c', `sleep 600; : ${tree}/`], hook],
+    // Its environment can be read, and what runs under it is Apple's own.
+    readable: [[process.execPath, '-e', `require('child_process').spawn('/bin/sh', ['-c', 'sleep 600; : ${tree}/under'], { stdio: 'ignore', env: {} });${WAIT}`], hook],
+    bash: [['/bin/bash', '-c', `source /u/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true; sleep 600; : ${tree}/`], {}],
+  };
+  const js = `for (const [[bin, ...args], env] of ${JSON.stringify(Object.values(jobs))}) require('child_process').spawn(bin, args, { stdio: 'ignore', env: { ...process.env, ...env } });`;
+  const claude = await node(t, [], { js });
+  const { rows } = await listed(claude, (p) => p.cmd.includes(`${tree}/under`) && p.cmd.startsWith('/bin/sh'));
+  const under_ = rows.filter((p) => p.pid !== claude.pid && (p.ppid === claude.pid || p.cmd.includes(`${tree}/under`)));
+  t.after(() => { for (const p of processes().rows.filter((x) => under_.some((u) => u.pid === x.pid || u.pid === x.ppid))) quietKill(p.pid); });
+  const bash = under_.find((p) => p.cmd.includes('/shell-snapshots/'));
+  assert.equal(under_.length, 5);
+  const family = familyOf(claude.pid, readStarts([claude.pid]).get(claude.pid));
+  const before = startedBefore();
+  claude.kill('SIGKILL');
+  // The hook itself ends too, and leaves what it started with nothing above it that shows a hook.
+  const parent = under_.find((p) => p.cmd.startsWith(process.execPath)).pid;
+  quietKill(parent);
+  await settled(claude);
+  while (processes().rows.some((p) => p.pid === parent)) await new Promise((r) => setTimeout(r, 50));
+  const { mine, others } = sortLeftovers(processes().rows, { tree, names: (c) => c.includes(`${tree}/`), sessions: [], family, before });
+  assert.deepEqual(mine.map((p) => p.pid), [bash.pid]);
+  assert.ok(others.length >= 3, JSON.stringify(others));
+});
+
+test("a server is only named when what runs under it is a hook's, by the worktree's real path too", async (t) => {
+  const tree = join(tempDir(), 'link');
+  const dir = real(tempDir());
+  symlinkSync(dir, tree);
+  const k = await node(t, []);
+  const hook = await node(t, [], { env: { CLAUDE_PROJECT_DIR: dir } });
+  const family = readStarts([k.pid, hook.pid]);
+  const [row, kid] = [(await listed(k)).row, (await listed(hook)).row];
+  const sort = (rows) => sortLeftovers(rows, { tree, names: (c) => c === row.cmd, sessions: [], family }).mine.map((p) => p.pid);
+  assert.deepEqual(sort([row]), [k.pid]);
+  assert.deepEqual(sort([row, { ...kid, ppid: k.pid }]), []);
+});
+
+test('a failed reading of the environments stops nothing, also what ran under the claude', { skip: process.platform === 'linux' && 'read from /proc there' }, async (t) => {
+  const k = await node(t, ['/w/refund/a']);
+  const { row } = await listed(k);
+  const sort = () => sortLeftovers([row], { tree: '/w/refund', names: () => true, sessions: [], family: readStarts([k.pid]) });
+  assert.equal(sort().mine.length, 1);
+  badPs(t, '-E');
+  assert.deepEqual([sort().mine.length, sort().unread], [0, ["the processes' environments"]]);
 });
 
 test("--end stops what ran under the worker's own claude, with no session id to read", async (t) => {

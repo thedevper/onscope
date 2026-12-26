@@ -114,9 +114,10 @@ const heldAs = (a) => (a.kind !== 'background'
 
 // The master's own variables, which no worker gets (worker.mjs workerEnv, #401): a `claude --resume --bg` that starts
 // Claude Code's background service gives it its environment, and every background session the service starts after
-// takes it, so each one would read as a master and run the pane's poll (#465).
+// takes it, so each one would read as a master and run the pane's poll (#465). CLAUDE_PROJECT_DIR, which a hook has: a
+// worker's Bash commands would inherit it, and --end would take each for a hook's job (leftovers.mjs, #1390).
 const MASTER_PREFIXES = ['ONSCOPE', 'CMUX'];
-const MASTER_NAMES = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT'];
+const MASTER_NAMES = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_PROJECT_DIR'];
 export const MASTER_VAR = new RegExp(`^(${MASTER_PREFIXES.join('|')})_|^(${MASTER_NAMES.join('|')})$`);
 // The same names dropped from a command's environment where the caller cannot set it, only add to it (the pane:
 // `$.process.run`'s env is laid over the host's): `/bin/sh -c` unsets them, then execs the command, so ps shows it as
