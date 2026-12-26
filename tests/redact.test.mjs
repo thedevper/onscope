@@ -109,7 +109,9 @@ test('a closing private tag with no > does not hide the private tag after it (#1
   // In a nest, and after an opening tag that has no > either.
   assert.equal(stripPrivate('a <private>1 <private>2</private 3 <private>4</private> SECRET</private> b'), 'a  b');
   assert.equal(stripPrivate('a <private>1 <private x</private and <private>2</private> SECRET</private> b'), 'a  b');
-  // One that took only a closing tag, or that has no > in the rest of the text, hides what it did.
+  // The tag it took in capitals, or with a lone /.
+  for (const tag of ['<PRIVATE>', '<private/>']) assert.equal(stripPrivate(`a <private>x</private and ${tag}SECRET</private> b`), 'a  b', tag);
+  // The words up to the > a broken closing tag took stay cut, and so does the rest when it has none.
   assert.equal(stripPrivate('a <private>x</private SECRET</private> b'), 'a  b');
   assert.equal(stripPrivate('a <private>x</private and SECRET'), 'a ');
   assert.equal(stripPrivate('a <private>x</private <private-beta> b'), 'a  b');
@@ -119,14 +121,42 @@ test('a closing private tag with no > does not hide the private tag after it (#1
   assert.equal(dropPrivateSpans('a <private>x</private and <private>rest'), 'a <private>rest');
 });
 
-test('a word in a well-formed private pair is never kept, whatever broken tags stand around it (#1394)', () => {
-  let seed = 1394; // a small seeded generator (mulberry32): the same texts in each run
-  const next = (n) => {
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) % n;
+test('a closing private tag with no > in a nest does not end the nest early (#1394)', () => {
+  for (const text of [
+    'a <private>1 <private>2</private> SECRET <private>4 <private>5</private and <private>6</private> 7</private and 8</private> b',
+    'a <private><private>a</private> SECRET <private>b</private </private <private>c</private> b',
+    'a <private>1 <private>2</private> SECRET <private>4</private and 5</private> b',
+  ]) assert.equal(stripPrivate(text), 'a  b', text);
+  assert.ok(!stripPrivate('a <private>1 <private>2</private> SECRET </private and b').includes('SECRET'));
+});
+
+// A small seeded generator (mulberry32) of whole numbers below n: the same texts in each run.
+const seeded = (seed) => (n) => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) % n;
+};
+
+test('no word of a nest is kept when up to three of its closing tags lack their > (#1394)', () => {
+  const next = seeded(1394);
+  const nest = (depth) => {
+    let inside = 'SECRET ';
+    for (let i = depth && next(3); i > 0; i--) inside += `${nest(depth - 1)} SECRET `;
+    return `${['<private>', '<PRIVATE>', '<private/>', '<private a=b>'][next(4)]}${inside}</private>`;
   };
+  for (let i = 0; i < 6000; i++) {
+    const parts = `a ${nest(3)} b ${nest(2)} c`.split('</private>');
+    const broken = new Set(Array.from({ length: i % 4 }, () => next(parts.length - 1)));
+    const text = parts.map((p, k) => p + (k === parts.length - 1 ? '' : broken.has(k) ? '</private ' : '</private>')).join('');
+    const out = stripPrivate(text);
+    assert.ok(!out.includes('SECRET'), JSON.stringify(text));
+    if (!broken.size) assert.equal(out, 'a  b  c', JSON.stringify(text));
+  }
+});
+
+test('a word in a well-formed private pair is never kept, whatever broken tags stand around it (#1394)', () => {
+  const next = seeded(1394);
   const pieces = ['</private', '</private and ', '</ private\n', '</private>', '</private x>', '<private', '<private x ', '<private a=b ', '<private>', '<private key>', '<private: ', 'word ', '> ', '" ', ' k="', '\n'];
   const some = () => Array.from({ length: next(6) }, () => pieces[next(pieces.length)]).join('');
   for (let i = 0; i < 5000; i++) {
