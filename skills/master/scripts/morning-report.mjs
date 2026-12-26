@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The morning report (owner 2026-12-05): what got stuck since the last report, written by this script alone (no model,
 // no quota) into one short file the owner and the master read: <data>/morning-report.md. It reads only: the local
-// onscope data (workers.json, threads, pane-events.jsonl, missed.jsonl, quiet-queued.jsonl, the master's inbox), git worktree lists, and gh
+// onscope data (workers.json, threads, pane-events.jsonl, missed.jsonl, quiet-queued.jsonl, the inboxes workers report to), git worktree lists, and gh
 // read calls (pr list, run list) per registered repo (broker.json repos). It never sends anything off the machine and
 // never changes a repo's files or branches; the worktree judge it shares with worker.mjs --sweep runs `git fetch origin`
 // per repo, which updates only the remote-tracking refs. The one write besides the report is its own mark
@@ -17,7 +17,7 @@ import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
-import { MASTER_BOX, messages } from '../../../scripts/lib/inbox.mjs';
+import { boxOf, MASTER_BOX, messages } from '../../../scripts/lib/inbox.mjs';
 import { liveAgents } from '../../../scripts/lib/live.mjs';
 import { linesOf, MISSED_FILE } from '../../../scripts/lib/missed-rows.mjs';
 import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
@@ -129,7 +129,8 @@ export function workerRows(D, { reg, agents, now, prOf = branchPr }) {
   try {
     const ev = jsonl(readFileSync(join(D, 'pane-events.jsonl'), 'utf8'));
     torn = ev.torn;
-    st = stalls(ev.rows, messages(D, MASTER_BOX));
+    // Each worker's reports are in its owner's box: the master's, or that of the session that started it.
+    st = stalls(ev.rows, [...new Set([MASTER_BOX, ...reg.map((w) => boxOf(D, w))])].flatMap((box) => messages(D, box)));
   } catch (err) {
     if (err.code !== 'ENOENT') stallFail = `stalls not read (${first(err)})`;
   }

@@ -12,6 +12,8 @@
 //                                       queue and starts by itself (lib/start-gate.mjs); --now starts it at once
 //   node worker.mjs --starts            the starts that wait, in order, with why
 //   node worker.mjs --unqueue <name>    take one out
+//   node worker.mjs --takeover [<session id>]   the recorded sessions that ended with work left; with an id, that one's
+//                                       workers, starts and reports become this session's, on the owner's typed order
 //   node worker.mjs --job-add '<the owner's words>' --repo <folder> [--priority high|normal|low] [--after <id,id>] [--why '<why not now>']
 //                                       one row per order of the owner in the job list (lib/jobs.mjs, docs/design/job-list.md)
 //   node worker.mjs --jobs              every open job by project: its state, what it waits for and its next step
@@ -151,7 +153,8 @@ import { addedLines, askTask, beyondYes, datedBack, holdTask, isAbout, isAnswer,
 import { addJob, claimJob, claimOver, closeJob, closeJobsOf, jobsOf, listText, mergeSeen, oneLine, prWaits, readJobs, readWorld } from './lib/jobs.mjs';
 import { samePr, setTeammateRows, TEAMMATE_FILE, teammateRows, teammateView } from './lib/teammate.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
-import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, queuedStart, resumeQueue, unqueue } from './lib/start-gate.mjs';
+import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, queuedStart, releaseStarts, resumeQueue, startsOf, unqueue } from './lib/start-gate.mjs';
+import { gone as goneSessions, hadText, knownIds, newestAsks, orderRefusal, refusal, settle, takeOver, takeOwnLate, writeRecord } from './lib/takeover.mjs';
 import { familyOf, processes, sortLeftovers, stopLeftovers } from './lib/leftovers.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
 import { switchAsks } from '../../../scripts/harness/agy.mjs';
@@ -165,7 +168,7 @@ import { canMergePush } from '../../../scripts/lib/merge-push.mjs';
 import { githubRemote } from './lib/remote-host.mjs';
 import { ruleForGo, setRule, showRule } from './lib/project-rule.mjs';
 import { ghRead, GO_MS, JUDGED, mergeOf, readChecks, recordRun, requiredChecks, WATCH, watchGo } from '../../../scripts/lib/judge-merges.mjs';
-import { batchText, boxOf as boxOfIn, dropSession, foldMaster, inboxFile, MASTER_BOX, roleOf, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
+import { batchText, boxOf as boxOfIn, dropSession, foldMaster, inboxFile, MASTER_BOX, roleOf, send as sendInbox, take as takeInbox, takeovers, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
 let failNote = '';
@@ -494,9 +497,11 @@ function dashHint() {
 let parsed;
 try {
   parsed = parseArgs({
+    // --takeover alone lists the sessions, so its id may be left out.
+    args: process.argv.slice(2).map((a, i, all) => (a === '--takeover' && (all[i + 1] === undefined || all[i + 1].startsWith('-')) ? '--takeover=' : a)),
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }], ['jobs', { type: 'boolean' }]]),
     ),
   });
@@ -588,6 +593,7 @@ if (o.context !== undefined) {
 }
 if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
 if (o.starts) alone('starts', '--starts takes nothing else');
+if (o.takeover !== undefined) alone('takeover', '--takeover takes only the id of the session that ended, or nothing to list them');
 if (o.unqueue !== undefined) alone('unqueue', '--unqueue takes only the name');
 if ((o.now || o.priority !== undefined) && o.repo === undefined) fail(`--${o.now ? 'now' : 'priority'} goes with a start (--repo)`);
 if (o.priority !== undefined && !PRIORITIES.includes(o.priority)) fail(`--priority must be ${PRIORITIES.join(', ')}`);
@@ -663,7 +669,7 @@ if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0] && !(k === 'kind' && boxCmds[0] === 'report'));
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = !shipCmd && !jobCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'] && !o['session-master'];
+const master = !shipCmd && !jobCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'] && !o['session-master'] && o.takeover === undefined;
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -1021,14 +1027,15 @@ function fitSkills(repoDir, roleId) {
 function ownInteractive() {
   const proc = masterProcess();
   if (!proc) return { why: 'no claude process is found above this command (a shell outside Claude Code, or ps could not be read)' };
-  return { self: liveSessions(CFG).find((x) => x.pid === proc.pid), argv: proc.argv };
+  const live = liveSessions(CFG);
+  return { self: live.find((x) => x.pid === proc.pid), argv: proc.argv, proc, live };
 }
 // Why this is no session to record, or '', and its session file.
 function ownRefusal() {
   const own = quiet(() => ownInteractive(), { why: 'the claude process above this command could not be read' });
   // A background session or a worker is said first (its environment); then no process, then what the file says.
   const no = sessionRefusal(process.env, own.self, own.argv);
-  return { self: own.self, no: own.why && !process.env.CLAUDE_JOB_DIR && !process.env.ONSCOPE_CLAIM ? own.why : no };
+  return { self: own.self, proc: own.proc, no: own.why && !process.env.CLAUDE_JOB_DIR && !process.env.ONSCOPE_CLAIM ? own.why : no };
 }
 // Whether `sid` is a recorded session by the one identity rule (inbox.mjs roleOf: the one master first, then a
 // registered worker, then a session record), read at each use: a record alone does not say so.
@@ -1082,10 +1089,41 @@ function startShown() {
   if (one && existsSync(join(D, 'masters'))) liveNow ??= liveSessions(CFG);
   return (e) => (mine ? e.session === true && e.owner === mine : one && (e.session !== true || !recorded(e.owner) || sessionGone(e.owner)));
 }
+// --takeover [<session id>]: what a recorded session that no longer runs had becomes this session's (or the one master's),
+// on the owner's order typed in this chat. That order is read in the transcript, as an approval is: a subagent runs under
+// its session's process and cannot be told from it, but it cannot type. With no id, the sessions there are to take over.
+function takeover(id) {
+  const me = sessionMine() || (oneMaster() ? recordedMaster() : '');
+  if (!me) fail(`only a session that hands work to workers takes another's over: ${ownRefusal().no || `run node ${WORKER_SH} --session-master first`}. Nothing was changed`);
+  const runs = (sid) => sessionRuns(liveSessions(CFG), sid);
+  const all = goneSessions(D, me, runs);
+  if (!id) {
+    process.stdout.write(all.length ? `${all.map((x) => `${x.id} | ${plain(x.cwd) || '(folder unknown)'} | since ${dayTime(x.at)} | ${plain(hadText(x.had))}`).join('\n')}\nThese sessions no longer run. Tell the owner each one's folder and workers in this chat; on their typed order for one ("take over <first 8 characters>"), run --takeover <session id>\n` : 'no session that ended has work left to take over\n');
+    process.exit(0);
+  }
+  if (!SESSION_ID.test(id)) fail(`${plain(id)} is no session id: --takeover lists them`);
+  const x = all.find((y) => y.id === id);
+  // Not listed: refused here for good, whatever a later look would say, since no order was read for it (it may end just now).
+  if (!x) fail(`${plain(refusal(D, id, me, runs)) || `session ${id} has nothing left to take over, or ended just now: --takeover lists what there is`}. Nothing was changed`);
+  const file = transcriptOf(me);
+  const said = file ? ownersLast(transcriptEntries(file)) : { why: `no transcript of this session (${me}) under ${join(CFG, 'projects')}` };
+  const no = said.why ?? orderRefusal(said.text, said.reply, x, all, knownIds(D));
+  if (no) fail(`session ${id} is taken over only on the owner's own order, typed in this chat: ${plain(no)}. Nothing was changed`);
+  const order = said.at;
+  try {
+    const had = takeOver(D, id, me, { runs, by: 'order', order, ...(sessionMine() ? {} : { home: quiet(() => readJson(settingsFile).env.ONSCOPE_CWD) ?? ownSession().home }) });
+    process.stdout.write(`took over session ${id}: ${plain(hadText(had))}. They are this session's from now on, and their reports come here: read them with --inbox ${MASTER_BOX}, see --pending, and keep one broker.mjs --watch --once running\n`);
+  } catch (err) {
+    // The row is the takeover (lib/takeover.mjs): once it is written, a step that failed after it is only late.
+    if (takeovers(D).some((m) => m.from === id && m.to === me)) fail(`session ${id} is taken over and its work is this session's, but a step after that failed (${firstWords(err)}): the next worker.mjs command finishes the rest, so run --pending now and do not order it again`);
+    fail(`${firstWords(err)}. Nothing was changed`);
+  }
+  process.exit(0);
+}
 // The refusal for a waiting start that is not this caller's: who takes it out.
 function startTheirs(name, e) {
   const who = e.session !== true ? "the onscope master's start: only the master takes it out or starts it now"
-    : !recorded(e.owner) || sessionGone(e.owner) ? `the start of session ${e.owner}, which is gone (it ended, /clear gave it a new id, or it hands no work on any more): the onscope master takes it out (--unqueue ${name}), and it is not started`
+    : !recorded(e.owner) || sessionGone(e.owner) ? `the start of session ${e.owner}, which is gone (it ended, /clear gave it a new id, or it hands no work on any more), so it is not started: a session that takes that one over on the owner's typed order has it then (--takeover ${e.owner}), or the onscope master takes it out (--unqueue ${name})`
       : `the start of session ${e.owner}, which still runs: only that session takes it out or starts it now`;
   return `${name} waits in the start queue as ${who}. Nothing was done; tell the owner in one line`;
 }
@@ -1106,9 +1144,9 @@ function ownSessionOf(w) {
 // none of a recorded session's, and a session on none of the master's. One check for every command, before any runs:
 // each option whose value is a registered worker's name (master.mjs namedWorkers: every string option but the listed
 // reads and texts, so a new command is refused here until it is classed) is refused unless this session reads that
-// worker's box, or is the worker itself on a command a worker runs on its own name (WORKER_OWN). Until a session's
-// workers can be taken over (docs/design/any-session.md, PR 4), the one master may act on a worker whose session no
-// longer runs (ended, or /clear gave it a new id), so none is left that no session can end or land.
+// worker's box, or is the worker itself on a command a worker runs on its own name (WORKER_OWN). The one
+// master may act on a worker whose session no longer runs (ended, or /clear gave it a new id) without a takeover, so
+// none is left that no session can end or land; another session takes it over first (--takeover).
 // With no session ever recorded (no D/masters) every worker is the master's, and nothing here runs, as before any
 // session; the registry is read only for a command that names a worker, and never for a read of the master's inbox.
 function ownWorkersOnly() {
@@ -1124,7 +1162,7 @@ function ownWorkersOnly() {
     if (WORKER_OWN.includes(opt) && ownSessionOf(w)) continue;
     const gone = sessionGone(w.master);
     if (gone && oneMaster()) continue;
-    const whose = box === MASTER_BOX ? 'the onscope master started it, and only the master' : gone ? `session ${w.master} started it and no longer runs (it ended, or /clear gave it a new id), so until a session can take its workers over only the onscope master` : `session ${w.master} started it and still runs, and only that session`;
+    const whose = box === MASTER_BOX ? 'the onscope master started it, and only the master' : gone ? `session ${w.master} started it and no longer runs (it ended, or /clear gave it a new id): a session that hands work on takes its workers over first, on the owner's typed order (worker.mjs --takeover ${w.master}), and until then only the onscope master` : `session ${w.master} started it and still runs, and only that session`;
     throw new Error(`${name} is not this session's worker: ${whose} wakes it, answers it, approves for it, changes it, ends it and lands it. Nothing was done (--${opt}); tell the owner in one line`);
   }
 }
@@ -1132,7 +1170,19 @@ function ownWorkersOnly() {
 // A session that ran --session-master and is the one master now reads one box under one record (inbox.mjs foldMaster):
 // here for whichever command runs first, since a desktop master has no start hook that knows it. A failure changes
 // nothing: the identity rule alone already gives it the master's box, and the next command tries again.
-if (existsSync(join(D, 'masters'))) quiet(() => foldMaster(D));
+// Then what a takeover left (lib/takeover.mjs): one that was cut off is finished, and a session whose id /clear changed has
+// its own past back when no hook did it. Neither stops the command: the next one tries again.
+if (existsSync(join(D, 'masters'))) {
+  quiet(() => foldMaster(D));
+  try {
+    settle(D);
+    if (!process.env.ONSCOPE_MASTER && !process.env.CLAUDE_JOB_DIR && !process.env.ONSCOPE_CLAIM) for (const { from, had } of takeOwnLate(D, CFG, ownInteractive)) process.stderr.write(`onscope worker: note: this session was ${from} before its id changed: ${hadText(had)} are its own again\n`);
+    // Its starts that were held while it was not here (its claude had gone on to another session) wait as before.
+    if (startsOf(process.env.CLAUDE_CODE_SESSION_ID).some((e) => e.held) && sessionMine()) releaseStarts(sessionMine());
+  } catch (err) {
+    process.stderr.write(`onscope worker: note: a takeover could not be finished (${String(err.message).split('\n')[0].slice(0, 200)}); the next command tries again\n`);
+  }
+}
 try {
   ownWorkersOnly();
   if (o['master-settings']) {
@@ -1615,7 +1665,9 @@ const USED_FILE = 'approvals-used.jsonl'; // #994: one line per allow a worker r
 const SCOPE_EVENTS_FILE = 'scope-events.jsonl'; // one line per --scope that changed a worker's owns or shares (#659)
 function asksOf(w, within = RELAY_MS) {
   const now = Date.now();
-  const mine = new Map(transcriptEntries(join(D, ASKS_FILE)).filter((r) => r?.worker === w.name && typeof r.what === 'string' && r.id === questionId(r.what) && (w.name !== MASTER_BOX || askShown(r))).map((r) => [r.id, r]));
+  const rows = transcriptEntries(join(D, ASKS_FILE)).filter((r) => r?.worker === w.name && typeof r.what === 'string' && r.id === questionId(r.what));
+  // Which line of an asker's id counts first, then whose is shown: one that a takeover moved is the old asker's no more.
+  const mine = new Map((w.name === MASTER_BOX ? newestAsks(rows).filter(askShown) : rows).map((r) => [r.id, r]));
   return [...mine.values()].filter((r) => now - Date.parse(r.at) < (r.ship ? SHIP_ASK_MS : within) && !(Date.parse(lastDecision(D, w.name, r.id)?.at) >= Date.parse(r.at)));
 }
 // #1122: when question `id` was last asked: its thread stamp `stamp`, or the master's open --ask of it when that is
@@ -3655,7 +3707,7 @@ function ownSession() {
 // act as a master; the one master (ONSCOPE_MASTER) needs none.
 if (o['session-master']) {
   if (process.env.ONSCOPE_MASTER) fail('this session is the onscope master already (ONSCOPE_MASTER is set): nothing was written, go on as the master');
-  const { self, no } = ownRefusal();
+  const { self, proc, no } = ownRefusal();
   if (no) fail(`${no}, and only an interactive session the owner types in hands work to workers: nothing was written. A worker asks its master in its report`);
   const sid = self.sessionId;
   // The one master first (inbox.mjs roleOf): the id D/master-session.json names. A desktop master (#591) has no
@@ -3676,7 +3728,7 @@ if (o['session-master']) {
     checkNode();
     const file = sessionRecordFile(D, sid);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    writeJsonAtomic(file, { sessionId: sid, at: new Date().toISOString(), cwd: home, session: true });
+    writeRecord(D, sid, { cwd: home, proc });
     const repos = quiet(() => readJson(join(D, 'broker.json'))?.repos, []);
     const page = `${readFileSync(join(ROOT, 'rules', 'session.md'), 'utf8').trim()}\n\nRegistered repos (workers start only here):\n${Array.isArray(repos) && repos.length ? repos.map((r) => `- ${r}`).join('\n') : '- none yet'}`;
     process.stdout.write(`recorded this session (${sid}) in ${file}: it starts workers, reads their reports and answers for them from now on, in this chat. Follow this, with the onscope:master skill:\n\n${page}\n`);
@@ -4040,6 +4092,7 @@ try {
     process.stdout.write(describeQueue(startShown()));
     process.exit(0);
   }
+  if (o.takeover !== undefined) takeover(o.takeover.trim());
   if (o.unqueue !== undefined) {
     const { was, entry: taken } = unqueue(o.unqueue, startShown());
     if (was !== 'gone') fail(was === 'theirs' ? startTheirs(o.unqueue, taken) : was === 'starting' ? `${o.unqueue} is starting now: --end ${o.unqueue} once it runs` : `${o.unqueue} does not wait in the start queue`);

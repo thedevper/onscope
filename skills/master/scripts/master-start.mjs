@@ -388,8 +388,23 @@ if (!process.env.ONSCOPE_MASTER && desktopEntry(process.env.CLAUDE_CODE_ENTRYPOI
 // context starts over (a compaction, a resume). Never a worker or a background session, whatever file is there; a
 // session with no record pays one failed read.
 let SESSION = false;
+let took = [];
 if (!process.env.ONSCOPE_MASTER && !DESKTOP && !process.env.CLAUDE_JOB_DIR && !process.env.ONSCOPE_CLAIM && SESSION_ID.test(input.session_id ?? '')) try {
   // By the one identity rule (inbox.mjs roleOf): not one that is the master's recorded id or a registered worker now.
+  // First its own past: /clear (or /resume in place) gave this process a new id, so what the old id had is this one's, and a
+  // session resumed in a new process is recorded with it (lib/takeover.mjs). Only where some session is recorded: ps is run.
+  if (existsSync(join(dataDir(), 'masters'))) try {
+    const [{ leaves, sessionStarts, settle }, { masterProcess }, { liveSessions }] = await Promise.all([import('./lib/takeover.mjs'), import('./restart.mjs'), import('../../../scripts/lib/sessions.mjs')]);
+    const D = dataDir();
+    settle(D, { waitMs: 2000 });
+    const proc = masterProcess();
+    const live = liveSessions(configDir());
+    const self = live.find((x) => x.pid === proc?.pid);
+    if (self?.sessionId === input.session_id) took = sessionStarts(D, { proc, self, live, argv: proc.argv, waitMs: 2000 });
+    else leaves(D, { proc, self, to: input.session_id, waitMs: 2000 }); // a /resume in place: the file names the id left
+  } catch (err) {
+    process.stderr.write(`onscope takeover: ${err.message}\n`); // the session's next worker.mjs command tries again
+  }
   SESSION = roleOf(dataDir(), input.session_id) === 'session';
 } catch {}
 const parts = [];
@@ -408,6 +423,10 @@ try {
   }
 } catch (err) {
   parts.push(`The job list could not be read (${err.message}): run worker.mjs --jobs once that is fixed. Tell the owner in one line.`);
+}
+if (took.length) {
+  const { hadText } = await import('./lib/takeover.mjs');
+  parts.push(`This session had another id until now (/clear or /resume gave it this one), and what it had is its own still: ${took.map((t) => hadText(t.had)).join('; ')}. The watch of the old id ends by itself: while a worker of this session runs, start one again in the background, broker.mjs --watch --once --fresh, which says all that is open.`);
 }
 if (handoff) parts.push(handoff);
 if (nameNote) parts.push(nameNote);

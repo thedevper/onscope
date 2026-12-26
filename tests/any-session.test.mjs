@@ -85,7 +85,9 @@ test('--session-master records an interactive session and prints the page; two s
   const s = setup();
   const a = asSession(s, A, ['--session-master']);
   assert.equal(a.status, 0, a.stderr);
-  assert.deepEqual({ ...record(s, A), at: 0 }, { sessionId: A, at: 0, cwd: s.desk, session: true });
+  const { pid, procStart } = record(s, A);
+  assert.ok(pid > 0 && /\d{4}$/.test(procStart), 'the process that holds the id, for a later /clear');
+  assert.deepEqual({ ...record(s, A), at: 0 }, { sessionId: A, at: 0, cwd: s.desk, session: true, pid, procStart });
   assert.match(a.stdout, /not the one onscope master/);
   assert.match(a.stdout, /You still work yourself/, "the session's own rules, read on first use");
   assert.match(a.stdout, /Registered repos/);
@@ -867,13 +869,29 @@ for (const [what, lose, why] of [['no longer runs', (s, close) => close(), 'no l
     for (const sid of [B, C]) {
       const r = asSession(s, sid, ['--end', 'refund']);
       assert.equal(r.status, 1, said(r));
-      assert.match(r.stderr, new RegExp(`refund waits in the start queue as the start of session ${A}, which is gone .*: the onscope master takes it out \\(--unqueue refund\\), and it is not started\\. Nothing was done`));
+      assert.match(r.stderr, new RegExp(`refund waits in the start queue as the start of session ${A}, which is gone .*, so it is not started: a session that takes that one over .*\\(--takeover ${A}\\), or the onscope master takes it out \\(--unqueue refund\\)\\. Nothing was done`));
     }
     assert.equal(queued(s).entries.length, 1);
     room(s, true);
     await until('the master was told', () => fromQueue(s, MASTER_BOX).length === 1);
     const [m] = fromQueue(s, MASTER_BOX);
     assert.equal(m.kind, 'blocked');
+    if (why === 'no longer runs') {
+      // It stays, held, for a takeover (tests/session-takeover.test.mjs); the runner ends, and it is told once.
+      assert.match(m.text, new RegExp(`^refund stays in the start queue and is not started: session ${A}, which queued it, no longer runs.*--takeover ${A}.*Its command: \\[.*"--name","refund"`));
+      await until('the runner ended', () => queued(s).runner === null);
+      assert.equal(queued(s).entries[0].held, true);
+      assert.deepEqual(registered(s), []);
+      assert.match(masterRun(s, ['--starts']).stdout, /1\. refund .*no longer runs/);
+      assert.equal(queued(s).runner, null, 'a held start alone wakes no runner');
+      // The session is resumed under its own id: its start goes on, as its own.
+      open(s, A);
+      assert.match(asSession(s, A, ['--starts']).stdout, /1\. refund /);
+      await until('refund started', () => registered(s)[0]?.session);
+      assert.equal(registered(s)[0].master, A);
+      await until('the queue is empty', () => queued(s).entries.length === 0);
+      return;
+    }
     assert.match(m.text, new RegExp(`^refund left the start queue but did not start .*session ${A}, which queued it, ${why}.*it was not started\\nIts command, to run again once that is settled: \\[.*"--name","refund"`));
     assert.deepEqual(registered(s), []);
     assert.deepEqual(messages(s.data, sessionBox(A)), []);

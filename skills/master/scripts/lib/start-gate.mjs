@@ -14,12 +14,13 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { freePct, startRoom } from '../../../../scripts/lib/heavy-slot.mjs';
-import { boxOf, MASTER_BOX, roleOf, send } from '../../../../scripts/lib/inbox.mjs';
+import { boxOf, MASTER_BOX, ownerNow, roleOf, send, takeovers } from '../../../../scripts/lib/inbox.mjs';
 import { readJson, readJsonStrict, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
 import { withLock } from '../../../../scripts/lib/lock.mjs';
+import { sessionRecordFile, sessionRuns } from '../../../../scripts/lib/master.mjs';
 import { dataDir, real } from '../../../../scripts/lib/paths.mjs';
 import { sameStart } from '../../../../scripts/lib/proc.mjs';
 import { alive, liveSessions, quiet, readStarts } from '../../../../scripts/lib/sessions.mjs';
@@ -33,6 +34,7 @@ export const QUEUED_VAR = 'ONSCOPE_QUEUED_START';
 const RECENT_MS = 60_000; // a new session's memory is in by then
 const TELL_MS = 30 * 60_000;
 const START_MS = 10 * 60_000;
+const MOVES_MS = 60_000; // how long a start waits for its session's claude, under another id now, to take it along
 const BOOT_MS = 15_000; // a runner just spawned has not written its own start time yet
 const SELF = fileURLToPath(import.meta.url);
 export const queueFile = () => join(dataDir(), 'start-queue.json');
@@ -40,6 +42,9 @@ export const queueFile = () => join(dataDir(), 'start-queue.json');
 const isEntry = (e) => e && typeof e === 'object' && typeof e.id === 'string' && typeof e.name === 'string' && Array.isArray(e.argv) && e.argv.every((a) => typeof a === 'string') && typeof e.cwd === 'string' && typeof e.script === 'string';
 const isMail = (m) => m && typeof m.text === 'string' && m.text.trim() !== '';
 const rank = (e) => (PRIORITIES.indexOf(e.priority) + 1 || 2);
+// An entry whose session no longer runs is held: it is not started and stands in no one's way, until that session runs
+// again (releaseStarts), another takes it over (moveStarts) or the master takes it out.
+const waiting = (entries) => entries.filter((e) => !e.held);
 const inOrder = (entries) => entries.toSorted((a, b) => rank(a) - rank(b)); // stable: first come within one priority
 
 // In the runner, { pid, start } of itself: what others print, it mails to the master, since nobody reads its stderr.
@@ -108,10 +113,11 @@ function changeOnce(fn, { wake = false }, left) {
       next.mail.push({ text: said, kind: 'blocked' });
       next.runner ??= me; // the file it was named in is gone: it stays to send this
     }
+    handOver(next);
     const running = unknown || runs(next.runner, starts);
     const res = fn(next, running);
     if (q !== undefined || next.entries.length || next.recent.length || next.mail.length) writeJsonAtomic(file, next);
-    if (wake && (next.entries.length || next.mail.length) && !running) {
+    if (wake && (waiting(next.entries).length || next.mail.length) && !running) {
       next.runner = spawnRunner();
       writeJsonAtomic(file, next);
     }
@@ -147,7 +153,7 @@ export function admit(entry, { now = false, shown = () => true } = {}) {
     }
     if (queued) throw Object.assign(new Error(`${entry.name} already waits in the start queue (${queued.why}): --starts shows it, --unqueue ${entry.name} takes it out`), { waits: true });
     const { short, notes } = startRoom({ recent: q.recent.length, freePct: () => pct });
-    const ahead = q.entries.filter((e) => rank(e) <= rank(entry)).length;
+    const ahead = waiting(q.entries).filter((e) => rank(e) <= rank(entry)).length;
     if (!short.length && !ahead) {
       q.recent.push(Date.now());
       return { go: true, notes };
@@ -184,8 +190,53 @@ export const unqueue = (name, shown = () => true) => change((q, running) => {
   q.entries = q.entries.filter((x) => x !== e);
   return { was: e ? 'gone' : 'none', entry };
 });
+// The waiting starts of recorded session `sid`.
+export const startsOf = (sid) => (quiet(() => readJson(queueFile())?.entries, []) ?? []).filter((e) => isEntry(e) && e.session === true && e.owner === sid);
+// The ids the queue names: whose starts wait, and whose box a result not sent yet goes to.
+export const queueOwners = () => {
+  const q = quiet(() => readJson(queueFile()));
+  return [...(q?.entries ?? []).filter((e) => e?.session === true).map((e) => e.owner), ...(q?.mail ?? []).map((m) => String(m?.box ?? '').replace(/^master\./, ''))];
+};
+// A session that was taken over (inbox.mjs takeovers): its waiting starts, and results not sent yet, are the new owner's.
+// Done at every change of the queue, before anything reads an owner in it, so a look between the takeover's one write and
+// its own step for the queue finds no start without a session. Those the one master takes start as its own, in the folder
+// the takeover names, so a --repo given from the old folder is made whole.
+function handOver(q) {
+  const D = dataDir();
+  const moves = takeovers(D);
+  const taken = (sid) => moves.some((m) => m.from === sid);
+  const isSession = (sid) => roleOf(D, sid) === 'session';
+  q.entries = q.entries.map((e) => {
+    if (e.session !== true || !taken(e.owner)) return e;
+    const owner = ownerNow(D, e.owner);
+    const { session, held, lostAt, ...rest } = e;
+    if (isSession(owner)) return { ...rest, session, owner };
+    const home = moves.findLast((m) => m.to === owner && m.home)?.home;
+    return { ...rest, owner, ownerRecorded: true, ...(home && { cwd: home, argv: fullRepo(e.argv, e.cwd) }) };
+  });
+  q.mail = q.mail.map(({ box, ...m }) => {
+    const sid = String(box ?? '').replace(/^master\./, '');
+    const to = taken(sid) ? ownerNow(D, sid) : sid;
+    return { ...m, ...(box && (to === sid || isSession(to)) && { box: `master.${to}` }) };
+  });
+}
+// The takeover's own step for the queue.
+export const moveStarts = (from) => queueOwners().includes(from) && change(() => {}, { wake: true });
+const fullRepo = (argv, cwd) => argv.map((a, i) => (argv[i - 1] === '--repo' ? resolve(cwd, a) : a.startsWith('--repo=') ? `--repo=${resolve(cwd, a.slice(7))}` : a));
+// Session `sid` runs again under its own id (a --resume): its held starts wait as before.
+export const releaseStarts = (sid) => startsOf(sid).some((e) => e.held) && change((q) => {
+  for (const e of q.entries) if (e.owner === sid) delete e.held;
+}, { wake: true });
 // A queued start's command, to run again.
 export const commandOf = (e) => JSON.stringify([e.script, ...e.argv]);
+
+// What becomes of a start that has waited long, and who can change it. A held one does not start by itself.
+function lateText(e) {
+  const out = `worker.mjs --unqueue ${e.name} takes it out`;
+  if (e.session === true && ownerLost(e)) return `It does not start by itself: session ${e.owner} queued it and is gone. Tell the owner: a session takes that one over with worker.mjs --takeover ${e.owner}, or the master takes the start out (${out})`;
+  if (e.held) return `It is held, and waits for room again at the next worker.mjs command of session ${e.owner}, which queued it; ${out}, run by that session`;
+  return `It still starts by itself once there is room; tell the owner: the same start command with --now starts it at once, ${out}${e.session === true ? ` (session ${e.owner} queued it, and only that session runs either)` : ''}`;
+}
 
 // For the broker's watch, as [key, line] pairs: each call starts a runner that is gone again, and names a runner that does
 // not stay up, a queue that cannot be used twice running, and each start that has waited TELL_MS.
@@ -196,7 +247,7 @@ export function queueWatch() {
     if (!existsSync(queueFile())) return [];
     let q;
     try {
-      q = change((x, running) => ({ waits: x.entries.length + x.mail.length, running, entries: x.entries.map((e) => ({ ...e })) }), { wake: true });
+      q = change((x, running) => ({ waits: waiting(x.entries).length + x.mail.length, running, entries: x.entries.map((e) => ({ ...e })) }), { wake: true });
       failed = 0;
     } catch (err) {
       failed += 1;
@@ -205,7 +256,7 @@ export function queueWatch() {
     revived = q.waits && !q.running ? revived + 1 : 0;
     return [
       ...(revived >= 3 ? [['start-queue-runner', 'the start queue\'s runner does not stay up, so no queued start starts by itself: run worker.mjs --starts, then start each one with --now']] : []),
-      ...q.entries.filter((e) => Date.now() - Date.parse(e.at) >= TELL_MS).map((e) => [`start-late:${e.id}`, `${e.name} has waited in the start queue since ${e.at}: ${e.why}. It still starts by itself once there is room; tell the owner: the same start command with --now starts it at once, worker.mjs --unqueue ${e.name} takes it out${e.session !== true ? '' : ownerLost(e) ? ` (session ${e.owner} queued it and is gone, so the master takes it out, and it is not started)` : ` (session ${e.owner} queued it, and only that session runs either)`}`]),
+      ...q.entries.filter((e) => Date.now() - Date.parse(e.at) >= TELL_MS).map((e) => [`start-late:${e.id}`, `${e.name} has waited in the start queue since ${e.at}: ${e.why}. ${lateText(e)}`]),
     ];
   };
 }
@@ -220,15 +271,23 @@ function ownerOf(e) {
 const withMaster = (argv, sid) => (sid ? argv.map((a, i) => (a.startsWith('--master=') ? `--master=${sid}` : argv[i - 1] === '--master' ? sid : a)) : argv);
 // Whether `e` starts as a recorded session's own: one queued it, and by the one identity rule (inbox.mjs roleOf) it is
 // one still. A session that became the one master since has its start run as the master's.
-const asSession = (e) => e.session === true && roleOf(dataDir(), e.owner) === 'session';
-// Why a recorded session's start is not started, or '': its session no longer runs (it ended, or /clear gave it a new
-// id) or hands no work on any more (a worker now, or its record is gone), so no one would read its worker's report.
+const asSession = (e) => e.session === true && roleOf(dataDir(), ownerNow(dataDir(), e.owner)) === 'session';
+// Why a recorded session's start is not started, or '': its session no longer runs, so no one would read its worker's
+// report until it is taken over (`held`), or hands no work on any more (a worker now, or its record is gone).
 function ownerLost(e) {
   if (e.session !== true) return '';
-  const role = roleOf(dataDir(), e.owner);
+  const sid = ownerNow(dataDir(), e.owner);
+  const role = roleOf(dataDir(), sid);
   if (role === 'master') return '';
-  const why = role !== 'session' ? 'hands no work on any more' : liveSessions().some((s) => s.sessionId === e.owner) ? '' : 'no longer runs (it ended, or /clear gave it a new id)';
-  return why && `session ${e.owner}, which queued it, ${why}, so no session would read its worker's reports: it was not started`;
+  const why = role !== 'session' ? 'hands no work on any more' : sessionRuns(liveSessions(), sid) ? '' : 'no longer runs (it ended, or /clear gave it a new id)';
+  return why && `session ${sid}, which queued it, ${why}, so no session would read its worker's reports: it was not started`;
+}
+// Whether the claude that held recorded session `sid` still runs, under another id: /clear has just given it a new one, and
+// its start of the new id takes this one's work over by itself (lib/takeover.mjs takeOwn), so its starts only wait, for
+// MOVES_MS: a claude that went on to another recorded session (/resume) never takes them.
+function movesOn(sid) {
+  const r = quiet(() => readJson(sessionRecordFile(dataDir(), sid)));
+  return alive(r?.pid) && sameStart(r.pid, r.procStart, readStarts([r.pid])) === true;
 }
 // The runner's own environment is that of whichever session started it: the start gets its owner's id, and the master's
 // variable, which a desktop master has not and worker.mjs takes from any master. A recorded session's start gets none
@@ -268,6 +327,14 @@ const runStart = (e) => new Promise((res) => {
   child.on('close', (code, sig) => res({ ok: code === 0, text: (code === 0 ? out : err || out).trim() || `exit ${code ?? sig}` }));
 });
 
+const since = (e, notes) => `queued since ${e.at}${notes.length ? `; ${notes.join('; ')}` : ''}`;
+const notStarted = (e, notes, why) => ({ text: `${e.name} left the start queue but did not start (${since(e, notes)}): ${why}\nIts command, to run again once that is settled: ${commandOf(e)}`, kind: 'blocked' });
+// Why no start of recorded session `sid` is made now, or null: { why, recorded, moves }.
+function lostOwner(sid) {
+  const why = ownerLost({ session: true, owner: sid });
+  return why ? { why, recorded: roleOf(dataDir(), sid) === 'session', moves: movesOn(sid) } : null;
+}
+
 // The runner: one look every `pollMs`, one start at a time, until nothing waits. What it has to say is kept in the file
 // (`mail`) until it is in the master's inbox, so neither a held inbox nor this process's end loses it.
 export async function runQueue({ pollMs = 10_000 } = {}) {
@@ -290,6 +357,7 @@ export async function runQueue({ pollMs = 10_000 } = {}) {
     await rest();
     inboxHeld = false;
   };
+  let owners = null; // whose session is lost, by id: read with ps, so outside the lock, and for one look only
   while (existsSync(queueFile())) {
     const pct = freePct();
     me.start ||= readStarts([process.pid]).get(process.pid) ?? '';
@@ -297,24 +365,58 @@ export async function runQueue({ pollMs = 10_000 } = {}) {
       if (q.runner?.pid !== process.pid) return { done: true }; // another runner has the queue
       q.runner = { ...me };
       if (q.mail.length && !inboxHeld) return { mail: q.mail[0] };
-      const [e] = inOrder(q.entries);
-      if (!e) {
+      const list = inOrder(waiting(q.entries));
+      if (!list.length) {
         if (q.mail.length) return {};
         q.runner = null;
         return { done: true };
       }
       const { short, notes } = startRoom({ recent: q.recent.length, freePct: () => pct });
-      // Its name is held by a start that has not bound a session yet: under way, or cut off, which is told below.
-      if (nameHeld(e.name) === 'starting') short.push(`another start under the name ${e.name} is under way`);
-      if (short.length) {
-        e.why = short.join('; ');
+      const stay = (e, why) => {
+        e.why = why;
         delete e.state; // left by a runner that ended mid-start
+      };
+      if (short.length) {
+        stay(list[0], short.join('; '));
         return {};
       }
-      e.state = 'starting';
-      q.recent.push(Date.now());
-      return { e: { ...e }, notes };
+      const ids = list.filter((e) => e.session === true).map((e) => e.owner);
+      if (ids.some((id) => !owners?.has(id))) return { ask: new Set(ids) };
+      // The first that can start: one whose session is lost is settled here, before anything counts as a start.
+      for (const e of list) {
+        const name = nameHeld(e.name);
+        // Its name is held by a start that has not bound a session yet: under way, or cut off, which is told below.
+        if (name === 'starting') {
+          stay(e, `another start under the name ${e.name} is under way`);
+          return {};
+        }
+        const lost = !name && e.session === true && owners.get(e.owner);
+        if (!lost) {
+          delete e.lostAt;
+          e.state = 'starting';
+          q.recent.push(Date.now());
+          return { e: { ...e }, notes };
+        }
+        if (!lost.recorded) {
+          q.entries = q.entries.filter((x) => x !== e);
+          q.mail.push(notStarted(e, notes, lost.why));
+          return { again: true };
+        }
+        e.lostAt ??= new Date().toISOString();
+        if (lost.moves && Date.now() - Date.parse(e.lostAt) < MOVES_MS) {
+          stay(e, `the claude of session ${e.owner}, which queued it, has another id now`);
+          continue;
+        }
+        stay(e, `session ${e.owner}, which queued it, no longer runs`);
+        delete e.lostAt;
+        e.held = true;
+        q.mail.push({ text: `${e.name} stays in the start queue and is not started: session ${e.owner}, which queued it, no longer runs, so no session would read its worker's reports. It starts once that session is resumed, or once a session takes that one over on the owner's typed order (worker.mjs --takeover ${e.owner}); worker.mjs --unqueue ${e.name} takes it out. Its command: ${commandOf(e)}`, kind: 'blocked' });
+        return { again: true };
+      }
+      return {};
     });
+    owners = r.ask ? new Map([...r.ask].map((sid) => [sid, lostOwner(sid)])) : null;
+    if (r.ask || r.again) continue;
     if (r.done) return;
     if (r.mail) {
       try {
@@ -333,16 +435,15 @@ export async function runQueue({ pollMs = 10_000 } = {}) {
     }
     const { e, notes } = r;
     const held = nameHeld(e.name);
-    const lost = ownerLost(e);
     const did = held === 'runs' ? { ok: true, text: `a worker named ${e.name} is registered already, so its queued start was dropped` }
       : held ? { ok: false, text: `a start under the name ${e.name} was cut off before it bound a session: --bind ${e.name} to its session, or --end ${e.name}` }
-      : lost ? { ok: false, text: lost } : await runStart(e);
+      : await runStart(e);
     // To its session's box while that one is a recorded session that runs, else the master's (inbox.mjs boxOf, as a
     // report). Read after the start, which takes minutes: its owner may be the master by now, or gone.
-    const box = boxOf(D, { master: e.session === true && !ownerLost(e) ? e.owner : null });
-    const by = `queued since ${e.at}${notes.length ? `; ${notes.join('; ')}` : ''}`;
-    const mail = { ...(box !== MASTER_BOX && { box }), ...(did.ok ? { text: `${e.name} left the start queue (${by}): ${did.text}`, kind: 'note' }
-      : { text: `${e.name} left the start queue but did not start (${by}): ${did.text}\nIts command, to run again once that is settled: ${commandOf(e)}`, kind: 'blocked' }) };
+    // The entry is read again: a takeover meanwhile gave it another owner.
+    const now = quiet(() => readJson(queueFile()).entries.find((x) => x.id === e.id), e) ?? e;
+    const box = boxOf(D, { master: now.session === true && !ownerLost(now) ? now.owner : null });
+    const mail = { ...(box !== MASTER_BOX && { box }), ...(did.ok ? { text: `${e.name} left the start queue (${since(e, notes)}): ${did.text}`, kind: 'note' } : notStarted(e, notes, did.text)) };
     // In one write: a runner that ends before it tries again and finds the name registered, so a start is never lost.
     await sure((q) => {
       q.entries = q.entries.filter((x) => x.id !== e.id);

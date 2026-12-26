@@ -138,13 +138,13 @@ export function claudeHeadless(argv) {
 // (--who a worker's session, --handoff a thread, --context a session id); WORKER_TEXTS hold other words (a folder, a
 // thread, a session id, free text).
 export const WORKER_READS = ['who', 'handoff', 'context'];
-export const WORKER_TEXTS = ['repo', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'check', 'out-of-scope', 'trust', 'parent', 'role', 'shares', 'model', 'deploys', 'tag', 'kind', 'send', 'keep-tools', 'harness', 'why', 'seen', 'rule', 'rule-set', 'priority', 'job-add', 'job', 'job-done', 'job-drop', 'after'];
+export const WORKER_TEXTS = ['repo', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'check', 'out-of-scope', 'trust', 'parent', 'role', 'shares', 'model', 'deploys', 'tag', 'kind', 'send', 'keep-tools', 'harness', 'why', 'seen', 'rule', 'rule-set', 'priority', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'takeover'];
 // The master skill's allowed-tools (skills/master/SKILL.md) let these worker.mjs commands run unasked in any permission
 // mode, by their first option: UNASKED takes a value, UNASKED_BARE nothing after it. ASKED are left out, so each asks:
 // a master in bypass mode, a push to the default branch, a repo's merge rule, a removal or respawn of many, a session
-// or folder of the owner's. worker.mjs refuses an ASKED one behind an unasked first option, where no question would show.
-export const UNASKED = ['repo', 'fresh', 'end', 'scope', 'rebrief', 'rethread', 'inbox', 'wake', 'nudge', 'ask', 'approve', 'pr', 'rule', 'reported', 'land', 'ship-ask', 'hold', 'unqueue', 'who', 'handoff', 'context', 'job-add', 'job', 'job-done', 'job-drop'];
-export const UNASKED_BARE = ['session-master', 'pending', 'starts', 'ready', 'jobs'];
+// or folder of the owner's. --takeover (alone, the list) is unasked: it reads the owner's typed order itself. worker.mjs refuses an ASKED one behind an unasked first option, where no question would show.
+export const UNASKED = ['repo', 'fresh', 'end', 'scope', 'rebrief', 'rethread', 'inbox', 'wake', 'nudge', 'ask', 'approve', 'pr', 'rule', 'reported', 'land', 'ship-ask', 'hold', 'unqueue', 'who', 'handoff', 'context', 'job-add', 'job', 'job-done', 'job-drop', 'takeover'];
+export const UNASKED_BARE = ['session-master', 'pending', 'starts', 'ready', 'jobs', 'takeover'];
 export const ASKED = ['master-settings', 'go', 'ship', 'rule-set', 'sweep', 'respawn-all', 'trust', 'adopt', 'bind'];
 // The same for map.mjs, by its command: the reads and what a thread or the memory inbox needs. init, bind, unbind and
 // prune ask: init --folder registers a folder, where a start would then launch a worker.

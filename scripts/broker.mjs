@@ -1565,11 +1565,16 @@ async function watch(args) {
   const seenFile = join(D, 'watch-seen.json');
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
   const { claim, isSession, notices, toldKeys } = await import('./session-notice.mjs');
-  const { boxOf, inboxFile, MASTER_BOX, roleOf } = await import('./lib/inbox.mjs');
+  const { boxOf, inboxFile, MASTER_BOX, ownerNow, roleOf } = await import('./lib/inbox.mjs');
   const me = process.env.CLAUDE_CODE_SESSION_ID;
   // Whose watch this is: the one master's (its settings' variable, or the desktop master's recorded id) or a recorded
   // session's. Any other caller would mark lines as said to a master that never saw them.
   const role = process.env.ONSCOPE_MASTER ? 'master' : roleOf(D, me);
+  if (!role && ownerNow(D, me) !== me) {
+    // Started just as /clear gave the chat a new id: its end wakes that chat, which starts its own.
+    process.stderr.write(`onscope broker: session ${me}'s workers are session ${ownerNow(D, me)}'s now, so nothing is watched under the old id. If that is this chat after a /clear, start broker.mjs --watch --once --fresh again\n`);
+    process.exit(2);
+  }
   if (role !== 'master' && role !== 'session') {
     process.stderr.write('onscope broker: this session is not the onscope master and has no readable record of its own (worker.mjs --session-master writes one), so nothing is watched: the master runs the watch, or a session that hands work to workers\n');
     process.exit(2);
@@ -1595,7 +1600,7 @@ async function watch(args) {
     return ids.filter((id) => roleOf(D, id) === 'session' && existsSync(inboxFile(D, sessionBox(id))) && !runs(id));
   };
   // Whether this watch looks after worker `w` (or a waiting start, by its owner as `master`).
-  const mine = (w) => (sid ? w.master === sid : boxOf(D, w) === MASTER_BOX || !runs(w.master));
+  const mine = (w) => (sid ? ownerNow(D, w.master) === sid : boxOf(D, w) === MASTER_BOX || !runs(ownerNow(D, w.master)));
   const registry = () => {
     try {
       return readJson(join(D, 'workers.json'))?.workers ?? [];
@@ -1825,7 +1830,7 @@ async function watch(args) {
   }
   live.stop();
   if (sid && !isSession(D, sid)) {
-    process.stdout.write(`onscope broker: watch stopped: session ${sid}, whose workers it looked after, no longer runs here (it ended, or /clear gave it a new id)\n`);
+    process.stdout.write(`onscope broker: watch stopped: session ${sid}, whose workers it looked after, no longer runs here (it ended, or /clear gave it a new id). If this chat goes on after a /clear, its workers are its own still: read --inbox master, then start broker.mjs --watch --once --fresh again\n`);
     process.exit(0);
   }
   // #1278: a report sent since the last inbox read, while this watch still beat, got no nudge: named now, held or not.

@@ -40,6 +40,18 @@ test('a stall drawn by the pane stays until it is undrawn, the worker reports af
   assert.deepEqual([...stalls([...events, { at: '2026-12-05T12:00:00Z', kind: 'poll.start' }, drawn('d', '2026-12-05T12:01:00Z')], []).keys()], ['d']);
 });
 
+test("a worker of a recorded session that reported in that session's box is not listed as stalled", () => {
+  const owner = '7a1b2c3d-0000-4000-8000-0000000a0001';
+  const drawn = (name) => ({ at: '2026-12-05T23:00:00Z', kind: 'item.drawn', id: `stall-${name}` });
+  const D = data({ threads: Object.fromEntries(['told', 'silent'].map((n) => [n, { status: 'in-progress', updated: '2026-12-06T00:20', waiting_on_owner: 'null' }])), events: [drawn('told'), drawn('silent')] });
+  mkdirSync(join(D, 'masters'));
+  writeFileSync(join(D, 'masters', `${owner}.json`), JSON.stringify({ sessionId: owner, session: true }));
+  writeFileSync(join(D, 'inbox', `master.${owner}.jsonl`), lines([report('told', '2026-12-05T23:30:00Z')]));
+  const reg = ['told', 'silent'].map((name) => ({ name, kind: 'bg', session: `s-${name}`, thread: `thread:${name}`, master: owner }));
+  const { rows } = workerRows(D, { reg, agents: reg.map((w) => ({ sessionId: w.session, name: w.name, kind: 'background', status: 'busy' })), now: NOW, prOf: () => '' });
+  assert.deepEqual(rows, ['silent: ค้าง (pane เห็นล่าสุด 23:00 UTC)']);
+});
+
 test('workers: approvals and questions counted apart, stalled, blocked, done but not ended, idle; a busy, fresh or reported one is not listed', () => {
   const ws = ['ask', 'stuck', 'over', 'idle', 'busy', 'fresh', 'blocked', 'nodate', 'came-back', 'lost'].map((name) => ({ name, kind: 'bg', session: `s-${name}` }));
   ws.push({ name: 'fix-login', kind: 'bg', session: 's-fix', thread: 'thread:login-bug' }); // a thread named apart from its worker

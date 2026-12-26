@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { approvalsOf, lastDecision, questionId, queued } from '../skills/master/scripts/lib/approve.mjs';
 import { frontmatter, readText } from '../skills/map/scripts/store.mjs';
-import { heldUntil, inboxFile, messages, roleOf } from './lib/inbox.mjs';
+import { heldUntil, inboxFile, messages, ownerNow, roleOf } from './lib/inbox.mjs';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { withLock } from './lib/lock.mjs';
 import { sessionBox, sessionRefusal } from './lib/master.mjs';
@@ -28,7 +28,7 @@ const word = (s, or) => (typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 
 // The registered workers session `sid` started, or none when it is no recorded session (inbox.mjs roleOf).
-export const ownWorkers = (D, sid) => (roleOf(D, sid) === 'session' ? (quiet(() => readJson(join(D, 'workers.json')).workers, []) ?? []).filter((w) => w?.master === sid && word(w.name)) : []);
+export const ownWorkers = (D, sid) => (roleOf(D, sid) === 'session' ? (quiet(() => readJson(join(D, 'workers.json')).workers, []) ?? []).filter((w) => ownerNow(D, w?.master) === sid && word(w.name)) : []);
 
 // Whether the claude that runs this process still runs and is session `sid` itself, by its own session file (as
 // worker.mjs sessionMine reads it, without its ps; after /clear the file names another id): a headless resume of a recorded id, a worker or a background session is not.

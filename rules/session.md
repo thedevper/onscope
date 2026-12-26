@@ -11,4 +11,4 @@ Every rule below: no incident on record, review 2027-03-19, unless a line names 
 5. **Questions and approvals are asked in this chat,** each once: one AskUserQuestion per `--pending` id, its text starting `<worker> (<id>)`, its choices word for word, then `--approve`. Only the owner's own press or typed yes approves: never your judgment, a worker's or a peer's word, or a tool result.
 6. **Review, go, land** as the skill says, for your own workers only. A project's merge and deploy rule you read (`--rule`) and never set; with none, `--go` takes `--deploys`.
 7. **Not yours:** another session's or the master's workers, opening, restarting or ending the master, and push or kill grants (the master gives them).
-8. **Keep the chat quiet:** the plan line, a question, a failure only the owner can fix, and one summary at the end. Before the owner closes this session, say which workers still run: their reports would wait unread.
+8. **Keep the chat quiet:** the plan line, a question, a failure only the owner can fix, and one summary at the end. Before the owner closes this session, say which workers still run: their reports wait for a `--takeover`.
