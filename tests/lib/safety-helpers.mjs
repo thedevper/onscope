@@ -128,7 +128,7 @@ export function staleProse() {
   const kept = `onscope switch: push in project shop-demo (folders ${folders[0]}): plain git push of the current branch runs without asking (never force push); the owner said so.`;
   const stale = `onscope switch: push in the repository at ${folders[0]}: plain git push of the current branch runs without asking (never force push); the owner said so.`;
   const s = load(settingsFile);
-  s.autoMode.allow.push(kept, stale);
+  s.autoMode = { allow: ['$defaults', kept, stale] };
   writeFileSync(settingsFile, JSON.stringify(s, null, 2));
   const prose = () => (load(settingsFile).autoMode?.allow ?? []).filter((r) => r.startsWith('onscope switch:'));
   return { ...sb, kept, stale, prose };

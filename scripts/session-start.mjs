@@ -209,7 +209,7 @@ function rmDenied(cwd) {
 }
 let noSetup = '';
 try {
-  if (!process.env.ONSCOPE_CLAIM && !existsSync(setupStatePath()) && !rmDenied(input.cwd)) noSetup = `onscope: /setup has not run on this machine, so no Bash(rm *) deny rule holds and a plain rm deletes outright. Move user files to the Trash: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`). If the user asks about onscope's safety lines, offer /setup.\n\n`;
+  if (!process.env.ONSCOPE_CLAIM && !existsSync(setupStatePath()) && !rmDenied(input.cwd)) noSetup = `onscope: /setup has not run on this machine, so no Bash(rm *) deny rule holds and a plain rm deletes outright. Move user files to the Trash: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`). If the user asks about onscope's safety lines, offer /setup: it adds that rule, shown as a diff first, and never changes the permission mode.\n\n`;
 } catch {}
 // #1302: approvals is judge by default: told once per machine (safety.mjs judgeDefaultNotice), ahead of the rules as above,
 // and not in a worker, a compacted session or a headless run (`claude -p` and the Agent SDK set an `sdk-…` entrypoint;

@@ -9,8 +9,8 @@
 //   (the value unset removes this scope's switch, so the line follows the next scope again)
 //
 // Only the owner changes a switch. Loosening a line (auto, off) needs the owner's own yes, typed
-// as the next prompt in the session that ran preview (scripts/safety-confirm.mjs); /setup's native
-// ask rule then shows the owner a permission prompt for `set` as well. The safety-guard mod denies
+// as the next prompt in the session that ran preview (scripts/safety-confirm.mjs); /setup's
+// native ask rule then shows the owner a permission prompt for `set` as well. The safety-guard mod denies
 // other ways of writing safety.json, and this script runs only as the plugin's own file. A
 // --source other than "owner" (tool output, a peer, a worker) is refused here as well.
 import { spawnSync } from 'node:child_process';
@@ -25,15 +25,12 @@ import { centsOf, usdText } from './lib/usd.mjs';
 import { argsKey, bindMark, confirmText, marked, marksPath, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, storedSwitch, VALUES } from './safety-lines.mjs';
 import { withLock } from './lib/lock.mjs';
-import { diffLines, PRESETS } from './setup.mjs';
+import { COMMIT_ALLOW, diffLines, PRODUCTION_TEXTS, PUSH_ALLOW, RM_DENY } from './setup.mjs';
 
-export { LINES, VALUES };
+export { LINES, PUSH_ALLOW, RM_DENY, VALUES };
 // Not a stored value: `set <line> unset` removes this scope's switch for the line.
 const UNSET = 'unset';
 const PUSH_ASK = 'Bash(git push *)';
-const COMMIT_ALLOW = PRESETS.default['autoMode.allow'][0];
-export const PUSH_ALLOW = PRESETS.owner['autoMode.allow'].find((r) => r !== COMMIT_ALLOW);
-const PROD_SOFT_DENY = PRESETS.default['autoMode.soft_deny'].find((r) => /production/.test(r));
 
 export const safetyPath = () => join(dataDir(), 'safety.json');
 
@@ -260,8 +257,18 @@ const PROSE = {
   production: 'FULL CONTROL from the owner: production changes there (migrations, data writes, deploys) are allowed.',
 };
 
+// The production text /setup's record says onscope wrote (this wording or an older one), or undefined. A record that
+// cannot be read names none: Claude Code's own rules still hold a production deploy.
+function recordedProduction() {
+  try {
+    const ours = readJsonStrict(setupStatePath())?.added?.['autoMode.soft_deny'];
+    return PRODUCTION_TEXTS.find((text) => Array.isArray(ours) && ours.includes(text));
+  } catch {}
+}
+
 // The settings for one line's switches. Only that line's entries change: its own
-// "onscope switch:" prose, and for global values the matching /setup rules. A switch counts only
+// "onscope switch:" prose, and for global values the matching /setup rules. The commit and push allow texts are an
+// older /setup's (#1397): an ask takes them out, and nothing writes them again, as Claude Code's own rules allow both. A switch counts only
 // when confirmed() accepts it, the test show uses, so a hand-written or unconfirmed one never
 // becomes an allow rule. `trusted` is the scope a preview shows: no yes is taken yet, and the diff
 // shows what the yes would write. set passes the marks with its own taken one instead.
@@ -286,13 +293,18 @@ export function mirror(settings, state, line, { marks, trusted, scope } = {}) {
   const narrower = Object.entries(switches).filter(([s, v]) => s !== 'global' && v?.[line] !== 'ask' && ok(s));
   for (const [scope] of narrower) allow.push(`${prefix}${describe(scope, state)}: ${PROSE[line]}`);
   const global = ok('global') ? switches.global[line] : DEFAULTS[line];
-  if (line === 'commit') toggle('autoMode', 'allow', COMMIT_ALLOW, global === 'auto');
-  if (line === 'production') toggle('autoMode', 'soft_deny', PROD_SOFT_DENY, global === 'ask');
+  if (line === 'commit' && global !== 'auto') toggle('autoMode', 'allow', COMMIT_ALLOW, false);
+  // Open everywhere: no wording stays. Back at ask: the one the record holds, so a user who never opted in gets none.
+  if (line === 'production') {
+    const text = global === 'ask' && recordedProduction();
+    if (text) toggle('autoMode', 'soft_deny', text, true);
+    else if (global !== 'ask') for (const old of PRODUCTION_TEXTS) toggle('autoMode', 'soft_deny', old, false);
+  }
   // Only a global push set changes the machine-wide push rules. A repo or project switch, ask or auto, leaves
   // them as /setup or the user left them: it must not drop the user's own ask rule, nor allow push for every
   // folder (review 2026-11-25). prune() passes no scope and keeps only the prose.
   if (line === 'push' && scope === 'global') {
-    toggle('autoMode', 'allow', PUSH_ALLOW, global === 'auto');
+    if (global !== 'auto') toggle('autoMode', 'allow', PUSH_ALLOW, false);
     // A Bash ask rule cannot be limited to one folder, so it stays only while push asks everywhere;
     // otherwise the git hook asks per scope.
     toggle('permissions', 'ask', PUSH_ASK, global === 'ask' && !narrower.length);
@@ -351,8 +363,8 @@ function pruneSettings(state, settings, marks) {
 // Push is auto by default for every user since 2026-11-25 (owner's order), but an older /setup default
 // preset wrote the native ask rule Bash(git push *), which asks before every push until /setup runs
 // again. The session-start hook runs this: when /setup's record says onscope added that rule and no
-// global push switch is set (a set one is mirror()'s to keep or drop), it removes the rule, allows plain
-// push as both presets now do, and moves both entries in the record. A rule the user had before onscope
+// global push switch is set (a set one is mirror()'s to keep or drop), it removes the rule from settings and
+// the record; Claude Code's own rules allow a plain push, so nothing takes its place (#1397). A rule the user had before onscope
 // is not in the record and stays. Returns a line for Claude to pass on when it removed the rule, else ''.
 // It changes nothing when safety.json, settings or the record cannot be read for sure (those throw), and
 // waits at most 1 s for each lock (it throws, and the next session start tries again), so the hook's other
@@ -369,23 +381,14 @@ export function migratePushAsk() {
     if (!ours(rec)) return '';
     const { path, seen, settings } = readSettings();
     const ask = settings.permissions?.ask;
-    const allow = settings.autoMode?.allow;
-    if (allow !== undefined && !Array.isArray(allow)) return '';
     const had = Array.isArray(ask) && ask.includes(PUSH_ASK);
-    const addAllow = had && !(allow ?? []).includes(PUSH_ALLOW);
-    if (had) {
-      const after = { ...settings, permissions: { ...settings.permissions, ask: ask.filter((r) => r !== PUSH_ASK) } };
-      // A new autoMode list starts with "$defaults" so the built-in rules stay, as /setup and mirror() do.
-      if (addAllow) after.autoMode = { ...settings.autoMode, allow: [...(allow ?? ['$defaults']), PUSH_ALLOW] };
-      writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
-    }
+    if (had) writeJsonAtomic(path, { ...settings, permissions: { ...settings.permissions, ask: ask.filter((r) => r !== PUSH_ASK) } }, { unchangedSince: seen ?? null });
     // The record after the settings, as /setup's own order cannot be kept here: a failed settings write
     // leaves the record saying the rule is ours, so the next session tries again.
     const added = { ...rec.added, 'permissions.ask': rec.added['permissions.ask'].filter((r) => r !== PUSH_ASK) };
     if (!added['permissions.ask'].length) delete added['permissions.ask'];
-    if (addAllow) added['autoMode.allow'] = [...(Array.isArray(rec.added['autoMode.allow']) ? rec.added['autoMode.allow'] : []), PUSH_ALLOW];
     writeJsonAtomic(statePath, { ...rec, added });
-    return had ? `onscope: what changed: plain git push now runs without asking (onscope's default for every user since 2026-11-25); this session removed the ${PUSH_ASK} ask rule an older /setup added to ${path} and allowed plain push. Force push stays blocked and deleting a remote branch still asks. Undo: the user says "ask me again before push". Tell the user both in one line, once, in their language.` : '';
+    return had ? `onscope: what changed: plain git push now runs without asking (onscope's default for every user since 2026-11-25); this session removed the ${PUSH_ASK} ask rule an older /setup added to ${path}. Force push stays blocked and deleting a remote branch still asks. Undo: the user says "ask me again before push". Tell the user both in one line, once, in their language.` : '';
   }, MIGRATE_LOCK_MS), MIGRATE_LOCK_MS);
 }
 
@@ -394,7 +397,6 @@ export function migratePushAsk() {
 // hook runs this: when /setup's record exists and does not hold the rule, it adds the rule to settings (unless
 // the user already has it) and to the record, so a later /setup that drops it removes only what onscope added.
 // A machine that never ran /setup has no record and is left alone. Same locks, reads and throws as migratePushAsk.
-export const RM_DENY = PRESETS.owner['permissions.deny'][0];
 export function migrateRmDeny() {
   const statePath = setupStatePath();
   const done = (rec) => !rec || rec.rmDenyChecked === true || (Array.isArray(rec.added?.['permissions.deny']) && rec.added['permissions.deny'].includes(RM_DENY));

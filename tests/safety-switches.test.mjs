@@ -247,17 +247,69 @@ test('the mirror: FULL CONTROL is production auto for the domain, in auto-mode p
   assert.ok(allow.some((r) => /FULL CONTROL/.test(r) && r.includes(`project shop-demo (folders ${realpathSync(repo)})`)), JSON.stringify(allow));
 });
 
-test('the mirror: global production auto removes the production soft_deny line /setup added', () => {
-  const home = tempDir();
-  const config = join(home, 'config');
-  const env = { HOME: home, CLAUDE_CONFIG_DIR: config };
-  assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
-  const hasProd = () => load(join(config, 'settings.json')).autoMode.soft_deny.some((r) => /production/.test(r));
-  assert.equal(hasProd(), true);
-  assert.equal(ownerSet(env, 'production', 'auto').code, 0);
-  assert.equal(hasProd(), false);
-  assert.equal(run('scripts/safety.mjs', { args: ['set', 'production', 'ask', '--yes'], env }).code, 0);
-  assert.equal(hasProd(), true);
+test('the mirror: a global commit or push ask takes out the allow an older /setup wrote; auto leaves it and writes none', () => {
+  const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
+  const both = ['$defaults', COMMIT_ALLOW, PUSH_ALLOW];
+  for (const [line, text] of [['commit', COMMIT_ALLOW], ['push', PUSH_ALLOW]]) {
+    const { settingsFile, safetyCli, owner } = sandbox({ settings: { autoMode: { allow: both } } });
+    const allow = () => load(settingsFile).autoMode.allow;
+    assert.equal(owner(line, 'auto', '--scope', 'global').code, 0);
+    assert.deepEqual(allow(), both, `${line} auto`);
+    assert.equal(safetyCli('set', line, 'ask', '--scope', 'global', '--yes').code, 0);
+    assert.deepEqual(allow(), both.filter((r) => r !== text), `${line} ask`);
+    assert.equal(owner(line, 'auto', '--scope', 'global').code, 0);
+    assert.deepEqual(allow(), both.filter((r) => r !== text), `${line} auto again`);
+  }
+});
+
+test('the mirror: global production auto removes the production text /setup added, in either wording; back at ask restores the one in the record', () => {
+  const OLD = 'Never change a production database or production infrastructure (migrations, data writes, deploys, destroys) unless the user\'s own message said FULL CONTROL for that project.';
+  for (const from of ['opt-in', 'older /setup', 'no opt-in']) {
+    const home = tempDir();
+    const config = join(home, 'config');
+    const env = { HOME: home, CLAUDE_CONFIG_DIR: config };
+    const setup = (...args) => assert.equal(run('scripts/setup.mjs', { args: [...args, '--yes'], env }).code, 0);
+    if (from === 'older /setup') {
+      mkdirSync(join(config, 'onscope'), { recursive: true });
+      writeFileSync(join(config, 'settings.json'), JSON.stringify({ autoMode: { soft_deny: ['$defaults', OLD] } }));
+      writeFileSync(join(config, 'onscope', 'setup-state.json'), JSON.stringify({ version: 1, preset: 'default', original: 'none', added: { 'autoMode.soft_deny': [OLD] } }));
+    } else setup(...(from === 'opt-in' ? ['--auto-rules'] : []));
+    const prod = () => (load(join(config, 'settings.json')).autoMode?.soft_deny ?? []).filter((r) => /production/.test(r));
+    const start = prod();
+    assert.equal(start.length, from === 'no opt-in' ? 0 : 1, from);
+    assert.equal(ownerSet(env, 'production', 'auto').code, 0);
+    assert.deepEqual(prod(), [], from);
+    if (from === 'opt-in') {
+      assert.match(run('scripts/setup.mjs', { args: [], env }).stdout, /^Note: production is open everywhere \(a global production switch\)/m);
+      setup();
+      assert.deepEqual(prod(), [], 'a /setup re-run does not undo the owner\'s FULL CONTROL');
+    }
+    assert.equal(run('scripts/safety.mjs', { args: ['set', 'production', 'ask', '--yes'], env }).code, 0);
+    assert.deepEqual(prod(), start, from);
+    if (from !== 'opt-in') continue;
+    setup('--no-auto-rules');
+    assert.deepEqual(prod(), [], 'still onscope\'s own in the record, so an opt-out removes it');
+  }
+});
+
+test('/setup offers only the auto-mode texts it would write: no production text while a global production auto or off stands', () => {
+  for (const value of ['auto', 'off']) {
+    const home = tempDir();
+    const config = join(home, 'config');
+    const env = { HOME: home, CLAUDE_CONFIG_DIR: config };
+    const setup = (...args) => run('scripts/setup.mjs', { args, env });
+    const offered = () => setup().stdout.split('Optional, not in this diff')[1].match(/^ {2}- Never .*$/gm).map((l) => l.slice(4));
+    const left = /^Optional, not in this diff: .*production is open everywhere/m;
+    assert.equal(setup('--yes').code, 0);
+    assert.ok(offered().some((r) => /production/.test(r)), 'offered while production asks');
+    assert.doesNotMatch(setup().stdout, left);
+    assert.equal(ownerSet(env, 'production', value).code, 0);
+    const texts = offered();
+    assert.match(setup().stdout, left, value);
+    assert.equal(setup('--auto-rules', '--yes').code, 0);
+    assert.deepEqual(load(join(config, 'settings.json')).autoMode.soft_deny, ['$defaults', ...texts], value);
+    assert.ok(!texts.some((r) => /production/.test(r)), value);
+  }
 });
 
 test('the mirror: an unconfirmed or hand-written switch never becomes an auto-mode allow rule', () => {
@@ -265,7 +317,7 @@ test('the mirror: an unconfirmed or hand-written switch never becomes an auto-mo
   // no owner-yes mark, and a global production auto and a project production off with no log line at all.
   // show ignores all three.
   const { repo, key, env, safetyFile, settingsFile, safetyCli, owner } = sandbox();
-  assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
+  assert.equal(run('scripts/setup.mjs', { args: ['--auto-rules', '--yes'], env }).code, 0);
   const [unmarked] = confirmedLog({ [key]: { push: 'auto' } }); // its mark is never written
   const folders = [realpathSync(repo)];
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { production: 'auto' }, [key]: { push: 'auto' }, 'domain:shop-demo': { production: 'off' } }, domains: { 'shop-demo': folders }, log: [unmarked] }));
@@ -282,17 +334,16 @@ test('the mirror: an unconfirmed or hand-written switch never becomes an auto-mo
 });
 
 test('an unconfirmed global switch falls back to the default: a hand-written global push off keeps the push allow rule', () => {
-  // /setup's default preset, then a hand-written global push off, unconfirmed: a narrower set mirrors the
+  // The push allow an older /setup wrote, then a hand-written global push off, unconfirmed: a narrower set mirrors the
   // default push auto, not the switch.
-  const { repo, env, safetyFile, settingsFile, safetyCli } = sandbox();
-  assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
-  assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW));
+  const { repo, safetyFile, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { allow: ['$defaults', PUSH_ALLOW] } } });
+  mkdirSync(join(safetyFile, '..'), { recursive: true });
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'off' } }, log: [] }));
   assert.match(safetyCli('show', '--cwd', repo).stdout, /push +auto +\(default: own branch only; set push auto to cover other branches\)/);
   assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
   assert.match(safetyCli('show', '--cwd', repo).stdout, /push +ask +\(repo:/);
   assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
-  assert.ok(!(load(settingsFile).permissions.ask ?? []).includes(PUSH_ASK), 'the repo ask is the git hook\'s, not a machine-wide rule');
+  assert.ok(!(load(settingsFile).permissions?.ask ?? []).includes(PUSH_ASK), 'the repo ask is the git hook\'s, not a machine-wide rule');
 });
 
 // Review 2026-11-25: with push auto by default, a tightening repo push ask re-mirrored the global fallback,
@@ -310,7 +361,7 @@ test('an unconfirmed global switch falls back to the default for every line: com
   // The owner preset over settings that already held the push allow rule, then hand-written global switches
   // for every line /setup writes rules for. A set on each line mirrors the preset's value, not the switch.
   const { repo, env, safetyFile, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { allow: ['$defaults', PUSH_ALLOW] } } });
-  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
+  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--auto-rules', '--yes'], env }).code, 0);
   const before = load(settingsFile);
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { commit: 'off', push: 'off', production: 'auto' } }, log: [] }));
   for (const line of ['commit', 'push', 'production']) {
@@ -318,7 +369,7 @@ test('an unconfirmed global switch falls back to the default for every line: com
     assert.equal(res.code, 0, res.stderr);
   }
   const after = load(settingsFile);
-  assert.deepEqual(after.autoMode.allow, before.autoMode.allow, 'commit and push allow rules stay, as the owner preset wants');
+  assert.deepEqual(after.autoMode.allow, before.autoMode.allow, 'the push allow rule stays and no other is written');
   assert.deepEqual(after.autoMode.soft_deny, before.autoMode.soft_deny, 'the production line stays');
   assert.ok(!(after.permissions.ask ?? []).includes(PUSH_ASK));
 });

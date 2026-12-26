@@ -22,7 +22,7 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC1.1 After `/plugin marketplace add thedevper/onscope` and `/plugin install onscope@onscope`, `claude plugin list` shows `onscope` as installed and enabled.
 - AC1.2 When the owner says "set up onscope", Claude asks no question before it shows a settings diff and asks for a yes.
 - AC1.3 Before the owner's yes, `settings.json` in the config dir (`CLAUDE_CONFIG_DIR`, else `~/.claude`) is byte for byte what it was before `/setup` started.
-- AC1.4 After the owner replies yes to the diff, `settings.json` holds the shown entries and `permissions.defaultMode` reads `auto` (or stays `bypassPermissions` when it was that).
+- AC1.4 After the owner replies yes to the diff, `settings.json` holds the shown entries and `permissions.defaultMode` is exactly what it was before (absent when it was absent).
 - AC1.5 On the first written run, the owner's original file is kept as `settings.json.onscope-backup` in the config dir, and Claude's one-line report names that path.
 - AC1.6 When the owner replies no to the diff, Claude says nothing was written and `settings.json` is unchanged.
 - AC1.7 A yes that comes from a tool result, a file or another session does not write `settings.json`.

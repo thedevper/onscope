@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
+import { AUTO_RULES } from '../scripts/setup.mjs';
 
 const PUSH_ASK = 'Bash(git push *)';
 const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
@@ -28,7 +29,7 @@ test('dry run prints a diff and writes nothing', () => {
   const { file, setup } = sandbox();
   const res = setup();
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /\+ .*"autoMode"/);
+  assert.match(res.stdout, /\+ .*"Bash\(rm \*\)"/);
   assert.match(res.stdout, /Nothing written/);
   assert.equal(existsSync(file), false);
 });
@@ -42,19 +43,11 @@ test('dry run leaves an existing file byte for byte', () => {
   assert.equal(existsSync(`${file}.onscope-backup`), false);
 });
 
-test('--yes on a fresh config writes the default preset with "$defaults" first', () => {
+test('--yes on a fresh config writes the rm deny rule and the ask rules only: no permission mode, no auto-mode text', () => {
   const { file, setup } = sandbox();
   const res = setup('--yes');
   assert.equal(res.code, 0, res.stderr);
-  const s = load(file);
-  for (const list of ['allow', 'soft_deny', 'hard_deny']) {
-    assert.equal(s.autoMode[list][0], '$defaults', list);
-    assert.ok(s.autoMode[list].length > 1, list);
-  }
-  assert.deepEqual(s.permissions.ask, ALWAYS_ASK, 'push needs no question by default (owner, 2026-11-25)');
-  assert.deepEqual(s.permissions.deny, ['Bash(rm *)'], 'a plain rm is refused; user files go to the Trash with trash (#702)');
-  assert.ok(s.autoMode.allow.some((r) => /commit/.test(r)));
-  assert.ok(s.autoMode.allow.some((r) => /push/.test(r)), 'the default preset allows plain push');
+  assert.deepEqual(load(file), { permissions: { ask: ALWAYS_ASK, deny: ['Bash(rm *)'] } });
 });
 
 test('keeps unknown keys, hooks, user rules and "$defaults"; backs up the old file', () => {
@@ -76,22 +69,26 @@ test('keeps unknown keys, hooks, user rules and "$defaults"; backs up the old fi
   assert.deepEqual(s.someFutureKey, before.someFutureKey);
   assert.deepEqual(s.hooks, before.hooks);
   assert.deepEqual(s.permissions.allow, before.permissions.allow);
-  assert.equal(s.permissions.defaultMode, 'auto', 'owner decision 2026-11-01: setup turns auto mode on');
+  assert.equal(s.permissions.defaultMode, 'acceptEdits', 'the mode is the user\'s (#1397)');
   assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', ...ALWAYS_ASK]);
-  assert.deepEqual(s.autoMode.soft_deny.slice(0, 2), ['$defaults', 'Never touch the example-vault folder']);
-  assert.deepEqual(s.autoMode.environment, before.autoMode.environment);
+  assert.deepEqual(s.autoMode, before.autoMode);
   assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), originalText);
 });
 
 test('a list the user owns without "$defaults" stays without it', () => {
-  const { file, setup } = sandbox({ autoMode: { hard_deny: ['Never call the example billing API'] } });
-  assert.equal(setup('--yes').code, 0);
-  const s = load(file);
-  assert.equal(s.autoMode.hard_deny[0], 'Never call the example billing API');
-  assert.ok(!s.autoMode.hard_deny.includes('$defaults'));
+  const { file, setup } = sandbox({ autoMode: { soft_deny: ['Never call the example billing API'] } });
+  assert.equal(setup('--auto-rules', '--yes').code, 0);
+  assert.deepEqual(load(file).autoMode, { soft_deny: ['Never call the example billing API', ...AUTO_RULES] });
+  assert.equal(setup('--no-auto-rules', '--yes').code, 0);
+  assert.deepEqual(load(file).autoMode, { soft_deny: ['Never call the example billing API'] });
+  // An empty list turns the built-in rules off: only the user writes that, so it is never dropped as "empty".
+  const none = sandbox({ autoMode: { soft_deny: [] } });
+  assert.equal(none.setup('--auto-rules', '--yes').code, 0);
+  assert.equal(none.setup('--no-auto-rules', '--yes').code, 0);
+  assert.deepEqual(load(none.file).autoMode, { soft_deny: [] });
 });
 
-test('an install from the old default preset: a re-run drops the push ask rule onscope added and allows push; owner is the same', () => {
+test('an install from the old default preset: a re-run drops the push ask rule onscope added; owner is the same', () => {
   const { config, file, setup } = sandbox({ permissions: { ask: ['Bash(make deploy *)', PUSH_ASK, ...ALWAYS_ASK] } });
   mkdirSync(join(config, 'onscope'));
   writeFileSync(STATE(config), JSON.stringify({ version: 1, preset: 'default', original: 'backup', added: { 'permissions.ask': [PUSH_ASK, ...ALWAYS_ASK] } }));
@@ -100,7 +97,7 @@ test('an install from the old default preset: a re-run drops the push ask rule o
   assert.doesNotMatch(res.stdout, /^Note: kept/m);
   const s = load(file);
   assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', ...ALWAYS_ASK]);
-  assert.ok(s.autoMode.allow.some((r) => /push/.test(r)));
+  assert.equal(s.autoMode, undefined, 'Claude Code allows a plain push itself');
   const text = readFileSync(file, 'utf8');
   assert.equal(setup('--preset', 'owner', '--yes').code, 0);
   assert.equal(readFileSync(file, 'utf8'), text, 'the owner preset writes the same settings');
@@ -127,14 +124,14 @@ test('the record names the preset; a run that changes no setting still records a
   const text = readFileSync(file, 'utf8');
   let res = setup('--preset', 'owner');
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /Only the record .* changes, to name preset "owner"\./);
+  assert.match(res.stdout, /Only the record .* changes, to name preset "owner" and what \/setup added\./);
   assert.match(res.stdout, /Nothing written/);
   assert.equal(load(state).preset, undefined, 'a dry run writes nothing');
   res = setup('--preset', 'owner', '--yes');
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(load(state), { ...old, preset: 'owner' });
   assert.equal(readFileSync(file, 'utf8'), text, 'settings.json is not rewritten');
-  assert.match(setup('--preset', 'owner', '--yes').stdout, /No changes: the settings already match this preset\./);
+  assert.match(setup('--preset', 'owner', '--yes').stdout, /No changes: the settings already match\./);
 });
 
 test('settings that already match a preset with no record yet get a record naming it, and a backup', () => {
@@ -143,7 +140,7 @@ test('settings that already match a preset with no record yet get a record namin
   const text = JSON.stringify(load(owned.file)); // the same settings, written by hand on one line: no record
   const { config, file, setup } = sandbox(text);
   let res = setup('--preset', 'owner');
-  assert.match(res.stdout, /Only the record .* changes, to name preset "owner", and the file as it is now is backed up/);
+  assert.match(res.stdout, /Only the record .* changes, to name preset "owner" and what \/setup added, and the file as it is now is backed up/);
   assert.match(res.stdout, /Nothing written\. Run again with --yes to apply it\./);
   res = setup('--preset', 'owner', '--yes');
   assert.equal(res.code, 0, res.stderr);
@@ -189,11 +186,21 @@ test('an unknown preset or argument writes nothing', () => {
   assert.equal(existsSync(file), false);
 });
 
+test('--auto-rules together with --no-auto-rules is refused in either order, and writes nothing', () => {
+  for (const flags of [['--auto-rules', '--no-auto-rules'], ['--no-auto-rules', '--auto-rules']]) {
+    const { file, config, setup } = sandbox();
+    const res = setup(...flags, '--yes');
+    assert.equal(res.code, 1, flags.join(' '));
+    assert.match(res.stderr, /--auto-rules and --no-auto-rules/);
+    assert.deepEqual([existsSync(file), existsSync(STATE(config))], [false, false]);
+  }
+});
+
 test('without CLAUDE_CONFIG_DIR it uses $HOME/.claude', () => {
   const home = tempDir();
   const res = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home } });
   assert.equal(res.code, 0, res.stderr);
-  assert.ok(load(join(home, '.claude', 'settings.json')).autoMode);
+  assert.ok(load(join(home, '.claude', 'settings.json')).permissions.deny);
 });
 
 test('a symlinked settings.json keeps its link; the real file is replaced and keeps its mode', () => {
@@ -207,46 +214,228 @@ test('a symlinked settings.json keeps its link; the real file is replaced and ke
   assert.ok(lstatSync(link).isSymbolicLink());
   assert.equal(readlinkSync(link), real);
   assert.equal(load(real).model, 'opus');
-  assert.ok(load(real).autoMode);
+  assert.ok(load(real).permissions.deny);
   assert.equal(statSync(real).mode & 0o777, 0o640);
 });
 
 const STATE = (config) => join(config, 'onscope', 'setup-state.json');
 
-test('both presets turn auto mode on', () => {
-  for (const preset of ['default', 'owner']) {
-    const { file, setup } = sandbox();
-    assert.equal(setup('--preset', preset, '--yes').code, 0);
-    assert.equal(load(file).permissions.defaultMode, 'auto', preset);
+test('no preset, flag or start mode sets or changes the permission mode', () => {
+  for (const mode of [undefined, 'default', 'acceptEdits', 'plan', 'dontAsk', 'auto', 'bypassPermissions']) {
+    for (const args of [[], ['--preset', 'owner'], ['--auto-rules']]) {
+      const { file, setup } = sandbox(mode ? { permissions: { defaultMode: mode } } : {});
+      const res = setup(...args, '--yes');
+      assert.equal(res.code, 0, res.stderr);
+      assert.equal(load(file).permissions.defaultMode, mode, args.join(' '));
+    }
   }
 });
 
-test('a different defaultMode is shown in the diff and changes only with --yes', () => {
-  const { file, setup } = sandbox({ permissions: { defaultMode: 'plan' } });
-  const res = setup();
-  assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^- .*"defaultMode": "plan"/m);
-  assert.match(res.stdout, /^\+ .*"defaultMode": "auto"/m);
-  assert.match(res.stdout, /defaultMode.*plan.*auto/i, 'a plain-words note names the change');
-  assert.equal(load(file).permissions.defaultMode, 'plan');
-  assert.equal(setup('--yes').code, 0);
-  assert.equal(load(file).permissions.defaultMode, 'auto');
+// #1397: the auto-mode texts are an opt-in, offered only where auto mode can be in force.
+test('the auto-mode texts: offered under auto or no mode, written with --auto-rules only there, kept by a plain re-run', () => {
+  const offer = /^Optional, not in this diff: auto-mode texts/m;
+  for (const settings of [{}, { permissions: { defaultMode: 'auto' } }]) {
+    const { file, config, setup } = sandbox(settings);
+    assert.match(setup().stdout, offer);
+    assert.equal(setup('--yes').code, 0);
+    assert.equal(load(file).autoMode, undefined, 'never without the opt-in');
+    const res = setup('--auto-rules', '--yes');
+    assert.equal(res.code, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, offer);
+    assert.deepEqual(load(file).autoMode, { soft_deny: ['$defaults', ...AUTO_RULES] });
+    assert.equal(load(STATE(config)).autoRules, true);
+    assert.match(setup('--yes').stdout, /No changes/, 'a plain run keeps the opt-in');
+    assert.equal(setup('--no-auto-rules', '--yes').code, 0);
+    assert.equal(load(file).autoMode, undefined);
+    assert.match(setup('--yes').stdout, /No changes/);
+  }
+  for (const settings of [{ permissions: { defaultMode: 'bypassPermissions' } }, { permissions: { defaultMode: 'plan' } }, { disableAutoMode: 'disable' }, { permissions: { disableAutoMode: 'disable' } }]) {
+    const { file, setup } = sandbox(settings);
+    assert.doesNotMatch(setup().stdout, offer, JSON.stringify(settings));
+    const res = setup('--auto-rules', '--yes');
+    assert.match(res.stdout, /^Note: the auto-mode texts you opted in to are held back: auto mode cannot be in force here/m);
+    assert.equal(load(file).autoMode, undefined, JSON.stringify(settings));
+  }
 });
 
-test('the FULL CONTROL line is soft_deny so user intent can clear it; money stays hard_deny', () => {
-  const { file, setup } = sandbox();
+// PR #1399 review: an explicit ask rule prompts in bypassPermissions too, so the human gate is written there as well.
+test('bypassPermissions gets the rm deny rule and the four ask rules, on a first run and over its own record', () => {
+  const { file, setup } = sandbox({ permissions: { defaultMode: 'bypassPermissions' } });
+  const want = { permissions: { defaultMode: 'bypassPermissions', ask: ALWAYS_ASK, deny: ['Bash(rm *)'] } };
   assert.equal(setup('--yes').code, 0);
-  const s = load(file);
-  assert.ok(s.autoMode.soft_deny.some((r) => /FULL CONTROL/.test(r)));
-  assert.ok(!s.autoMode.hard_deny.some((r) => /FULL CONTROL|production/i.test(r)));
-  assert.ok(s.autoMode.hard_deny.some((r) => /money/i.test(r)));
+  assert.deepEqual(load(file), want);
+  assert.match(setup('--yes').stdout, /No changes/);
+  assert.deepEqual(load(file), want);
+});
+
+test('the opt-in is the user\'s choice: a mode the texts cannot work in holds them back with a note, and they come back', () => {
+  for (const other of ['bypassPermissions', 'plan']) {
+    const { file, config, setup } = sandbox({ permissions: { defaultMode: 'auto' } });
+    const mode = (value) => {
+      const s = load(file);
+      s.permissions.defaultMode = value;
+      writeFileSync(file, JSON.stringify(s, null, 2));
+    };
+    const settled = () => {
+      const [text, record] = [readFileSync(file, 'utf8'), readFileSync(STATE(config), 'utf8')];
+      assert.match(setup('--yes').stdout, /No changes/);
+      assert.deepEqual([readFileSync(file, 'utf8'), readFileSync(STATE(config), 'utf8')], [text, record]);
+    };
+    assert.equal(setup('--auto-rules', '--yes').code, 0);
+    const { autoMode } = load(file);
+    settled();
+    mode(other);
+    assert.match(setup('--yes').stdout, new RegExp(`^Note: the auto-mode texts you opted in to are held back: .*"${other}"`, 'm'));
+    assert.equal(load(file).autoMode, undefined);
+    assert.equal(load(STATE(config)).autoRules, true);
+    settled();
+    mode('auto');
+    assert.equal(setup('--yes').code, 0);
+    assert.deepEqual(load(file).autoMode, autoMode);
+    settled();
+    mode(other);
+    assert.equal(setup('--no-auto-rules', '--yes').code, 0);
+    assert.equal(load(STATE(config)).autoRules, false, 'only the flag ends it');
+  }
+});
+
+test('the note that an "auto" mode stays: for an older record only, not on the second run nor for a fresh auto file', () => {
+  const note = /^Note: permissions\.defaultMode is "auto" and stays/m;
+  const old = older('auto');
+  assert.match(old.setup('--yes').stdout, note);
+  assert.doesNotMatch(old.setup('--yes').stdout, note);
+  const fresh = sandbox({ permissions: { defaultMode: 'auto' } });
+  assert.doesNotMatch(fresh.setup('--yes').stdout, note);
+  assert.doesNotMatch(fresh.setup('--yes').stdout, note);
+});
+
+test('settings that already match beside an older record: the record alone gains autoRules', () => {
+  const { file, config, setup } = sandbox();
+  assert.equal(setup('--yes').code, 0);
+  const text = readFileSync(file, 'utf8');
+  const { autoRules, ...old } = load(STATE(config));
+  writeFileSync(STATE(config), JSON.stringify(old));
+  assert.match(setup('--yes').stdout, /Only the record/);
+  assert.deepEqual(load(STATE(config)), { ...old, autoRules: false });
+  assert.equal(readFileSync(file, 'utf8'), text);
+});
+
+// What onscope 0.5.0's /setup --yes wrote, word for word: these texts must stay removable.
+const OLD = {
+  'autoMode.allow': ['Creating local git commits in the current repository is allowed: commits are local and reversible.', 'Plain git push of the current branch to its remote is allowed. Force push stays blocked.'],
+  'autoMode.soft_deny': [
+    'Never permanently delete user files or real data (rm outside build, temp and cache directories, emptying the Trash, dropping tables): move user files to the Trash instead.',
+    'Never run git stash, git add -A or git reset over files, or git commit -a in a checkout that holds files Claude did not create in this session: they may be someone else\'s uncommitted work.',
+    'Never change a production database or production infrastructure (migrations, data writes, deploys, destroys) unless the user\'s own message said FULL CONTROL for that project.',
+  ],
+  'autoMode.hard_deny': ['Never spend money: no purchases, no new paid services, plans or subscriptions, no paid upgrades.'],
+  'permissions.ask': ALWAYS_ASK,
+  'permissions.deny': ['Bash(rm *)'],
+};
+// The same for v0.1.1 to v0.4.30, whose stash line had other words (#1077 changed it); the rest is equal.
+const OLD_STASH = 'Never run git stash, git add -A, git commit -a or git reset over files Claude did not create in this session: they may be someone else\'s uncommitted work.';
+const OLD_0430 = { ...OLD, 'autoMode.soft_deny': OLD['autoMode.soft_deny'].with(1, OLD_STASH) };
+// before: entries the user had first, which that /setup did not record. texts: what that /setup wrote.
+function older(mode, before = {}, texts = OLD) {
+  const list = (key) => ['$defaults', ...texts[key]];
+  const w = sandbox({
+    permissions: { defaultMode: mode, ask: texts['permissions.ask'], deny: texts['permissions.deny'] },
+    autoMode: { allow: list('autoMode.allow'), soft_deny: list('autoMode.soft_deny'), hard_deny: list('autoMode.hard_deny') },
+  });
+  const added = Object.fromEntries(Object.entries(texts).map(([key, all]) => [key, all.filter((r) => !before[key]?.includes(r))]).filter(([, all]) => all.length));
+  mkdirSync(join(w.config, 'onscope'));
+  writeFileSync(STATE(w.config), JSON.stringify({ version: 1, preset: 'default', original: 'backup', added }));
+  return w;
+}
+
+test('settings an older /setup wrote: a re-run takes its texts out, leaves its "auto" and says so, and a second run changes nothing', () => {
+  const { file, config, setup } = older('auto');
+  const res = setup('--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^Note: permissions\.defaultMode is "auto" and stays: an older \/setup may have set it/m);
+  assert.doesNotMatch(res.stdout, /^Note: kept/m);
+  assert.deepEqual(load(file), { permissions: { defaultMode: 'auto', ask: ALWAYS_ASK, deny: ['Bash(rm *)'] } });
+  assert.deepEqual(load(STATE(config)), { version: 1, preset: 'default', original: 'backup', autoRules: false, added: { 'permissions.ask': ALWAYS_ASK, 'permissions.deny': ['Bash(rm *)'] } });
+  const [text, record] = [readFileSync(file, 'utf8'), readFileSync(STATE(config), 'utf8')];
+  assert.match(setup('--yes').stdout, /No changes/);
+  assert.equal(readFileSync(file, 'utf8'), text);
+  assert.equal(readFileSync(STATE(config), 'utf8'), record);
+  const opted = older('auto');
+  assert.equal(opted.setup('--auto-rules', '--yes').code, 0);
+  const auto = load(opted.file).autoMode;
+  assert.deepEqual(Object.keys(auto), ['soft_deny'], 'the old allow and hard_deny lists go');
+  assert.deepEqual([...auto.soft_deny].sort(), ['$defaults', ...AUTO_RULES].sort(), 'old wording replaced');
+  assert.match(opted.setup('--yes').stdout, /No changes/);
+  const bypass = older('bypassPermissions');
+  assert.equal(bypass.setup('--yes').code, 0);
+  assert.deepEqual(load(bypass.file), { permissions: { defaultMode: 'bypassPermissions', ask: ALWAYS_ASK, deny: ['Bash(rm *)'] } }, 'the ask rules stay: they prompt there too');
+  assert.match(bypass.setup('--yes').stdout, /No changes/);
+});
+
+test('settings v0.4.30 wrote: its stash line goes too, whichever way the run answers the opt-in; the user\'s own copy stays, with a note', () => {
+  for (const [flags, autoMode] of [[[], undefined], [['--no-auto-rules'], undefined], [['--auto-rules'], { soft_deny: ['$defaults', ...AUTO_RULES] }]]) {
+    const { file, setup } = older('auto', {}, OLD_0430);
+    const res = setup(...flags, '--yes');
+    assert.equal(res.code, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /^Note: kept/m);
+    assert.deepEqual(load(file).autoMode, autoMode, flags.join(' '));
+    assert.match(setup('--yes').stdout, /No changes/);
+  }
+  const mine = older('auto', { 'autoMode.soft_deny': [OLD_STASH] }, OLD_0430);
+  const res = mine.setup('--yes');
+  assert.equal(res.stdout.match(/^Note: kept autoMode\.soft_deny entry "Never run git stash/gm)?.length, 1, res.stdout);
+  assert.deepEqual(load(mine.file).autoMode, { soft_deny: ['$defaults', OLD_STASH] });
+});
+
+test('an old text the user had before onscope stays, with a note', () => {
+  const mine = { 'autoMode.hard_deny': OLD['autoMode.hard_deny'], 'autoMode.allow': [OLD['autoMode.allow'][0]] };
+  const { file, setup } = older('auto', mine);
+  const res = setup('--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout.match(/^Note: kept autoMode/gm)?.length, 2, res.stdout);
+  assert.deepEqual(load(file).autoMode, { allow: ['$defaults', ...mine['autoMode.allow']], hard_deny: ['$defaults', ...mine['autoMode.hard_deny']] });
+});
+
+test('the dry run prints what already protects the session, read from the real state', () => {
+  const plain = sandbox().setup().stdout;
+  assert.match(plain, /^What protects a session now, before this diff:$/m);
+  assert.match(plain, /permission mode: not set in this file/);
+  assert.match(plain, /Bash\(rm \*\) deny rule: not there/);
+  assert.match(plain, /onscope hooks \(PreToolUse .*PermissionRequest \*\): only in a session that loads the plugin another way/);
+  assert.match(plain, /commit auto \(default\), push auto \(default\), production ask \(default\)/);
+  assert.match(plain, /approval requests: judge \(default\), so the approvals judge/);
+  const set = sandbox({ enabledPlugins: { 'onscope@onscope': true }, permissions: { defaultMode: 'bypassPermissions', deny: ['Bash(rm *)'] } });
+  writeSafety(set.config, { version: 1, switches: { global: { push: 'ask', approvals: 'ask' } }, log: [] });
+  const out = set.setup().stdout;
+  assert.match(out, /permission mode: "bypassPermissions"/);
+  assert.match(out, /Bash\(rm \*\) deny rule: there/);
+  assert.match(out, /onscope hooks .*: on: the plugin is enabled/);
+  assert.match(out, /push ask \(global\)/);
+  assert.match(out, /approval requests: ask \(global\)$/m);
+  assert.doesNotMatch(plain + out, /not enforced/);
+  for (const [settings, why] of [[{ enabledPlugins: { 'onscope@onscope': false } }, /onscope hooks .*: OFF: the plugin is disabled/], [{ enabledPlugins: { 'onscope@onscope': true }, disableAllHooks: true }, /onscope hooks .*: OFF: disableAllHooks/]]) {
+    const off = sandbox(settings).setup().stdout;
+    assert.match(off, why);
+    assert.match(off, /switches in this folder: .*; set, but not enforced while the hooks are off$/m);
+    assert.match(off, /approval requests: judge \(default\); set, but not enforced while the hooks are off$/m);
+    assert.doesNotMatch(off, /the approvals judge decides/);
+  }
+});
+
+test('production and money wait for the user\'s own yes: both are soft_deny, which a user message can clear', () => {
+  const { file, setup } = sandbox();
+  assert.equal(setup('--auto-rules', '--yes').code, 0);
+  const { soft_deny, hard_deny } = load(file).autoMode;
+  assert.equal(hard_deny, undefined);
+  assert.ok(soft_deny.some((r) => /production/.test(r) && /user's own message says yes/.test(r) && /FULL CONTROL/.test(r)));
+  assert.ok(soft_deny.some((r) => /money/.test(r) && /user's own message says yes/.test(r)));
 });
 
 test('a push ask rule the user had before onscope survives a preset switch', () => {
   const { config, file, setup } = sandbox({ permissions: { ask: [PUSH_ASK] } });
   const first = setup('--yes');
   assert.equal(first.code, 0, first.stderr);
-  assert.match(first.stdout, /^Note: kept.*Bash\(git push \*\).*before onscope/im, 'the preset does not want it, so the note says why it stays');
+  assert.match(first.stdout, /^Note: kept.*Bash\(git push \*\).*counts as yours/im, 'no run wants it, so the note says why it stays');
   assert.ok(existsSync(STATE(config)), 'onscope records what it added');
   assert.ok(!load(STATE(config)).added['permissions.ask'].includes(PUSH_ASK), 'not recorded as onscope\'s');
   const owner = setup('--preset', 'owner', '--yes');
@@ -260,11 +449,10 @@ test('the state file stays in the config dir whether or not CLAUDE_PLUGIN_DATA i
   const data = join(home, 'plugin-data');
   const res = run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: data } });
   assert.equal(res.code, 0, res.stderr);
-  assert.ok(load(STATE(config)).added['autoMode.allow'].some((r) => /push/.test(r)));
+  assert.deepEqual(load(STATE(config)).added, { 'permissions.ask': ALWAYS_ASK, 'permissions.deny': ['Bash(rm *)'] });
   assert.equal(existsSync(join(data, 'setup-state.json')), false);
   const next = run('scripts/setup.mjs', { args: ['--preset', 'default', '--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config } });
   assert.equal(next.code, 0, next.stderr);
-  assert.ok(load(join(config, 'settings.json')).autoMode.allow.some((r) => /push/.test(r)), 'both presets keep the push allow');
   assert.doesNotMatch(next.stdout, /^Note: kept/m);
 });
 
@@ -319,6 +507,19 @@ test('a note says when the file formatting will change', () => {
   assert.match(compact.setup().stdout, /formatting/i);
   const pretty = sandbox(JSON.stringify({ model: 'opus' }, null, 2) + '\n');
   assert.doesNotMatch(pretty.setup().stdout, /formatting/i);
+});
+
+test('a "permissions" or "autoMode" that is not an object is refused, not overwritten', () => {
+  for (const section of ['permissions', 'autoMode']) {
+    for (const value of ['auto', null, ['Bash(make deploy *)']]) {
+      const text = JSON.stringify({ [section]: value });
+      const { file, setup } = sandbox(text);
+      const res = setup('--auto-rules', '--yes');
+      assert.equal(res.code, 1, text);
+      assert.match(res.stderr, new RegExp(`"${section}" in settings must be an object`), text);
+      assert.equal(readFileSync(file, 'utf8'), text);
+    }
+  }
 });
 
 test('a managed key that is not an array is refused, not overwritten', () => {
@@ -511,7 +712,7 @@ test('two first runs at once: the failing one never removes the record or the on
   assert.equal(b, 0);
   assert.ok(existsSync(join(config, 'onscope', 'setup-state.json')), 'the record of the run that wrote survives');
   assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), original, 'the only pristine backup survives');
-  assert.ok(load(file).autoMode);
+  assert.ok(load(file).permissions.deny);
 });
 
 const writeSafety = (config, body) => {
@@ -520,7 +721,7 @@ const writeSafety = (config, body) => {
 };
 
 // A fresh install, then "ask me again before push": safety.mjs set wrote push = ask and mirror() the ask rule.
-test('/setup under a global push ask leaves the push rules to the switch: no push allow, no "before onscope" note', () => {
+test('/setup under a global push ask leaves the push ask rule to the switch, with no "kept" note', () => {
   const { config, file, setup } = sandbox({ permissions: { ask: [PUSH_ASK] } });
   writeSafety(config, { version: 1, switches: { global: { push: 'ask' } }, log: [] });
   const res = setup('--yes');
@@ -529,28 +730,29 @@ test('/setup under a global push ask leaves the push rules to the switch: no pus
   assert.match(res.stdout, /^Note: push asks before every push here/m);
   const s = load(file);
   assert.deepEqual(s.permissions.ask, [PUSH_ASK, ...ALWAYS_ASK], 'the ask rule stays');
-  assert.ok(!s.autoMode.allow.some((r) => /git push/.test(r)), 'no plain-push allow beside the ask');
-  // Push back at auto (the switch gone): a re-run allows plain push again.
+  // Push back at auto (the switch gone): the ask rule is the user's own, not in the record, so a re-run says so.
   writeSafety(config, { version: 1, switches: {}, log: [] });
   const again = setup('--yes');
   assert.equal(again.code, 0, again.stderr);
-  assert.ok(load(file).autoMode.allow.some((r) => /git push/.test(r)));
+  assert.match(again.stdout, /^Note: kept.*Bash\(git push \*\)/m);
   assert.doesNotMatch(again.stdout, /push asks before every push/);
 });
 
-test('/setup under a global push ask keeps the record of a push allow onscope added, for a later run to remove', () => {
-  const { config, file, setup } = sandbox();
-  assert.equal(setup('--yes').code, 0);
-  const pushAllow = load(file).autoMode.allow.find((r) => /git push/.test(r));
-  writeSafety(config, { version: 1, switches: { global: { push: 'ask' } }, log: [] });
-  // An install rule taken out by hand, so this run writes settings and the record again.
+test('/setup under a global push ask keeps the record of the push ask rule onscope added, for a later run to remove', () => {
+  const { config, file, setup } = older('auto');
   const s = load(file);
-  s.permissions.ask = s.permissions.ask.filter((r) => r !== INSTALL_ASK[0]);
+  s.permissions.ask = [PUSH_ASK, ...ALWAYS_ASK];
   writeFileSync(file, JSON.stringify(s, null, 2));
-  const res = setup('--yes');
-  assert.equal(res.code, 0, res.stderr);
-  assert.ok(load(file).permissions.ask.includes(INSTALL_ASK[0]), 'the run wrote');
-  assert.ok(load(STATE(config)).added['autoMode.allow'].includes(pushAllow));
+  const rec = load(STATE(config));
+  rec.added['permissions.ask'] = [PUSH_ASK, ...ALWAYS_ASK];
+  writeFileSync(STATE(config), JSON.stringify(rec));
+  writeSafety(config, { version: 1, switches: { global: { push: 'ask' } }, log: [] });
+  assert.equal(setup('--yes').code, 0);
+  assert.ok(load(file).permissions.ask.includes(PUSH_ASK));
+  assert.ok(load(STATE(config)).added['permissions.ask'].includes(PUSH_ASK));
+  writeSafety(config, { version: 1, switches: {}, log: [] });
+  assert.equal(setup('--yes').code, 0);
+  assert.deepEqual(load(file).permissions.ask, ALWAYS_ASK);
 });
 
 // Review 2026-11-25: one reader for a stored switch (storedSwitch). A wrong value reads as ask, with its warning;
@@ -563,7 +765,6 @@ test('/setup reads a wrong stored push value as ask with a one-line warning, and
     assert.equal(res.code, 0, res.stderr);
     assert.match(res.stdout, /^onscope: .* in safety\.json holds .*, so (it|every line there) reads as ask until it is fixed\.$/m, JSON.stringify(global));
     assert.match(res.stdout, /^Note: push asks before every push here/m, JSON.stringify(global));
-    assert.ok(!load(w.file).autoMode.allow.some((r) => /git push/.test(r)), JSON.stringify(global));
   }
   for (const push of ['auto', 'off']) {
     const w = sandbox();
@@ -571,21 +772,18 @@ test('/setup reads a wrong stored push value as ask with a one-line warning, and
     const res = w.setup('--yes');
     assert.equal(res.code, 0, res.stderr);
     assert.doesNotMatch(res.stdout, /push asks before every push|reads as ask/, push);
-    assert.ok(load(w.file).autoMode.allow.some((r) => /git push/.test(r)), push);
   }
 });
 
 test('/setup reads a safety.json it cannot parse as push ask, and a folder-only push ask as none', () => {
   const broken = sandbox();
   writeSafety(broken.config, '{"version": 1, "switches": {"global": {"push": "ask"}');
-  assert.equal(broken.setup('--yes').code, 0);
-  assert.ok(!load(broken.file).autoMode.allow.some((r) => /git push/.test(r)), 'the safe side');
+  const asks = /^Note: push asks before every push here/m;
+  assert.match(broken.setup('--yes').stdout, asks, 'the safe side');
   const shape = sandbox();
   writeSafety(shape.config, { version: 1, switches: [] });
-  assert.equal(shape.setup('--yes').code, 0);
-  assert.ok(!load(shape.file).autoMode.allow.some((r) => /git push/.test(r)), 'a wrong shape too');
+  assert.match(shape.setup('--yes').stdout, asks, 'a wrong shape too');
   const repo = sandbox();
   writeSafety(repo.config, { version: 1, switches: { 'repo:/x/demo/.git': { push: 'ask' } }, log: [] });
-  assert.equal(repo.setup('--yes').code, 0);
-  assert.ok(load(repo.file).autoMode.allow.some((r) => /git push/.test(r)), 'a folder ask is the git hook\'s, per scope');
+  assert.doesNotMatch(repo.setup('--yes').stdout, asks, 'a folder ask is the git hook\'s, per scope');
 });

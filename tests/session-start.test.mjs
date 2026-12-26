@@ -373,7 +373,7 @@ function oldDefault({ ours = true, extraAsk = [], switches, settings, added, rm 
   return { cfg, raw, start, settings: () => read('settings.json'), record: () => read('onscope', 'setup-state.json') };
 }
 
-test('an older default preset\'s push ask rule is removed at session start, plain push allowed, the record moved, once', () => {
+test('an older default preset\'s push ask rule is removed at session start, from settings and the record, once', () => {
   const w = oldDefault();
   const said = w.start();
   assert.match(said, /removed the Bash\(git push \*\) ask rule/);
@@ -382,9 +382,8 @@ test('an older default preset\'s push ask rule is removed at session start, plai
   const s = w.settings();
   assert.deepEqual(s.permissions.ask, [CLONE_ASK], 'only the push ask rule goes');
   assert.equal(s.permissions.defaultMode, 'auto');
-  assert.equal(s.autoMode.allow.length, 2);
-  assert.match(s.autoMode.allow[1], /^Plain git push of the current branch/);
-  assert.deepEqual(w.record().added, { 'autoMode.allow': [COMMIT_ALLOW, s.autoMode.allow[1]], 'permissions.ask': [CLONE_ASK] });
+  assert.deepEqual(s.autoMode.allow, [COMMIT_ALLOW], 'no push allow: Claude Code allows a plain push itself (#1397)');
+  assert.deepEqual(w.record().added, { 'autoMode.allow': [COMMIT_ALLOW], 'permissions.ask': [CLONE_ASK] });
   assert.equal(w.record().preset, 'default');
   // A second session changes nothing and says nothing.
   assert.doesNotMatch(w.start(), /git push/);
@@ -431,16 +430,13 @@ test('the push ask migration waits for a worker or a compacted session to pass: 
   assert.match(w.start({ source: 'resume' }), /removed the/, 'the owner\'s next session does it');
 });
 
-test('the push ask migration starts a new autoMode allow list with $defaults, and never adds the push allow twice', () => {
-  const fresh = oldDefault({ settings: { permissions: { ask: [PUSH_ASK] } } });
-  assert.match(fresh.start(), /removed the/);
-  const allow = fresh.settings().autoMode.allow;
-  assert.equal(allow[0], '$defaults', 'the built-in rules stay');
-  assert.equal(allow.length, 2);
-  const had = oldDefault({ settings: { permissions: { ask: [PUSH_ASK] }, autoMode: { allow: [COMMIT_ALLOW, allow[1]] } } });
-  assert.match(had.start(), /removed the/);
-  assert.deepEqual(had.settings().autoMode.allow, [COMMIT_ALLOW, allow[1]], 'already allowed');
-  assert.deepEqual(had.record().added, { 'autoMode.allow': [COMMIT_ALLOW], 'permissions.ask': [CLONE_ASK] }, 'not ours to remove later');
+test('the push ask migration never touches autoMode, whatever it holds', () => {
+  for (const autoMode of [undefined, { allow: ['Plain git push of the current branch to its remote is allowed. Force push stays blocked.'] }, { allow: 'not a list' }]) {
+    const w = oldDefault({ settings: { permissions: { ask: [PUSH_ASK] }, ...(autoMode && { autoMode }) } });
+    assert.match(w.start(), /removed the/);
+    assert.deepEqual(w.settings(), { permissions: { ask: [] }, ...(autoMode && { autoMode }) });
+    assert.deepEqual(w.record().added, { 'autoMode.allow': [COMMIT_ALLOW], 'permissions.ask': [CLONE_ASK] });
+  }
 });
 
 test('a record that lists the push ask rule settings no longer hold: the record moves, settings stay, nothing is said', () => {
@@ -451,12 +447,7 @@ test('a record that lists the push ask rule settings no longer hold: the record 
   assert.deepEqual(w.record().added, { 'autoMode.allow': [COMMIT_ALLOW], 'permissions.ask': [CLONE_ASK] });
 });
 
-test('the push ask migration leaves settings whose autoMode.allow is not a list, and a record naming the rule elsewhere', () => {
-  const odd = { permissions: { ask: [PUSH_ASK] }, autoMode: { allow: 'not a list' } };
-  const w = oldDefault({ settings: odd });
-  assert.doesNotMatch(w.start(), /removed the/);
-  assert.deepEqual(w.settings(), odd);
-  assert.ok(w.record().added['permissions.ask'].includes(PUSH_ASK), 'the record is kept for a later session');
+test('the push ask migration leaves a record naming the rule elsewhere', () => {
   const elsewhere = oldDefault({ added: { 'permissions.ask': [CLONE_ASK], 'permissions.allow': [PUSH_ASK] } });
   assert.doesNotMatch(elsewhere.start(), /removed the/, 'only a permissions.ask entry is the old preset\'s');
   assert.ok(elsewhere.settings().permissions.ask.includes(PUSH_ASK));
@@ -555,6 +546,7 @@ test('a machine with no /setup record is told no rm deny rule holds, and how to 
   for (const source of ['startup', 'compact']) {
     const said = none.start({ source });
     assert.match(said, /\/setup has not run on this machine, so no Bash\(rm \*\) deny rule holds/, source);
+    assert.match(said, /offer \/setup: it adds that rule, shown as a diff first, and never changes the permission mode\./, source);
     assert.match(said, /`trash <path>` \(macOS 15 and later; older macOS `mv <path> ~\/\.Trash\/`, Linux `gio trash <path>`\)/, source);
   }
   assert.equal(none.settings().permissions.deny, undefined, 'nothing written');
