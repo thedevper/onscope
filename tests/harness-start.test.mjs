@@ -57,6 +57,8 @@ const h = spawnSync('/bin/sh', ['-c', hook], { input: JSON.stringify({ toolCall:
 const r = JSON.parse(h.stdout).decision === 'allow' ? spawnSync('/bin/sh', ['-c', line], { encoding: 'utf8' }) : { stderr: h.stdout };
 console.log(JSON.stringify({ status: 'SUCCESS', conversation_id: 'conv-1', response: 'I fixed it. ' + (r.stderr ?? ''), num_turns: 1, usage: { input_tokens: resumed ? 14 : 7 } }));
 `;
+// agy's own helper, in the shape it writes it (measured, 1.6.4).
+const helper = (binary) => `#!/bin/sh\nexec "${binary}" agentapi "$@"\n`;
 function world() {
   const s = setup();
   writeFileSync(join(s.bin, 'agy'), AGY);
@@ -64,6 +66,8 @@ function world() {
   const state = join(s.home, '.gemini', 'antigravity-cli');
   mkdirSync(join(state, 'brain'), { recursive: true });
   writeFileSync(join(state, 'antigravity-oauth-token'), 'made-up');
+  mkdirSync(join(state, 'bin'));
+  writeFileSync(join(state, 'bin', 'agentapi'), helper(join(s.bin, 'agy')));
   writeFileSync(join(s.home, '.gitconfig'), '[user]\n\tname = Sample\n\temail = sample@example.com\n');
   mkdirSync(join(s.cfg, 'sessions'), { recursive: true });
   // The owner's safety switches, which the guards cannot read inside the sandbox.
@@ -342,6 +346,29 @@ test('a start agy cannot take is refused and registers nothing', () => {
   no(['--model', 'haiku'], /--model does not go/);
   no(['--harness', 'codex'], /--harness takes agy or claude-code/);
   assert.match(run(s, ['--end', 'x', '--harness', 'agy']).stderr, /only when a worker starts/);
+});
+
+test('a helper that agy would have to rewrite, or that cannot be checked, refuses the start (#1369)', () => {
+  const s = world();
+  const o = { owns: 'docs/**', branch: 'feat/x' };
+  const at = { repo: s.repo, env: { PATH: s.bin, HOME: s.home }, asks: '', platform: 'darwin', exists: (p) => p === '/usr/bin/sandbox-exec' || existsSync(p) };
+  const file = join(s.home, '.gemini', 'antigravity-cli', 'bin', 'agentapi');
+  const why = () => {
+    const said = agyRefusal(o, at);
+    assert.ok(said.includes(file) && !said.includes('\n'), said);
+    assert.match(said, /run one shell command in agy/);
+    return said;
+  };
+  // The version the helper was written for is gone, as after an update.
+  const gone = join(s.home, 'Caskroom', '1.6.2,1', 'antigravity');
+  writeFileSync(file, helper(gone));
+  assert.ok(why().includes(`${gone}, which is gone`), why());
+  writeFileSync(file, 'something else\n');
+  assert.match(why(), /names no binary in a form onscope knows/);
+  unlinkSync(file);
+  assert.match(why(), /is missing/);
+  mkdirSync(file);
+  assert.match(why(), /cannot be read \(EISDIR\)/);
 });
 
 test('each check of agyRefusal, with everything else in place', () => {

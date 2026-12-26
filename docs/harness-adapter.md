@@ -211,7 +211,10 @@ those tests kill (listed in the PR).
   `package.json`. `worker.mjs --harness agy` refuses a repo with any active hook; a direct `agy.mjs run` does not.
 - After an agy update, agy rewrites its helper `~/.gemini/antigravity-cli/bin/agentapi` at its next shell command. The sandbox
   denies that write (the owner's own agy runs the file), so every shell command of a worker fails and nothing is committed,
-  until agy has run one shell command outside the sandbox (measured, 1.6.2 to 1.6.4).
+  until agy has run one shell command outside the sandbox (measured, 1.6.2 to 1.6.4). `worker.mjs --harness agy` refuses
+  the start when the binary that helper runs is gone, or the helper is missing, unreadable or in another form (#1369). It
+  does not catch an update that leaves the helper's path in place, as an agy installed outside Homebrew may when it updates
+  at the same path (not measured), and a direct `agy.mjs run` checks nothing.
 - Everything here was measured on macOS (APFS, case-insensitive), with agy 1.6.1 where no other version is named. Linux, a
   case-sensitive disk and what a later agy may change (a new tool name, the hook payload, error handling) were not measured.
 - A refusal by agy's own deny rules is not in the deny log. With both on, the hook answered first (measured: `rm -rf

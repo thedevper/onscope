@@ -552,6 +552,9 @@ test("a headless run's own report (harness-start.mjs) goes to the box of the rec
   chmodSync(join(s.bin, 'agy'), 0o755);
   mkdirSync(join(s.home, '.gemini', 'antigravity-cli'), { recursive: true });
   writeFileSync(join(s.home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'made-up');
+  // agy's own helper, naming a binary that is there (#1369).
+  mkdirSync(join(s.home, '.gemini', 'antigravity-cli', 'bin'));
+  writeFileSync(join(s.home, '.gemini', 'antigravity-cli', 'bin', 'agentapi'), `#!/bin/sh\nexec "${join(s.bin, 'agy')}" agentapi "$@"\n`);
   writeFileSync(join(s.home, '.gitconfig'), '[user]\n\tname = Sample\n\temail = sample@example.com\n');
   withOrigin(s);
   assert.equal(asSession(s, A, ['--session-master']).status, 0);

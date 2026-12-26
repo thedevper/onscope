@@ -6,8 +6,9 @@
 // workers skips it.
 // Threat model: stops a task that is neither docs only nor a small code change with a check (codeRefusal), a repo with a git
 // hook, a submodule, or a git config that runs a program the worker may write or holds a login (scripts/harness/git-config.mjs),
-// and a worktree holding ignored files (an .env agy would send to its provider) from starting; and a branch with a file the
-// worker does not own, or a code change whose check did not pass in its sandbox (no network, no login), from being pushed.
+// a worktree holding ignored files (an .env agy would send to its provider), and an agy helper it would have to rewrite (every
+// shell command would fail) from starting; and a branch with a file the worker does not own, or a code change whose check did
+// not pass in its sandbox (no network, no login), from being pushed.
 // Does not judge what the docs say, or wrong code that passes its check (the master's review of the PR does), and a
 // supervisor killed outright reports nothing (lib/inbox-watch.mjs names it).
 // usage: node harness-start.mjs supervise|run <worker> <run id>
@@ -88,6 +89,23 @@ export function codeRefusal({ owns, type, destination, check }) {
 
 const askText = (line) => `the ${line} switch asks before a ${line} here (or cannot be read), and agy commits and is pushed with nobody to ask`;
 
+// Why agy's helper would fail every shell command of a worker (#1369), or ''. agy rewrites it at its first shell command after
+// an update, which the sandbox denies, so one written for a binary that is gone refuses. Only read, never opened to write.
+function helperRefusal(home, exists) {
+  const file = join(home, '.gemini', 'antigravity-cli', 'bin', 'agentapi');
+  const fix = 'run one shell command in agy first';
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (err) {
+    const what = err.code === 'ENOENT' ? 'is missing' : `cannot be read (${err.code})`;
+    return `agy's helper ${file} ${what}, and a worker's sandbox cannot write it: ${fix}`;
+  }
+  const binary = /^exec "([^"\n]+)" agentapi /m.exec(text)?.[1];
+  if (!binary) return `agy's helper ${file} names no binary in a form onscope knows, so it is not known to work: ${fix}, and if this stays, report it to onscope`;
+  return exists(binary) ? '' : `agy was updated: its helper ${file} still runs ${binary}, which is gone, and a worker's sandbox cannot rewrite it: ${fix}`;
+}
+
 // Why this start cannot run on agy, or ''. `asks`: switchAsks of the repo. Read before anything is written.
 export function agyRefusal(o, { repo, env = process.env, asks, platform = process.platform, exists = existsSync }) {
   for (const [k, why] of Object.entries(NOT_ON_AGY)) if (o[k] !== undefined && o[k] !== '') return `--${k} does not go with --harness agy: ${why}`;
@@ -97,8 +115,11 @@ export function agyRefusal(o, { repo, env = process.env, asks, platform = proces
   if (code) return `${task}: --harness agy takes a docs-only task, or a small code change (${code})`;
   if (platform !== 'darwin' || !exists(SANDBOX_EXEC)) return `agy runs only in the macOS sandbox, and ${SANDBOX_EXEC} is not here`;
   if (!(env.PATH ?? '').split(':').some((d) => d.startsWith('/') && exists(join(d, 'agy')))) return 'agy is not on PATH';
+  const home = env.HOME ?? homedir();
   // Only whether the file is there: its content is a login.
-  if (!exists(join(env.HOME ?? homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))) return 'agy is not signed in: the owner runs agy once and signs in';
+  if (!exists(join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))) return 'agy is not signed in: the owner runs agy once and signs in';
+  const helper = helperRefusal(home, exists);
+  if (helper) return helper;
   if (asks !== '') return askText(asks);
   if (!OWN_BRANCH.test(o.branch)) return `agy cannot work on branch ${o.branch}`;
   if (spawnSync('git', ['-C', repo, 'remote', 'get-url', 'origin'], { timeout: 10_000 }).status !== 0) return `${repo} has no remote named origin to push to`;
