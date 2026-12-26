@@ -167,6 +167,22 @@ test('under the memory floor one lens starts and the rest wait, unremembered', (
   assert.match(s.start().stdout, /^=== beta/m);
 });
 
+test('a started PR asked to run again waits for room and is picked up without another flag', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.worker('beta', 2, { file: 'hook.mjs' });
+  assert.match(s.start().stdout, /^=== beta: PR #2/m);
+
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  const rerun = s.start('--again', 'alpha', '--again', 'beta').stdout;
+  assert.match(rerun, /^=== alpha: PR #1/m);
+  assert.match(rerun, /^waiting for memory or load, .*: beta #2$/m);
+  const started = JSON.parse(readFileSync(join(s.data, 'review-started.json'), 'utf8'));
+  assert.equal(started['acme/demo#2'], undefined);
+  assert.equal(started['second acme/demo#2'], undefined);
+  assert.match(s.start().stdout, /^=== beta: PR #2/m);
+});
+
 test('a run with no model id is refused', () => {
   const s = setup();
   const r = run(SCRIPT, { env: s.env, cwd: s.home });
