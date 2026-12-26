@@ -2851,7 +2851,7 @@ async function jobList() {
     process.exit(0);
   }
   let hid = false;
-  // The words as they are stored: private spans out, on one line. A tag left over (never closed, or one inside another) could
+  // The words as they are stored: private spans out, on one line. A tag left over (never closed) could
   // hide words the owner meant or store private ones, so it is refused. Credentials are looked for as typed and as stored:
   // a key and its value on two lines meet only there.
   const keep = (t = '') => {

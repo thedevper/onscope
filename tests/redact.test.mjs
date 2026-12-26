@@ -40,7 +40,7 @@ test('a <private> tag with attributes is stripped too, closed or not; a longer t
   assert.equal(stripPrivate('a < private\nreason="x" >secret</ private x> b'), 'a  b');
   assert.equal(stripPrivate('a <PRIVATE reason=x>one</PRIVATE> b <private/>two</private> c'), 'a  b  c');
   assert.equal(stripPrivate('a <private>x</private/> b'), 'a  b');
-  assert.ok(['<private>', '<private x>', '<private/>', '</private>', '</private x>', '</private/>'].every((tag) => PRIVATE_TAG.test(tag)));
+  assert.ok(['<private>', '<private reason=x the blue house', '<private x>', '<private/>', '</private>', '</private x>', '</private/>'].every((tag) => PRIVATE_TAG.test(tag)));
   assert.equal(stripPrivate('keep <private reason=x>everything after'), 'keep ');
   assert.equal(clean('keep <private reason=x>one\ntwo'), 'keep ');
   for (const text of ['a <private-beta>b</private-beta> c', 'a <privateer>b</privateer> c', 'private > public']) assert.equal(stripPrivate(text), text);
@@ -62,9 +62,72 @@ test('a closed span starts at the first real tag before its close, at a placehol
   assert.equal(dropPrivateSpans('a <private>x</private> b <private>rest'), 'a  b <private>rest');
 });
 
+test('nested private tags are cut to the outer closing tag (#1385)', () => {
+  assert.equal(stripPrivate('a <private>one <private>two</private> three</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>1<private x=y>2<private>3</private>4</private>5</private> b <private>6</private> c'), 'a  b  c');
+  assert.equal(dropPrivateSpans('a <private>one <private>two</private> three</private> b'), 'a  b');
+  // An outer tag that is never closed ends where it did: a mention of the tag does not hide the text after a real span.
+  assert.equal(stripPrivate('the <private> tag: <private>x</private> b'), 'the  b');
+  assert.equal(stripPrivate('ssh <private key> host, <private>x</private> b <private>y</private> c'), 'ssh <private key> host,  b  c');
+});
+
+test('in a nest of mixed kinds a closing tag takes the newest opening tag (#1385)', () => {
+  for (const inner of ['<private my note>', '<private: x>', '<private: ', '<private reason=x ', '<private x ', '<private>']) assert.equal(stripPrivate(`a <private>one ${inner}two</private> SECRET</private> b`), 'a  b', inner);
+  assert.equal(stripPrivate('a <private: one <private my note>two</private> SECRET</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>1 <private my note>2 <private>3</private> 4</private> SECRET</private> b'), 'a  b');
+});
+
+test('an opening private tag with no > does not hide the private tag after it (#1385)', () => {
+  assert.equal(stripPrivate('a <private reason=x <private>y'), 'a ');
+  assert.equal(stripPrivate('a <private reason=x <private>S</private> OUT</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private reason=x</private> keep these words'), 'a  keep these words');
+  assert.equal(stripPrivate('a <private my n="</private>">secret</private> b'), 'a  b');
+  // It takes the one closing tag there is: the real tag around it is still open, and --job-add refuses it.
+  const text = 'a <private>one <private x</private> SECRET';
+  assert.equal(stripPrivate(text), 'a ');
+  assert.equal(dropPrivateSpans(text), text);
+  assert.equal(stripPrivate('a <private>1 <private x</private> 2 <private>3</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>1 <private x <private y</private> 2</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private reason=x<private>S</private> OUT</private> b'), 'a  b');
+  // Also when a tag inside the real one was closed before it.
+  for (const inner of ['<private x', '<private r=x 4', '<private>4 <private x']) {
+    assert.equal(stripPrivate(`a <private>1 <private>2</private> 3 ${inner}</private> SECRET`), 'a ', inner);
+    assert.equal(stripPrivate(`a <private>1 <private>2</private> 3 ${inner}</private> SECRET <private>5</private> b`), 'a  b', inner);
+  }
+});
+
+test('a placeholder or a bare <private is no outer tag of a nest (#1385)', () => {
+  assert.equal(stripPrivate('use <private key> here. <private>pw</private> KEEP1 and end with </private> KEEP2'), 'use <private key> here.  KEEP1 and end with </private> KEEP2');
+  assert.equal(stripPrivate('level <private && n. <private>pw</private> KEEP1 </private> KEEP2'), 'level <private && n.  KEEP1 </private> KEEP2');
+  assert.equal(stripPrivate('use <private key>. <private>1 <private>2</private> 3</private> KEEP1 </private> KEEP2'), 'use <private key>.  KEEP1 </private> KEEP2');
+  assert.equal(stripPrivate('a <private my note>one <private: two</private> b'), 'a  b');
+  assert.equal(stripPrivate('level <private && n. <private: two</private> b'), 'level <private && n.  b');
+});
+
+test('an opening private tag with no > is cut to its closing tag, or to the end when it starts with name=value (#1385)', () => {
+  const far = 'the blue house '.repeat(100);
+  for (const open of ['<private reason=x', '<private', '<private\n', '<PRIVATE reason="x y"', '< private']) {
+    for (const words of ['the blue house', far]) assert.equal(stripPrivate(`a ${open} ${words}</private> b`), 'a  b', open);
+  }
+  for (const rest of ['the blue house', far, 'the blue house\nnext -> line', '']) assert.equal(stripPrivate(`a <private reason=x ${rest}`), 'a ', rest);
+  assert.equal(stripPrivate('a <private why="</private>">secret</private> b'), 'a  b');
+});
+
+test('a sign joined to the name of a private tag is cut to its closing tag (#1385)', () => {
+  for (const open of ['<private:', '<private: ', '<private:>', '<private, ', '<private=x>', '<private: my note>']) assert.equal(stripPrivate(`a ${open}the blue house</private> b`), 'a  b', open);
+  assert.equal(stripPrivate('if a <private: run() # <private>x</private> b'), 'if a <private: run() #  b');
+});
+
+test('text that only looks like one of those shapes stays word for word (#1385)', () => {
+  for (const text of ['level < private && n > 0', 'level <private && n', 'a <private the blue house', 'if a <private: return 1', 'if (a <private) run()', 'wc -l < private a=b', 'cat <private | wc', 'run <private --mode=x', 'a <private b == c', 'a <private b==c', 'cat <private\nx=1 make', 'a <private.key b=c', '<private:key>v</private:key>', '<private-beta>b</private-beta>', '<privateer x=y', 'a <private-beta x</private-beta> b', 'a stray </private> here']) {
+    assert.equal(stripPrivate(text), text);
+    assert.equal(clean(text), text);
+  }
+});
+
 test('private tags are read in linear time, whatever the text', () => {
   const n = 40000;
-  for (const l of ['<private '.repeat(n), '<private>'.repeat(n), '</private>'.repeat(n), '<private x>'.repeat(n), `<${' '.repeat(9 * n)}`, '<private a="'.repeat(n), `<private${' '.repeat(990)}x>`.repeat(n / 100), `<private ${'a=b '.repeat(240)}x>`.repeat(n / 100)]) {
+  for (const l of ['<private a=b '.repeat(n), `${'<private a=b '.repeat(n)}>`, '<private: '.repeat(n), `${'<private>'.repeat(n)}${'</private>'.repeat(n)}`, `${'<private x>'.repeat(n)}${'</private>'.repeat(n)}`, '<private x</private>'.repeat(n), `<private x${'<private: '.repeat(n)}</private>`, '<private a=b x\n>'.repeat(n), `<private x${`<${' '.repeat(300)}`.repeat(n / 40)}>`.repeat(4),'<private '.repeat(n), '<private>'.repeat(n), '</private>'.repeat(n), '<private x>'.repeat(n), `<${' '.repeat(9 * n)}`, '<private a="'.repeat(n), `<private${' '.repeat(990)}x>`.repeat(n / 100), `<private ${'a=b '.repeat(240)}x>`.repeat(n / 100)]) {
     const t = process.cpuUsage(); // this process's own time, so a loaded machine does not count
     stripPrivate(l);
     PRIVATE_TAG.test(l);

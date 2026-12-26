@@ -86,7 +86,7 @@ test('--job-add: the same open order is one job, an id is never used twice, and 
   add(s, 'a c');
   const how = ok(s, ['--job-done', 'j5', 'seen <private>by him</private> today']);
   assert.match(how, /stored: "seen today"/);
-  for (const words of ['fix <private>the client', 'a <private>b<private>c</private>d</private>', 'fix <private reason=x> the client', 'fix < private\nreason="x" >the client', 'x</private > y', 'a <private/> b']) no(s, ['--job-add', words, '--repo', s.repo], /a <private> tag without its other half/);
+  for (const words of ['fix <private>the client', 'fix <private reason=x the client', 'fix <private reason=x> the client', 'fix < private\nreason="x" >the client', 'x</private > y', 'a <private/> b']) no(s, ['--job-add', words, '--repo', s.repo], /a <private> tag without its other half/);
   no(s, ['--job-drop', 'j2', 'no <private>x'], /a <private> tag without its other half/);
   // A key and its value on two lines are one line once stored.
   const split = `api_key =\n${'a1B2'.repeat(9)}`;
@@ -96,6 +96,7 @@ test('--job-add: the same open order is one job, an id is never used twice, and 
   no(s, ['--job-add', '- a list', '--repo', s.repo], /--job-add='<the owner's words>'/);
   no(s, ['--job-done', 'j2', '- a list'], /--job-done <id> -- '<text>'/);
   assert.match(ok(s, ['--job-add=- a list', '--repo', s.repo]), /^j6 added/);
+  assert.match(add(s, 'nest <private>b<private>c</private>d</private> e'), /the private part was left out; stored: "nest e"/);
   no(s, ['--job-add', '\u200b', '--repo', s.repo], /takes the owner's words/);
   no(s, ['--job-add', ' ', '--repo', s.repo], /takes the owner's words/);
   no(s, ['--job-add', 'x'.repeat(501), '--repo', s.repo], /at most 500 characters/);

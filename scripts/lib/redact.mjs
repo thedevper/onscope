@@ -102,32 +102,73 @@ export function hasCredential(text) {
 // A <private> tag, opening or closing: spaces, line breaks and up to 1000 characters of attributes allowed inside it (#1381;
 // the limit keeps a text full of unclosed tags linear to read), but no longer name (<private-beta>).
 const TAG = '<\\s*(?:(/)\\s*)?private([\\s/][^>]{0,1000})?>';
-export const PRIVATE_TAG = new RegExp(TAG, 'i');
+// An opening tag with no > (#1385) is private even when never closed only if name=value follows <private on its line and that
+// line has no > (in 1000 characters) before the next private tag: "<private the" reads like "level <private && n", and
+// "< private a=b" like a shell redirect.
+const NEXT = '<\\s*(?:/\\s*)?private(?![\\w.-])';
+const UNENDED = `<private[^\\S\\n]+[a-z][\\w:.-]*=(?![=\\s>])(?!(?:(?!${NEXT})[^\\n>]){0,1000}>)`;
+export const PRIVATE_TAG = new RegExp(`${TAG}|${UNENDED}`, 'i');
+// Any other <private with no >, or with a sign joined to it (<private: x), is a tag only when a closing tag follows.
+const BARE = '<\\s*private(?=[\\s/]|([:,;=!?|]))';
+// An opening tag with no > takes the private tag after it for its own attributes; one inside a quoted value is no tag.
+const TOOK = new RegExp(NEXT, 'i');
+const TOOK_CLOSING = /<\s*\/\s*private(?:[\s/][^>]*)?$/i;
+const QUOTED = /=\s*\\?(?:"[^"]*(?:"|$)|'[^']*(?:'|$))/g;
 // What makes an opening tag a real one and not a placeholder (<private key>) or code (level < private && n > 0): nothing in
 // it, a lone /, or only name=value. A value's quote may be escaped (JSON), or left open by a > inside it. An unquoted value
 // never begins with a quote, escaped or not: each text then has one reading, and a bad tag costs no more than a good one.
 const ATTRIBUTES = /^(?:[\w:.-]+\s*=\s*(?:\\?"[^"]*(?:"|$)|\\?'[^']*(?:'|$)|(?!\\?["'])[^\s=]\S*)(?:\s+|$))*$/;
 const isReal = (inside = '') => ATTRIBUTES.test(inside.trim().replace(/\/$/, '').trim());
 
-// The <private>…</private> spans of text as [start, end], and where a real tag that is never closed starts. A span goes from
-// the first real tag before its closing tag, or from the first placeholder when there is no real one. Never closed, a tag that
-// holds something and has white space after its < is a shell redirect (wc -l < private a=b > out), and hides nothing.
+// The <private>…</private> spans of text as [start, end], and where a real tag that is never closed starts. A closing tag takes
+// the newest opening tag that waits, so a nest is cut to its outer closing tag (#1385). A span starts at the oldest opening tag
+// since the last closing one: a real one, else a placeholder, else one with a sign, else a bare <private. Once a span is
+// closed, a placeholder or a bare <private before it waits on only inside a real tag or one with a sign. Never closed, a tag
+// that holds something and has white space after its < is a shell redirect (wc -l < private a=b > out), and hides nothing.
+const [REAL, LOOSE, SIGN, WORD] = [0, 1, 2, 3];
 function privateParts(text) {
   const spans = [];
-  let real;
-  let loose;
+  // The opening tags no closing tag has taken yet. root: the oldest of them, up to this one, that hides the rest; nest: one of
+  // them, up to this one, is real or has a sign; took: where the closing tag ends that it took for its attributes.
+  const waiting = [];
+  let first = []; // the first opening tag of each kind since the last closing tag
   let open;
-  for (const m of text.matchAll(new RegExp(TAG, 'gi'))) {
+  const tags = new RegExp(`${TAG}|${BARE}`, 'gi');
+  const unended = new RegExp(UNENDED, 'iy');
+  for (let m; (m = tags.exec(text)); ) {
+    const at = m.index;
+    const end = at + m[0].length;
     if (!m[1]) {
-      if (isReal(m[2])) {
-        real ??= m.index;
-        if (!m[2]?.trim() || !/^<\s/.test(m[0])) open ??= m.index;
-      } else loose ??= m.index;
+      let kind = m[3] ? SIGN : !m[0].endsWith('>') ? WORD : isReal(m[2]) ? REAL : LOOSE;
+      const inside = m[2]?.replace(QUOTED, '') ?? '';
+      unended.lastIndex = at;
+      const cut = kind !== REAL && unended.test(text);
+      if (cut || TOOK.test(inside)) {
+        kind = cut || kind === REAL ? REAL : WORD;
+        tags.lastIndex = at + 1; // it has no > of its own: read what it took again
+      }
+      const hides = kind === REAL && (!m[2]?.trim() || !/^<\s/.test(m[0]));
+      if (hides) open ??= at;
+      first[kind] ??= at;
+      const { root = hides ? at : undefined, nest = kind === REAL || kind === SIGN || undefined } = waiting.at(-1) ?? {};
+      waiting.push({ at, took: TOOK_CLOSING.test(inside) && end, root, nest });
       continue;
     }
-    const start = real ?? loose;
-    if (start !== undefined) spans.push([start, m.index + m[0].length]);
-    real = loose = open = undefined;
+    const inner = waiting.pop();
+    const root = waiting.at(-1)?.root;
+    // The one closing tag went to a tag with no >: the real tag around it is still open.
+    if (inner?.took === end && root !== undefined) {
+      open = Math.min(open ?? root, root);
+      first[REAL] = Math.min(first[REAL] ?? root, root);
+      continue;
+    }
+    let start = Math.min(first.find((x) => x !== undefined) ?? Infinity, inner?.at ?? Infinity);
+    first = [];
+    open = undefined;
+    if (start === Infinity) continue;
+    if (!waiting.at(-1)?.nest) waiting.length = 0;
+    while (spans.at(-1)?.[1] > start) start = Math.min(start, spans.pop()[0]);
+    spans.push([start, end]);
   }
   return { spans, open };
 }
