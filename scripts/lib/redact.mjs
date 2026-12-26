@@ -113,6 +113,11 @@ const BARE = '<\\s*private(?=[\\s/]|([:,;=!?|]))';
 // An opening tag with no > takes the private tag after it for its own attributes; one inside a quoted value is no tag.
 const TOOK = new RegExp(NEXT, 'i');
 const TOOK_CLOSING = /<\s*\/\s*private(?:[\s/][^>]*)?$/i;
+// The strict reading of the tags ends a closing tag at its >, wherever that is. The broken one is for a closing tag that lacks
+// its own > (#1394): it ends at its name, or at a > with no < before it, so the tags after it are read. A sign after
+// the name (</private), in a sentence) makes it no tag, as in the strict one.
+const STRICT = `${TAG}|${BARE}`;
+const BROKEN = `<\\s*/\\s*private(?=[\\s/<>]|$)(?:[^<>]{0,1000}>)?|${STRICT}`;
 const QUOTED = /=\s*\\?(?:"[^"]*(?:"|$)|'[^']*(?:'|$))/g;
 // What makes an opening tag a real one and not a placeholder (<private key>) or code (level < private && n > 0): nothing in
 // it, a lone /, or only name=value. A value's quote may be escaped (JSON), or left open by a > inside it. An unquoted value
@@ -126,19 +131,19 @@ const isReal = (inside = '') => ATTRIBUTES.test(inside.trim().replace(/\/$/, '')
 // closed, a placeholder or a bare <private before it waits on only inside a real tag or one with a sign. Never closed, a tag
 // that holds something and has white space after its < is a shell redirect (wc -l < private a=b > out), and hides nothing.
 const [REAL, LOOSE, SIGN, WORD] = [0, 1, 2, 3];
-function privateParts(text) {
+function readTags(text, pattern) {
   const spans = [];
   // The opening tags no closing tag has taken yet. root: the oldest of them, up to this one, that hides the rest; nest: one of
   // them, up to this one, is real or has a sign; took: where the closing tag ends that it took for its attributes.
   const waiting = [];
   let first = []; // the first opening tag of each kind since the last closing tag
   let open;
-  const tags = new RegExp(`${TAG}|${BARE}`, 'gi');
+  const tags = new RegExp(pattern, 'gi');
   const unended = new RegExp(UNENDED, 'iy');
   for (let m; (m = tags.exec(text)); ) {
     const at = m.index;
     const end = at + m[0].length;
-    if (!m[1]) {
+    if (!/^<\s*\//.test(m[0])) {
       let kind = m[3] ? SIGN : !m[0].endsWith('>') ? WORD : isReal(m[2]) ? REAL : LOOSE;
       const inside = m[2]?.replace(QUOTED, '') ?? '';
       unended.lastIndex = at;
@@ -172,9 +177,17 @@ function privateParts(text) {
   }
   return { spans, open };
 }
+// What either reading cuts is cut, so the broken one can only add to the strict one (#1394). Nothing is closed after open: an
+// unclosed real tag stays in the text for --job-add to refuse, also when the other reading closed it.
+function privateParts(text) {
+  const both = [readTags(text, STRICT), readTags(text, BROKEN)];
+  const open = Math.min(...both.map((r) => r.open ?? Infinity));
+  const spans = both.flatMap((r) => r.spans).filter(([start]) => start < open).map(([start, end]) => [start, Math.min(end, open)]);
+  return { spans: spans.sort((a, b) => a[0] - b[0]), open: open === Infinity ? undefined : open };
+}
 const without = (text, spans) => {
   let at = 0;
-  return spans.map(([start, end]) => [text.slice(at, start), (at = end)][0]).join('') + text.slice(at);
+  return spans.map(([start, end]) => [text.slice(at, start), (at = Math.max(at, end))][0]).join('') + text.slice(at);
 };
 
 // Remove the closed spans only (worker.mjs --job-add refuses a tag left over).
