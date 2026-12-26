@@ -114,9 +114,10 @@ const BARE = '<\\s*private(?=[\\s/]|([:,;=!?|]))';
 const TOOK = new RegExp(NEXT, 'i');
 const TOOK_CLOSING = /<\s*\/\s*private(?:[\s/][^>]*)?$/i;
 // The strict reading of the tags ends a closing tag at its >, wherever that is. The broken one is for a closing tag that lacks
-// its own > (#1394): it ends at its name, or at a > with no < before it, so the tags after it are read.
+// its own > (#1394): it ends at its name, or at a > with no < before it, so the tags after it are read. A sign after
+// the name (</private), in a sentence) makes it no tag, as in the strict one.
 const STRICT = `${TAG}|${BARE}`;
-const BROKEN = `<\\s*/\\s*private(?![\\w.:-])(?:[^<>]{0,1000}>)?|${STRICT}`;
+const BROKEN = `<\\s*/\\s*private(?=[\\s/<>]|$)(?:[^<>]{0,1000}>)?|${STRICT}`;
 const QUOTED = /=\s*\\?(?:"[^"]*(?:"|$)|'[^']*(?:'|$))/g;
 // What makes an opening tag a real one and not a placeholder (<private key>) or code (level < private && n > 0): nothing in
 // it, a lone /, or only name=value. A value's quote may be escaped (JSON), or left open by a > inside it. An unquoted value

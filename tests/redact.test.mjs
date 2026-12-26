@@ -128,6 +128,15 @@ test('a closing private tag with no > in a nest does not end the nest early (#13
     'a <private>1 <private>2</private> SECRET <private>4</private and 5</private> b',
   ]) assert.equal(stripPrivate(text), 'a  b', text);
   assert.ok(!stripPrivate('a <private>1 <private>2</private> SECRET </private and b').includes('SECRET'));
+  assert.equal(stripPrivate('a <private>1 <private>2</private> SECRET </private'), 'a ');
+});
+
+test('a closing private tag named in a sentence, with a sign after it, cuts nothing (#1394)', () => {
+  for (const sign of ['`', ')', '"', ',']) {
+    const text = `Put <private key> in the file (see </private${sign}. Keep these words.`;
+    assert.equal(stripPrivate(text), text);
+    assert.equal(dropPrivateSpans(text), text);
+  }
 });
 
 // A small seeded generator (mulberry32) of whole numbers below n: the same texts in each run.
