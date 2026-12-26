@@ -113,6 +113,8 @@ const BARE = '<\\s*private(?=[\\s/]|([:,;=!?|]))';
 // An opening tag with no > takes the private tag after it for its own attributes; one inside a quoted value is no tag.
 const TOOK = new RegExp(NEXT, 'i');
 const TOOK_CLOSING = /<\s*\/\s*private(?:[\s/][^>]*)?$/i;
+// A closing tag with no > takes the opening tag after it the same way (#1394), inside a quoted value too: a closing tag has none.
+const TOOK_OPENING = /<\s*private(?=[\s/>:,;=!?|])/i;
 const QUOTED = /=\s*\\?(?:"[^"]*(?:"|$)|'[^']*(?:'|$))/g;
 // What makes an opening tag a real one and not a placeholder (<private key>) or code (level < private && n > 0): nothing in
 // it, a lone /, or only name=value. A value's quote may be escaped (JSON), or left open by a > inside it. An unquoted value
@@ -148,12 +150,18 @@ function privateParts(text) {
         tags.lastIndex = at + 1; // it has no > of its own: read what it took again
       }
       const hides = kind === REAL && (!m[2]?.trim() || !/^<\s/.test(m[0]));
-      if (hides) open ??= at;
+      if (hides) {
+        open ??= at;
+        // Taken by the closing tag of the last span: the span ends here, so this tag is seen when it is never closed.
+        if (spans.at(-1)?.[1] > at) spans.at(-1)[1] = at;
+      }
       first[kind] ??= at;
       const { root = hides ? at : undefined, nest = kind === REAL || kind === SIGN || undefined } = waiting.at(-1) ?? {};
       waiting.push({ at, took: TOOK_CLOSING.test(inside) && end, root, nest });
       continue;
     }
+    const took = m[0].search(TOOK_OPENING);
+    if (took > 0) tags.lastIndex = at + took; // it has no > of its own: read the opening tag it took again
     const inner = waiting.pop();
     const root = waiting.at(-1)?.root;
     // The one closing tag went to a tag with no >: the real tag around it is still open.

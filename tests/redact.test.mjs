@@ -96,6 +96,44 @@ test('an opening private tag with no > does not hide the private tag after it (#
   }
 });
 
+test('a closing private tag with no > does not hide the private tag after it (#1394)', () => {
+  // The words up to the next private tag are cut with the closing tag that has no >.
+  for (const between of [' and ', '\n', ' k="', ' 1 </private 2 ', ' <']) assert.equal(stripPrivate(`a <private>x</private${between}<private>SECRET</private> b`), 'a  b', between);
+  assert.equal(dropPrivateSpans('a <private>x</private and <private>SECRET</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>x</ private and < private\nwhy=y>SECRET</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>x</private and <private: SECRET</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>x</private and <private>SECRET'), 'a ');
+  // With no tag open before it, the closing tag stays and the tag after it is still cut.
+  assert.equal(stripPrivate('a </private and <private>SECRET</private> b'), 'a </private and  b');
+  // In a nest, and after an opening tag that has no > either.
+  assert.equal(stripPrivate('a <private>1 <private>2</private 3 <private>4</private> SECRET</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>1 <private x</private and <private>2</private> SECRET</private> b'), 'a  b');
+  // One that took only a closing tag, or that has no > in the rest of the text, hides what it did.
+  assert.equal(stripPrivate('a <private>x</private SECRET</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>x</private and SECRET'), 'a ');
+  assert.equal(stripPrivate('a <private>x</private <private-beta> b'), 'a  b');
+  // A tag it took that is a placeholder or bare, and never closed, stays cut with it.
+  for (const tag of ['<private key>', '<private\nSECRET k="SECRET</private>', '< private SECRET>']) assert.equal(stripPrivate(`a <private>x</private and ${tag} b`), 'a  b', tag);
+  // A real one never closed is left over for worker.mjs --job-add to refuse.
+  assert.equal(dropPrivateSpans('a <private>x</private and <private>rest'), 'a <private>rest');
+});
+
+test('a word in a well-formed private pair is never kept, whatever broken tags stand around it (#1394)', () => {
+  let seed = 1394; // a small seeded generator (mulberry32): the same texts in each run
+  const next = (n) => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  const pieces = ['</private', '</private and ', '</ private\n', '</private>', '</private x>', '<private', '<private x ', '<private a=b ', '<private>', '<private key>', '<private: ', 'word ', '> ', '" ', ' k="', '\n'];
+  const some = () => Array.from({ length: next(6) }, () => pieces[next(pieces.length)]).join('');
+  for (let i = 0; i < 5000; i++) {
+    const text = `${some()}<private>SECRET</private>${some()}<private>SECRET</private>${some()}`;
+    assert.ok(!stripPrivate(text).includes('SECRET'), JSON.stringify(text));
+  }
+});
+
 test('a placeholder or a bare <private is no outer tag of a nest (#1385)', () => {
   assert.equal(stripPrivate('use <private key> here. <private>pw</private> KEEP1 and end with </private> KEEP2'), 'use <private key> here.  KEEP1 and end with </private> KEEP2');
   assert.equal(stripPrivate('level <private && n. <private>pw</private> KEEP1 </private> KEEP2'), 'level <private && n.  KEEP1 </private> KEEP2');
@@ -127,7 +165,7 @@ test('text that only looks like one of those shapes stays word for word (#1385)'
 
 test('private tags are read in linear time, whatever the text', () => {
   const n = 40000;
-  for (const l of ['<private a=b '.repeat(n), `${'<private a=b '.repeat(n)}>`, '<private: '.repeat(n), `${'<private>'.repeat(n)}${'</private>'.repeat(n)}`, `${'<private x>'.repeat(n)}${'</private>'.repeat(n)}`, '<private x</private>'.repeat(n), `<private x${'<private: '.repeat(n)}</private>`, '<private a=b x\n>'.repeat(n), `<private x${`<${' '.repeat(300)}`.repeat(n / 40)}>`.repeat(4),'<private '.repeat(n), '<private>'.repeat(n), '</private>'.repeat(n), '<private x>'.repeat(n), `<${' '.repeat(9 * n)}`, '<private a="'.repeat(n), `<private${' '.repeat(990)}x>`.repeat(n / 100), `<private ${'a=b '.repeat(240)}x>`.repeat(n / 100)]) {
+  for (const l of ['<private a=b '.repeat(n), `${'<private a=b '.repeat(n)}>`, '<private: '.repeat(n), `${'<private>'.repeat(n)}${'</private>'.repeat(n)}`, `${'<private x>'.repeat(n)}${'</private>'.repeat(n)}`, '<private x</private>'.repeat(n), `<private x${'<private: '.repeat(n)}</private>`, '<private a=b x\n>'.repeat(n), `<private x${`<${' '.repeat(300)}`.repeat(n / 40)}>`.repeat(4),'<private '.repeat(n), '<private>'.repeat(n), '</private>'.repeat(n), '</private '.repeat(n), `${'</private '.repeat(n)}>`, '</private <private>'.repeat(n), `${'</private '.repeat(90)}<private>`.repeat(n / 90), '<private x>'.repeat(n), `<${' '.repeat(9 * n)}`, '<private a="'.repeat(n), `<private${' '.repeat(990)}x>`.repeat(n / 100), `<private ${'a=b '.repeat(240)}x>`.repeat(n / 100)]) {
     const t = process.cpuUsage(); // this process's own time, so a loaded machine does not count
     stripPrivate(l);
     PRIVATE_TAG.test(l);
