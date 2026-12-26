@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 // #1323: a master starts the reviewers of every finished PR at once, before it reads any diff itself.
-//   review-start.mjs --self <this session's model id> [--again <worker>]…
+//   review-start.mjs --self <this session's model id> [--again <worker>]… [--reported <worker>#<PR>@<head>]…
 // For each registered worker, every PR of its registry branch and of the branch checked out now that is open, not a draft, and at a head no review was started for, it prints what the
 // reviewers need and writes the lens agent's prompt to a file. It marks no report read, decides no depth or risk down,
 // and a read that fails is named in that PR's block. A head is remembered by its full id in <data>/review-started.json
 // once its fetch, thread and brief were read, so a new head, or a head whose reads failed, is listed again; --again
 // lists a started one. Each run first removes the prompt files (and the repo-states folders they name) of a PR that is
-// merged, closed or at another head; the file's first two lines say which. How many lens agents to start now follows free memory and load; the rest are named as waiting and are not remembered.
+// merged, closed or at another head; the file's first two lines say which. How many reviewer agents to start now follows free memory and load: lenses first, over every PR,
+// and the lenses left over are named as waiting and are not remembered. A second reviewer starts
+// beside the first lens when `review-start.mjs` says it may start now, else after that lens has reported:
+// it gets a place the lenses left, and beside a lens only where memory was read, the load is not busy and two or more
+// fit. Each is kept in review-started.json under "second <owner/repo>#<PR>" and one that waits is listed on each run
+// until it may start. --reported says that PR's lens at that head (7 or more characters of its id, always
+// given: a report of an old head says nothing of a new one) has reported or was skipped, which this script cannot see: it is
+// remembered for that head, and the head then counts as started even when a read of it had failed. Whether a PR
+// needs a second reviewer (depth 2 in a riskiest row) is the master's to read from the diff, never decided here.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -40,12 +48,13 @@ const FOLDERS = 'repo-states folders: ';
 
 let o;
 try {
-  o = parseArgs({ options: { self: { type: 'string' }, again: { type: 'string', multiple: true } } }).values;
+  o = parseArgs({ options: { self: { type: 'string' }, again: { type: 'string', multiple: true }, reported: { type: 'string', multiple: true } } }).values;
 } catch (err) {
   o = { bad: err.message };
 }
+for (const id of o.reported ?? []) if (!/^[^\s#]+#[1-9]\d*@[0-9a-f]{7,40}$/.test(id)) o.bad ??= `--reported ${JSON.stringify(id)} is not <worker>#<PR>@<head>`;
 if (o.bad || !o.self) {
-  console.error(`usage: review-start.mjs --self <this session's model id> [--again <worker>]…${o.bad ? ` (${o.bad})` : ''}`);
+  console.error(`usage: review-start.mjs --self <this session's model id> [--again <worker>]… [--reported <worker>#<PR>@<head>]…${o.bad ? ` (${o.bad})` : ''}`);
   process.exit(2);
 }
 
@@ -221,7 +230,7 @@ function prompt({ w, pr, base, from, table, floor, outputs, failed, role, folder
 }
 
 // One ready PR's block; `whole` is false when the review could not be prepared, so the head is listed again.
-function block(w, pr, second) {
+function block(w, pr) {
   const out = [];
   const failed = [];
   const read = (what, fn, fallback) => {
@@ -272,7 +281,6 @@ function block(w, pr, second) {
   const floor = found.unread || found.rows.length || wide ? 2 : 1;
   out.push(
     `riskiest row: ${found.unread ? 'not scanned' : found.rows.length ? `looks touched: ${found.rows.join('; ')}` : 'none seen by a word scan, which proves nothing'}${wide ? '; wide change' : ''}. Depth and risk are yours to raise from the diff`,
-    `second reviewer (only at depth 2 in a riskiest row, after this PR's lens has reported, never beside it): ${second}`,
   );
 
   const file = need('thread', () => threadFile(w.thread), '');
@@ -313,7 +321,7 @@ function block(w, pr, second) {
   else if (g === null) out.push('gemini: not installed or off there');
   if (copy) out.push(`after the review: node ${quote(script('lens-copy.mjs'))} --remove ${quote(copy)}`);
   out.push(...failed, ...again());
-  return { text: out.join('\n'), whole: remember, lens: true };
+  return { text: out.join('\n'), whole: remember, lens: true, risky: floor === 2 };
 }
 
 function secondReviewer() {
@@ -359,40 +367,118 @@ try {
   limit = { n: 1, free: `free memory not read: ${why(err)}` };
 }
 const second = secondReviewer();
+const runsSecond = !/^(none|skipped):/.test(second);
+const reported = [...new Set(o.reported ?? [])].map((text) => ({ text, id: text.split('@')[0], name: text.split('#')[0], head: text.split('@').at(-1) }));
+const heads = new Map(); // the head of each PR read, by its <worker>#<PR>
+const answers = new Map(); // why a --reported starts no second reviewer, by the same
+const notRead = (w, reason) => {
+  for (const x of reported) if (x.name === w.name && !answers.has(x.id)) answers.set(x.id, reason);
+};
 const done = {};
-const seen = new Set();
+const seen = new Map();
 const waiting = [];
+const blocks = []; // printed once the lenses of every PR are counted
+const seconds = []; // the second reviewers that want a place
 const skipped = [];
 let lenses = 0;
 for (const w of workers) {
   try {
     if (!w.worktree || !w.repoPath) {
       skipped.push(`${w.name} (no worktree recorded, so its PR was not read)`);
+      notRead(w, 'no worktree is recorded for its worker, so its PR was not read');
       continue;
     }
     const prs = openPrs(w);
     if (!prs.length) skipped.push(`${w.name} (no open PR)`);
     for (const pr of prs) {
       const key = `${pr.repo}#${pr.number}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (pr.draft) skipped.push(`${w.name} (draft #${pr.number})`);
-      else if (started[key] === pr.head && !again.has(w.name)) skipped.push(`${w.name} (#${pr.number} already started at ${pr.head})`);
-      else if (lenses >= limit.n) waiting.push(`${w.name} #${pr.number}`);
-      else {
-        const b = block(w, pr, second);
-        console.log(`${b.text}\n`);
+      const id = `${w.name}#${pr.number}`;
+      heads.set(id, pr.head);
+      if (seen.has(key)) {
+        answers.set(id, `its PR is listed under ${seen.get(key)}`);
+        continue;
+      }
+      seen.set(key, id);
+      const secondKey = `second ${key}`;
+      // What an earlier run kept for this very head: { head, risky, state: 'waiting' | 'reported' | 'listed' }.
+      let kept = started[secondKey]?.head === pr.head && !again.has(w.name) ? started[secondKey] : null;
+      if (kept && reported.some((x) => x.id === id && pr.head.startsWith(x.head))) {
+        started[key] = done[key] = pr.head;
+        if (kept.state === 'waiting') kept = done[secondKey] = { ...kept, state: 'reported' };
+      }
+      if (pr.draft) {
+        skipped.push(`${w.name} (draft #${pr.number})`);
+        answers.set(id, 'its PR is a draft');
+      } else if (started[key] === pr.head && !again.has(w.name)) {
+        if (runsSecond && kept && kept.state !== 'listed') {
+          const b = { text: `=== ${w.name}: PR #${pr.number} ${pr.repo}, its lens started earlier\nhead: ${pr.head}` };
+          blocks.push(b);
+          seconds.push({ b, key: secondKey, id, kept, file: join(PROMPT_DIR, `${checkName(w.name)}-${pr.head}.md`) });
+          continue;
+        }
+        skipped.push(`${w.name} (#${pr.number} already started at ${pr.head})`);
+        if (kept?.state === 'listed') answers.set(id, 'it was listed to start before');
+        else answers.set(id, runsSecond ? 'none was kept when its lens started: start it by hand if the diff needs one' : second);
+      } else if (lenses >= limit.n) {
+        waiting.push(`${w.name} #${pr.number}`);
+        answers.set(id, 'its lens is not listed in this run, for want of room');
+      } else {
+        const b = block(w, pr);
+        blocks.push(b);
+        answers.set(id, b.lens ? 'its lens is listed to start in this run' : 'this run starts no lens for it, as its block says');
         if (b.whole) done[key] = pr.head;
-        if (b.lens) lenses += 1;
+        if (b.lens) {
+          lenses += 1;
+          seconds.push({ b, key: secondKey, id, kept: kept?.state === 'listed' ? kept : { head: pr.head, risky: b.risky, state: 'waiting' } });
+        }
       }
     }
   } catch (err) {
-    console.log(`=== ${plain(w.name)}\nREAD FAILED: ${why(err)}\n`);
+    blocks.push({ text: `=== ${plain(w.name)}\nREAD FAILED: ${why(err)}` });
+    notRead(w, 'the PRs of its worker were not read: give it again');
   }
 }
 
-console.log(`start now, all in one message, before reading any diff: ${lenses} lens agent(s) and their gemini runs (${limit.free})`);
-if (waiting.length) console.log(`waiting for memory or load, run this again when a lens has reported: ${waiting.join(', ')}`);
+const SECOND = 'second reviewer (only at depth 2 in a riskiest row, never given the lens\'s findings or yours)';
+const held = [];
+let extra = 0;
+// First those whose lens has reported; in each group the word scan's risky ones first, kept from an earlier run or new.
+const rank = ({ kept }) => (kept.state === 'reported' ? 0 : 2) + (kept.risky ? 0 : 1);
+for (const q of seconds.sort((a, b) => rank(a) - rank(b))) {
+  if (!runsSecond) {
+    q.b.text += `\n${SECOND}: ${second}`;
+    continue;
+  }
+  if (q.kept.state === 'listed') { // its lens is listed again for a failed read, never the second reviewer
+    q.b.text += `\n${SECOND}: ${second}, listed to start before at this head`;
+    continue;
+  }
+  const told = q.kept.state === 'reported';
+  // Room for one is also what an unread memory or a busy load gives: never beside a lens that may still run.
+  const now = lenses + extra < limit.n && (told || limit.n >= 2);
+  done[q.key] = now ? { ...q.kept, state: 'listed' } : q.kept;
+  if (now) {
+    extra += 1;
+    q.b.text += `\n${SECOND}: ${second}, may start now ${told ? 'since its lens has reported' : 'beside the lens'}, on the lens's prompt file${q.file ? ` (${q.file})` : ''}`;
+    continue;
+  }
+  const tag = `${q.id}@${q.kept.head.slice(0, 12)}`;
+  held.push(told ? `${tag} (its lens has reported)` : tag);
+  const rerun = `run: node ${quote(fileURLToPath(import.meta.url))} --self ${quote(o.self)}`;
+  q.b.text += `\n${SECOND}: ${second}, must wait ${told ? `for room; when any reviewer has reported, a second reviewer too, ${rerun}` : `for this PR's lens; when that lens has reported, ${rerun} --reported ${quote(tag)}`}`;
+}
+for (const b of blocks) console.log(`${b.text}\n`);
+for (const x of reported) {
+  const head = heads.get(x.id);
+  const moved = head && !head.startsWith(x.head);
+  if (!moved && seconds.some((q) => q.id === x.id && q.kept.state === 'reported')) continue;
+  const none = workers.some((w) => w.name === x.name) ? `${x.name} has no open PR #${x.id.split('#')[1]}` : `no worker named ${x.name}`;
+  console.log(`--reported ${plain(x.text)} starts no second reviewer: ${plain(moved ? `its PR is now at ${head.slice(0, 12)}` : answers.get(x.id) ?? none)}`);
+}
+
+console.log(`start now, all in one message, before reading any diff: ${lenses} lens agent(s) and their gemini runs${extra ? `, then, where the diff shows depth 2 and a riskiest row, up to ${extra} second reviewer(s)` : ''} (${limit.free})`);
+if (waiting.length) console.log(`waiting for memory or load, run this again when any reviewer has reported, a second reviewer too: ${waiting.join(', ')}`);
+if (held.length) console.log(`second reviewers waiting, run this again when any reviewer has reported, a second reviewer too, with --reported <worker>#<PR>@<head> for each lens that has: ${held.join(', ')}`);
 if (skipped.length) console.log(`not listed: ${skipped.join('; ')}`);
 if (Object.keys(done).length) {
   try {

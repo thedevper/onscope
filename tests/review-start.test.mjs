@@ -19,9 +19,12 @@ function setup() {
   const remote = join(home, 'remote.git');
   for (const d of [data, bin]) mkdirSync(d, { recursive: true });
   writeFileSync(join(home, '.gitconfig'), `[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[url "${remote}"]\n\tinsteadOf = ${URL}\n`);
-  const machine = (name, load) => {
+  // `room`: the reviewer agents that fit at a floor of 0, half the memory being free; null is memory that cannot be read.
+  const machine = (name, load, room = 300) => {
     const file = join(home, `${name}.mjs`);
-    writeFileSync(file, `import os from 'node:os';\nimport { syncBuiltinESMExports } from 'node:module';\nos.loadavg = () => [${load}, ${load}, ${load}];\nos.cpus = () => Array(8).fill({});\nos.totalmem = () => 1e12;\nos.freemem = () => 5e11;\nsyncBuiltinESMExports();\n`);
+    const total = room === null ? 0 : (room + 0.5) * 3e9;
+    const sysctl = JSON.stringify(room === null ? { status: 1, stdout: '' } : { status: 0, stdout: '50\n' });
+    writeFileSync(file, `import os from 'node:os';\nimport cp from 'node:child_process';\nimport { syncBuiltinESMExports } from 'node:module';\nconst spawnSync = cp.spawnSync;\ncp.spawnSync = (cmd, ...rest) => (cmd === '/usr/sbin/sysctl' ? ${sysctl} : spawnSync(cmd, ...rest));\nos.loadavg = () => [${load}, ${load}, ${load}];\nos.cpus = () => Array(8).fill({});\nos.totalmem = () => ${total};\nos.freemem = () => ${total / 2};\nsyncBuiltinESMExports();\n`);
     return `--import=${pathToFileURL(file)}`;
   };
   writeFileSync(join(data, 'heavy-slots.json'), JSON.stringify({ holders: [], waiting: [], floor: 0 }));
@@ -91,7 +94,7 @@ test('every ready PR gets its block at once; a head is started once and a new he
   assert.ok(r.stdout.includes(`head: ${a.head}\n`));
   assert.match(r.stdout, /^depth: table: /m);
   assert.match(r.stdout, /^riskiest row: looks touched: guard or hook \(guard\.mjs\)/m);
-  assert.match(r.stdout, /second reviewer \(.*\): fable$/m);
+  assert.match(r.stdout, /^second reviewer \(.*\): fable, may start now /m);
   const file = promptOf(r.stdout, 'alpha');
   const text = readFileSync(file, 'utf8');
   for (const part of [`Head: ${a.head}`, 'the thread of alpha says so', `Worker's thread: ${thread}`, '"after":"wider"', 'guard-inputs.md', 'lens-copy.mjs', 'Is it tested?', 'Depth: at least 2']) assert.ok(text.includes(part), `${part}\n${text}`);
@@ -327,4 +330,324 @@ test('the prompt files and repo-states folders of a merged, closed or moved PR a
   assert.match(out, /^not cleaned up unread-/m);
   assert.equal(folders().length, 2);
   assert.equal(readdirSync(trashed).length, 4);
+});
+
+// The second reviewer's line in one PR's block.
+const secondOf = (out, name) => {
+  const block = out.split('\n\n').find((b) => b.includes(`=== ${name}: PR #`)) ?? '';
+  return /^second reviewer .*$/m.exec(block)?.[0] ?? '';
+};
+// What --reported takes for a PR's head as it is now.
+const at = (s, name, number) => `${name}#${number}@${s.prs[number].headRefOid.slice(0, 12)}`;
+const NOW = /: fable, may start now /;
+const WAIT = /: fable, must wait /;
+
+test('room for one: the second reviewer waits for its lens, and is listed once the lens has reported', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  const first = s.start().stdout;
+  assert.match(secondOf(first, 'alpha'), WAIT);
+  assert.match(secondOf(first, 'alpha'), /review-start\.mjs'? --self '?claude-opus-5-5'? --reported '?alpha#1@[0-9a-f]{12}'?$/);
+  assert.match(first, /^start now, .*: 1 lens agent\(s\) and their gemini runs \(/m);
+  assert.match(first, /^second reviewers waiting.*: alpha#1@[0-9a-f]{12}$/m);
+  const prompt = promptOf(first, 'alpha');
+  const text = readFileSync(prompt, 'utf8');
+
+  // A run for another reason, the lens still at work: room for one is no room beside it.
+  const between = s.start().stdout;
+  assert.match(secondOf(between, 'alpha'), WAIT);
+  assert.doesNotMatch(between, /^lens: /m);
+
+  const reported = s.start('--reported', at(s, 'alpha', 1)).stdout;
+  assert.match(secondOf(reported, 'alpha'), NOW);
+  assert.ok(reported.includes(prompt), 'the same prompt file as the lens');
+  assert.equal(readFileSync(prompt, 'utf8'), text, 'with nothing added to it');
+  assert.doesNotMatch(reported, /^lens: /m);
+  assert.doesNotMatch(reported, /starts no second reviewer/, 'no refusal beside a report that worked');
+
+  const after = s.start('--reported', at(s, 'alpha', 1)).stdout;
+  assert.equal(secondOf(after, 'alpha'), '', 'listed once');
+  assert.match(after, /^--reported alpha#1@[0-9a-f]{12} starts no second reviewer: it was listed to start before$/m);
+});
+
+test('room for two: the second reviewer may start beside the lens, and is not listed again', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('two', 1, 2);
+  const out = s.start().stdout;
+  assert.match(secondOf(out, 'alpha'), NOW);
+  assert.match(out, /^start now, .*: 1 lens agent\(s\) .*up to 1 second reviewer\(s\)/m);
+  assert.doesNotMatch(out, /^second reviewers waiting/m);
+  assert.doesNotMatch(s.start().stdout, /^===/m);
+});
+
+test('two PRs, room for two: both lenses go before any second reviewer', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.worker('beta', 2, { file: 'hook.mjs' });
+  s.env.NODE_OPTIONS = s.machine('two', 1, 2);
+  const out = s.start().stdout;
+  assert.match(out, /^start now, .*: 2 lens agent\(s\) and their gemini runs \(/m);
+  for (const name of ['alpha', 'beta']) assert.match(secondOf(out, name), WAIT);
+  assert.match(out, /^second reviewers waiting.*: alpha#1@[0-9a-f]{12}, beta#2@[0-9a-f]{12}$/m);
+});
+
+test('two PRs, room for three: one second reviewer starts, the PR whose diff looks risky first', () => {
+  const s = setup();
+  s.worker('alpha', 1);
+  s.worker('beta', 2, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('three', 1, 3);
+  const out = s.start().stdout;
+  assert.match(out, /^start now, .*: 2 lens agent\(s\) .*up to 1 second reviewer\(s\)/m);
+  assert.match(secondOf(out, 'beta'), NOW);
+  assert.match(secondOf(out, 'alpha'), WAIT);
+  assert.match(out, /^second reviewers waiting.*: alpha#1@[0-9a-f]{12}$/m);
+});
+
+test('a new lens goes before a second reviewer whose lens has reported', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.worker('beta', 2);
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  assert.match(s.start().stdout, /^waiting for memory or load, .*: beta #2$/m);
+  const out = s.start('--reported', at(s, 'alpha', 1)).stdout;
+  assert.match(out, /^=== beta: PR #2 .*\n(.+\n)*lens: /m);
+  assert.match(secondOf(out, 'alpha'), WAIT);
+  assert.match(secondOf(s.start('--reported', at(s, 'alpha', 1)).stdout, 'alpha'), NOW);
+});
+
+// A new commit on the worker's branch, pushed as its PR's head.
+const push = (s, name, tree, number) => {
+  writeFileSync(join(tree, 'guard.mjs'), `export const allow = ${JSON.stringify(s.git(tree, 'rev-parse', 'HEAD'))};\n`);
+  s.git(tree, 'commit', '-qam', 'next');
+  s.git(tree, 'push', '-q', 'origin', `feat/${name}`, `HEAD:refs/pull/${number}/head`);
+  s.prs[number].headRefOid = s.git(tree, 'rev-parse', 'HEAD');
+  s.save();
+};
+
+test('a lens reported while there was no room is remembered, until a new head or --again', () => {
+  const s = setup();
+  const a = s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.worker('beta', 2, { file: 'hook.mjs' });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  s.start();
+  const full = s.start('--reported', at(s, 'alpha', 1)).stdout;
+  assert.match(full, /^=== beta: PR #2 .*\n(.+\n)*lens: /m);
+  assert.match(secondOf(full, 'alpha'), /must wait for room/);
+  assert.match(full, /^second reviewers waiting.*: alpha#1@[0-9a-f]{12} \(its lens has reported\), beta#2@[0-9a-f]{12}$/m);
+  const later = s.start('--reported', at(s, 'beta', 2)).stdout;
+  assert.match(secondOf(later, 'alpha'), NOW, 'its report was given a run earlier');
+  assert.match(secondOf(later, 'beta'), /must wait for room/);
+  assert.match(secondOf(s.start().stdout, 'beta'), NOW);
+
+  for (const fresh of ['head', 'again']) {
+    const t = setup();
+    const x = t.worker('alpha', 1, { file: 'guard.mjs' });
+    t.worker('beta', 2, { file: 'hook.mjs' });
+    t.env.NODE_OPTIONS = t.machine('one', 1, 1);
+    t.start();
+    t.start('--reported', at(t, 'alpha', 1));
+    if (fresh === 'head') push(t, 'alpha', x.tree, 1);
+    const out = t.start(...(fresh === 'again' ? ['--again', 'alpha'] : [])).stdout;
+    assert.match(out, /^=== alpha: PR #1 .*\n(.+\n)*lens: /m, fresh);
+    assert.match(secondOf(out, 'alpha'), /must wait for this PR's lens/, fresh);
+    assert.match(secondOf(t.start().stdout, 'alpha'), WAIT, fresh);
+  }
+});
+
+test('a head that is not remembered still gives its second reviewer a place once its lens has reported', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  renameSync(join(s.home, 'alpha.md'), join(s.home, 'gone.md'));
+  const first = s.start().stdout;
+  assert.match(first, /^not remembered/m);
+  assert.match(secondOf(first, 'alpha'), WAIT);
+  assert.match(s.start().stdout, /^lens: /m, 'listed again while nothing reported');
+  const out = s.start('--reported', at(s, 'alpha', 1)).stdout;
+  assert.match(secondOf(out, 'alpha'), NOW);
+  assert.doesNotMatch(out, /^lens: /m);
+  assert.doesNotMatch(s.start().stdout, /^===/m);
+});
+
+test('--again starts the lens anew, so a report given with it counts for nothing', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  renameSync(join(s.home, 'alpha.md'), join(s.home, 'gone.md'));
+  s.start();
+  const out = s.start('--again', 'alpha', '--reported', at(s, 'alpha', 1)).stdout;
+  assert.match(out, /^lens: /m);
+  assert.match(secondOf(out, 'alpha'), WAIT);
+  assert.match(out, /^--reported alpha#1@[0-9a-f]{12} starts no second reviewer: its lens is listed to start in this run$/m);
+  assert.match(s.start().stdout, /^lens: /m, 'its failed read is still tried again');
+});
+
+test('of the PRs whose lens has not reported, one that looks risky goes first, kept or new', () => {
+  for (const [alpha, beta, first] of [['app.mjs', 'guard.mjs', 'beta'], ['guard.mjs', 'app.mjs', 'alpha'], ['guard.mjs', 'hook.mjs', 'alpha']]) {
+    const s = setup();
+    s.worker('alpha', 1, { file: alpha });
+    s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+    assert.match(secondOf(s.start().stdout, 'alpha'), WAIT);
+    s.worker('beta', 2, { file: beta });
+    s.env.NODE_OPTIONS = s.machine('two', 1, 2);
+    const out = s.start().stdout;
+    for (const name of ['alpha', 'beta']) assert.match(secondOf(out, name), name === first ? NOW : WAIT, `${alpha} ${beta} ${name}`);
+  }
+});
+
+test('a --reported that names no waiting second reviewer is refused or answered with its true reason', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.worker('beta', 2, { file: 'hook.mjs' });
+  s.worker('gamma', 3, { draft: true });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  for (const bad of ['alpha', 'alpha #1', '', 'alpha#', '#1', 'alpha#0', 'alpha#1', 'alpha#1@', 'alpha#1@abc', 'alpha#1@main', 'alpha#0@abcdef1', 'alpha#1@abcdef1 ']) {
+    const r = s.start('--reported', bad);
+    assert.equal(r.code, 2, JSON.stringify(bad));
+    assert.ok(r.stderr.includes(`--reported ${JSON.stringify(bad)} is not <worker>#<PR>@<head>`), r.stderr);
+    assert.equal(r.stdout, '');
+  }
+  const answer = (id) => new RegExp(`^--reported ${id} starts no second reviewer: (.*)$`, 'm').exec(s.start('--reported', id).stdout)?.[1];
+  assert.match(answer(at(s, 'beta', 2)), /its lens is not listed in this run, for want of room/);
+  assert.match(answer('nobody#1@abcdef1'), /no worker named nobody/);
+  assert.match(answer('alpha#2@abcdef1'), /alpha has no open PR #2/);
+  assert.match(answer(at(s, 'gamma', 3)), /draft/);
+  s.env.ONSCOPE_SECOND_REVIEWER = 'off';
+  assert.match(answer(at(s, 'alpha', 1)), /^none: ONSCOPE_SECOND_REVIEWER is off$/);
+  delete s.env.ONSCOPE_SECOND_REVIEWER;
+  assert.match(secondOf(s.start().stdout, 'alpha'), NOW, 'the report given while it was off is kept');
+});
+
+test('with every lens reported, the waiting lines name any reviewer as the time to run it again', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.worker('beta', 2, { file: 'hook.mjs' });
+  s.env.NODE_OPTIONS = s.machine('two', 1, 2);
+  s.start();
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  const out = s.start('--reported', at(s, 'alpha', 1), '--reported', at(s, 'beta', 2)).stdout;
+  assert.match(secondOf(out, 'alpha'), NOW);
+  assert.match(secondOf(out, 'beta'), /must wait for room; when any reviewer has reported, a second reviewer too, run: /);
+  assert.match(out, /^second reviewers waiting, run this again when any reviewer has reported, a second reviewer too, .*: beta#2@/m);
+  assert.doesNotMatch(out, /another lens/);
+  assert.match(secondOf(s.start().stdout, 'beta'), NOW, 'the run after it needs no lens to have reported');
+});
+
+test('a report of an old head starts nothing at a new one', () => {
+  const s = setup();
+  const a = s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  s.start();
+  const old = at(s, 'alpha', 1);
+  push(s, 'alpha', a.tree, 1);
+  s.start();
+  const out = s.start('--reported', old).stdout;
+  assert.match(secondOf(out, 'alpha'), WAIT);
+  assert.ok(out.includes(`--reported ${old} starts no second reviewer: its PR is now at ${s.prs[1].headRefOid.slice(0, 12)}\n`), out);
+  assert.match(secondOf(s.start().stdout, 'alpha'), WAIT, 'and it is not remembered');
+  assert.match(secondOf(s.start('--reported', `alpha#1@${s.prs[1].headRefOid}`).stdout, 'alpha'), NOW, 'the full head id is taken too');
+});
+
+test('a --reported whose PR was not read, or is another worker\'s, says so', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.workers.push({ ...s.workers[0], name: 'twin' }, { name: 'bare' }, { ...s.workers[0], name: 'lost', worktree: join(s.home, 'nowhere') });
+  s.save();
+  const id = at(s, 'alpha', 1).slice('alpha'.length);
+  const out = s.start(...['twin', 'bare', 'lost'].flatMap((name) => ['--reported', `${name}${id}`])).stdout;
+  const said = (name) => new RegExp(`^--reported ${name}${id} starts no second reviewer: (.*)$`, 'm').exec(out)?.[1];
+  assert.equal(said('twin'), 'its PR is listed under alpha#1');
+  assert.equal(said('bare'), 'no worktree is recorded for its worker, so its PR was not read');
+  assert.equal(said('lost'), 'the PRs of its worker were not read: give it again');
+});
+
+test('--again with no room says the lens is not listed in this run, never that it was not listed yet', () => {
+  const s = setup();
+  s.worker('beta', 2, { file: 'hook.mjs' });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  s.start();
+  s.worker('alpha', 1);
+  s.workers.reverse();
+  s.save();
+  const out = s.start('--again', 'beta', '--reported', at(s, 'beta', 2)).stdout;
+  assert.match(out, /^waiting for memory or load, .*: beta #2$/m);
+  assert.match(out, /^--reported beta#2@\w+ starts no second reviewer: its lens is not listed in this run, for want of room$/m);
+});
+
+test('a second reviewer said to start is not listed twice when its head is not remembered', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('two', 1, 2);
+  renameSync(join(s.data, 'domains', 'd', 'threads', 'alpha.md'), join(s.home, 'gone.md'));
+  assert.match(secondOf(s.start().stdout, 'alpha'), NOW);
+  for (let i = 0; i < 2; i += 1) {
+    const out = s.start().stdout;
+    assert.match(out, /^lens: /m, 'the failed read is tried again');
+    assert.match(secondOf(out, 'alpha'), /: fable, listed to start before at this head$/);
+    assert.match(out, /^start now, .*: 1 lens agent\(s\) and their gemini runs \(/m);
+  }
+  assert.match(secondOf(s.start('--again', 'alpha').stdout, 'alpha'), NOW);
+});
+
+test('a second reviewer whose lens has reported goes before a risky one whose lens has not', () => {
+  const s = setup();
+  s.worker('alpha', 1);
+  s.worker('beta', 2, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('two', 1, 2);
+  s.start();
+  s.worker('gamma', 3);
+  const out = s.start('--reported', at(s, 'alpha', 1)).stdout;
+  assert.match(out, /^=== gamma: PR #3 .*\n(.+\n)*lens: /m);
+  assert.match(secondOf(out, 'alpha'), NOW);
+  assert.match(secondOf(out, 'beta'), WAIT);
+});
+
+test('unknown free memory or a busy machine keeps the serial order', () => {
+  for (const [name, load, room] of [['unknown', 1, null], ['busy', 40, 300]]) {
+    const s = setup();
+    s.worker('alpha', 1, { file: 'guard.mjs' });
+    s.env.NODE_OPTIONS = s.machine(name, load, room);
+    const out = s.start().stdout;
+    if (room === null) assert.match(out, /free memory unknown/);
+    assert.match(secondOf(out, 'alpha'), WAIT, name);
+    assert.match(secondOf(s.start().stdout, 'alpha'), WAIT, name);
+    assert.match(secondOf(s.start('--reported', at(s, 'alpha', 1)).stdout, 'alpha'), NOW, name);
+  }
+});
+
+test('a second reviewer that is off takes no place and waits for nothing', () => {
+  const s = setup();
+  s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  s.env.ONSCOPE_SECOND_REVIEWER = 'off';
+  const out = s.start().stdout;
+  assert.match(secondOf(out, 'alpha'), /: none: ONSCOPE_SECOND_REVIEWER is off$/);
+  assert.doesNotMatch(out, /^second reviewers waiting/m);
+  assert.doesNotMatch(s.start().stdout, /^===/m);
+});
+
+test('a new head drops the second reviewer that waited on the old one', () => {
+  const s = setup();
+  const a = s.worker('alpha', 1, { file: 'guard.mjs' });
+  s.env.NODE_OPTIONS = s.machine('one', 1, 1);
+  s.start();
+  writeFileSync(join(a.tree, 'guard.mjs'), 'export const allow = true;\n');
+  s.git(a.tree, 'commit', '-qam', 'next');
+  s.git(a.tree, 'push', '-q', 'origin', 'feat/alpha', 'HEAD:refs/pull/1/head');
+  s.prs[1].headRefOid = s.git(a.tree, 'rev-parse', 'HEAD');
+  s.save();
+  const out = s.start('--reported', at(s, 'alpha', 1)).stdout;
+  assert.match(out, /^lens: /m);
+  assert.match(secondOf(out, 'alpha'), WAIT, 'the old head\'s lens is not this one\'s');
+});
+
+test('the script, master-review.md and the review skill give one rule for when the second reviewer starts', () => {
+  const RULE = 'beside the first lens when `review-start.mjs` says it may start now, else after that lens has reported';
+  for (const file of [SCRIPT, 'skills/review/references/master-review.md', 'skills/review/SKILL.md']) {
+    const text = readFileSync(new globalThis.URL(`../${file}`, import.meta.url), 'utf8').replace(/\n\/\/ /g, ' ');
+    assert.ok(text.includes(RULE), file);
+    assert.doesNotMatch(text, /never beside it|once the first lens has ended/, file);
+  }
 });
