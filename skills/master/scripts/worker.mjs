@@ -7,6 +7,9 @@
 //                                       (its onscope-role.json, lib/role.mjs) go into the brief
 //                                       --model: the worker's model, kept in its entry (#956: sonnet by default; none,
 //                                       the master's own, only for the riskiest rows, SKILL.md Start workers)
+//                   [--qa-for <worker> | --no-qa <reason>]
+//                                       #1400: ties a --role qa start to its implementer, or says why a change a user can
+//                                       exercise has none (also --pr <worker> --no-qa <reason>); never refuses a start
 //                   [--priority high|normal|low] [--now]
 //                                       a start with too little free memory or too much CPU load waits in the start
 //                                       queue and starts by itself (lib/start-gate.mjs); --now starts it at once
@@ -150,10 +153,12 @@ import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MI
 import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, noSince, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, mergeUntil, yesEnds, ownersLast, releaseOrder, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter, saidByOwner, SHIP, goVoid, sameRepo, sameTask, approves, allYes, leavesYes, mergeAsk, saysNo, yesCarries } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { addedLines, askTask, beyondYes, datedBack, holdTask, isAbout, isAnswer, joinTask, laterAnswer, landTask, prsIn, putBack, READY_FILE, startTask, voidRow, wordOn, SHIP_DAYS, SHIP_MS, SHIP_YES, shipOrder, shipQuestion, takesShipBack } from './lib/ship.mjs';
+import { expectedTime } from './lib/job-time.mjs';
+import { freshQaEnv, qaPrLine, qaStartLine, queuedQa, takeFreshQa, withoutQaLink, withQaLinks } from './lib/qa.mjs';
 import { addJob, claimJob, claimOver, closeJob, closeJobsOf, jobsOf, listText, mergeSeen, oneLine, prWaits, readJobs, readWorld } from './lib/jobs.mjs';
 import { samePr, setTeammateRows, TEAMMATE_FILE, teammateRows, teammateView } from './lib/teammate.mjs';
 import { ledgerLine, remoteOf, writeLedger } from './lib/work-ledger.mjs';
-import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, queuedStart, releaseStarts, resumeQueue, startsOf, unqueue } from './lib/start-gate.mjs';
+import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, queuedStart, queueFile, releaseStarts, resumeQueue, startsOf, unqueue } from './lib/start-gate.mjs';
 import { gone as goneSessions, hadText, knownIds, newestAsks, orderRefusal, refusal, settle, takeOver, takeOwnLate, writeRecord } from './lib/takeover.mjs';
 import { familyOf, processes, sortLeftovers, startedBefore, stopLeftovers } from './lib/leftovers.mjs';
 import { proposalLine, proposeTier, tierOf, tierRefusal, TIERS } from './lib/model-tier.mjs';
@@ -216,6 +221,7 @@ const SELF = realpathSync.native(fileURLToPath(import.meta.url));
 const MAP = join(ROOT, 'skills', 'map', 'scripts', 'map.mjs');
 const HOME = real(home());
 const CWD = real(process.cwd());
+const freshQa = takeFreshQa(process.env); // #1400: what --fresh hands the start it runs
 const settingsFile = join(D, 'master-settings.json');
 // What the master settings and the master's commands name: copies of shim.mjs in D/bin, which run the installed
 // onscope's worker.mjs and map.mjs at call time, so neither the file nor the commands name a version. The data
@@ -502,8 +508,8 @@ try {
     args: process.argv.slice(2).map((a, i, all) => (a === '--takeover' && (all[i + 1] === undefined || all[i + 1].startsWith('-')) ? '--takeover=' : a)),
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }], ['jobs', { type: 'boolean' }]]),
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover', 'qa-for'].map((k) => [k, { type: 'string' }])
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }], ['jobs', { type: 'boolean' }], ['no-qa', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -627,7 +633,14 @@ if (o.send !== undefined && (o.go === undefined || o.tag !== undefined)) fail('-
 if (o.send !== undefined && (!o.send.trim() || /[<>\p{C}\p{Zl}\p{Zp}]/u.test(o.send))) fail('--send takes the merge rule the go line names, in one line, as in --send "the repo\'s own rule: squash merge": nothing was changed');
 if (o.seen !== undefined && (o.go === undefined || o.tag !== undefined || ![undefined, SHIP].includes(o.deploys) || !o.seen.trim() || /\p{C}/u.test(o.seen) || o.seen.length > 500)) fail('--seen goes only with --go <worker> <reviewed head> --deploys ship, and says in one line of up to 500 characters why each thing it showed is inside what the owner was told: nothing was changed');
 if (o.kind !== undefined && (o.report === undefined || !KINDS.includes(o.kind))) fail(`--kind goes only with --report, and is one of ${KINDS.join(', ')}: nothing was sent`);
-for (const k of ['pr', 'land']) if (o[k] !== undefined) alone(k, `--${k} takes only the worker name`);
+// #1400: --no-qa takes its one-line reason as the word after it, at a start, --adopt or --pr, checked as --why is. A leading
+// - would read as an option in the start --fresh prints, so every one is cut.
+if (o['no-qa'] && shapeOf(positionals[0] ?? '')) fail(`--no-qa holds ${shapeOf(positionals[0])}: give the reason without it`);
+const noQa = o['no-qa'] ? oneLine(stripPrivate(positionals[0] ?? '')).replace(/^[-\s]+/, '').slice(0, 300) : '';
+if (o['no-qa'] && !noQa) fail('--no-qa takes a one-line reason as the word after it: nothing was changed');
+if (o['no-qa'] && o.pr === undefined && (o.name === undefined || o.bind !== undefined)) fail('--no-qa "<reason>" goes on a start, --adopt or --pr <worker>: nothing was changed');
+if (o['qa-for'] !== undefined && (o.name === undefined || o.bind !== undefined)) fail('--qa-for <worker> goes on the start of a --role qa worker: nothing was changed');
+for (const k of ['pr', 'land']) if (o[k] !== undefined && !(k === 'pr' && o['no-qa'] && positionals.length === 1 && Object.keys(o).every((x) => o[x] === undefined || x === 'pr' || x === 'no-qa'))) alone(k, `--${k} takes only the worker name`);
 if (o.deploys !== undefined && o.go === undefined) fail('--deploys goes only with --go <worker> <reviewed head>: nothing was changed');
 // #864, the master's review of #903: --go with --scope was dropped (the --scope run exits before --go is read).
 if (o.go !== undefined) {
@@ -663,7 +676,7 @@ if (o.sweep || o.deps) {
   process.exit(0);
 }
 // Only --wake, --ask, --approve, --approved, --go, --report and --missed-done take words that are no option's value.
-if (positionals.length && !shipCmd && !jobCmd && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>" and --missed-done <worker> <id> take one`);
+if (positionals.length && !shipCmd && !jobCmd && !(o['no-qa'] && positionals.length === 1) && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>" and --missed-done <worker> <id> take one`);
 // #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
 const boxCmds = ['inbox', 'report', 'nudge', 'missed-done'].filter((k) => o[k] !== undefined);
 if (boxCmds.length) {
@@ -1910,9 +1923,9 @@ function startArgs(w, destination) {
   const lead = olds.length && olds.length === surfaces.length ? olds : [w.role];
   // #1167: a start needs --model; an entry started before that has none and ran on Claude Code's default model, which
   // `--model default` keeps.
-  const given = [['--repo', w.repoPath], ['--name', w.name], ['--domain', w.domain], ['--thread', w.thread], ['--destination', destination], ['--type', w.type], ['--owns', w.owns], ['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', w.model || 'default'], ['--keep-tools', w.keepTools], ['--master', w.master], ['--why', w.why]];
+  const given = [['--repo', w.repoPath], ['--name', w.name], ['--domain', w.domain], ['--thread', w.thread], ['--destination', destination], ['--type', w.type], ['--owns', w.owns], ['--parent', w.parent], ['--shares', w.shares], ['--check', w.check], ['--out-of-scope', w.outOfScope], ['--role', w.role && [...lead, ...(w.helpers ?? [])].join(',')], ['--model', w.model || 'default'], ['--keep-tools', w.keepTools], ['--master', w.master], ['--why', w.why], ['--qa-for', w.qaFor]];
   // --flag=value: a value starting with - (a destination "- refunds …") is no option to parseArgs then.
-  return given.flatMap(([f, v]) => (v ? [`${f}=${v}`] : []));
+  return [...given.flatMap(([f, v]) => (v ? [`${f}=${v}`] : [])), ...(w.noQa ? ['--no-qa', w.noQa] : [])];
 }
 async function fresh(name) {
   const reg = readRegistry().workers ?? [];
@@ -1992,7 +2005,9 @@ async function fresh(name) {
   mark(undefined);
   // #1048: the session it leaves, named before --end (the pane may move its last live id once a new one starts).
   const left = s?.sessionId ?? lastLive(lastLiveIds(), w) ?? w.session;
-  const child = (a, ms) => spawnSync(process.execPath, [SELF, ...a], { encoding: 'utf8', env: process.env, cwd: CWD, timeout: ms, maxBuffer: 10e6 });
+  const child = (a, ms) => spawnSync(process.execPath, [SELF, ...a], { encoding: 'utf8', env: { ...process.env, ...freshQaEnv(w) }, cwd: CWD, timeout: ms, maxBuffer: 10e6 });
+  // #1400: a start by hand does not know the QA workers its entry had, so a failure names them.
+  const hadQa = w.qa?.length ? `. Its QA workers were ${w.qa.join(', ')}` : '';
   // Each child's stdout, and its stderr (--end's "stop … by hand" warnings), passed on whether it worked or not.
   const pass = (r) => {
     writeAll(r.stdout ?? '');
@@ -2004,13 +2019,13 @@ async function fresh(name) {
   if (end.status !== 0) {
     const stays = (readRegistry().workers ?? []).some((x) => x.name === name);
     if (stays && w.reported) mark(w.reported);
-    fail(stays ? `${name} was not restarted: --end ${name} failed (${firstLine(end)}); it stays registered` : `${name} was not restarted: --end ${name} did not finish (${firstLine(end) || `exit ${end.status ?? end.signal}`}) but removed it from the registry; start it with: node ${WORKER_SH} ${args.map(quote).join(' ')}`);
+    fail(stays ? `${name} was not restarted: --end ${name} failed (${firstLine(end)}); it stays registered` : `${name} was not restarted: --end ${name} did not finish (${firstLine(end) || `exit ${end.status ?? end.signal}`}) but removed it from the registry${hadQa}; start it with: node ${WORKER_SH} ${args.map(quote).join(' ')}`);
   }
   // #1048: logged once its session ended, so a start again that fails still counts the restart (its transcript stays).
   await logNumbers([{ w, event: 'fresh', session: left }]);
   const again = child(args, 600e3);
   pass(again);
-  if (again.status !== 0) fail(`${name} was ended, but its start again failed (${firstLine(again)}). Its worktree and branch stay; start it with: node ${WORKER_SH} ${args.map(quote).join(' ')}`);
+  if (again.status !== 0) fail(`${name} was ended, but its start again failed (${firstLine(again)}). Its worktree and branch stay${hadQa}; start it with: node ${WORKER_SH} ${args.map(quote).join(' ')}`);
   writeAll(`restarted ${name} fresh: a new session on its handoff in ${w.thread}\n`);
   process.exit(0);
 }
@@ -2229,7 +2244,9 @@ const plain = (s) => String(s).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ').trim();
 // not be read said as failed, never as none. It ends with --inbox master's own read, so the reports come with it. It
 // decides nothing: the review and --go's own checks stay as they are.
 async function prBlock(name) {
-  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  if (noQa) updateRegistry((ws) => ws.map((x) => (x.name === name ? { ...x, noQa } : x)));
+  const workers = readRegistry().workers ?? [];
+  const w = workers.find((x) => x.name === name);
   if (!w) fail(`no worker named ${name}`);
   if (!w.worktree || !existsSync(w.worktree)) fail(`${name} has no worktree to read its branch in`);
   const say = (what, read) => {
@@ -2297,6 +2314,11 @@ async function prBlock(name) {
       if (d.status !== 0) throw new Error((d.stderr || d.stdout || `depth.mjs exit ${d.status}`).trim());
       return d.stdout.trim();
     });
+  }
+  try {
+    process.stdout.write(`${plain(qaPrLine(w, workers, queuedQa(queueEntries())))}\n`);
+  } catch (err) {
+    process.stdout.write(`QA: the start queue could not be read (${firstWords(err)})\n`);
   }
   const skipped = skippedRoles(w).trim();
   if (skipped) process.stdout.write(`${skipped}\n`);
@@ -2723,7 +2745,7 @@ function shipFits(w, ship, { head, into, pr, github }) {
 }
 // What the ready list keeps of a held worker's entry, which ends with it, so --ship can print the start that brings it back (startArgs).
 const startOf = (w) => ({
-  ...Object.fromEntries(['name', 'repoPath', 'thread', 'parent', 'owns', 'shares', 'check', 'outOfScope', 'role', 'surfaces', 'helpers', 'model', 'why', 'keepTools'].map((k) => [k, w[k]])),
+  ...Object.fromEntries(['name', 'repoPath', 'thread', 'parent', 'owns', 'shares', 'check', 'outOfScope', 'role', 'surfaces', 'helpers', 'model', 'why', 'keepTools', 'noQa', 'qaFor', 'qa'].map((k) => [k, w[k]])),
   domain: (typeof w.thread === 'string' && frontmatter(threadText(w.thread)).domain) || /^\*\*Domain:\*\* (.+)$/m.exec(quiet(() => readFileSync(w.brief, 'utf8'), ''))?.[1].trim(),
   type: /^(feat|fix|hotfix|release|chore)\//.exec(w.branch ?? '')?.[1],
 });
@@ -2887,6 +2909,41 @@ function workerLeft(job, workers) {
   } catch (err) {
     return `. Whether its worker ${job.worker} still waits to start could not be read (${firstWords(err)})`;
   }
+}
+// #1400: what a new entry keeps of --no-qa and --qa-for (only a QA worker is tied to another).
+let qaUnread = '';
+function qaKept() {
+  let qa = freshQa;
+  try {
+    qa = [...new Set([...freshQa, ...heldQa()])];
+  } catch (err) {
+    qaUnread = ` The QA record kept for ${o.name} could not be read (${firstWords(err)}).`;
+  }
+  return { ...(qa.length ? { qa } : {}), ...(noQa ? { noQa } : {}), ...(o['qa-for'] !== undefined && role && renamedRole(role.role).role === 'qa' ? { qaFor: o['qa-for'].trim() } : {}) };
+}
+// The starts that wait, read strictly: a queue that cannot be read is never read as none.
+const queueEntries = () => (existsSync(queueFile()) ? (readJson(queueFile())?.entries ?? []) : []);
+// The QA workers a held PR's row (--teammate, --hold) kept for this name while it had no entry. The start that brings it
+// back takes them up again.
+function heldQa() {
+  const rows = [...teammateRows(D), ...ready().map((t) => t.ready).filter(Boolean)];
+  return rows.flatMap((r) => (r.start?.name === o.name && r.start.repoPath === repo ? (r.start.qa ?? []) : []));
+}
+// The QA line and the expected time of a start, each read apart. The worker runs by now, so a file that cannot be read is
+// said, never a stop.
+function qaTimeLine(entry) {
+  const read = (what, line) => {
+    try {
+      return line();
+    } catch (err) {
+      return ` ${what} could not be read (${firstWords(err)}).`;
+    }
+  };
+  const workers = () => readRegistry().workers ?? [];
+  const queued = [];
+  const unread = read('The start queue', () => (queued.push(...queuedQa(queueEntries())), ''));
+  const qa = read('The QA line', () => qaStartLine(workers().find((x) => x.name === entry.name && x.repoPath === entry.repoPath) ?? entry, workers(), o['qa-for'], queued));
+  return `${qaUnread}${unread}${qa}${read('The expected time', () => expectedTime(readJobs(D), repo))}`;
 }
 // What a start prints of its job, once its worker is registered or queued. With no --job, an open job under that name is taken
 // up, and said. The worker runs by now, so nothing here fails the start.
@@ -4640,7 +4697,7 @@ const startOpts = { settings: workerSettings, name: o.name, model: o.model, prom
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs(startOpts), { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), proposed: o.tier.tier, ...(o.why ? { why: o.why } : {}), ...(startForms().length ? { judgeForms: startForms() } : {}), ...(keepWhy ? (o['keep-tools']?.trim() ? { keepTools: keepWhy } : {}) : { toolsOff: true }) };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), proposed: o.tier.tier, ...(o.why ? { why: o.why } : {}), ...qaKept(), ...(startForms().length ? { judgeForms: startForms() } : {}), ...(keepWhy ? (o['keep-tools']?.trim() ? { keepTools: keepWhy } : {}) : { toolsOff: true }) };
 if (o.harness) Object.assign(entry, { kind: 'headless', harness: o.harness, run: randomUUID(), state: 'running' });
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
@@ -5139,7 +5196,7 @@ async function adopt(s) {
   if (existsSync(tree)) fail(`${tree} already exists: nothing adopted. Adopt it under another --name, or ask the owner about that folder`);
   const adoptIn = `your own git worktree ${tree} of ${repo}, made when the master adopted the owner's own open session ${who} as this worker. That session opened in the owner's checkout ${top}: never edit, commit, stash or switch branches there. Enter your worktree first (the EnterWorktree tool with path ${tree}) and work only in it. ${WORKTREE_GUARD(repo)}`;
   let { fill, peers, brief, briefFile, fitted } = briefFor(adoptIn, 'adopted');
-  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}) };
+  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...qaKept() };
   const to = sendTo(s);
   // Before the name is reserved: a fetch cut off (a timeout, a killed Bash) leaves no entry behind.
   let base;
@@ -5177,7 +5234,7 @@ async function adopt(s) {
   let reserved = false;
   let bound = false;
   const drop = () => {
-    if (reserved && !bound) updateRegistry((ws) => ws.filter((w) => !(w.name === o.name && w.started === entry.started)));
+    if (reserved && !bound) updateRegistry((ws) => withoutQaLink(ws.filter((w) => !(w.name === o.name && w.started === entry.started)), entry));
   };
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(sig, () => {
@@ -5195,7 +5252,7 @@ async function adopt(s) {
       if (w) throw new Error(`session ${s.sessionId} is already worker ${w.name}`);
       const h = holderOf(o.thread, undefined, ws, s.sessionId);
       if (h) throw new Error(held(o.thread, h, startWay(o.thread, o.name)));
-      return [...ws, entry];
+      return withQaLinks(ws, entry);
   });
     reserved = true;
   } catch (err) {
@@ -5225,7 +5282,7 @@ async function adopt(s) {
   keepOrder();
   const asks = takeAsks(entry, [o.branch], true);
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${jobLine()}${base.note}${deps}`);
+  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${qaTimeLine(entry)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${jobLine()}${base.note}${deps}`);
   process.exit(0);
 }
 
@@ -5259,7 +5316,7 @@ function linkParent() {
 let reserved = false;
 let bound = false;
 const drop = () => {
-  if (reserved && !bound) updateRegistry((ws) => ws.filter((w) => !(w.name === o.name && w.started === entry.started)));
+  if (reserved && !bound) updateRegistry((ws) => withoutQaLink(ws.filter((w) => !(w.name === o.name && w.started === entry.started)), entry));
 };
 // Stopped while it waits for the session (a tool timeout, Ctrl-C): the entry goes too, never left with
 // session null (owner 2026-11-03).
@@ -5278,7 +5335,7 @@ try {
     // Checked again under the registry lock: two starts on one thread at once both passed the check above.
     const h = holderOf(o.thread, undefined, ws);
     if (h) throw new Error(held(o.thread, h, startWay(o.thread, o.name)));
-    return [...ws, entry];
+    return withQaLinks(ws, entry);
   });
   reserved = true;
   // Peers read again under the reservation: of two starts in one repo at once, the later one names the earlier.
@@ -5336,7 +5393,7 @@ try {
     bound = true;
     keepOrder();
     set({ supervisor });
-    process.stdout.write(`started ${o.name} on ${o.harness} (supervisor pid ${supervisor.pid}), one headless run of at most 20 min${o.check ? ', then its check and, when that fails, one more of each (about 80 min at most),' : ''} in its own worktree ${tree}. It takes no message; its report comes to the master's inbox when it ends, and a clean run's branch ${o.branch} is pushed. --end ${o.name} stops it.${await tellPeers(peers, o.name)}${branchNote}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
+    process.stdout.write(`started ${o.name} on ${o.harness} (supervisor pid ${supervisor.pid}), one headless run of at most 20 min${o.check ? ', then its check and, when that fails, one more of each (about 80 min at most),' : ''} in its own worktree ${tree}. It takes no message; its report comes to the master's inbox when it ends, and a clean run's branch ${o.branch} is pushed. --end ${o.name} stops it.${qaTimeLine(entry)}${await tellPeers(peers, o.name)}${branchNote}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
     process.exit(0);
   }
   const runStart = Date.now();
@@ -5366,7 +5423,7 @@ try {
   }
   const linked = o.parent ? linkParent() : '';
   process.stdout.write(`${proposalLine(o.tier)}; started on ${o.model}${o.why ? `, why: ${o.why}` : ''}\n`);
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}${asks.said}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${qaTimeLine(entry)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}${asks.said}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
 } catch (err) {
   try {
     drop();

@@ -7,9 +7,10 @@ import { boxOf, boxOfName, dropSession, foldMaster, inboxFile, MASTER_BOX, messa
 import { withLock } from '../scripts/lib/lock.mjs';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
 import { claudeHeadless, grantRefusal, INTERACTIVE_ENTRY, namedWorkers, sessionBox, sessionMaster, sessionRecordFile, sessionRefusal, WORKER_OWN, WORKER_READS, WORKER_TEXTS } from '../scripts/lib/master.mjs';
+import { freshQaEnv, needsQa, takeFreshQa } from '../skills/master/scripts/lib/qa.mjs';
 import { questionId } from '../skills/master/scripts/lib/approve.mjs';
 import { contextOf, ROOT, run, tempDir } from './helpers.mjs';
-import { adopt, BASE, gitIn, listAgents, ownSession, PUSH_Q, realTree, run as masterRun, setup as fixture, threadFile, withOrigin, workers as registered } from './lib/worker-fixture.mjs';
+import { adopt, BASE, gitIn, listAgents, ownSession, PUSH_Q, realTree, run as masterRun, setup as fixture, start, threadFile, withOrigin, workers as registered } from './lib/worker-fixture.mjs';
 
 // docs/design/any-session.md, PR 1: an interactive session hands work to workers through its own record,
 // D/masters/<session id>.json, written by worker.mjs --session-master.
@@ -268,7 +269,7 @@ const OPTIONS = /\[('[a-z-]+'(?:, '[a-z-]+')*)\]\.map\(\(k\) => \[k, \{ type: 's
 const NAMES_A_WORKER = {
   name: ['--repo', '/r', '--domain', 'demo'], adopt: ['--name', 'zz', '--domain', 'demo'], bind: ['--adopt', 'feed0009-0000-4000-8000-000000000009'], end: [], reported: [], scope: ['--owns', 'src/**'], rebrief: [], rethread: ['--thread', 'other'],
   wake: ['hi'], ask: ['[อนุมัติ] run it? [run | wait]'], approve: ['a-12345678', 'allow'], approved: ['a-12345678'], go: ['abc1234', '--deploys', 'no'], inbox: [], report: ['a report'], nudge: [], pr: [], land: [], fresh: [], 'missed-done': ['1763300000000-4242'],
-  'after-merge': [], 'ship-ask': ['adds a button'], hold: [], teammate: [], unqueue: [], worker: ['--job', 'j1'],
+  'after-merge': [], 'ship-ask': ['adds a button'], hold: [], teammate: [], unqueue: [], worker: ['--job', 'j1'], 'qa-for': ['--repo', '/r', '--domain', 'demo', '--name', 'zz'],
 };
 test('every worker.mjs option is classed: a read, other words, or a worker name', () => {
   assert.ok(OPTIONS.length > 40 && OPTIONS.includes('ship-ask'), 'the option table was read');
@@ -286,7 +287,7 @@ const said = (r) => `${r.stdout}${r.stderr}`;
 const NO_NAME = {
   own: ['pending', 'respawn-all', 'ready', 'ship', 'teammates', 'starts'],
   none: ['session-master', 'master-settings', 'deps', 'checks', 'sweep', 'jobs'],
-  with: ['dry-run', 'open', 'tmux', 'stopped', 'remove-worktree', 'keep-worktree', 'replace', 'now'],
+  with: ['dry-run', 'open', 'tmux', 'stopped', 'remove-worktree', 'keep-worktree', 'replace', 'now', 'no-qa'],
 };
 test('every worker.mjs command that names no worker is classed: its own only, no worker at all, or part of a named one', () => {
   const flags = [...readFileSync(WORKER, 'utf8').matchAll(/\['([a-z-]+)', ?\{ type: 'boolean' \}\]/g)].map((m) => m[1]);
@@ -1194,4 +1195,280 @@ test('the ownership check reads the registry only for a command that names a wor
   assert.equal(asSession(s, A, ['--session-master']).status, 0);
   broken();
   runs('a session recorded');
+});
+
+// #1400: the QA line, the expected time and the reload wording.
+const withQaRole = (s) => {
+  const dir = join(s.cfg, 'qa-plugin');
+  mkdirSync(join(s.cfg, 'plugins'), { recursive: true });
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'onscope-role.json'), JSON.stringify({ role: 'qa', brief: { v: 1, skills: ['qa'] } }));
+  writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'qa@onscope': [{ scope: 'user', installPath: dir, version: '0.1.0' }] } }));
+};
+const begin = (s, name, extra = []) => {
+  const r = start(s, name, ['--thread', name, ...extra]);
+  assert.equal(r.code, 0, r.stderr);
+  return r.stdout;
+};
+const entryOf = (s, name) => registered(s).find((w) => w.name === name);
+const prOf = (s, name, extra = []) => {
+  const r = masterRun(s, ['--pr', name, ...extra]);
+  assert.equal(r.code, 0, r.stderr);
+  return r.stdout.split('\n').find((l) => l.startsWith('QA: '));
+};
+
+test('#1400: a start on files a user can exercise asks for a QA worker or a reason, and --pr shows which there is', () => {
+  const s = fixture();
+  withQaRole(s);
+  assert.match(begin(s, 'refund'), / QA: a user can exercise what refund owns: start a --role qa worker beside it with --qa-for refund, or give one line why none: --pr refund --no-qa "<reason>"\./);
+  assert.match(prOf(s, 'refund'), /^QA: MISSING/);
+  const qa = begin(s, 'refund-qa', ['--role', 'qa', '--qa-for', 'refund', '--owns', 'tests/qa/**']);
+  assert.match(qa, / QA: tied to refund as its QA worker\./);
+  assert.doesNotMatch(qa, /a user can exercise/);
+  assert.equal(prOf(s, 'refund'), 'QA: worker refund-qa (registered)');
+  // The link stays after the QA worker ends.
+  workers(s, registered(s).filter((w) => w.name !== 'refund-qa'));
+  assert.equal(prOf(s, 'refund'), 'QA: worker refund-qa (ended)');
+});
+
+test('#1400: --no-qa keeps the reason at a start or at --pr, and docs, tests and release work get no line', () => {
+  const s = fixture();
+  assert.doesNotMatch(begin(s, 'refund', ['--no-qa', 'a log message only']), /a user can exercise/);
+  assert.equal(entryOf(s, 'refund').noQa, 'a log message only');
+  assert.equal(prOf(s, 'refund'), 'QA: none, reason: a log message only');
+  assert.match(begin(s, 'search', ['--owns', 'api/search/**']), /a user can exercise what search owns/);
+  assert.equal(prOf(s, 'search', ['--no-qa', 'behind a flag']), 'QA: none, reason: behind a flag');
+  assert.equal(entryOf(s, 'search').noQa, 'behind a flag');
+  for (const [name, extra] of [['guide', ['--owns', 'docs/**,README.md']], ['cases', ['--owns', 'tests/**,src/pay.test.mjs']], ['ship-it', ['--type', 'release', '--owns', 'api/ship/**']]]) {
+    assert.doesNotMatch(begin(s, name, extra), /a user can exercise/, name);
+  }
+  assert.match(begin(s, 'skill-text', ['--owns', 'skills/pay/SKILL.md']), /a user can exercise what skill-text owns/, 'a plugin is exercised through its text');
+});
+
+test('#1400: the start gives one expected time from at least 3 merged jobs of the same repo, else none', () => {
+  const s = fixture();
+  const job = (n, minutes, repoPath = s.repo, as = 'done') => ({ id: `j${n}`, repoPath, text: `job ${n}`, priority: 'normal', at: '2026-12-01T00:00:00.000Z', by: null, worker: 'w', linked: '2026-12-01T00:00:00.000Z', closed: { at: new Date(Date.parse('2026-12-01T00:00:00.000Z') + minutes * 60_000).toISOString(), as, how: 'merged as dbe2c0c16915' } });
+  const jobs = (rows) => writeFileSync(join(s.data, 'jobs.json'), JSON.stringify({ version: 1, jobs: rows }));
+  // Two done here, one of another repo and one dropped: not three.
+  jobs([job(1, 20), job(2, 40), job(3, 5, '/elsewhere'), job(4, 5, s.repo, 'dropped')]);
+  assert.doesNotMatch(begin(s, 'refund'), /Expected time/);
+  // Trials closed by hand, with no merge, are not counted; each way a merge closes a job is.
+  const trial = (n) => ({ ...job(n, 2), closed: { ...job(n, 2).closed, how: 'trial reported the count; read-only, no PR' } });
+  const how = (n, minutes, said) => ({ ...job(n, minutes), closed: { ...job(n, minutes).closed, how: said } });
+  jobs([job(1, 20), job(2, 40), trial(3), trial(4), trial(5)]);
+  assert.doesNotMatch(begin(s, 'twice', ['--owns', 'api/twice/**']), /Expected time/);
+  jobs([how(1, 20, 'PR #12 is merged'), how(2, 40, 'refund ended after its done report, its PR merged'), { ...how(3, 60, 'the owner has it'), merged: [13] }, trial(4), trial(5), trial(6), trial(7)]);
+  assert.match(begin(s, 'thrice', ['--owns', 'api/thrice/**']), / about 40 min, from 20 min to 1 h, 3 merged jobs/);
+  jobs([job(1, 20), job(2, 40), job(3, 200)]);
+  assert.match(begin(s, 'search', ['--owns', 'api/search/**']), / Expected time to the finished job: about 40 min, from 20 min to 3 h 20 min, 3 merged jobs of this repo\./);
+});
+
+test('#1400: the session rules and the master skill load onscope:master again with no args', () => {
+  for (const f of ['rules/session.md', 'skills/master/SKILL.md']) assert.match(readFileSync(join(ROOT, f), 'utf8'), /load [^.]{0,60}again[^.]{0,40}with no args/, f);
+});
+
+test('#1400: --fresh keeps the --no-qa reason and the QA workers that ended', () => {
+  const s = fixture();
+  const res = start(s, 'refund', ['--thread', 'refund', '--no-qa', '--', '- covered by hand']);
+  assert.equal(res.code, 0, res.stderr);
+  const [w] = registered(s);
+  assert.equal(w.noQa, 'covered by hand');
+  workers(s, [{ ...w, qa: ['refund-qa'] }]);
+  mkdirSync(join(s.data, 'domains', 'shop-demo', 'threads'), { recursive: true });
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: in-progress\nowner: ${w.session}\nwaiting_on_owner: null\n---\n# refund\n**Destination:** refunds\n**Check:** ⏳\n\n## Next\n- tests\n\n## Notes\n- 2026-12-05 10:00 ${w.session}: handoff: tests are next\n`);
+  const again = masterRun(s, ['--fresh', 'refund']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.deepEqual([registered(s)[0].noQa, registered(s)[0].qa], ['covered by hand', ['refund-qa']]);
+});
+
+test('#1400: docs and tests are judged by the path inside the repo, at the depth each name holds', () => {
+  const own = (globs) => needsQa({ name: 'w', branch: 'feat/w', owns: globs, repoPath: '/h/qa/docs/demo', worktree: '/h/qa/docs/demo/.claude/worktrees/w' });
+  const table = {
+    asks: ['plugins/qa/**', 'src/license.ts', 'src/readme.ts', 'src/docs.ts', 'src/specs/**', 'api/specs/**', 'api/spec/**', 'api/fixtures/**', 'src/docs/**', 'app/docs/**', 'apps/web/src/docs/**', 'apps/docs/**', 'pages/docs/**', 'web/docs/**', 'site/docs/**', 'web/app/(main)/docs/page.tsx', '/h/qa/docs/demo/src/pay.ts', '/h/qa/docs/demo/.claude/worktrees/w/src/pay.ts', 'skills/pay/SKILL.md'],
+    quiet: ['docs/**', 'packages/api/docs/**', 'website/docs/**', 'tests/**', './tests/pay/**', 'packages/api/tests/**', 'src/test/java/**', 'apps/web/e2e/**', '**/tests/**', 'src/__tests__/**', 'qa/**', 'specs/**', 'fixtures/**', 'README.md', 'LICENSE', 'pkg/README.md', 'src/pay.test.ts', 'pay_test.go', 'lib/test_pay.py', '/h/qa/docs/demo/docs/**', '.github/**'],
+  };
+  for (const [want, globs] of Object.entries(table)) for (const g of globs) assert.equal(own(g), want === 'asks', g);
+});
+
+test('#1400: an empty --no-qa reason is refused before anything starts, leading dashes are cut, a secret is refused', () => {
+  const s = fixture();
+  for (const extra of [['--no-qa'], ['--no-qa', ''], ['--no-qa', '--', '- -'], ['--no-qa', '<private>x</private>']]) {
+    const r = start(s, 'refund', ['--thread', 'refund', ...extra]);
+    assert.equal(r.code, 1, `${extra.join(' ')}: ${r.stdout}`);
+    assert.match(r.stderr, /--no-qa takes a one-line reason/);
+  }
+  const token = `ghp_${'a1B2'.repeat(9)}`;
+  const held = start(s, 'refund', ['--thread', 'refund', '--no-qa', `token ${token}`]);
+  assert.equal(held.code, 1);
+  assert.match(held.stderr, /--no-qa holds .*give the reason without it/);
+  assert.doesNotMatch(said(held), new RegExp(token));
+  assert.deepEqual(registered(s), [], 'nothing was started');
+  begin(s, 'refund', ['--no-qa', '--', '- - covered <private>by Bob</private>by hand']);
+  assert.equal(entryOf(s, 'refund').noQa, 'covered by hand');
+  for (const extra of [['--no-qa', ''], ['--no-qa', token]]) assert.equal(masterRun(s, ['--pr', 'refund', ...extra]).code, 1, extra.join(' '));
+  assert.equal(entryOf(s, 'refund').noQa, 'covered by hand', '--pr changed nothing');
+});
+
+test('#1400: a QA worker gets no line, one of another repo does not count, one started first does', () => {
+  const s = fixture();
+  withQaRole(s);
+  assert.doesNotMatch(begin(s, 'walk', ['--role', 'qa', '--owns', 'api/walk/**']), /a user can exercise/);
+  workers(s, [...registered(s), { name: 'other-qa', repoPath: '/elsewhere', role: 'qa', qaFor: 'refund' }]);
+  assert.match(begin(s, 'refund'), /a user can exercise what refund owns/);
+  assert.match(prOf(s, 'refund'), /^QA: MISSING/);
+  const first = begin(s, 'search-qa', ['--role', 'qa', '--qa-for', 'search', '--owns', 'tests/search/**']);
+  assert.match(first, / QA: no worker search is registered in this repo yet/);
+  assert.doesNotMatch(begin(s, 'search', ['--owns', 'api/search/**']), /a user can exercise/);
+  assert.equal(prOf(s, 'search'), 'QA: worker search-qa (registered)');
+  const plainStart = begin(s, 'pay', ['--owns', 'api/pay/**', '--qa-for', 'refund']);
+  assert.match(plainStart, /--qa-for goes with --role qa: ignored\./);
+  assert.equal(entryOf(s, 'pay').qaFor, undefined);
+  assert.match(prOf(s, 'refund'), /^QA: MISSING/);
+});
+
+test('#1400: a start that fails takes its QA link back off the implementer', () => {
+  const s = fixture();
+  withQaRole(s);
+  begin(s, 'refund');
+  writeFileSync(join(s.bin, 'mode'), 'untrusted');
+  assert.equal(start(s, 'refund-qa', ['--thread', 'refund-qa', '--role', 'qa', '--qa-for', 'refund', '--owns', 'tests/qa/**']).code, 1);
+  assert.deepEqual(entryOf(s, 'refund').qa, []);
+});
+
+test('#1400: a QA worker that waits in the start queue reads as waiting to start, not missing', () => {
+  const s = fixture();
+  withQaRole(s);
+  begin(s, 'refund');
+  const entry = (name, argv) => ({ id: name, name, repoPath: s.repo, priority: 'normal', argv, cwd: s.cwd, script: WORKER, at: new Date().toISOString(), why: 'memory', state: 'waiting' });
+  writeFileSync(join(s.data, 'start-queue.json'), JSON.stringify({ entries: [entry('refund-qa', ['--name', 'refund-qa', '--role=qa', '--qa-for', 'refund']), entry('search-qa', ['--role', 'qa', '--qa-for=search'])], runner: { pid: process.pid, start: null, at: Date.now() }, recent: [], mail: [] }));
+  assert.equal(prOf(s, 'refund'), 'QA: worker refund-qa (waiting to start)');
+  const out = begin(s, 'search', ['--owns', 'api/search/**', '--now']);
+  assert.match(out, / QA: worker search-qa is waiting to start\./);
+  assert.doesNotMatch(out, /a user can exercise/);
+});
+
+test('#1400: a job list that cannot be read keeps the QA line, and says which read failed', () => {
+  const s = fixture();
+  writeFileSync(join(s.data, 'jobs.json'), '{');
+  const out = begin(s, 'refund');
+  assert.match(out, /a user can exercise what refund owns/);
+  assert.match(out, /The expected time could not be read \(/);
+});
+
+test('#1400: the row of a held worker keeps its QA record, and its start again takes it back', () => {
+  const s = fixture();
+  begin(s, 'refund', ['--no-qa', 'by hand']);
+  workers(s, registered(s).map((w) => ({ ...w, qa: ['refund-qa'] })));
+  const [w] = registered(s);
+  const git = (dir, ...a) => {
+    const r = gitIn(dir, ...a);
+    assert.equal(r.status, 0, `${a.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  git(s.repo, 'remote', 'add', 'origin', 'git@github.com:acme/demo-api.git');
+  git(w.worktree, 'commit', '-qm', 'refund', '--allow-empty');
+  const sha = git(w.worktree, 'rev-parse', 'HEAD');
+  const pr = { number: 12, title: 'feat: refunds', draft: false, state: 'open', merged: false, mergeable: true, created_at: new Date().toISOString(), head: { ref: w.branch, sha, repo: { full_name: 'acme/demo-api' } }, base: { ref: 'main', repo: { full_name: 'acme/demo-api' } } };
+  writeFileSync(join(s.bin, 'gh-pulls.json'), JSON.stringify([[pr]]));
+  writeFileSync(join(s.bin, 'gh-one.json'), JSON.stringify(pr));
+  writeFileSync(join(s.bin, 'gh'), `#!/bin/sh\ncase "$*" in *"/pulls?state=open"*) cat "${join(s.bin, 'gh-pulls.json')}";; *"/pulls/12") cat "${join(s.bin, 'gh-one.json')}";; *) echo "unexpected: $*" >&2; exit 1;; esac\n`);
+  chmodSync(join(s.bin, 'gh'), 0o755);
+  const parked = masterRun(s, ['--teammate', 'refund']);
+  assert.equal(parked.code, 0, said(parked));
+  const [row] = JSON.parse(readFileSync(join(s.data, 'teammate.json'), 'utf8')).rows;
+  assert.deepEqual([row.start.noQa, row.start.qa], ['by hand', ['refund-qa']]);
+  begin(s, 'refund', ['--no-qa', 'by hand']);
+  assert.deepEqual(entryOf(s, 'refund').qa, ['refund-qa']);
+});
+
+// A worker started with `extra` and left with a handoff in its thread, so --fresh takes it.
+const handedOff = (s, name, extra = []) => {
+  begin(s, name, extra);
+  const { session } = entryOf(s, name);
+  mkdirSync(join(s.data, 'domains', 'shop-demo', 'threads'), { recursive: true });
+  writeFileSync(threadFile(s, name), `---\nid: thread:${name}\ndomain: shop-demo\nstatus: in-progress\nowner: ${session}\nwaiting_on_owner: null\n---\n# ${name}\n**Destination:** refunds\n**Check:** ⏳\n\n## Next\n- tests\n\n## Notes\n- 2026-12-05 10:00 ${session}: handoff: tests are next\n`);
+};
+
+test('#1400: --fresh of an implementer whose QA worker ended asks for none, and a failed one names it', () => {
+  const s = fixture();
+  withQaRole(s);
+  handedOff(s, 'refund');
+  workers(s, registered(s).map((w) => ({ ...w, qa: ['refund-qa'] })));
+  // A held row that cannot be read costs its own names only, never the ones --fresh hands over.
+  writeFileSync(join(s.data, 'teammate.json'), '{');
+  const again = masterRun(s, ['--fresh', 'refund']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.match(again.stdout, /started refund/);
+  assert.match(again.stdout, /The QA record kept for refund could not be read/);
+  assert.doesNotMatch(again.stdout, /a user can exercise/);
+  assert.deepEqual(entryOf(s, 'refund').qa, ['refund-qa']);
+  rmSync(join(s.data, 'teammate.json'));
+  writeFileSync(join(s.bin, 'mode'), 'untrusted');
+  const failed = masterRun(s, ['--fresh', 'refund']);
+  assert.equal(failed.code, 1, failed.stdout);
+  assert.match(failed.stderr, /Its QA workers were refund-qa; start it with: /);
+  assert.equal(entryOf(s, 'refund'), undefined);
+  rmSync(join(s.bin, 'mode'));
+  assert.match(begin(s, 'refund'), /a user can exercise/, 'nothing is stored for a later worker of that name');
+});
+
+test('#1400: the names --fresh hands over are read once, taken out of the environment and checked for shape', () => {
+  const env = { KEEP: '1', ...freshQaEnv({ qa: ['refund-qa', 'Bad Name', '../x'] }) };
+  assert.equal(Object.keys(env).length, 2);
+  assert.deepEqual(takeFreshQa(env), ['refund-qa']);
+  assert.deepEqual(env, { KEEP: '1' });
+  assert.deepEqual([takeFreshQa(env), freshQaEnv({ qa: [] }), freshQaEnv({})], [[], {}, {}]);
+});
+
+test('#1400: a QA worker whose start again fails keeps the link it had before', () => {
+  const s = fixture();
+  withQaRole(s);
+  begin(s, 'refund');
+  handedOff(s, 'refund-qa', ['--role', 'qa', '--qa-for', 'refund', '--owns', 'tests/qa/**']);
+  writeFileSync(join(s.bin, 'mode'), 'untrusted');
+  const failed = masterRun(s, ['--fresh', 'refund-qa']);
+  assert.equal(failed.code, 1, failed.stdout);
+  assert.equal(entryOf(s, 'refund-qa'), undefined);
+  assert.deepEqual(entryOf(s, 'refund').qa, ['refund-qa']);
+});
+
+test('#1400: --fresh of a QA worker keeps the implementer it was started for', () => {
+  const s = fixture();
+  withQaRole(s);
+  begin(s, 'refund');
+  handedOff(s, 'refund-qa', ['--role', 'qa', '--qa-for', 'refund', '--owns', 'tests/qa/**']);
+  const again = masterRun(s, ['--fresh', 'refund-qa']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(entryOf(s, 'refund-qa').qaFor, 'refund');
+});
+
+test('#1400: --adopt keeps --no-qa and --qa-for, and a failed adopt takes its link off', () => {
+  const s = fixture();
+  withQaRole(s);
+  ownSession(s);
+  assert.equal(adopt(s, 'mbp-own', 'refund', ['--no-qa', 'by hand']).code, 0);
+  assert.equal(entryOf(s, 'refund').noQa, 'by hand');
+  const other = (id, name) => s.session(process.pid, { sessionId: `abab1212-0000-4000-8000-${id}`, cwd: s.repo, kind: 'interactive', name, status: 'idle' });
+  const asQa = ['--role', 'qa', '--qa-for', 'refund', '--owns', 'tests/qa/**'];
+  other('second', 'mbp-qa');
+  const qa = adopt(s, 'mbp-qa', 'refund-qa', asQa);
+  assert.equal(qa.code, 0, said(qa));
+  assert.match(qa.stdout, /QA: tied to refund as its QA worker\./);
+  assert.equal(entryOf(s, 'refund-qa').qaFor, 'refund');
+  assert.deepEqual(entryOf(s, 'refund').qa, ['refund-qa']);
+  other('third', 'mbp-qa2');
+  mkdirSync(join(s.data, 'briefs', 'refund-qa2.md'), { recursive: true });
+  const cut = adopt(s, 'mbp-qa2', 'refund-qa2', asQa);
+  assert.equal(cut.code, 1, said(cut));
+  assert.match(cut.stderr, /could not write the brief/);
+  assert.deepEqual(entryOf(s, 'refund').qa, ['refund-qa']);
+});
+
+test('#1400: a QA worker registered already is not read from the queue as waiting', () => {
+  const s = fixture();
+  withQaRole(s);
+  begin(s, 'refund');
+  begin(s, 'refund-qa', ['--role', 'qa', '--qa-for', 'refund', '--owns', 'tests/qa/**']);
+  writeFileSync(join(s.data, 'start-queue.json'), JSON.stringify({ entries: [{ id: 'q', name: 'refund-qa', repoPath: s.repo, priority: 'normal', argv: ['--role', 'qa', '--qa-for', 'refund'], cwd: s.cwd, script: WORKER, at: new Date().toISOString(), why: 'memory', state: 'starting' }], runner: { pid: process.pid, start: null, at: Date.now() }, recent: [], mail: [] }));
+  assert.equal(prOf(s, 'refund'), 'QA: worker refund-qa (registered)');
 });
