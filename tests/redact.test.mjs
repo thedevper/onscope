@@ -102,6 +102,7 @@ test('a closing private tag with no > does not hide the private tag after it (#1
   assert.equal(dropPrivateSpans('a <private>x</private and <private>SECRET</private> b'), 'a  b');
   assert.equal(stripPrivate('a <private>x</ private and < private\nwhy=y>SECRET</private> b'), 'a  b');
   assert.equal(stripPrivate('a <private>x</private and <private: SECRET</private> b'), 'a  b');
+  assert.equal(stripPrivate('a <private>x</private and <private: my note>SECRET</private> b'), 'a  b');
   assert.equal(stripPrivate('a <private>x</private and <private>SECRET'), 'a ');
   // With no tag open before it, the closing tag stays and the tag after it is still cut.
   assert.equal(stripPrivate('a </private and <private>SECRET</private> b'), 'a </private and  b');
