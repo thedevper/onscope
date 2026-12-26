@@ -13,6 +13,16 @@ test('plugin.json names onscope, MIT, and depends on nothing', () => {
   assert.equal(p.dependencies, undefined);
 });
 
+test('package.json, package-lock.json and the rules.md header carry the plugin.json version', () => {
+  const { version } = json('.claude-plugin/plugin.json');
+  const lock = json('package-lock.json');
+  const header = readFileSync(join(ROOT, 'rules/rules.md'), 'utf8').split('\n')[0];
+  assert.deepEqual(
+    { package: json('package.json').version, lock: lock.version, lockRoot: lock.packages[''].version, header },
+    { package: version, lock: version, lockRoot: version, header: `# Working rules (onscope, ${version})` },
+  );
+});
+
 test('marketplace lists onscope at ./ and rodu from its own repo', () => {
   const m = json('.claude-plugin/marketplace.json');
   const byName = Object.fromEntries(m.plugins.map((p) => [p.name, p]));

@@ -1,4 +1,4 @@
-# Working rules (onscope, 0.4.29)
+# Working rules (onscope, 0.5.0)
 
 Every rule below: no incident on record, review 2027-03-19, unless a line names its own incident (#N) or review date.
 1. **The user speaks, Claude runs.** Never hand over a command to type unless nothing else works (`/reload-plugins`, a login; a restart Claude runs itself: the restart skill). Reply in the user's language.
