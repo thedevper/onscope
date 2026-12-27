@@ -37,7 +37,7 @@ Say to Claude:
 - "Write acceptance criteria for the refund endpoint"
 - "Check BUG-3 is fixed"
 
-On the first run, qa-backend asks for the requirements if `qa/requirements.md` does not exist and writes it with you, with `api:` (where the API answers) and `api-start:` (how to start it). It adds `qa/api/` and `qa/api/bugs/`; commit them. Run output goes to `.qa-backend/`, which is git-ignored: it holds response bodies.
+On the first run, qa-backend asks for the requirements if neither `qa/requirements.md` nor a file in `qa/requirements/` exists and writes it with you, with `api:` (where the API answers) and `api-start:` (how to start it). It adds `qa/api/` and `qa/api/bugs/`; commit them. Run output goes to `.qa-backend/`, which is git-ignored: it holds response bodies.
 
 ## A minimal run
 

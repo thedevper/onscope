@@ -30,7 +30,7 @@ test('check --dir docs/design reads qa/requirements.md at the repo root', () => 
   mkdirSync(join(root, 'qa'));
   writeFileSync(join(root, 'qa', 'requirements.md'), REQS);
   const f = flows(root);
-  assert.deepEqual(f.problems, ['Sign in: AC1.2 is not a live id in qa/requirements.md']);
+  assert.deepEqual(f.problems, ['Sign in: AC1.2 is not a live id in qa/requirements.md or qa/requirements/*.md']);
   assert.equal(realpathSync(f.requirements), realpathSync(join(root, 'qa', 'requirements.md')));
 });
 
@@ -85,5 +85,5 @@ test('the nearest qa/requirements.md above the contract folder wins over the rep
   writeFileSync(join(root, 'docs', 'qa', 'requirements.md'), REQS);
   const f = flows(root);
   assert.equal(realpathSync(f.requirements), realpathSync(join(root, 'docs', 'qa', 'requirements.md')));
-  assert.deepEqual(f.problems, ['Sign in: AC1.2 is not a live id in qa/requirements.md']);
+  assert.deepEqual(f.problems, ['Sign in: AC1.2 is not a live id in qa/requirements.md or qa/requirements/*.md']);
 });

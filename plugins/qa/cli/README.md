@@ -38,7 +38,7 @@ Say to Claude:
 - "Write acceptance criteria for the export command"
 - "Check BUG-3 is fixed"
 
-On the first run, qa-cli asks for the requirements if `qa/requirements.md` does not exist and writes it with you, with `cli:` (how to run the tool). It adds `qa/cli/` and `qa/cli/bugs/`; commit them. Run output goes to `.qa-cli/`, which is git-ignored.
+On the first run, qa-cli asks for the requirements if neither `qa/requirements.md` nor a file in `qa/requirements/` exists and writes it with you, with `cli:` (how to run the tool). It adds `qa/cli/` and `qa/cli/bugs/`; commit them. Run output goes to `.qa-cli/`, which is git-ignored.
 
 ## A minimal run
 

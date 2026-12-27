@@ -216,7 +216,7 @@ test('flows: each cites its criteria in qa-web id form and has error, empty and 
   // With the requirements file, every cited id must be live in it; a struck criterion is not.
   const ids = requirementIds('# Requirements\n\n## R1 Book\n\n- AC1.1 one\n- [x] AC1.2 two\n- ~~AC1.3 gone~~\n\n```md\n## R9 Example\n```\n');
   assert.deepEqual([...ids], ['R1', 'AC1.1', 'AC1.2']);
-  assert.deepEqual(checkFlows(flow(`- **Requirement:** R1 / AC1.2, AC1.3\n${full}`), ids).problems, ['Book: AC1.3 is not a live id in qa/requirements.md']);
+  assert.deepEqual(checkFlows(flow(`- **Requirement:** R1 / AC1.2, AC1.3\n${full}`), ids).problems, ['Book: AC1.3 is not a live id in qa/requirements.md or qa/requirements/*.md']);
 });
 
 test('the flows check reads qa/requirements.md beside design/, and copy.md needs a section', () => {
@@ -225,7 +225,7 @@ test('the flows check reads qa/requirements.md beside design/, and copy.md needs
   writeFileSync(join(root, 'qa', 'requirements.md'), '# Requirements\n\n## R1 Sign in\n\n- AC1.1 one\n');
   const out = cli(['check'], root);
   assert.equal(out.code, 1);
-  assert.deepEqual(problems(out.out, 'flows'), ['Sign in: AC1.2 is not a live id in qa/requirements.md']);
+  assert.deepEqual(problems(out.out, 'flows'), ['Sign in: AC1.2 is not a live id in qa/requirements.md or qa/requirements/*.md']);
   assert.deepEqual(problems(out.out, 'copy'), ['copy.md has no section (a "## Strings" table of every interface string by key)']);
   assert.deepEqual(checkCopy('# Copy\n\n## Strings\n').problems, []);
   // An empty flows.md fails the whole check.

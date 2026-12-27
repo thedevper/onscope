@@ -2,7 +2,7 @@
 
 A Claude Code plugin for the product side of the work: what to build, for whom and why (the product owner and product manager job), and how it works and looks (UX, UI and accessibility). It works alone and needs no other plugin. It replaces the earlier `po-pm` and `ux-ui` plugins: one skill, one role.
 
-It has two hand-offs and never writes product code. The requirements file `qa/requirements.md`, in the format [qa](../qa) tests against and [dev](../dev) builds from, so what the product owner decided is what gets built and tested; and the design contract in `design/`, which the developers build screens from. A script checks each before it is handed over.
+It has two hand-offs and never writes product code. The requirements file `qa/requirements.md` (with one optional file per feature in `qa/requirements/`), in the format [qa](../qa) tests against and [dev](../dev) builds from, so what the product owner decided is what gets built and tested; and the design contract in `design/`, which the developers build screens from. A script checks each before it is handed over.
 
 ## What it does
 
@@ -11,7 +11,7 @@ It has two hand-offs and never writes product code. The requirements file `qa/re
 | Direction | Asked for a roadmap or where a project can go, it lays out 2 to 4 product and business options first: who each is for, the problem, the revenue model, a cited competitor and price survey, the legal and data-licence limits, and the cheapest test that would kill it. `pm.mjs economics` computes each option's revenue, LTV, LTV:CAC, payback and break-even from inputs that each name their source. One option is recommended; the backlog comes from it. |
 | Discovery | Names the problem, who has it and the job they are trying to get done before any solution. Interview questions ask about what people did last time, never what they would do. |
 | PRD | One page per bet: the problem, who, goals with a metric, non-goals, the appetite (how much time it is worth), the risks and the open questions. Anything not known is an assumption with how to check it. |
-| Stories and criteria | Each story is a requirement in `qa/requirements.md` with the asker's words quoted, and criteria a test can check. Who may do what goes in a roles table. Ids never change. |
+| Stories and criteria | Each story is a requirement in `qa/requirements.md` or `qa/requirements/*.md` with the asker's words quoted, and criteria a test can check. Who may do what goes in a roles table. Ids never change. |
 | Prioritisation | RICE when there are numbers, MoSCoW for one release's scope, each score showing its inputs and confidence. The ranking is a proposal for the owner. |
 | Roadmap and slices | Now, Next, Later as outcomes, not dates; each bet cut into the thinnest release a user can use end to end. |
 | Metrics and experiments | One goal metric per bet with its baseline, target, date and a guardrail; an A/B test is written before it starts (hypothesis, metric, sample size, how long). |

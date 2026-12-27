@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // qa-app's mechanical steps. Run from the app's repo root (or pass --root):
-//   qa.mjs requirements [--file qa/requirements.md]  check the requirements file (formats.md); exit 2 when missing
+//   qa.mjs requirements [--file qa/requirements.md]  check the requirements file and its folder of feature files (formats.md); exit 2 when missing
 //   qa.mjs bugs [--dir qa/bugs]                      check every bug report; print the line that reruns each one's flow
 //   qa.mjs map                                       check the feature map (qa/feature-map.md); list its stale and broken
 //                                                    entries and the checks no entry names
@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadFeatureMap, mapSection } from './lib/feature-map.mjs';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
+import { loadRequirements, requirementFiles } from '../../scripts/lib/requirements.mjs';
 import { REPORT_NAME, scanBugs, skippedSection } from '../../scripts/lib/skipped-bugs.mjs';
 import { a11yFindings, bugId, parseFlow, parseJunit, pickDevice, recordCopy, replayed } from './lib/app.mjs';
 
@@ -45,10 +46,12 @@ const sh = (cmd, args, o = {}) => spawnSync(cmd, args, { cwd: root, env: ENV, en
 const inRepo = (p) => typeof p === 'string' && p !== '' && !/^[/\\~]|^[a-zA-Z]:|(^|[/\\])\.\.([/\\]|$)/.test(p);
 
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
+const hasRequirements = () => requirementFiles(reqFile).length > 0;
 function requirements() {
   const file = reqFile;
-  if (!existsSync(file)) fail(2, `no requirements file at ${file}: ask the user for what the app must do and its acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
-  const { data, problems } = parseRequirements(readFileSync(file, 'utf8'));
+  const set = loadRequirements(file, parseRequirements);
+  if (!set) fail(2, `no requirements file at ${file}: ask the user for what the app must do and its acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
+  const { data, problems } = set;
   // The app's own keys (formats.md, "The app under test"), checked here: formats.mjs stays byte-equal with qa-web's copy.
   const m = data.meta ?? {};
   if (m['app-id'] !== undefined && !/^[A-Za-z][\w-]*(\.[A-Za-z0-9][\w-]*)+$/.test(m['app-id'])) problems.push(`app-id "${m['app-id']}" must be the app's bundle id, such as com.example.booking`);
@@ -57,7 +60,7 @@ function requirements() {
   if (m['ios-device'] !== undefined && (typeof m['ios-device'] !== 'string' || !m['ios-device'])) problems.push('ios-device must be one simulator name, such as iPhone 16');
   if (m['ios-version'] !== undefined && !/^\d+(\.\d+){0,2}$/.test(m['ios-version'])) problems.push(`ios-version "${m['ios-version']}" must be an iOS version, such as 26.0`);
   for (const p of [].concat(m.platforms ?? [])) if (p !== 'ios') problems.push(`platform "${p}" is not run yet: qa-app runs on the iOS Simulator (Android is planned)`);
-  return { file, ...data, checks: [...data.criteria, ...data.matrix.cells].map((c) => c.id), problems };
+  return { file, ...(set.files.join() !== reqFile && { files: set.files }), ...data, checks: [...data.criteria, ...data.matrix.cells].map((c) => c.id), problems };
 }
 
 function bugs() {
@@ -84,7 +87,7 @@ function bugs() {
 const scan = () => scanBugs(root, resolve(root, opt.dir ?? 'qa/bugs'), resolve(root, BUG_FLOWS));
 
 // The feature map (formats.md), shared with qa-web, checked against the requirements when there is a file.
-const featureMap = () => loadFeatureMap(root, { checks: existsSync(reqFile) ? requirements().checks : null, today: today(), on: 'app' });
+const featureMap = () => loadFeatureMap(root, { checks: hasRequirements() ? requirements().checks : null, today: today(), on: 'app' });
 
 // Each tool qa-app uses, how it is checked, and what to install when it is missing. Nothing is installed here: the
 // skill asks the user first.

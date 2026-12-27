@@ -13,7 +13,7 @@
   "review": {
     "v": 1,
     "questions": [
-      "Does every acceptance criterion in qa/requirements.md that this change touches have a regression test naming it (a Playwright test, a Hurl test in qa/api/, a Maestro flow in qa/app/, a scenario in qa/cli/), and does every bug found add one, with its report in qa/bugs/?",
+      "Does every acceptance criterion in qa/requirements.md and qa/requirements/*.md that this change touches have a regression test naming it (a Playwright test, a Hurl test in qa/api/, a Maestro flow in qa/app/, a scenario in qa/cli/), and does every bug found add one, with its report in qa/bugs/?",
       "Does the diff change a screenshot baseline (qa/qa-web-ui.spec.mjs-snapshots/, qa/app/screenshots/ or qa/app/baseline.json)? Only after the owner confirmed the UI change was intended; a baseline updated to make the run pass is a weakened check.",
       "Were expected-to-fail marks (test.fail, test.failing, xfail, todo) removed, or bug reports set to status: fixed, only where the test now passes, with no assertion, expected text, check: step or line after QA-CHECK changed, nothing made optional, and no test renamed or deleted?",
       "Does the change keep accessibility (labels, alt text, control names, lang; in an app every control named for a screen reader, tap targets at least 44x44 points, text that fits at the largest size), and a web page hold at desktop and mobile size with no sideways scroll?",

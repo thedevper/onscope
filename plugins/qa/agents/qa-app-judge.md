@@ -11,7 +11,7 @@ path (`qa/bugs/BUG-<n>-<slug>.md`), the requirements file path, the app's `app-i
 version, udid) and the `## QA notes` (accounts, seed).
 
 Read the report, the files it names (`screenshots`, `video`, `test`), the criteria it cites in
-`qa/requirements.md`, `qa/not-bugs.md` if there is one, `qa/feature-map.md` if there is one (where each feature is
+`qa/requirements.md` and `qa/requirements/*.md`, `qa/not-bugs.md` if there is one, `qa/feature-map.md` if there is one (where each feature is
 and how to reach it: navigation only, never the explorer's view of the bug), and `app/formats.md` in the qa plugin
 (its severity scale). **Read nothing else:** not `.qa-app/explore.md`, not other reports, not the app's source code, its diff or its
 history. You judge the claim by its evidence and the app, not by how the explorer reached it.

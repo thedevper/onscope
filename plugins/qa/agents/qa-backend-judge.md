@@ -8,7 +8,7 @@ tools: Read, Write, Bash
 
 You check one bug report that another agent wrote, and you try to prove it wrong. [R-prior-2] You get: the report's path (`qa/bugs/BUG-<n>-<slug>.md`), the API's address, the requirements file and contract paths, the `## QA notes` (test accounts), and whether the host is production.
 
-Read the report, the test it names, the criteria it cites in `qa/requirements.md`, the contract's operations it touches, `qa/not-bugs.md` if there is one, and `backend/formats.md` in the qa plugin (its severity scale). **Read nothing else:** not `.qa-backend/explore.md`, not other reports, not the API's source code, its diff or its history.
+Read the report, the test it names, the criteria it cites in `qa/requirements.md` and `qa/requirements/*.md`, the contract's operations it touches, `qa/not-bugs.md` if there is one, and `backend/formats.md` in the qa plugin (its severity scale). **Read nothing else:** not `.qa-backend/explore.md`, not other reports, not the API's source code, its diff or its history.
 
 ## Judge
 

@@ -11,14 +11,14 @@
   "doneCheck": {
     "v": 1,
     "run": "node {{plugin}}/scripts/check.mjs",
-    "pass": "it exits 0: changed qa/requirements.md reads clean with qa's parser, no new or reworded criterion has an untestable word, no old id is gone; and where design/ or docs/design/ was touched or a contract exists, its five files exist, tokens parse as DTCG 2025.10, every component has every state, every contrast pair passes WCAG 2.2 AA, DESIGN.md's colours match the tokens",
+    "pass": "it exits 0: changed requirements files read clean with qa's parser, no new or reworded criterion has an untestable word, no old id is gone; and where design/ or docs/design/ was touched or a contract exists, its five files exist, tokens parse as DTCG 2025.10, every component has every state, every contrast pair passes WCAG 2.2 AA, DESIGN.md's colours match the tokens",
     "blocks": true,
     "onFail": "fix each listed problem where it is: reword a vague criterion to what a person sees or does, with a number (a UI label goes in \"quotes\" or `backticks`); strike a dropped criterion, never delete an id; never drop a state or a contrast pair in design/ to pass. \"no requirements file changed\" passes only when the task wrote no stories; a critique with no contract says so in its report"
   },
   "review": {
     "v": 1,
     "questions": [
-      "Problem first: does the work state the problem in the asker's or a user's own words, with its evidence (a quote, a number, an interview) and who has it, before any solution, and is that quote under the requirement in qa/requirements.md?",
+      "Problem first: does the work state the problem in the asker's or a user's own words, with its evidence (a quote, a number, an interview) and who has it, before any solution, and is that quote under the requirement in qa/requirements.md or qa/requirements/*.md?",
       "Testable criteria: does every new or changed criterion name one thing a person sees or does, with a number where there is one, so a test can pass or fail it; does every story that can fail have an error criterion naming what the user sees; and do the criteria make someone build each step of the journey (an existing id is not proof it is the right one)?",
       "Scope: does the PRD list non-goals and an appetite (the time it is worth), and is the first release slice the thinnest one a user can use end to end, with later slices named but not built?",
       "Who may do what: is every action that some role must not do a row in ## Roles with yes or no for each role, and an action allowed only on one's own records split into two rows?",

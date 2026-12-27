@@ -56,7 +56,7 @@ the skill (SKILL.md); this file is the app surface's steps. `qa.mjs <cmd>` here 
 5. **Exploratory QA**, every PR. Start the `qa-app-explorer` agent. Give it the requirements file path, the PR
    number, today's date, the next free bug number (`next` from `qa.mjs bugs`), the `app-id`, the pinned simulator
    (`device` in the run's output), the `## QA notes`, and what to check by hand: the criteria of `replayed.none` and
-   `replayed.failing`, plus those new or changed since the last run, the role cells among them, and the `vague` list.
+   `replayed.failing`, plus those new or changed since the last run (the git history of `qa/requirements.md` and `qa/requirements/*.md`), the role cells among them, and the `vague` list.
    A first run has nothing kept yet: everything is checked by hand. Run `qa.mjs map` first and give it the map's
    `stale`, `broken` and `unmapped` lists: it follows `qa/feature-map.md` (formats.md, "Feature map", shared with
    the web surface) to reach each feature, and updates the entries it walks, moves or adds in the same run. [R-pstack-1]

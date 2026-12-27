@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // qa-backend's mechanical steps. Run from the API's repo root (or pass --root):
-//   qa.mjs requirements [--file qa/requirements.md]  check the requirements file (formats.md); exit 2 when missing
+//   qa.mjs requirements [--file qa/requirements.md]  check the requirements file and its folder of feature files (formats.md); exit 2 when missing
 //   qa.mjs bugs [--dir qa/bugs]                      check every bug report; print the line that reruns each API bug's test
 //   qa.mjs init                                      make qa/api/ and qa/api/bugs/, keep .qa-backend/ out of git
 //   qa.mjs target [--pr N] [--url URL]               where QA runs: --url, else the requirements' api: address
@@ -15,6 +15,7 @@ import { dirname, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
+import { loadRequirements, requirementFiles } from '../../scripts/lib/requirements.mjs';
 import { REPORT_NAME, scanBugs, skippedSection } from '../../scripts/lib/skipped-bugs.mjs';
 import { addHistory, bugOutcome, count, parseHistory, readReport, replayed, requestCount, testIds, trend } from './lib/hurl.mjs';
 
@@ -34,6 +35,7 @@ const fail = (code, message, extra = {}) => {
 if (opt.repeat !== undefined && positionals[0] !== 'bug-test') fail(1, '--repeat is for bug-test only: qa.mjs bug-test <file>… --repeat N');
 const today = () => new Date().toLocaleDateString('sv-SE');
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
+const hasRequirements = () => requirementFiles(reqFile).length > 0;
 const historyFile = join(out, 'history.jsonl');
 const history = () => (existsSync(historyFile) ? parseHistory(readFileSync(historyFile, 'utf8')) : []);
 const shellQuote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
@@ -50,8 +52,9 @@ const BUG_DIR = join('qa', 'api', 'bugs');
 
 // The requirements file, with qa-backend's own front matter keys checked (formats.md, "How API QA runs").
 function requirements() {
-  if (!existsSync(reqFile)) fail(2, `no requirements file at ${reqFile}: ask the user what the API must do and its acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
-  const { data, problems } = parseRequirements(readFileSync(reqFile, 'utf8'));
+  const set = loadRequirements(reqFile, parseRequirements);
+  if (!set) fail(2, `no requirements file at ${reqFile}: ask the user what the API must do and its acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
+  const { data, problems } = set;
   const m = data.meta;
   if (m.api !== undefined && !HTTP.test(m.api)) problems.push(`api "${m.api}" is not an http(s) address with a plain host (no user@, no backslash), such as http://localhost:4010`);
   if (m['api-start'] !== undefined && (typeof m['api-start'] !== 'string' || !m['api-start'])) problems.push('api-start must be one command on one line, such as npm run api');
@@ -63,7 +66,7 @@ function requirements() {
     else if (k === 'api-variables' && isFile(join(root, m[k])) && /^\s*base_url\s*[=:]/m.test(readFileSync(join(root, m[k]), 'utf8'))) problems.push(`api-variables ${m[k]} sets base_url: the address comes from api: or --url only, so the production check sees it`);
   }
   if (m.production !== undefined && !(Array.isArray(m.production) && m.production.every((h) => /^[\w.-]+(:\d+)?$/.test(h)))) problems.push('production must be a list of host names, such as [api.example.com]');
-  return { file: reqFile, ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
+  return { file: reqFile, ...(set.files.join() !== reqFile && { files: set.files }), ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
 }
 
 function bugs() {
@@ -320,7 +323,7 @@ const commands = {
     return { ok: !skipped.length && b.every((x) => !x.problems.length), next: `BUG-${next}`, ...(skipped.length && { skipped }), bugs: b.map(({ file, meta, api, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(api && !problems.some((p) => p.startsWith('test ')) && { rerun: `node ${shellQuote(SELF)} bug-test ${shellQuote(meta.test)}` }) })) };
   },
   init,
-  target: () => target(existsSync(reqFile) ? requirements().meta : {}),
+  target: () => target(hasRequirements() ? requirements().meta : {}),
   run,
   'bug-test': bugTest,
   report,

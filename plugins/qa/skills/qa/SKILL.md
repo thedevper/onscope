@@ -22,7 +22,7 @@ Each surface's file formats are in `${CLAUDE_PLUGIN_ROOT}/<surface>/formats.md`;
 
 ## The rules that make it QA, on every surface
 
-1. **Judge by the requirements, never by the code.** Read `qa/requirements.md`, the PR's title and description, and the running product. Never open the implementation's source, its diff or `git log -p`: a tester who reads the code tests what was built, not what was asked. What each surface may read to start the product (build files, scripts, the contract, `--help`) is in its file.
+1. **Judge by the requirements, never by the code.** Read `qa/requirements.md` and every `qa/requirements/*.md`, the PR's title and description, and the running product. Never open the implementation's source, its diff or `git log -p`: a tester who reads the code tests what was built, not what was asked. What each surface may read to start the product (build files, scripts, the contract, `--help`) is in its file.
 2. **Report, never block.** QA results go in one PR comment. A failing QA never fails a required check, never requests changes, never stops a merge.
 3. **A kept test is never weakened to pass.** A bug test or a kept check is a claim about the product: a repair changes only how it finds, waits and sets up (each surface names what that is), never what it checks, and adds no skip or retry. A criterion that needs a different assertion goes to the owner as a proposal.
 4. **Not run is not a pass.** A missing tool, a product that does not start or a build that fails is reported as not run.
@@ -35,7 +35,7 @@ Each surface's file formats are in `${CLAUDE_PLUGIN_ROOT}/<surface>/formats.md`;
 - `unreproducible`: run its test alone (`qa.mjs bug-test <file>`, with the repeat the surface names); still failing at its check, keep it with the judge's note under Actual; else drop the report and its test.
 - `unverified`: keep it, and say under Actual what the judge could not check.
 
-Proposed criteria (`.qa-<surface>/proposed.md`) are shown to the user: the requirements file changes only after their yes. Without a PR, run the steps the surface's file names without `--pr` and give the user `.qa-<surface>/comment.md` as the report.
+Proposed criteria (`.qa-<surface>/proposed.md`) are shown to the user: the requirements file changes only after their yes. A new feature's stories and criteria go in their own `qa/requirements/<feature>.md` (front matter `qa-web: 1` only), so two branches do not conflict. Without a PR, run the steps the surface's file names without `--pr` and give the user `.qa-<surface>/comment.md` as the report.
 
 ## What a good bug report is
 

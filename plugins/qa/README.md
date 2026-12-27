@@ -24,7 +24,7 @@ The `qa` skill picks the surface and loads only that surface's steps (`skills/qa
 
 ### Switching from qa-web, qa-backend, qa-app or qa-cli
 
-qa replaces the four. Your repo's files keep working unchanged (`qa/requirements.md`, `qa/bugs/`, `qa/api/`, `qa/app/`, `qa/cli/`, `playwright.qa-web.config.mjs` and the `.qa-*/` work folders). Uninstall the old plugins and install qa:
+qa replaces the four. Your repo's files keep working unchanged (`qa/requirements.md`, with one optional file per feature in `qa/requirements/`, `qa/bugs/`, `qa/api/`, `qa/app/`, `qa/cli/`, `playwright.qa-web.config.mjs` and the `.qa-*/` work folders). Uninstall the old plugins and install qa:
 
 ```
 /plugin uninstall qa-web@onscope

@@ -38,7 +38,7 @@ Say to Claude:
 - "Write the acceptance criteria for the booking screen"
 - "The new header in PR 12 was intended; accept the new screenshots"
 
-On the first run, qa-app asks for the requirements if `qa/requirements.md` does not exist, and writes it with you; the app keys (`app-id`, `build`, `app-path`, the pinned simulator) are in [formats.md](formats.md). Commit `qa/`. Run output goes to `.qa-app/`, which is git-ignored.
+On the first run, qa-app asks for the requirements if neither `qa/requirements.md` nor a file in `qa/requirements/` exists, and writes it with you; the app keys (`app-id`, `build`, `app-path`, the pinned simulator) are in [formats.md](formats.md). Commit `qa/`. Run output goes to `.qa-app/`, which is git-ignored.
 
 ## With onscope
 

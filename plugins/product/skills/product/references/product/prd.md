@@ -60,4 +60,4 @@ What else could solve it, and why not now.
 
 ## Done when
 
-Every section has content or says "none" with a reason, every goal has a metric, the solution names requirement ids that exist in `qa/requirements.md`, and the owner has said yes to the scope [R-prd-6].
+Every section has content or says "none" with a reason, every goal has a metric, the solution names requirement ids that exist in `qa/requirements.md` or `qa/requirements/*.md`, and the owner has said yes to the scope [R-prd-6].

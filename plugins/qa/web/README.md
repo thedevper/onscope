@@ -51,7 +51,7 @@ Say to Claude:
 - "Write the acceptance criteria for the booking flow"
 - "The header change in PR 12 was intended; accept the new screenshots"
 
-On the first run, qa-web asks for the requirements if `qa/requirements.md` does not exist, and writes it with you. It also adds:
+On the first run, qa-web asks for the requirements if neither `qa/requirements.md` nor a file in `qa/requirements/` exists, and writes it with you. It also adds:
 - `playwright.qa-web.config.mjs` at the repo root, beside the repo's own config, and `qa/qa-web-ui.spec.mjs`;
 - after the first run, `qa/qa-web-ui.spec.mjs-snapshots/`, the baselines.
 

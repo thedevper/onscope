@@ -15,7 +15,7 @@ dev replaces the three plugins dev-web, dev-backend and dev-app (onscope 0.4.27)
 | Step | How |
 |---|---|
 | Pick the surface | The skill loads only the reference for the surface the task touches (`web.md`, `backend.md`, `app.md`); a task across surfaces reads each one it touches. |
-| Know what "done" means | Reads the acceptance criteria in `qa/requirements.md`. With no file, it asks you for them and writes the file with you. |
+| Know what "done" means | Reads the acceptance criteria in `qa/requirements.md` and `qa/requirements/*.md`. With no file, it asks you for them and writes the file with you. |
 | Contracts first | The server adds an endpoint to the repo's OpenAPI, GraphQL or protobuf contract before the code (a breaking change gets a new version beside the old one); pages and apps call only what it describes, and build each state the design contract names (loading, empty, error, offline). |
 | Vertical slices | Each criterion goes through every layer it needs (screen or page, logic, the API, the query, the database), thinnest end-to-end path first. |
 | Test first at agreed seams | It names the seam and what it misses, writes a failing test titled with the criterion id, then the least code. Each surface adds its own tests: an endpoint gets the happy path, a bad input, no credentials and another user's row against a real local database; a new app screen gets its states and an accessibility test (labels, 48x48 dp and 44x44 pt targets, 200% text). |

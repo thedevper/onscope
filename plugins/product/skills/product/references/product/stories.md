@@ -1,6 +1,6 @@
 # Stories and acceptance criteria
 
-A story is a requirement (`## R<n>`) in `qa/requirements.md`; its acceptance criteria (`- AC<n>.<m>`) are what dev builds and QA tests. The file format is in [formats.md](../../../formats.md). Each practice is tagged with its source in [research.md](research.md).
+A story is a requirement (`## R<n>`) in `qa/requirements.md` or, one file per feature, `qa/requirements/<feature>.md`; its acceptance criteria (`- AC<n>.<m>`) are what dev builds and QA tests. The file format is in [formats.md](../../../formats.md). Each practice is tagged with its source in [research.md](research.md).
 
 ## A story
 

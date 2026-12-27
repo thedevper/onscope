@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // qa-cli's mechanical steps. Run from the tool's repo root (or pass --root):
-//   qa.mjs requirements [--file qa/requirements.md]  check the requirements file (formats.md); exit 2 when missing
+//   qa.mjs requirements [--file qa/requirements.md]  check the requirements file and its folder of feature files (formats.md); exit 2 when missing
 //   qa.mjs bugs [--dir qa/bugs]                      check every bug report; print the line that reruns each bug's test
 //   qa.mjs init                                      make qa/cli/ and qa/cli/bugs/, keep .qa-cli/ out of git
 //   qa.mjs sandbox                                   make a throwaway sandbox for probing by hand and print its env
@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
 import { takeSlot } from '../../scripts/lib/slot.mjs';
+import { loadRequirements, requirementFiles } from '../../scripts/lib/requirements.mjs';
 import { REPORT_NAME, scanBugs, skippedSection } from '../../scripts/lib/skipped-bugs.mjs';
 import { addHistory, bugOutcome, count, markWatch, parseHistory, replayed, scenarioResult, testIds, trend, usedSessions } from './lib/suite.mjs';
 
@@ -39,6 +40,7 @@ if (opt.repeat !== undefined && positionals[0] !== 'bug-test') fail(1, '--repeat
 if (opt['yes-spend'] !== undefined && !['run', 'bug-test', 'sandbox'].includes(positionals[0])) fail(1, '--yes-spend is for run, bug-test and sandbox only');
 const today = () => new Date().toLocaleDateString('sv-SE');
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
+const hasRequirements = () => requirementFiles(reqFile).length > 0;
 const historyFile = join(out, 'history.jsonl');
 const history = () => (existsSync(historyFile) ? parseHistory(readFileSync(historyFile, 'utf8')) : []);
 const shellQuote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
@@ -63,9 +65,9 @@ const rerunLine = (test, qa = shellQuote(SELF)) => `node ${qa} bug-test ${shellQ
 
 // The requirements file, with qa-cli's own front matter keys checked (formats.md, "How CLI QA runs").
 function requirements() {
-  if (!existsSync(reqFile)) fail(2, `no requirements file at ${reqFile}: ask the user what the tool must do and its acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
-  const text = readFileSync(reqFile, 'utf8');
-  const { data, problems } = parseRequirements(text);
+  const set = loadRequirements(reqFile, parseRequirements);
+  if (!set) fail(2, `no requirements file at ${reqFile}: ask the user what the tool must do and its acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
+  const { data, problems, text } = set;
   const m = data.meta;
   // formats.mjs drops a value's outer quotes; a command that starts and ends with a quoted word keeps them.
   for (const k of ['cli', 'cli-setup']) {
@@ -92,7 +94,7 @@ function requirements() {
     const n = Number(m[k]);
     if (typeof m[k] !== 'string' || !/^\d+(\.\d+)?$/.test(m[k]) || (whole && !Number.isInteger(n)) || n < lo || n > hi) problems.push(`${k} must be ${whole ? 'a whole number' : 'a number'} from ${lo} to ${hi}, got ${JSON.stringify(m[k])}`);
   }
-  return { file: reqFile, ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
+  return { file: reqFile, ...(set.files.join() !== reqFile && { files: set.files }), ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
 }
 const setting = (meta, k) => (meta[k] === undefined ? SETTINGS[k].def : Number(meta[k]));
 // The most a command can spend: `times` sandboxes, each with cli-sessions sessions of cli-budget-usd. A command that can

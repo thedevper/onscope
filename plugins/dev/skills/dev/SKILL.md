@@ -22,7 +22,8 @@ The scripts are in `${CLAUDE_PLUGIN_ROOT}/scripts/`, run from the repo root; eac
 ## 1. Know what "done" means
 
 Read `qa/requirements.md` (format: [formats.md](../../formats.md)). Pick the acceptance criteria (`AC<n>.<m>`) this task covers and say them back in one line.
-- **No file, or no criterion for this task:** ask the user what it must do, in their words, and turn the answer into criteria, one checkable sentence each, naming what is observed (the page and what it shows, the endpoint and its status, field or row, the screen and what the user sees). Write them into `qa/requirements.md` and build after their yes: QA tests against that file, so a criterion only in your head is one nobody checks.
+Read every `qa/requirements/*.md` with it.
+- **No file, or no criterion for this task:** ask the user what it must do, in their words, and turn the answer into criteria, one checkable sentence each, naming what is observed (the page and what it shows, the endpoint and its status, field or row, the screen and what the user sees). Write a new feature's in its own `qa/requirements/<feature>.md` (front matter `qa-web: 1` only, so two branches do not conflict), else in the file that holds the story, and build after their yes: QA tests against those files, so a criterion only in your head is one nobody checks.
 - **Done when** every criterion you build has an id you can name in a test title.
 
 ## 2. Contracts first

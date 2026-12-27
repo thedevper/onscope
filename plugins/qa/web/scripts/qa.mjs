@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // qa-web's mechanical steps. Run from the web app's repo root (or pass --root):
-//   qa.mjs requirements [--file qa/requirements.md]  check the requirements file (formats.md); exit 2 when missing
+//   qa.mjs requirements [--file qa/requirements.md]  check the requirements file and its folder of feature files (formats.md); exit 2 when missing
 //   qa.mjs bugs [--dir qa/bugs]                      check every bug report; print the line that reruns each one's test
 //   qa.mjs map                                       check the feature map (qa/feature-map.md); list its stale and broken
 //                                                    entries and the checks no entry names
@@ -21,6 +21,7 @@ import { parseArgs } from 'node:util';
 import { loadFeatureMap } from './lib/feature-map.mjs';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
 import { addHistory, bugTitle, parseHistory, compose, COMMENT_LIMIT, count, flatten, historyEntry, openBugFailure, platforms, replayed, UI_LAYERS } from './lib/report.mjs';
+import { loadRequirements, requirementFiles } from '../../scripts/lib/requirements.mjs';
 import { REPORT_NAME, scanBugs, skippedSection } from '../../scripts/lib/skipped-bugs.mjs';
 import { envFor, findPreview, localTarget, optionalLayers, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
 
@@ -48,14 +49,16 @@ const VERSION = { [CONFIG]: /qa-web config (\d+)/, [UI_SPEC]: /qa-web UI spec (\
 // repo config unwrapped from its { default } (#930).
 const CURRENT = { [CONFIG]: 4, [UI_SPEC]: 6 };
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
+const hasRequirements = () => requirementFiles(reqFile).length > 0;
 const historyFile = join(out, 'history.jsonl');
 // The runs so far, oldest first; a line that does not read (a hand edit, a cut write) is left out.
 const history = () => (existsSync(historyFile) ? parseHistory(readFileSync(historyFile, 'utf8')) : []);
 
 function requirements() {
   const file = reqFile;
-  if (!existsSync(file)) fail(2, `no requirements file at ${file}: ask the user for the requirements and acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
-  const { data, problems } = parseRequirements(readFileSync(file, 'utf8'));
+  const set = loadRequirements(file, parseRequirements);
+  if (!set) fail(2, `no requirements file at ${file}: ask the user for the requirements and acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
+  const { data, problems } = set;
   // Checked here, not in formats.mjs (kept byte-equal with dev-web's copy): the share of a screenshot's pixels that may
   // differ. Above a tenth, a real change to a page would pass unseen.
   const tol = data.meta?.['ui-tolerance'];
@@ -76,7 +79,7 @@ function requirements() {
     else if (/>>|^[\w-]+=|^\/\/|:(has-text|text|text-is|text-matches|visible|nth-match|left-of|right-of|above|below|near)\b/.test(css)) problems.push(`hide "${h}" must be a CSS selector: Playwright's own selectors (text=, >>, :has-text()) work in mask: only`);
   }
   // checks: what a test names in its title and QA tracks one by one, the criteria and the role matrix's cells.
-  return { file, ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
+  return { file, ...(set.files.join() !== reqFile && { files: set.files }), ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
 }
 
 // formats.mjs's rule for paths in a report (kept byte-equal with dev-web's copy, so not exported from there).
@@ -107,7 +110,7 @@ function bugs() {
   });
 }
 // The feature map (formats.md), checked against the requirements when there is a file.
-const featureMap = () => loadFeatureMap(root, { checks: existsSync(reqFile) ? requirements().checks.map((c) => c.id) : null, today: today(), on: 'site' });
+const featureMap = () => loadFeatureMap(root, { checks: hasRequirements() ? requirements().checks.map((c) => c.id) : null, today: today(), on: 'site' });
 // The reports bugs() does not read, and the next free number over read and unread alike (#1347).
 const scan = () => scanBugs(root, resolve(root, opt.dir ?? 'qa/bugs'));
 
@@ -153,7 +156,7 @@ function init() {
   }
   // A refresh to bug-tests' places (config 3) leaves an open bug's test kept elsewhere, such as e2e/bug-<n>-*.spec.ts
   // marked test.fail(), to the repo's own suite: said here, and by the run when it then runs nowhere (#534).
-  const mode = replaced?.length && existsSync(reqFile) ? parseRequirements(readFileSync(reqFile, 'utf8')).data.meta?.['bug-tests'] ?? 'own' : null;
+  const mode = replaced?.length && hasRequirements() ? requirements().meta['bug-tests'] ?? 'own' : null;
   const elsewhere = mode === 'own' ? bugs().filter((b) => b.meta.status === 'open' && typeof b.meta.test === 'string' && !ownPlace(b.meta.test)).map((b) => b.meta.test) : [];
   const notes = elsewhere.length ? [`${elsewhere.length} open bug test${elsewhere.length === 1 ? ' is' : 's are'} outside qa/bugs/ (${elsewhere.slice(0, 3).join(', ')}${elsewhere.length > 3 ? ', …' : ''}). With \`bug-tests: own\` (the default) the bug run takes only qa/bugs/*.qa.ts, so ${elsewhere.length === 1 ? 'it runs' : 'they run'} only where the repo's own suite picks ${elsewhere.length === 1 ? 'it' : 'them'} up. For specs marked test.fail() in the repo's e2e folder, set \`bug-tests: expected-fail\` in the requirements front matter; or for each, ${MOVE}. \`qa.mjs run\` names any open bug whose test ran nowhere (run.notRun).`] : [];
   const { skipped } = scan();
@@ -321,7 +324,7 @@ function run() {
   if (opt['accept-ui'] && opt.rebaseline) fail(1, '--accept-ui and --rebaseline are two different reasons; pass one');
   const provisional = join(out, 'provisional.json');
   // ui: off is read first: with no UI checks, neither flag has baselines to rewrite.
-  if ((opt['accept-ui'] || opt.rebaseline) && existsSync(reqFile) && requirements().meta.ui === 'off') fail(1, 'ui: off in the requirements: there are no UI checks, so no screenshot baselines to rewrite');
+  if ((opt['accept-ui'] || opt.rebaseline) && hasRequirements() && requirements().meta.ui === 'off') fail(1, 'ui: off in the requirements: there are no UI checks, so no screenshot baselines to rewrite');
   if (opt.rebaseline && !existsSync(provisional)) fail(1, 'no provisional baselines here: --rebaseline only replaces baselines written in a run with failing checks or server errors. For an intended change, use --accept-ui after the user confirms it.');
   const ctx = prepare();
   const { where, qa } = ctx;
@@ -522,7 +525,7 @@ const commands = {
   bugs: () => { const b = bugs(); const { next, skipped } = scan(); return { ok: !skipped.length && b.every((x) => !x.problems.length), next: `BUG-${next}`, ...(skipped.length && { skipped }), bugs: b.map(({ file, meta, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(typeof meta.test === 'string' && !problems.some((p) => p.startsWith('test ')) && { rerun: `node ${shellQuote(SELF)} bug-test ${shellQuote(meta.test)}` }) })) }; },
   map: () => { const m = featureMap(); return { ok: !m.problems.length, ...m }; },
   init,
-  target: () => target(existsSync(reqFile) ? requirements().meta : {}),
+  target: () => target(hasRequirements() ? requirements().meta : {}),
   run,
   'bug-test': bugTest,
   report,

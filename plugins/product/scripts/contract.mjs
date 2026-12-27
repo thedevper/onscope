@@ -11,6 +11,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { requirementFiles } from './lib/requirements.mjs';
 
 export const FILES = ['DESIGN.md', 'flows.md', 'components.md', 'copy.md', 'design.tokens.json'];
 export const STATES = ['default', 'hover', 'focus', 'active', 'disabled', 'loading', 'error', 'empty'];
@@ -416,7 +417,7 @@ export function checkFlows(md, ids = null) {
         }
         const acs = m[3].split(',').map((s) => s.trim());
         for (const ac of acs) if (!ac.startsWith(`AC${m[2]}.`)) problems.push(`${f.name}: ${ac} is not a criterion of ${m[1]}`);
-        if (ids) for (const id of [m[1], ...acs]) if (!ids.has(id)) problems.push(`${f.name}: ${id} is not a live id in qa/requirements.md`);
+        if (ids) for (const id of [m[1], ...acs]) if (!ids.has(id)) problems.push(`${f.name}: ${id} is not a live id in qa/requirements.md or qa/requirements/*.md`);
       }
     }
     for (const [label, re] of [['Error paths', /^\s*[-*]\s*\*\*Error paths?:?\*\*/i], ['Empty path', /^\s*[-*]\s*\*\*Empty paths?:?\*\*/i], ['Exit', /^\s*[-*]\s*\*\*Exits?:?\*\*/i]]) {
@@ -435,23 +436,25 @@ export function checkCopy(md) {
 // qa/requirements.md, as qa and product keep it: the nearest one above the contract folder (design/ or docs/design/,
 // #841), up to the repo root (the folder holding .git), never walking up to HOME or above it (a dotfiles repo there holds every
 // project). Outside a repo, or when that walk reaches HOME, only the folder right above it is looked at. null: none.
+// The answer is the set's main path (qa/requirements.md) when any file of the set is there, the main one or a feature file.
 export function requirementsFile(dir) {
   // Both by real path, so a symlink in either (/var and /tmp on macOS, a linked HOME) cannot skip the HOME stop.
   const real = (p) => (existsSync(p) ? realpathSync(p) : resolve(p));
   const at = real(dir);
   // A contract folder that is itself the repo root: its own qa/requirements.md only, never a parent project's.
-  if (existsSync(join(at, '.git'))) return existsSync(join(at, 'qa', 'requirements.md')) ? join(at, 'qa', 'requirements.md') : null;
+  const has = (f) => requirementFiles(f).length > 0;
+  if (existsSync(join(at, '.git'))) return has(join(at, 'qa', 'requirements.md')) ? join(at, 'qa', 'requirements.md') : null;
   const home = real(homedir());
   const up = [];
   for (let d = dirname(at); ; d = dirname(d)) {
     if (d === home || home.startsWith(d.endsWith('/') ? d : `${d}/`) || dirname(d) === d) {
       const first = join(dirname(at), 'qa', 'requirements.md');
-      return existsSync(first) ? first : null;
+      return has(first) ? first : null;
     }
     up.push(d);
     if (existsSync(join(d, '.git'))) break;
   }
-  return up.map((d) => join(d, 'qa', 'requirements.md')).find((f) => existsSync(f)) ?? null;
+  return up.map((d) => join(d, 'qa', 'requirements.md')).find(has) ?? null;
 }
 
 export function check(dir) {
@@ -483,8 +486,8 @@ export function check(dir) {
   const flows = read('flows.md');
   if (flows !== null) {
     const reqFile = requirementsFile(dir);
-    const f = checkFlows(flows, reqFile ? requirementIds(readFileSync(reqFile, 'utf8')) : null);
-    add('flows', f.problems, { count: f.count, ...(reqFile ? { requirements: reqFile } : { note: 'requirement ids not checked: no qa/requirements.md found above the contract folder' }) });
+    const f = checkFlows(flows, reqFile ? new Set(requirementFiles(reqFile).flatMap((p) => [...requirementIds(readFileSync(p, 'utf8'))])) : null);
+    add('flows', f.problems, { count: f.count, ...(reqFile ? { requirements: reqFile } : { note: 'requirement ids not checked: no qa/requirements.md or qa/requirements/*.md found above the contract folder' }) });
   }
   const copy = read('copy.md');
   if (copy !== null) add('copy', checkCopy(copy).problems);

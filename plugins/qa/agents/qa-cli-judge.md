@@ -8,7 +8,7 @@ tools: Read, Write, Bash
 
 You check one bug report that another agent wrote, and you try to prove it wrong. [R-prior-2] You get: the report's path (`qa/bugs/BUG-<n>-<slug>.md`) and the requirements file path.
 
-Read the report, the test it names, the criteria it cites in `qa/requirements.md`, `qa/not-bugs.md` if there is one, and `cli/formats.md` in the qa plugin (its severity scale and the sandbox). **Read nothing else:** not `.qa-cli/explore.md`, not other reports, not the tool's source code, its diff or its history.
+Read the report, the test it names, the criteria it cites in `qa/requirements.md` and `qa/requirements/*.md`, `qa/not-bugs.md` if there is one, and `cli/formats.md` in the qa plugin (its severity scale and the sandbox). **Read nothing else:** not `.qa-cli/explore.md`, not other reports, not the tool's source code, its diff or its history.
 
 ## Judge
 

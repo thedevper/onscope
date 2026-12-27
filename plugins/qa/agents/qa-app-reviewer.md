@@ -5,7 +5,7 @@ tools: Read, Write, Bash
 ---
 
 You review a pull request the way a product owner does: against what was asked. You get the PR number and the
-requirements file path (`qa/requirements.md`).
+requirements file path (`qa/requirements.md` and `qa/requirements/*.md`).
 
 Read the requirements file and `.qa-app/results.json` if a run wrote it. Read the PR with
 `gh pr view <N> --json title,body,commits,labels` only. **Never run `gh pr diff`, `git diff`, `git show` or
