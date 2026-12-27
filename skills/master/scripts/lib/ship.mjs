@@ -3,7 +3,7 @@
 // ship yes given earlier, and what in a finished diff that yes did not name. worker.mjs
 // reads and writes the files (docs/formats.md, "Ship or hold").
 import { NT, foldQuotes } from '../../../../scripts/lib/not-words.mjs';
-import { choiceLabel, SHIP, sameRepo, sameTask, STOP_EN, STOP_TH } from './approve.mjs';
+import { choiceLabel, GO, SHIP, sameRepo, sameTask, STOP_EN, STOP_TH } from './approve.mjs';
 import { RELAY_MS } from './approvals.mjs';
 import { globsOf, ownsMatcher } from './globs.mjs';
 
@@ -47,12 +47,28 @@ export function holdTask(tasks, on, { id, at, scope, ready }) {
 }
 // #1201: the rows of a ready.json last written at `written`, with every hold or ask line of approvals.jsonl from after that (`lines`, voidRow)
 // put back as a hold: the file is written before the line, so one that is older came from a backup. { tasks, back: the lines put back }.
+// An ask line whose row is there makes it asked at that line's time, so a yes from before it is none. A ship go's line (`lines` holds
+// those too) marks each yes it used (`uses`) as used, for that PR, when it was marked after `written` (`usedAt`: its `at` is the go's start).
+// An older onscope's line has neither: each yes it was read with counts as used, but one another PR used.
 export function putBack(tasks, lines, written) {
   const back = [];
   const all = [...tasks];
-  for (const r of lines.filter((l) => Date.parse(l.at) > Date.parse(written))) {
+  for (const r of lines.filter((l) => Date.parse(l.usedAt ?? l.at) > Date.parse(written))) {
+    if (r.kind === GO) {
+      all.forEach((x, k) => {
+        if (r.uses ? r.uses.includes(x.id) : x.id === r.ship || (r.asks?.includes(x.id) && !x.sent)) all[k] = { ...x, sent: { pr: r.pr, at: r.at } };
+      });
+      continue;
+    }
     const i = all.findIndex((x) => x.id === r.id);
-    if (i >= 0 && (r.asked || Date.parse(all[i].heldAt) >= Date.parse(r.at))) continue;
+    if (i >= 0 && r.asked) {
+      const { sent, lapsed, ...row } = all[i];
+      if (Date.parse(row.at) >= Date.parse(r.at)) continue;
+      if (!(Date.parse(r.at) - Date.parse(row.at) < 5000)) back.push(r); // as below: else the row was written with this line
+      all[i] = { ...row, at: r.at };
+      continue;
+    }
+    if (i >= 0 && Date.parse(all[i].heldAt) >= Date.parse(r.at)) continue;
     // Written with this very line, a moment before it: the hold is there, and nothing was lost.
     if (!(i >= 0 && Date.parse(r.at) - Date.parse(all[i].heldAt) < 5000)) back.push(r);
     const row = i >= 0 ? all[i] : { id: r.id, at: r.at, line: '', repoPath: r.repoPath, github: r.github, names: r.names ?? [r.worker], branches: r.branches ?? [], prs: r.prs ?? [], own: r.branches ?? [] };

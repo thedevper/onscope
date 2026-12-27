@@ -221,3 +221,36 @@ test('a preview the hook did not see as one plain command, in a Claude Code sess
     assert.match(res.stdout, /^onscope's hook did not arm this preview: run it alone as one plain command, with no pipe.*hidden by a sandbox\)\.$/m, command);
   }
 });
+
+// A compaction in the middle of a reply starts no new turn (lastReply).
+const PUSH_AUTO = ['push', 'auto', '--scope', 'global'];
+const user = (content, more = {}) => ({ type: 'user', ...more, message: { role: 'user', content } });
+const text = (t) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: t }] } });
+const SUMMARY = 'This session is being continued from a previous conversation that ran out of context.';
+
+// The owner's yes after `rows` followed the reply that showed the request: the exit code of set.
+function yesAfter(rows) {
+  const { env } = sandbox();
+  const pre = arm(env, PUSH_AUTO, 's');
+  const file = transcript(pre.stdout);
+  for (const r of rows(pre.stdout)) appendFileSync(file, `${JSON.stringify(r)}\n`);
+  say(env, 's', 'yes', file);
+  return setAs(env, 's', PUSH_AUTO).code;
+}
+
+test('#1201: a request shown before a compaction in the same reply still takes the owner\'s yes', () => {
+  for (const content of [SUMMARY, [{ type: 'text', text: SUMMARY }]]) {
+    assert.equal(yesAfter(() => [user(content, { isCompactSummary: true }), text('That is the switch to confirm.')]), 0);
+  }
+});
+
+test('#1201: a request from before another prompt takes no yes, compaction or not', () => {
+  const more = text('The tests pass. Shall I open the PR?');
+  const summary = user(SUMMARY, { isCompactSummary: true });
+  assert.equal(yesAfter(() => [user('run the tests', TYPED), more]), 2);
+  assert.equal(yesAfter(() => [user('run the tests', TYPED), summary, more]), 2);
+  assert.equal(yesAfter(() => [summary, user('run the tests', TYPED), more]), 2);
+  assert.equal(yesAfter(() => [user(SUMMARY), more]), 2, 'the summary\'s words alone, with no mark');
+  // The summary's own text is no reply of Claude's: a request only it quotes was not shown.
+  assert.equal(yesAfter((shown) => [user('run the tests', TYPED), more, user(`${SUMMARY}\n${shown}`, { isCompactSummary: true })]), 2);
+});

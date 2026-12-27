@@ -525,6 +525,8 @@ const append = (s, row) => appendFileSync(join(s.data, 'approvals.jsonl'), `${JS
 const agedAsk = (s, ms) => {
   const f = join(s.data, 'asks.jsonl');
   writeFileSync(f, readFileSync(f, 'utf8').trim().split('\n').map((l) => `${JSON.stringify({ ...JSON.parse(l), at: ago(ms) })}\n`).join(''));
+  const v = join(s.data, 'approvals.jsonl');
+  writeFileSync(v, readFileSync(v, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).map((r) => `${JSON.stringify(r.asked ? { ...r, at: ago(ms) } : r)}\n`).join(''));
   const g = join(s.data, 'ready.json');
   if (!existsSync(g)) return;
   const r = JSON.parse(readFileSync(g, 'utf8'));
@@ -1271,6 +1273,14 @@ test('#1201: a lost ready.json is no empty list while hold lines stand', () => {
     assert.match(r.stderr, /ready\.json is gone/, args[0]);
   }
   assert.equal(t.gos().length, 0);
+  // It names the last question or hold, never a go recorded after it.
+  const y = world();
+  y.yes();
+  assert.equal(y.go().code, 0);
+  renameSync(join(y.s.data, 'ready.json'), join(y.s.home, 'lost.json'));
+  const r = y.run(['--ready']);
+  assert.equal(r.code, 1);
+  assert.ok(r.stderr.includes(`(the last: refund, ${y.id})`), r.stderr);
 });
 
 test('#1201: a hold keeps the PR\'s number, so a renamed branch is still held', () => {
@@ -1367,6 +1377,7 @@ test('#1201: a ready.json put back from a backup gets the holds recorded since a
   const r = t.run(['--go', 'refund', t.head, '--deploys', 'no']);
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stderr, /is older than .*refund/);
+  assert.match(r.stderr, /a hold holds, and a question asked again needs a new answer/);
   assert.match(r.stderr, /holds for the owner's word: .*hold/);
   assert.equal(t.rows().filter((x) => x.heldAt).length, 1, 'and kept');
   // A row held in the backup, let out and held again since: the later hold counts, and it is said.
@@ -1377,7 +1388,7 @@ test('#1201: a ready.json put back from a backup gets the holds recorded since a
   assert.deepEqual(put([x], [late]), [[late.at], 1]);
   assert.deepEqual(put([x], [line(4 * DAY)]), [[x.heldAt], 0], 'a line from before the file was written');
   assert.equal(putBack([x], [line(3 * DAY - 100)], ago(3 * DAY)).back.length, 0, 'the line the file was written with');
-  assert.equal(putBack([{ id: 'a-1' }], [line(DAY, { asked: true })], ago(3 * DAY)).back.length, 0, 'asked again, and there');
+  assert.equal(putBack([{ id: 'a-1', at: ago(DAY + 50) }], [line(DAY, { asked: true })], ago(3 * DAY)).back.length, 0, 'asked again, and there');
   assert.equal(putBack([], [late], undefined).back.length, 0, 'a file that cannot tell');
   // A row taken away in the ordinary way does not come back.
   t.gh(t.head);
@@ -1386,4 +1397,91 @@ test('#1201: a ready.json put back from a backup gets the holds recorded since a
   l.sh(['--ready']);
   const again = l.run(['--ready']);
   assert.deepEqual([again.stdout, again.stderr], ['nothing is held for production\n', '']);
+});
+
+test('#1201: a ready.json put back from before the question was asked again ships nothing on the old yes', () => {
+  const t = world();
+  const file = join(t.s.data, 'ready.json');
+  t.yes();
+  const backup = readFileSync(file);
+  t.ask2('a customer can ask for a refund');
+  t.refused(/the owner has not answered/);
+  writeFileSync(file, backup);
+  t.refused(/the owner has not answered/);
+  assert.match(t.run(['--go', 'refund', t.head, '--deploys', 'ship']).stderr, /has not answered/, 'and stays so once the file is written again');
+  // The yes to the question asked again ships.
+  writeFileSync(file, backup);
+  t.yes();
+  const r = t.go();
+  assert.equal(r.code, 0, r.stderr);
+  // Row by row: the time moves to the ask line's, and what the ask had cleared goes.
+  const row = { id: 'a-1', at: ago(3 * DAY), names: ['refund'], sent: { pr: 12, at: ago(3 * DAY) }, lapsed: ago(3 * DAY) };
+  const ask = { ...voidRow(row, { at: ago(DAY), worker: 'refund', asked: true }) };
+  const got = putBack([row], [ask], ago(2 * DAY));
+  assert.deepEqual([got.tasks[0].at, got.tasks[0].sent, got.tasks[0].lapsed, got.tasks[0].heldAt, got.back.length], [ask.at, undefined, undefined, undefined, 1]);
+  // The line the row was written with, a moment before it: nothing was lost, and nothing is said.
+  const fresh = putBack([{ ...row, at: ago(DAY + 50) }], [ask], ago(DAY + 40));
+  assert.deepEqual([fresh.tasks[0].at, fresh.back.length], [ask.at, 0]);
+  // A file that is not old reads as it stands, whatever lines there are.
+  const go = { kind: 'go', id: 'go-1', ship: 'a-1', asks: ['a-1', 'a-2'], uses: ['a-1'], pr: 12, at: ago(DAY + 1000), usedAt: ago(DAY), deploys: 'ship' };
+  const two = [row, { ...row, id: 'a-2', sent: undefined }];
+  assert.deepEqual(putBack(two, [ask, go, voidRow(row, { at: ago(DAY), worker: 'refund' })], ago(DAY - 1000)), { tasks: two, back: [] });
+  // A row whose time is the ask line's or later stands, its used yes too: the clock was set back between the ask and the go.
+  for (const later of [0, 1000]) {
+    const same = { ...row, at: new Date(Date.parse(ask.at) + later).toISOString() };
+    assert.deepEqual(putBack([same], [ask], ago(2 * DAY)), { tasks: [same], back: [] });
+  }
+  // A go since marks each yes it used, no other it was read with; an ask after it frees its own.
+  const used = (rows, lines) => putBack(rows, lines, ago(2 * DAY)).tasks.map((x) => x.sent?.pr);
+  const bare = two.map((x) => ({ ...x, sent: undefined }));
+  assert.deepEqual(used(bare, [go]), [12, undefined]);
+  assert.deepEqual(used(bare, [{ ...go, uses: ['a-1', 'a-2'] }]), [12, 12]);
+  assert.deepEqual(used(bare, [{ ...go, uses: ['a-1', 'a-2'] }, { ...ask, at: ago(DAY - 1000) }]), [undefined, 12]);
+  // An older onscope's go line does not say which it used: each it was read with counts, never one another PR used.
+  const { uses, usedAt, ...old } = go;
+  assert.deepEqual(used(bare, [old]), [12, 12]);
+  assert.deepEqual(used([bare[0], { ...bare[1], sent: { pr: 11, at: ago(3 * DAY) } }], [old]), [12, 11]);
+});
+
+test('#1201: a ready.json put back from before a yes was used does not free the yes for another PR', () => {
+  const t = world();
+  const file = join(t.s.data, 'ready.json');
+  t.yes();
+  const backup = readFileSync(file);
+  assert.equal(t.go().code, 0);
+  assert.equal(t.rows()[0].sent.pr, 12);
+  writeFileSync(file, backup);
+  t.sh(['--ready']);
+  assert.equal(t.run(['--go', 'refund', t.head, '--deploys', 'ship']).code, 0, 'the same PR may go again');
+  writeFileSync(file, backup);
+  const gh = join(t.s.bin, 'gh');
+  for (const k of ['pulls', 'one']) {
+    const f = join(t.s.bin, `gh-${k}.json`);
+    writeFileSync(f, readFileSync(f, 'utf8').replace(/"number":12/g, '"number":13'));
+  }
+  writeFileSync(gh, readFileSync(gh, 'utf8').replace(/pulls\/12/g, 'pulls/13'));
+  t.refused(/was used for PR #12, and another PR needs its own question/);
+});
+
+test('#1201: a ready.json put back marks only the yes the go used, also when it was copied while the go ran', () => {
+  const t = world();
+  const file = join(t.s.data, 'ready.json');
+  t.yes();
+  const other = t.ask2('an invoice is sent by mail');
+  t.yes(other);
+  t.editRows((x) => (x.id === other.id ? { ...x, own: ['feat/invoice'] } : x));
+  const backup = JSON.parse(readFileSync(file, 'utf8'));
+  const r = t.go();
+  assert.equal(r.code, 0, r.stderr);
+  const sent = () => Object.fromEntries(t.rows().map((x) => [x.id, x.sent?.pr]));
+  const real = { [t.id]: 12, [other.id]: undefined };
+  assert.deepEqual(sent(), real, 'what the go itself marks');
+  const go = t.gos().at(-1);
+  // Copied before the go, then after its first write and before the one that marks the yes.
+  for (const written of [-1, 1].map((ms) => new Date(Date.parse(go.at) + ms).toISOString())) {
+    writeFileSync(file, JSON.stringify({ ...backup, written }));
+    t.sh(['--ship-ask', 'elsewhere', 'a report is sent', '--repo', t.s.repo]); // any write keeps what was read
+    const got = sent();
+    assert.deepEqual([got[t.id], got[other.id]], [12, undefined], written);
+  }
 });

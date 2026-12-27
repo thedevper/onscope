@@ -605,8 +605,8 @@ async function needsNobody(input, worker) {
         continue;
       }
       if (ECHO.test(text) || /^sleep \d+$/.test(text)) continue;
-      const add = ADD.exec(`${text} && `);
-      if (COMMIT.exec(`${text} && `)?.[0] === `${text} && ` || (add?.[0] === `${text} && ` && !add[1].trim().split(' ').some(badPath))) continue;
+      // A git add is not passed over here: gateOf reads it below, and one it lets through is told to split, on purpose (#1342).
+      if (COMMIT.exec(`${text} && `)?.[0] === `${text} && `) continue;
       // Each step is read in the call's own folder, so a cd may only go there.
       if (words[0] === 'cd') {
         if (plain && words.length === 2 && isAbsolute(words[1]) && real(words[1]) === real(cwd)) continue;

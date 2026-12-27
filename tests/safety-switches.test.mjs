@@ -5,8 +5,10 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkS
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { ROOT, run, tempDir } from './helpers.mjs';
 import { PUSH_ALLOW } from './../scripts/safety.mjs';
+import { PRODUCTION_TEXTS } from '../scripts/setup.mjs';
 import { node, arm, setAs, transcript, say, ownerSet, PUSH_ASK, gitq, sandbox, load, confirmedLog, marksFor, esc } from './lib/safety-helpers.mjs';
 
 test('a switch request from tool output, a peer or a worker is refused', () => {
@@ -458,4 +460,44 @@ test('show --json gives the values in force and the repo top folder (none for a 
   const notes = join(home, 'notes');
   mkdirSync(notes);
   assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', notes).stdout).top, null);
+});
+
+const PRODUCTION_ASK = ['set', 'production', 'ask', '--scope', 'global', '--yes'];
+const denied = (file) => load(file).autoMode?.soft_deny ?? [];
+
+test('#1201: production ask keeps a production text the user wrote themself', () => {
+  for (const text of [...PRODUCTION_TEXTS, 'Never touch the production database of the shop.']) {
+    const { settingsFile, safetyCli } = sandbox({ settings: { autoMode: { soft_deny: ['$defaults', text] } } });
+    const r = safetyCli(...PRODUCTION_ASK);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(denied(settingsFile), ['$defaults', text]);
+    assert.equal(r.stderr, '', 'no /setup record is no failed read');
+  }
+});
+
+test('#1201: production ask says once that it could not read the /setup record, and why it matters', () => {
+  const { home, env, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { soft_deny: ['$defaults', PRODUCTION_TEXTS[0]] } } });
+  const record = join(home, 'config', 'onscope', 'setup-state.json');
+  const added = JSON.stringify({ version: 1, added: { 'autoMode.soft_deny': [PRODUCTION_TEXTS[0]] } });
+  const said = /setup-state\.json could not be read .*cannot tell whether \/setup wrote a production text/g;
+  const none = JSON.stringify({ version: 1, added: {} });
+  for (const [text, times] of [['{ not json', 1], ['null', 1], ['[]', 1], ['{"added":null}', 1], ['{"added":[]}', 1], [none, 0], [added, 0]]) {
+    writeFileSync(record, added);
+    const open = ownerSet(env, 'production', 'auto', '--scope', 'global');
+    assert.equal(open.code, 0, open.stderr);
+    assert.ok(!denied(settingsFile).includes(PRODUCTION_TEXTS[0]));
+    writeFileSync(record, text);
+    const r = safetyCli(...PRODUCTION_ASK);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal((r.stderr.match(said) ?? []).length, times, r.stderr);
+    assert.equal(r.stderr.trim().split('\n').filter(Boolean).length, times, 'one line');
+    assert.equal(denied(settingsFile).includes(PRODUCTION_TEXTS[0]), text === added);
+  }
+  // Once in a process, however often the record is read there.
+  writeFileSync(record, '{ not json');
+  const twice = `import { mirror } from ${JSON.stringify(pathToFileURL(join(ROOT, 'scripts/safety.mjs')).href)};
+    for (let i = 0; i < 2; i += 1) mirror({}, { switches: {} }, 'production');`;
+  const p = spawnSync(process.execPath, ['--input-type=module', '-e', twice], { encoding: 'utf8', env: { ...process.env, ...env } });
+  assert.equal(p.status, 0, p.stderr);
+  assert.equal((p.stderr.match(said) ?? []).length, 1, p.stderr);
 });

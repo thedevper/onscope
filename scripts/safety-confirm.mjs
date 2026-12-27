@@ -147,13 +147,14 @@ const quoted = (prompt) => {
 };
 
 // Claude's last reply in a transcript (JSONL): the text of the assistant entries in the last turn
-// that has any, a turn starting at each prompt typed into the session (not a tool result).
+// that has any, a turn starting at each prompt typed into the session (not a tool result, nor a compaction's summary:
+// one may land in the middle of a reply, #1201).
 export function lastReply(path) {
   let turn = [];
   let last = [];
   for (const e of entries(path)) {
     const content = e?.message?.content;
-    if (e?.type === 'user' && (typeof content === 'string' || (Array.isArray(content) && !isResult(e)))) turn = [];
+    if (e?.type === 'user' && e.isCompactSummary !== true && (typeof content === 'string' || (Array.isArray(content) && !isResult(e)))) turn = [];
     else if (e?.type === 'assistant' && Array.isArray(content)) {
       turn.push(...content.filter((b) => b?.type === 'text').map((b) => String(b.text)));
       if (turn.length) last = turn;

@@ -2221,7 +2221,9 @@ async function go(name, [rev, ...more]) {
     const now = (x) => tasks.find((y) => y.id === x.id);
     const lost = asked.map((s) => s.x).find((x) => early.uses.includes(x.id) && (!now(x) || (now(x).sent?.pr !== x.sent?.pr && now(x).sent?.pr !== pr)));
     if (lost) used = `the owner's yes ${lost.id} was ${now(lost)?.sent ? `used for PR #${now(lost).sent.pr}` : 'closed'} while this go was read: run --go again`;
-    return used ? tasks : tasks.map((x) => (early.uses.includes(x.id) ? { ...x, sent: { pr, at: rec.at } } : x));
+    if (used) return tasks;
+    Object.assign(rec, { uses: early.uses, usedAt: new Date().toISOString() }); // for putBack: what this write marks, and when
+    return tasks.map((x) => (early.uses.includes(x.id) ? { ...x, sent: { pr, at: rec.at } } : x));
   });
   if (used) fail(`no go: ${used}`);
   if (deploys === JUDGED) judgedGo(w, head, rec);
@@ -2558,10 +2560,10 @@ function ready() {
   const lines = [];
   eachLine(join(D, APPROVALS_FILE), (l) => {
     const r = l.includes(`"${SHIP}"`) && quiet(() => JSON.parse(l), null);
-    if (r?.kind === SHIP && r.decision === 'deny') lines.push(r);
+    if ((r?.kind === SHIP && r.decision === 'deny') || (r?.kind === GO && r.deploys === SHIP)) lines.push(r);
   });
   if (!existsSync(READY)) {
-    const held = lines.at(-1);
+    const held = lines.findLast((r) => r.kind === SHIP);
     if (held) throw new Error(`${READY} is gone, and ${APPROVALS_FILE} holds PRs kept for the owner's word (the last: ${held.worker}, ${held.id}). Put it back from a backup; with none, ask the owner which PRs still wait, write {"version":1,"tasks":[]} there, and --hold each one's worker, started again where it has ended`);
     return [];
   }
@@ -2570,7 +2572,7 @@ function ready() {
   const got = putBack(tasks, lines, written);
   if (got.back.length && !toldBack) {
     toldBack = true;
-    process.stderr.write(`${READY} is older than ${got.back.length} hold or ask line${got.back.length > 1 ? 's' : ''} of ${APPROVALS_FILE} (put back from a backup?), so each counts as held: ${plain(got.back.map((r) => `${r.worker} ${r.id} (${r.at})`).join(', '))}\n`);
+    process.stderr.write(`${READY} is older than ${got.back.length} hold or ask line${got.back.length > 1 ? 's' : ''} of ${APPROVALS_FILE} (put back from a backup?), so those lines count over it (a hold holds, and a question asked again needs a new answer): ${plain(got.back.map((r) => `${r.worker} ${r.id} (${r.at})`).join(', '))}\n`);
   }
   return got.tasks;
 }

@@ -258,12 +258,19 @@ const PROSE = {
 };
 
 // The production text /setup's record says onscope wrote (this wording or an older one), or undefined. A record that
-// cannot be read names none: Claude Code's own rules still hold a production deploy.
+// cannot be read, or has the wrong shape, names none, said once: Claude Code's own rules still hold a production deploy.
+let toldRecord = false;
 function recordedProduction() {
   try {
-    const ours = readJsonStrict(setupStatePath())?.added?.['autoMode.soft_deny'];
+    const rec = readJsonStrict(setupStatePath());
+    if (rec === undefined) return undefined; // /setup never ran
+    if (!rec?.added || typeof rec.added !== 'object' || Array.isArray(rec.added)) throw new Error('no list of what /setup added');
+    const ours = rec.added['autoMode.soft_deny'];
     return PRODUCTION_TEXTS.find((text) => Array.isArray(ours) && ours.includes(text));
-  } catch {}
+  } catch (err) {
+    if (!toldRecord) process.stderr.write(`${setupStatePath()} could not be read (${err.code ?? err.message}), so onscope cannot tell whether /setup wrote a production text. If production is at ask and that text is missing from your settings, fix the file, then set production ask again\n`);
+    toldRecord = true;
+  }
 }
 
 // The settings for one line's switches. Only that line's entries change: its own
