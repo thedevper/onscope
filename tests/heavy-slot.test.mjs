@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
+import { renameOver } from '../scripts/lib/io.mjs';
+import { withLock } from '../scripts/lib/lock.mjs';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
 
@@ -49,11 +51,15 @@ process.stdin.on('data', () => { release(); console.log('released'); process.exi
     return k;
   };
   const file = join(config, 'onscope', 'heavy-slots.json');
-  // Writes the slot file as given (an object as JSON, a string as is).
-  const seed = (st) => {
-    mkdirSync(join(file, '..'), { recursive: true });
-    writeFileSync(file, typeof st === 'string' ? st : JSON.stringify(st));
-  };
+  // Writes the slot file as given (an object as JSON, a string as is, a function: the new state from the one in the
+  // file). Under the library's lock, so no check's own write lands between, and by rename, so a check's look never
+  // reads it half written (#1408).
+  const seed = (st) =>
+    withLock(file, () => {
+      const next = typeof st === 'function' ? st(JSON.parse(readFileSync(file, 'utf8'))) : st;
+      writeFileSync(`${file}.seed`, typeof next === 'string' ? next : JSON.stringify(next));
+      renameOver(`${file}.seed`, file); // Windows: a look that has the file open makes it try again
+    });
   return { env, check, cli, run, file, seed };
 }
 
@@ -65,6 +71,15 @@ async function until(fn, what, ms = 20000) {
   assert.fail(`timed out waiting for: ${what}`);
 }
 const held = (k) => /held/.test(k.out);
+
+test('seeding the slot file never empties the file a check may be reading (#1408)', (t) => {
+  const m = machine(t);
+  m.seed({ limit: 1 });
+  linkSync(m.file, `${m.file}.before`); // the file a look has open
+  m.seed({ limit: 3 });
+  assert.equal(readFileSync(`${m.file}.before`, 'utf8'), '{"limit":1}');
+  assert.equal(readFileSync(m.file, 'utf8'), '{"limit":3}');
+});
 
 test('two checks run at once; a third waits, says who holds the slots, and runs when a holder is killed', async (t) => {
   const m = machine(t);
@@ -411,7 +426,13 @@ test('AC13.9 every shape of a bad value reads as the one in the file, else the d
       const low = show({ ONSCOPE_HEAVY_FLOOR: bad });
       assert.ok(low.includes(`free memory floor: ${floor}% (${from})`), low);
       assert.ok(low.includes(`got "${bad}", ${used(floor)}`), low);
+      const min = show({ ONSCOPE_HEAVY_MIN: bad });
+      assert.ok(min.includes('hard minimum 5%'), min);
+      assert.ok(min.includes(`ONSCOPE_HEAVY_MIN must be a whole percent from 0 to 100; got "${bad}", so the default 5 is used`), min);
     }
+    const empty = show({ ONSCOPE_HEAVY_SLOTS: '' });
+    assert.ok(empty.includes(`0 of ${limit} in use (limit: ${from})`), empty);
+    assert.doesNotMatch(empty, /must be/);
   }
   const good = show({ ONSCOPE_HEAVY_SLOTS: '64', ONSCOPE_HEAVY_FLOOR: '100' });
   assert.match(good, /0 of 64 in use \(limit: ONSCOPE_HEAVY_SLOTS\)[^]*floor: 100% \(ONSCOPE_HEAVY_FLOOR\)/);
@@ -424,7 +445,7 @@ test('AC13.9 a check that waits under two bad values says each once, not at ever
   const bad = { ONSCOPE_HEAVY_SLOTS: 'many', ONSCOPE_HEAVY_FLOOR: 'lots' };
   const a = m.check('a', bad, 'freePct: () => 3');
   await until(() => /a waits/.test(a.out), 'a waits for the one slot in the file');
-  m.seed({ ...JSON.parse(readFileSync(m.file, 'utf8')), holders: [] });
+  m.seed((st) => ({ ...st, holders: [] }));
   await until(() => /a waits for free memory \(3% free, floor 15%\)/.test(a.out), 'a waits for memory');
   await wait(500); // about ten looks
   assert.equal(a.out.match(/ONSCOPE_HEAVY_SLOTS must be/g)?.length, 1, a.out);
