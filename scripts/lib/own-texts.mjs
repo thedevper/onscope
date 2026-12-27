@@ -44,6 +44,19 @@ export const relayOf = text`${new RegExp(`(?:${escape(APPROVAL_FROM)}|${escape(D
 
 export const isOwnText = (t) => shapes.some((re) => re.test(String(t).trim()));
 
+// The notice the Orca app types into a session's terminal when mail waits for it, which the transcript shows as the owner's
+// typing (#1409). It is nobody's message: its readers (approve.mjs promptOf, safety-confirm.mjs confirmPrompt,
+// pane-watch.mjs) pass over it.
+// Whole text only, in the two forms Orca types there (1.4.322): mail that waits, and new mail after a delivery not yet
+// acknowledged; the terminal's handle is a uuid, or 32 hex for a remote one. A wording not known
+// here reads as the owner's, so it can end a yes but never give one.
+const ORCA_CHECK = String.raw`(?:orca|orca-ide|orca-dev) orchestration check(?: --(?:run|dispatch) [\w-]+)? --terminal term_(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})`;
+const ORCA_NOTICE = new RegExp([
+  String.raw`^You have \d+ orchestration messages?\. Run \`${ORCA_CHECK}\`\.$`,
+  String.raw`^You have \d+ new orchestration messages? after delivery ([\w-]+), which you have not acknowledged\. If you no longer have it, run \`(${ORCA_CHECK})\` to see it again; once it is handled, run \`\2 --ack \1\`, then \`\2\` for the new mail\.$`,
+].join('|'));
+export const isOrcaNotice = (t) => ORCA_NOTICE.test(String(t).trim());
+
 // The time the pane puts after an answer of the owner's that it kept and sends late: (the clock).
 export const pressedMark = (clock) => ` (กดใน master pane เมื่อ ${clock})`;
 export const PRESSED = /\s*\(กดใน master pane เมื่อ [^)]*\)$/;

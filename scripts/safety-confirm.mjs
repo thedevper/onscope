@@ -14,8 +14,11 @@
 // text never arrives there. Only the owner's own message approves: a yes in a worker session (where
 // the master types) never marks; in the master it marks only when the transcript shows it typed by
 // a human (owner, 2026-11-15), or delivered by the master pane with its delivery record (paneDelivered). Keys sent into the pane (tmux send-keys, cmux) look typed there and
-// are not told apart, nor are other drivers (another orchestrator, the SDK). Same-user code can
-// still write these files.
+// are not told apart, nor are other drivers (another orchestrator, the SDK): Orca's terminal input is one, and only its
+// fixed mail notice is known, by its whole text (own-texts.mjs isOrcaNotice, #1409): never a yes, never an end.
+// Limit: once Claude has replied to that notice (as to a task notification), a typed yes is refused, since the reply just
+// before it must show the request; set's refusal then asks for a new preview but does not name what came between.
+// Same-user code can still write these files.
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
@@ -23,6 +26,7 @@ import { NT, foldQuotes } from './lib/not-words.mjs';
 import { dataDir } from './lib/paths.mjs';
 import { clean } from './lib/redact.mjs';
 import { withLock } from './lib/lock.mjs';
+import { isOrcaNotice } from './lib/own-texts.mjs';
 import { shellWords } from './shell-words.mjs';
 
 export const pendingPath = () => join(dataDir(), 'safety.pending.json');
@@ -305,6 +309,7 @@ function paneDelivered(sid, prompt, e) {
 
 export function confirmPrompt(input) {
   const sid = input?.session_id;
+  if (isOrcaNotice(input?.prompt)) return; // nobody's message (#1409)
   const entry = withLock(pendingPath(), () => pending().sessions[sid]);
   if (!entry?.request) return;
   // Any prompt clears the session's pending request, but only after the mark is written: set waits while

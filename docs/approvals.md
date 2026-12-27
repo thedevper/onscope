@@ -11,6 +11,10 @@ The record and the exact checks are in [formats.md](formats.md), at `--go`.
   worker's standard question, "merge PR #12 into main (deploys to live)".
 - A question that names a clock window ("until 18:00") counts until that time, never longer.
 
+The Orca app types a notice into a session when mail waits ("You have 1 orchestration message. Run ..."). onscope reads that fixed
+notice as nobody's message: it is no yes and no stop, and what you said before it still holds. With any other word beside it, it reads
+as yours.
+
 ## You are asked again
 
 - The change differs, or a conflict was solved by hand.

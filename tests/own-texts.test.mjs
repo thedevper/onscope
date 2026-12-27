@@ -24,7 +24,7 @@ const TEXTS = {
 };
 
 test('each of onscope\'s own texts is known whole; its start, or it with more words, is the owner\'s', () => {
-  const NOT_TEXTS = ['APPROVAL_FROM', 'DENIAL_FROM', 'PRESSED', 'isOwnText', 'pressedMark'];
+  const NOT_TEXTS = ['APPROVAL_FROM', 'DENIAL_FROM', 'PRESSED', 'isOrcaNotice', 'isOwnText', 'pressedMark'];
   assert.deepEqual(Object.keys(TEXTS).sort(), Object.keys(T).filter((k) => !NOT_TEXTS.includes(k)).sort(), 'a text with no sample here');
   for (const [name, texts] of Object.entries(TEXTS)) for (const t of texts) {
     assert.equal(T.isOwnText(t), true, `${name}: ${t}`);

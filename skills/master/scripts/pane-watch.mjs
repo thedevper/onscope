@@ -19,6 +19,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync } 
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
+import { isOrcaNotice } from '../../../scripts/lib/own-texts.mjs';
 import { configDir, dataDir, pluginRoot } from '../../../scripts/lib/paths.mjs';
 import { inOrca, inOrcaSession } from './lib/orca.mjs';
 
@@ -161,9 +162,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     }
     // #823: the owner's prompt in the master chat shows the requests denied unanswered since the last one (missed.mjs).
     let missed = '';
-    // The master by its recorded id (a record with no time still names it). A task notification and a peer's message reach this hook as prompts too (measured in a master's journal): only the
+    // The master by its recorded id (a record with no time still names it). A task notification and a peer's message reach this hook as prompts too (measured in a master's journal), and so does Orca's mail notice (#1409): only the
     // owner's own prompt shows the block and marks it seen.
-    if (since !== undefined && !/^\s*<(?:task-notification|cross-session-message)\b/.test(String(input.prompt ?? ''))) {
+    if (since !== undefined && !/^\s*<(?:task-notification|cross-session-message)\b/.test(String(input.prompt ?? '')) && !isOrcaNotice(input.prompt)) {
       try {
         missed = (await import('../../../scripts/missed.mjs')).catchUp(D, writeJsonAtomic);
       } catch (err) {

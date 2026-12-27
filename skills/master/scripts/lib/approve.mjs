@@ -18,7 +18,7 @@ import { entries, isNo, isResult, isYes, plainAnswer, textOf, typedByOwner } fro
 import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from './approvals.mjs';
 import { NT, foldQuotes } from '../../../../scripts/lib/not-words.mjs';
 import { LEASE_FLAG, leaseNames } from '../../../../scripts/lib/lease.mjs';
-import { PRESSED, isOwnText } from '../../../../scripts/lib/own-texts.mjs';
+import { PRESSED, isOrcaNotice, isOwnText } from '../../../../scripts/lib/own-texts.mjs';
 import { APPROVAL, askedWords, choiceLabel, choicesOf, isMerge, mergeLabel, mergeYes, unTagged } from '../../../../scripts/lib/merge-ask.mjs';
 
 export { entries, APPROVALS_FILE, RELAY_MS, WAKE_FAILED, choiceLabel, choicesOf, isMerge, mergeLabel, mergeYes, unTagged };
@@ -173,7 +173,7 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
     x = all[at];
     p = promptOf(x);
     if (p && !OTHERS.has(p.e.origin?.kind)) break;
-    if (p || (x?.type === 'user' && !isResult(x))) skipped = true;
+    if (p || isQueued(x) || (x?.type === 'user' && !isResult(x))) skipped = true;
   }
   if (at < 0) return { ok: false, why: 'the master transcript holds no prompt' };
   const { text } = p;
@@ -478,9 +478,12 @@ function covers(text, reply, name, pr) {
 // arrived while a tool ran (as safety-confirm reads it), so a stop typed while the master was busy still counts.
 // `at`: when the owner typed it; for a mid-turn one that is the attachment's own time, not the entry's (when it was
 // absorbed, maybe minutes later), so the 15-minute window, an ask's time and a later no are read against the typing (#763).
+// #1409: Orca's mail notice is nobody's prompt, though both shapes show it as the owner's typing.
+const isQueued = (x) => x?.type === 'attachment' && x.attachment?.type === 'queued_command';
 const promptOf = (x) => {
-  if (isPrompt(x)) return { e: x, text: textOf(x.message?.content).trim(), at: x.timestamp };
-  if (x?.type === 'attachment' && x.attachment?.type === 'queued_command') return { e: x.attachment, text: textOf(x.attachment.prompt).trim(), at: x.attachment.timestamp ?? x.timestamp };
+  const p = isPrompt(x) ? { e: x, text: textOf(x.message?.content).trim(), at: x.timestamp }
+    : isQueued(x) ? { e: x.attachment, text: textOf(x.attachment.prompt).trim(), at: x.attachment.timestamp ?? x.timestamp } : undefined;
+  return p && !isOrcaNotice(p.text) ? p : undefined;
 };
 // #763: the owner's typing, as its own prompt (typedByOwner) or absorbed mid-turn. Claude Code (2.1.33x) writes a
 // mid-turn message only as that attachment: origin human, humanTurn, commandMode prompt and no promptSource; an
