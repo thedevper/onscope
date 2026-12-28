@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { MASTER_BOX, send, take } from '../scripts/lib/inbox.mjs';
 import { sessionBox } from '../scripts/lib/master.mjs';
 import { claim, notices, toldKeys } from '../scripts/session-notice.mjs';
 import { questionId } from '../skills/master/scripts/lib/approve.mjs';
 import { inboxWatch } from '../skills/master/scripts/lib/inbox-watch.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
+import { endQueue } from './lib/start-queue.mjs';
 
 // docs/design/any-session.md, PR 3: a recorded session hears of its own workers in its own chat.
 const A = '7a1b2c3d-0000-4000-8000-0000000a0001';
@@ -252,6 +253,7 @@ test('each line about a worker goes to the session that runs, or to the master f
   const kinds = { request: (n) => `^${n} (?:\\d-1 request|waits on permission request \\d-1) `, pr: (n) => `could not read ${n}'s PR on acme/${n} `, dead: (n) => `${n}'s session died mid-turn`, context: (n) => `${n} context 300k past`, start: (n) => `q${n} has waited in the start queue` };
   const hears = async (sid, env) => {
     const s = setup();
+    after(() => endQueue({ cfg: s.cfg, data: s.D })); // the watch wakes the start queue's runner (#1417)
     const names = { wa: A, wb: B, wm: null };
     const list = Object.entries(names).map(([n, master]) => entry(n, master, { worktree: join(s.home, n) }));
     workers(s, list);
@@ -270,7 +272,7 @@ test('each line about a worker goes to the session that runs, or to the master f
     const at = new Date(Date.now() - 31 * 60_000).toISOString();
     writeFileSync(join(s.D, 'heavy-slots.json'), JSON.stringify({ floor: 100 }));
     writeFileSync(join(s.D, 'start-queue.json'), JSON.stringify({ version: 1, runner: null, entries: Object.entries(names).map(([n, owner]) => ({ id: `q${n}`, name: `q${n}`, priority: 'normal', argv: [], cwd: s.home, script: '/nowhere.mjs', mode: 'bypass', at, why: 'no room', ...(owner ? { session: true, owner } : {}) })) }));
-    const { out } = await watch(s, sid, 16, env, { once: false, config: { prWatch: true }, agents: list.map((w) => ({ kind: 'background', state: 'working', sessionId: w.session, name: w.name })) });
+    const { out } = await watch(s, sid, 16, { ...env, ONSCOPE_START_POLL_MS: '100' }, { once: false, config: { prWatch: true }, agents: list.map((w) => ({ kind: 'background', state: 'working', sessionId: w.session, name: w.name })) });
     return Object.fromEntries(Object.entries(kinds).map(([k, re]) => [k, Object.keys(names).filter((n) => new RegExp(re(n), 'm').test(out)).join(' ')]));
   };
   const [session, master] = await Promise.all([hears(A, {}), hears('master-sid-0001', { ONSCOPE_MASTER: '1' })]);

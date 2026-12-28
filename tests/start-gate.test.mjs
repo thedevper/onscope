@@ -2,7 +2,6 @@
 // in D/start-queue.json and starts by itself. "No room" here is a floor of 100 percent in the test's own heavy-slots.json,
 // "room" a floor of 0; the CPU part is off (its own cases are in heavy-slot.test.mjs), so a busy machine changes nothing.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,6 +9,7 @@ import { inboxFile, messages } from '../scripts/lib/inbox.mjs';
 import { create, withLock } from '../scripts/lib/lock.mjs';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
 import { ROOT } from './helpers.mjs';
+import { endQueue } from './lib/start-queue.mjs';
 import { NO_THREAD, run, setup, start, threadFile, workers } from './lib/worker-fixture.mjs';
 
 const GATED = { ONSCOPE_HEAVY_SLOTS: '', ONSCOPE_START_LOAD: '0', ONSCOPE_START_POLL_MS: '100' };
@@ -27,12 +27,7 @@ function short(t) {
   const s = setup();
   Object.assign(s.env, GATED);
   floor(s, 100);
-  t.after(async () => {
-    if (!existsSync(file(s))) return;
-    const pid = queue(s).runner?.pid;
-    withLock(file(s), () => writeFileSync(file(s), JSON.stringify({ version: 1, entries: [] })));
-    await until('the runner ended', () => !alive(pid));
-  });
+  t.after(() => endQueue(s));
   return s;
 }
 const own = (s, name, extra = []) => run(s, ['--repo', s.repo, '--name', name, ...NO_THREAD, '--model', 'opus', ...extra]);
@@ -155,12 +150,46 @@ const edit = (s, fn) => withLock(file(s), () => {
   fn(q);
   writeFileSync(file(s), JSON.stringify(q));
 });
-// The queue with no runner: the one its start woke is ended, so a test can set the file before the next look.
+// The queue with no runner: the one its start woke is ended, so a test can set the file before the next look. One killed
+// inside its look leaves its lock (#1425), which the next withLock takes away, as the lock of a process that is gone.
 async function stopped(s) {
   const { pid } = queue(s).runner;
   process.kill(pid, 'SIGKILL');
   await until('the runner is gone', () => !alive(pid));
+  withLock(file(s), () => {});
 }
+// Code that each node process the fixture starts from now on runs first.
+function preload(s, code) {
+  const path = join(s.home, 'preload.mjs');
+  writeFileSync(path, code);
+  s.env.NODE_OPTIONS = `--import=${path}`;
+}
+
+test('stopped() leaves no lock of the runner it killed (#1425)', async (t) => {
+  const s = short(t);
+  own(s, 'one');
+  const { pid } = queue(s).runner;
+  const lock = `${file(s)}.lock`;
+  await until('the lock names the runner', () => create(lock, `${pid} held`)); // as when the kill lands inside its look
+  await stopped(s);
+  assert.ok(create(lock, `${process.pid} held`));
+  rmSync(lock);
+});
+
+// Each way a runner is still on its way out when the test's end looks: its queue is empty, or its folder is gone.
+for (const [what, leave, left] of [
+  ['the queue names no more', (s) => run(s, ['--unqueue', 'one']), (s) => queue(s).runner === null],
+  ['has lost its folder', (s) => rmSync(s.data, { recursive: true, force: true, maxRetries: 3 }), () => true],
+]) test(`the end of a test waits for a runner that ${what} (#1417)`, async (t) => {
+  const s = short(t);
+  preload(s, "if (process.argv[2] === 'run') process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000));");
+  own(s, 'one');
+  const { pid } = queue(s).runner;
+  leave(s);
+  await until('the runner is on its way out', () => left(s));
+  await endQueue(s);
+  assert.ok(!alive(pid));
+});
 const drained = (s) => until('the queue is empty', () => !queue(s).entries.length);
 
 test('--end on a start that waits takes it out of the queue, so it never starts', async (t) => {
@@ -367,10 +396,17 @@ test('a start waits for a queue lock held longer than one wait, and is still gat
   await stopped(s);
   const lock = `${file(s)}.lock`;
   assert.ok(create(lock, `${process.pid} held`));
-  // Let go after the first wait (1 s) and before the third ends.
-  const k = spawn(process.execPath, ['-e', `setTimeout(() => require('fs').rmSync(${JSON.stringify(lock)}), 3000)`]);
-  t.after(() => k.kill());
-  s.env.ONSCOPE_LOCK_WAIT_MS = '2000';
+  // The start itself lets go of it as its second wait begins (withLock makes the folder at the start of each), so no
+  // slow machine changes the order (#1425).
+  preload(s, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const [lock, dir] = ${JSON.stringify([lock, s.data])};
+const { linkSync, mkdirSync } = fs;
+let waits = 0;
+fs.linkSync = (from, to) => { if (to === lock) waits ||= 1; return linkSync(from, to); };
+fs.mkdirSync = (path, ...rest) => { if (path === dir && waits === 1) { waits = 2; fs.rmSync(lock); } return mkdirSync(path, ...rest); };
+if (process.argv[2] !== 'run') syncBuiltinESMExports();`);
+  s.env.ONSCOPE_LOCK_WAIT_MS = '200';
   const res = own(s, 'two');
   assert.match(res.stdout, /^two is not started yet/, res.stderr);
   assert.deepEqual(bgStarts(s), []);
@@ -409,10 +445,21 @@ test('a runner named between the reading of the start times and the lock is read
   named.runner = { pid: process.pid, start: readStarts([process.pid]).get(process.pid), at: 0 };
   const lock = `${file(s)}.lock`;
   assert.ok(create(lock, `${process.pid} held`));
-  // --starts reads "no runner", then waits for the lock; meanwhile the file gets one.
-  const k = spawn(process.execPath, ['-e', `setTimeout(() => { const fs = require('fs'); fs.writeFileSync(${JSON.stringify(file(s))}, ${JSON.stringify(JSON.stringify(named))}); fs.rmSync(${JSON.stringify(lock)}); }, 3000)`]);
-  t.after(() => k.kill());
-  s.env.ONSCOPE_LOCK_WAIT_MS = '20000';
+  // --starts reads "no runner", then asks for the lock: as it first does, the file gets a runner and the lock is let go.
+  preload(s, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const [lock, file, named] = ${JSON.stringify([lock, file(s), JSON.stringify(named)])};
+const { linkSync } = fs;
+let asked = false;
+fs.linkSync = (from, to) => {
+  if (to === lock && !asked) {
+    asked = true;
+    fs.writeFileSync(file, named);
+    fs.rmSync(lock);
+  }
+  return linkSync(from, to);
+};
+if (process.argv[2] !== 'run') syncBuiltinESMExports();`);
   const res = run(s, ['--starts']);
   assert.match(res.stdout, /1\. one /, res.stderr);
   assert.equal(queue(s).runner.pid, process.pid);

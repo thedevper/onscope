@@ -10,6 +10,7 @@ import { claudeHeadless, grantRefusal, INTERACTIVE_ENTRY, namedWorkers, sessionB
 import { freshQaEnv, needsQa, takeFreshQa } from '../skills/master/scripts/lib/qa.mjs';
 import { questionId } from '../skills/master/scripts/lib/approve.mjs';
 import { contextOf, ROOT, run, tempDir } from './helpers.mjs';
+import { endQueue } from './lib/start-queue.mjs';
 import { adopt, BASE, gitIn, listAgents, ownSession, PUSH_Q, realTree, run as masterRun, setup as fixture, start, threadFile, withOrigin, workers as registered } from './lib/worker-fixture.mjs';
 
 // docs/design/any-session.md, PR 1: an interactive session hands work to workers through its own record,
@@ -966,12 +967,7 @@ function noRoom(t) {
   const s = fixture();
   Object.assign(s.env, QUEUE_ENV);
   room(s, false);
-  t.after(async () => {
-    if (!existsSync(queueFile(s))) return;
-    const pid = queued(s).runner?.pid;
-    withLock(queueFile(s), () => writeFileSync(queueFile(s), JSON.stringify({ version: 1, entries: [] })));
-    await until('the runner ended', () => !alive(pid));
-  });
+  t.after(() => endQueue(s));
   return s;
 }
 const startOf = (s, name) => ['--repo', s.repo, '--name', name, ...START_ARGS];

@@ -4,10 +4,9 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { withLock } from '../scripts/lib/lock.mjs';
-import { alive } from '../scripts/lib/sessions.mjs';
 import { addJob, claimJob, claimOver, closeJob, closeJobsOf, jobState, listText, oneLine, readWorld, startText } from '../skills/master/scripts/lib/jobs.mjs';
 import { contextOf, ROOT, run as runScript, tempDir } from './helpers.mjs';
+import { endQueue } from './lib/start-queue.mjs';
 import { ADOPT, gitIn, listAgents, NO_THREAD, realTree, run, setup, threadFile, workers } from './lib/worker-fixture.mjs';
 
 const file = (s) => join(s.data, 'jobs.json');
@@ -504,12 +503,7 @@ test('a queued start keeps its job: it waits for memory with the job\'s priority
     for (const end = Date.now() + 40_000; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (fn()) return;
     assert.fail(`never: ${what}`);
   };
-  t.after(async () => {
-    if (!existsSync(queue)) return;
-    const pid = JSON.parse(readFileSync(queue, 'utf8')).runner?.pid;
-    withLock(queue, () => writeFileSync(queue, JSON.stringify({ version: 1, entries: [] })));
-    await until('the runner ended', () => !alive(pid));
-  });
+  t.after(() => endQueue(s));
   floor(100);
   add(s, 'refunds', ['--priority', 'high']);
   assert.match(begin(s, 'refund', ['--job', 'j1']), /waits in the start queue[^]*refund has job j1/);

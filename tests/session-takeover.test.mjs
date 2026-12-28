@@ -2,14 +2,15 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { boxOf, inboxFile, MASTER_BOX, messages, moveBox, ownerNow, roleOf, send, take, takeovers, unread } from '../scripts/lib/inbox.mjs';
 import { withLock } from '../scripts/lib/lock.mjs';
 import { sessionBox, sessionRecordFile } from '../scripts/lib/master.mjs';
 import { startWords } from '../scripts/lib/proc.mjs';
-import { alive, readStarts } from '../scripts/lib/sessions.mjs';
+import { readStarts } from '../scripts/lib/sessions.mjs';
 import { questionId } from '../skills/master/scripts/lib/approve.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
+import { endQueue } from './lib/start-queue.mjs';
 
 // docs/design/any-session.md, PR 4: what a session that no longer runs had becomes another's, by the owner's typed order
 // or, for a session whose id /clear changed, by itself.
@@ -21,6 +22,7 @@ const ago = (ms) => new Date(Date.now() - ms).toISOString();
 let orders = 0;
 const typed = () => ago(60_000 + orders++); // the time of an order of the owner's, another one each time
 
+const POLL = { ONSCOPE_START_POLL_MS: '100' };
 function setup() {
   const home = realpathSync(tempDir());
   const [bin, cfg] = [join(home, 'bin'), join(home, 'cfg')];
@@ -29,7 +31,10 @@ function setup() {
   for (const d of [bin, data, desk, join(cfg, 'sessions'), join(cfg, 'projects', 'desk'), join(home, 'tmp')]) mkdirSync(d, { recursive: true });
   writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 0\n');
   chmodSync(join(bin, 'claude'), 0o755);
-  return { home, cfg, data, desk, env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, PATH: `${bin}:${process.env.PATH}`, TMPDIR: join(home, 'tmp'), ONSCOPE_MASTER: '', ONSCOPE_CWD: '' } };
+  // Almost every test here leaves starts in the queue, and a takeover or a command wakes their runner, which looks again only
+  // every 10 s by default: it outlived the suite (#1417).
+  after(() => endQueue({ cfg, data }));
+  return { home, cfg, data, desk, env: { ...POLL, HOME: home, CLAUDE_CONFIG_DIR: cfg, PATH: `${bin}:${process.env.PATH}`, TMPDIR: join(home, 'tmp'), ONSCOPE_MASTER: '', ONSCOPE_CWD: '' } };
 }
 // One claude process that goes through `steps` in turn, each under its session id, as Claude Code does it: its session
 // file names the id (`file`: the id it still names, at a /resume in place), and the step's command runs under it. Each
@@ -253,9 +258,9 @@ test('one typed order takes one session over, whichever is tried first', () => {
   }
 });
 
-// The library against this fixture's data folder: it reads CLAUDE_CONFIG_DIR at each call.
+// The library against this fixture's data folder: it reads CLAUDE_CONFIG_DIR at each call, and a runner it wakes gets this env.
 async function library(s) {
-  process.env.CLAUDE_CONFIG_DIR = s.cfg;
+  Object.assign(process.env, POLL, { CLAUDE_CONFIG_DIR: s.cfg });
   return import('../skills/master/scripts/lib/takeover.mjs');
 }
 
@@ -503,17 +508,10 @@ async function until(what, fn) {
   assert.fail(`never: ${what}`);
 }
 // The start queue's runner on this fixture, with room for a start; it ends with its queue.
-async function runner(t, s, entries) {
-  Object.assign(s.env, { ONSCOPE_START_POLL_MS: '100', ONSCOPE_START_LOAD: '0' });
+async function runner(s, entries) {
+  s.env.ONSCOPE_START_LOAD = '0';
   put(s, 'heavy-slots.json', { floor: 0 });
   put(s, 'start-queue.json', { version: 1, runner: null, recent: [], entries, mail: [] });
-  const file = join(s.data, 'start-queue.json');
-  t.after(async () => {
-    if (!existsSync(file)) return; // the folder is gone, and with it the runner's reason to run
-    const pid = json(s, 'start-queue.json').runner?.pid;
-    withLock(file, () => put(s, 'start-queue.json', { version: 1, entries: [] }));
-    await until('the runner ended', () => !alive(pid));
-  });
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', `(await import(${JSON.stringify(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'start-gate.mjs'))})).resumeQueue()`], { env: { ...process.env, ...s.env }, encoding: 'utf8' });
   assert.equal(r.status, 0, said(r));
   return () => json(s, 'start-queue.json');
@@ -521,13 +519,13 @@ async function runner(t, s, entries) {
 const free = (e) => { const { held, ...rest } = e; return rest; };
 
 // The review of PR #1383, 2: the entry stayed first, so each look took it again, and each stamped a start that was none.
-test("a start whose session's claude has another id now stands in no other start's way, and is held after a while", async (t) => {
+test("a start whose session's claude has another id now stands in no other start's way, and is held after a while", async () => {
   const s = setup();
   mkdirSync(join(s.data, 'masters'));
   const { proc } = own(A);
   put(s, `masters/${A}.json`, { sessionId: A, at: ago(9000), cwd: s.desk, session: true, pid: proc.pid, procStart: startWords(proc.start) });
   const { session, ...other } = free(start('sx', null));
-  const queue = await runner(t, s, [free(start('sa', A)), other]);
+  const queue = await runner(s, [free(start('sa', A)), other]);
   await until('the other start had its turn', () => !queue().entries.some((e) => e.name === 'sx'));
   await new Promise((r) => setTimeout(r, 500));
   const q = queue();
@@ -542,7 +540,7 @@ test("a start whose session's claude has another id now stands in no other start
 });
 
 // The review of PR #1383, 4: from the takeover's one write until its queue step, the entry's owner read as no session.
-test('a runner that looks inside a cut-off takeover gives the start to the new owner, and drops none', async (t) => {
+test('a runner that looks inside a cut-off takeover gives the start to the new owner, and drops none', async () => {
   for (const to of [B, M]) {
     const s = setup();
     mkdirSync(join(s.data, 'masters'));
@@ -552,7 +550,7 @@ test('a runner that looks inside a cut-off takeover gives the start to the new o
     const { takeOver } = await library(s);
     assert.throws(() => takeOver(s.data, A, to, { runs: () => false, by: 'order', order: typed(), ...(to === M && { home: '/work/master' }), at: (x) => { if (x === 'starts') throw new Error('cut'); } }), /^Error: cut$/);
     // No room yet, so the start waits; then what it is run as is read from what the look left.
-    const queue = await runner(t, s, [free(start('sa', A))]);
+    const queue = await runner(s, [free(start('sa', A))]);
     if (to === B) await until('held for its new owner, which does not run', () => queue().entries[0]?.held === true);
     else await until('it ran as the master\'s', () => messages(s.data, MASTER_BOX).some((m) => /^sa left the start queue but did not start/.test(m.text)));
     if (to === B) assert.deepEqual(queue().entries.map((e) => [e.name, e.owner, e.session]), [['sa', B, true]]);
