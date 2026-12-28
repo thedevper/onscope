@@ -53,9 +53,10 @@ for (const line of diff.stdout.split('\n')) {
   else if (line.startsWith('+') && !newFile) added.push(line.slice(1));
 }
 const addedText = added.join('\n');
-// A number counts as kept only as a whole number: 500 inside 1500 is not 500.
-const isNum = (l) => /^\d/.test(l);
-const kept = (l) => (isNum(l) ? new RegExp(`(?<![\\w.])${l.replace('.', '\\.')}(?!\\w)`).test(addedText) : addedText.includes(l));
+// A number counts as kept only as a whole number: 500 inside 1500 or 500.5 is not 500.
+// Only a number or a version as a whole: a text starting with a digit is plain text, never a pattern (#1423).
+const isNum = (l) => /^\d+(\.\d+)*$/.test(l);
+const kept = (l) => (isNum(l) ? new RegExp(`(?<![\\w.])${l.replaceAll('.', '\\.')}(?!\\w|\\.\\d)`).test(addedText) : addedText.includes(l));
 const allGone = [...removed].filter((l) => !kept(l));
 const gone = allGone.slice(0, 40);
 let hits = 0;

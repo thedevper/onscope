@@ -95,3 +95,35 @@ test('a head that is not checked out: its tree is read, not the working tree', (
   assert.match(run(dir, 'main').stdout, /\(0 checked\)/, 'without a head, the checkout itself is the change');
   assert.equal(run(dir, 'main', 'no-such-ref').status, 2);
 });
+
+// #1423: a quoted text that starts with a digit was taken for a number and built into a RegExp: it crashed the scan or
+// matched as a pattern. Only a literal that is a number as a whole is matched as one.
+test('a removed quoted text that starts with a digit is searched as plain text, never as a pattern', () => {
+  const dir = tempDir();
+  git(dir, 'init', '-q', '-b', 'main');
+  writeFileSync(join(dir, 'a.js'), "const a = '1. **Undated.** Text.';\nconst b = '3 items (a|b)';\nconst v = '2.1.358';\n");
+  writeFileSync(join(dir, 'README.md'), 'It says 1. **Undated.** Text. here.\nThe list has 3 items (a|b) now.\nSince 2.1.358 it does.\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'base');
+  // The added lines hold what the old pattern '3 items (a|b)' matched, and a longer version that only contains '2.1.358'.
+  writeFileSync(join(dir, 'a.js'), "const b = '3 items a';\nconst v = '12.1.3580';\n");
+  const r = run(dir, 'main');
+  assert.equal(r.status, 0, r.stderr);
+  const hits = r.stdout.trim().split('\n').map((l) => l.split('\t').slice(0, 2).join(' '));
+  assert.deepEqual(hits.sort(), ['1. **Undated.** Text. README.md:1', '2.1.358 README.md:3', '3 items (a|b) README.md:2']);
+});
+
+test('a number is kept only as the whole of it: a longer version or a decimal is another value, a full stop ends it', () => {
+  const dir = tempDir();
+  git(dir, 'init', '-q', '-b', 'main');
+  writeFileSync(join(dir, 'a.js'), "const v = '2.1.358';\nconst n = 500;\nconst end = 700;\n");
+  writeFileSync(join(dir, 'README.md'), 'Since 2.1.358 it does.\nUp to 500 rows.\nAt most 700 rows.\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'base');
+  writeFileSync(join(dir, 'a.js'), "const v = '2.1.358.1';\nconst n = 500.5;\n// The end is 700.\n");
+  const r = run(dir, 'main');
+  assert.equal(r.status, 0, r.stderr);
+  // git grep -w also lists the new line in a.js, which the reader dismisses: only the doc's hits are pinned.
+  const hits = r.stdout.trim().split('\n').map((l) => l.split('\t').slice(0, 2).join(' ')).filter((h) => h.includes('README.md'));
+  assert.deepEqual(hits.sort(), ['2.1.358 README.md:1', '500 README.md:2']);
+});

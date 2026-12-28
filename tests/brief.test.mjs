@@ -512,3 +512,39 @@ test('a start reads the registry under the settings lock, so a worker registered
   assert.equal(await exited, 0, err);
   assert.deepEqual(asksIn(s, 'other'), [...PUSH_RULES, ...CLEAN_RULES]);
 });
+
+// #1413: brief.md filled the fix/hotfix first step with any branch, so a feat worker was told "On a `fix/` or `hotfix/`
+// branch (feat/x)". Only those two branch types get the first step, at a start and a rebrief.
+test('the brief states the root-cause first step only on a fix/ or hotfix/ branch', () => {
+  const s = fx.setup();
+  const first = /your first step before any edit is the Skill tool call `onscope:root-cause`/;
+  const any = /any bug or failing test goes through (it too|`onscope:root-cause`)/i;
+  for (const type of ['feat', 'fix', 'hotfix']) {
+    const name = `rc-${type}`;
+    assert.equal(fx.start(s, name, ['--type', type, '--thread', `shop-demo/${name}`]).code, 0);
+    const check = (when) => {
+      const brief = readFileSync(join(s.data, 'briefs', `${name}.md`), 'utf8');
+      assert.match(brief, any, `${type} ${when}`);
+      if (type === 'fix' || type === 'hotfix') {
+        assert.match(brief, first, `${type} ${when}`);
+        assert.ok(brief.includes(`branch (${type}/${name}), your first step`), `${type} ${when} names the branch`);
+      } else {
+        assert.doesNotMatch(brief, first, `${type} ${when}`);
+        assert.doesNotMatch(brief, /`hotfix\/` branch/, `${type} ${when}`);
+      }
+    };
+    check('start');
+    assert.equal(fx.run(s, ['--rebrief', name]).code, 0);
+    check('rebrief');
+    // With the old brief gone, the branch comes from the worker's registry entry.
+    rmSync(join(s.data, 'briefs', `${name}.md`));
+    assert.equal(fx.run(s, ['--rebrief', name]).code, 0);
+    // Twice: the second reads the words the first wrote where it had no branch.
+    for (const when of ['rebrief with no old brief', 'the rebrief after it']) {
+      if (when === 'the rebrief after it') assert.equal(fx.run(s, ['--rebrief', name]).code, 0);
+      const again = readFileSync(join(s.data, 'briefs', `${name}.md`), 'utf8');
+      assert.equal(first.test(again), type === 'fix' || type === 'hotfix', `${type} ${when}`);
+      assert.match(again, /Work on branch your current branch,/, `${type} ${when}`);
+    }
+  }
+});

@@ -36,7 +36,7 @@ How a worker works:
 - **Keep your context small:** read it at each thread call, in the same Bash call: `{{context}}`. Once it passes about 200k, no command or check runs, no `[อนุมัติ]` is open and your inbox is read, commit your work, write the handoff into your thread with exactly `{{handoff}}`, and {{restart}}. Past it within 30 min of start: no restart, carry on, cut screenshots, big reads.
 - **Browser work (#1217):** read pages with find / read_page / get_page_text; one screenshot per step, only for something visual.
 - **A long suite outside the slots gets `timeout 1200`;** never end a turn with a background check running while your question or approval waits.
-- **On a `fix/` or `hotfix/` branch ({{branch}}), your first step before any edit is the Skill tool call `onscope:root-cause`** (no fix before a probe; name it in your report, or say `not a bug: <why>`); any bug or failing test goes through it too.
+- {{rootCause}}
 - **Decide it yourself:** every choice inside the destination, each recorded with `--decision "ตัดสินเอง: X เพราะ Y; ย้อนได้โดย Z"` and reported.
 - **Never stop for a question.** Only a rule 2 gate (money, production, a permanent delete, sending outside the owner's repos) waits, as an `[อนุมัติ]`; do every other part first. Any other doubt is `[รีวิว] question [choice 1 | choice 2]` in `waiting_on_owner`: take its recommended choice at once, record it as ตัดสินเอง and carry on. RULES "Questions" has the one fork exception.
 - **Questions** go only into the thread's `waiting_on_owner`, all open ones at once, one `--waiting` each, choices at the end in brackets, the recommended first ending `(แนะนำ)`; never AskUserQuestion. RULES "Question form" has the rest.

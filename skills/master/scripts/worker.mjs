@@ -241,6 +241,8 @@ const handoffLine = (domain, thread, sid = '"${CLAUDE_CODE_SESSION_ID}"', next =
 // brief.md's {{restart}}: a background worker asks for a fresh restart; an adopted one, the owner's own open session that
 // --fresh never restarts, carries on (#1136).
 const restartLine = (kind) => (kind === 'adopted' ? "then go on: you are the owner's own open session, which the master never restarts fresh: carry on; Claude Code compacts your context itself (the owner may also type /compact in your session)" : '`--report` `restart me fresh` (the whole report, or its end after `;`): the master starts you again under your name on that handoff (a resume would carry the whole context over)');
+// brief.md's {{rootCause}}: only a fix/ or hotfix/ branch has a first step to state (#1413).
+const rootCauseLine = (branch) => (/^(fix|hotfix)\//.test(branch ?? '') ? `**On a \`fix/\` or \`hotfix/\` branch (${branch}), your first step before any edit is the Skill tool call \`onscope:root-cause\`** (no fix before a probe; name it in your report, or say \`not a bug: <why>\`); any bug or failing test goes through it too.` : 'Any bug or failing test goes through `onscope:root-cause`.');
 const CHECKS_LINE = `node ${WORKER_SH} --checks`; // brief.md's {{checks}} (#821)
 const CONTEXT_LINE = `node ${WORKER_SH} --context "\${CLAUDE_CODE_SESSION_ID}"`; // brief.md's {{context}} (#964)
 // brief.md's {{drafts}} and {{draftsDoc}} (#1036 item 5): the plugin's skill-drafts script and its usage, by full path.
@@ -4300,8 +4302,9 @@ try {
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
-        branch: field(/Work on branch (\S+?)[,. ]/) ?? 'your current branch',
+        branch: field(/Work on branch (?!your )(\S+?)[,. ]/) ?? 'your current branch',
       };
+      fill.rootCause = rootCauseLine(field(/Work on branch (?!your )(\S+?)[,. ]/) ?? w.branch);
       fill.git = gitLine(fill.branch);
       fill.handoff = handoffLine(fill.domain, w.thread);
       fill.restart = restartLine(w.kind);
@@ -4967,6 +4970,7 @@ function briefFor(where, kind, refuse = fail) {
     refuse(err.message);
   }
   const fill = { name: o.name, ...briefMaster(o.master), inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(repo), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
+  fill.rootCause = rootCauseLine(fill.branch);
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
   fill.asks = kind === 'adopted' ? '' : judgeLine(startForms());
   // Only a background start has its tools turned off (WORKER_SETTINGS); filled here so every brief written has the line.
