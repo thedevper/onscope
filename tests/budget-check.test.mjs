@@ -46,24 +46,35 @@ test('over-budget numbers warn and still exit 0', () => {
   assert.match(res.stdout, /3 budget\(s\) over: warn only/);
 });
 
-// Rule audit 2026-12-19: each rules file opens with one "Every rule below: ... review YYYY-MM-DD" line that its rule lines
-// inherit; a line may name its own date. No date at all warns as missing, a past date as overdue.
-test('B9 reads the header date, a line own date, and warns on a missing or a past date', () => {
+// Rule audit 2026-12-19: the rule lines share one review date; a line may name its own. No date at all warns as missing, a
+// past date as overdue. 2026-12-28: the shared date moved from the rules files, sent to every session, to docs/developing.md.
+test('B9 reads the shared date, a line own date, and warns on a missing or a past date', () => {
   const repo = tempDir();
   mkdirSync(join(repo, 'rules'));
-  const head = 'Every rule below: no incident on record, review 2999-01-01, unless a line names its own incident (#N) or review date.';
+  mkdirSync(join(repo, 'docs'));
+  const line = readFileSync(join(ROOT, 'docs', 'developing.md'), 'utf8').split('\n').find((l) => l.startsWith('- Every rule in `rules/`:'));
+  assert.match(line, /review \d{4}-\d{2}-\d{2}/, 'the real line carries the date');
+  const shared = (date) => writeFileSync(join(repo, 'docs', 'developing.md'), `# Dev\n\n- Another line, review 2020-01-01.\n${date ? line.replace(/review \d{4}-\d{2}-\d{2}/, `review ${date}`) : ''}\n`);
+  const rules = (text, f = 'rules.md') => writeFileSync(join(repo, 'rules', f), text);
   const b9 = () => run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } }).stdout;
-  writeFileSync(join(repo, 'rules', 'rules.md'), `# Rules\n\n${head}\n\n1. **One.** Text.\n2. **Header.**\n   - Bullet. (#12, review 2999-01-01)\n`);
+  shared('2999-01-01');
+  rules('# Rules\n\n1. **One.** Text.\n2. **Header.**\n   - Bullet. (#12, review 2999-01-01)\n');
   assert.match(b9(), /^B9 .*0 \/ 0 +✅/m);
-  writeFileSync(join(repo, 'rules', 'rules.md'), `${head}\n1. **One.** Text.\n4. **Old.** Text. (#3, review 2020-01-01)\n`);
+  rules('1. **One.** Text.\n4. **Old.** Text. (#3, review 2020-01-01)\n');
   assert.match(b9(), /^B9 .*0 \/ 1 +⚠️/m);
-  writeFileSync(join(repo, 'rules', 'rules.md'), '1. **Undated.** Text.\n');
+  shared('');
+  rules('1. **Undated.** Text.\n');
   assert.match(b9(), /^B9 .*1 \/ 0 +⚠️/m);
-  writeFileSync(join(repo, 'rules', 'rules.md'), head.replace('2999-01-01', '2020-01-01') + '\n1. **One.** Text.\n');
+  shared('2020-01-01');
+  rules('1. **One.** Text.\n');
   assert.match(b9(), /^B9 .*0 \/ 1 +⚠️/m);
-  // an overdue file header date does not make a bullet-introducing header line overdue too
-  writeFileSync(join(repo, 'rules', 'rules.md'), head.replace('2999-01-01', '2020-01-01') + '\n2. **Header.**\n   - Bullet. (#12, review 2999-01-01)\n');
+  for (const f of ['master.md', 'session.md']) rules('1. **One.** Text.\n', f);
+  assert.match(b9(), /^B9 .*0 \/ 3 +⚠️/m, 'all three rules files are checked');
+  for (const f of ['master.md', 'session.md']) rules('', f);
+  // an overdue shared date does not make a bullet-introducing header line overdue too
+  rules('2. **Header.**\n   - Bullet. (#12, review 2999-01-01)\n');
   assert.match(b9(), /^B9 .*0 \/ 0 +✅/m);
+  for (const f of ['rules.md', 'master.md', 'session.md']) assert.doesNotMatch(readFileSync(join(ROOT, 'rules', f), 'utf8'), /no incident on record/, `${f}: every session is sent it`);
 });
 
 // Review of PR #1204: a trim dropped the login, password and CAPTCHA line from rule 6b, a safety line every session needs.

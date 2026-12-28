@@ -70,6 +70,7 @@ function resume({ cwd, session_id }) {
   const entry = workerOf(session_id, cwd);
   const worker = !!entry || !!process.env.ONSCOPE_CLAIM;
   const lastOpen = !worker && !inWorktree(cwd);
+  const master = !worker && (isMaster(session_id, cwd) || isDesktopMaster(session_id, cwd));
   const file = typeof entry?.thread === 'string' ? `${entry.thread.replace(/^thread:/, '')}.md` : '';
   const holds = (d) => S.listFiles(join(S.domainDir(d), 'threads')).includes(file);
   const far = file && ![...domains].some(holds) && S.listDomains().find(holds);
@@ -87,7 +88,7 @@ function resume({ cwd, session_id }) {
     if (t) {
       shown = true;
       const next = /^## Next\n([\s\S]*?)(?:\n## |$)/m.exec(t)?.[1].trim().replace(/^- /, '') || '-';
-      out.push(`[${d}] thread "${/^# (.*)$/m.exec(t)?.[1] || f.id}" (${f.status}, updated ${f.updated})`);
+      out.push(`[${d}] thread "${/^# (.*)$/m.exec(t)?.[1] || f.id}" (${f.status}, updated ${f.updated}${master && !own ? ', not your own' : ''})`);
       out.push(`  destination: ${cut(/^\*\*Destination:\*\* ?(.*)$/m.exec(t)?.[1] || '-', 200)}`, `  next: ${cut(next.split('\n')[0], 200)}`);
     }
     if (worker) continue; // no journal or inbox: a worker does not talk to the owner
@@ -112,8 +113,12 @@ function resume({ cwd, session_id }) {
   const shim = join(dataDir(), 'bin', 'map.mjs');
   const mapCmd = `node "${existsSync(shim) ? shim : join(pluginRoot(), 'skills', 'map', 'scripts', 'map.mjs')}"`;
   const head = [
-    // An adopted worker is the user's own open session: it waits as a plain one does.
-    worker && entry?.kind !== 'adopted' ? `onscope memory, ${shown ? 'your own thread as last saved, below. Check it, then go' : 'recorded by earlier sessions, below. Go'} on with your brief.` : "onscope memory, recorded by earlier sessions, below. If work is pending, say in one line where it stopped (user's language), then wait: do not continue the work until the user says so.",
+    // An adopted worker is the user's own open session: it waits as a plain one does. The master goes on from what is its
+    // own (rules.md rule 14); a thread shown only as the last open one is marked not its own, and waits unless the
+    // handoff names it (a fresh master's handoff thread is the last master's until --take).
+    worker && entry?.kind !== 'adopted' ? `onscope memory, ${shown ? 'your own thread as last saved, below. Check it, then go' : 'recorded by earlier sessions, below. Go'} on with your brief.`
+    : master ? "onscope memory, recorded by earlier sessions, below. Go on from your own thread or the handoff you are given, without waiting for a word. Other pending work, such as a thread marked \"not your own\" that the handoff does not name: say in one line where it stopped (user's language), and leave it until the user says so."
+    : "onscope memory, recorded by earlier sessions, below. If work is pending, say in one line where it stopped (user's language), then wait: do not continue the work until the user says so.",
     ...(asking.length ? [`Ask the open questions once, then record that you asked: ${mapCmd} asked <domain> <id>… --session ${S.sessionSlug(session_id)}. Save answers with map answer.`] : []),
   ].join('\n');
   // Stored text is data: drop credential lines (a hand-edited file skips the writers' filter), quote
@@ -176,6 +181,16 @@ function isMaster(sid, cwd) {
   if (typeof rec !== 'string' || !rec || rec === sid || typeof home !== 'string' || !home) return true;
   const at = real(typeof cwd === 'string' ? cwd : process.cwd());
   return at === real(home) || at.startsWith(`${real(home)}/`);
+}
+// The master of a desktop session has no ONSCOPE_MASTER: its record names it (docs/formats.md, master-session.json).
+function isDesktopMaster(sid, cwd) {
+  if (!process.env.CLAUDE_CODE_ENTRYPOINT?.startsWith('claude-desktop')) return false;
+  try {
+    const rec = readJson(join(dataDir(), 'master-session.json'));
+    return rec.desktop === true && !!sid && rec.sessionId === sid && rec.cwd === real(cwd);
+  } catch {
+    return false;
+  }
 }
 function versionLine(master) {
   const root = pluginRoot();

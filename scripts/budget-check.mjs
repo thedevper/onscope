@@ -75,23 +75,24 @@ const FILE_CAPS = { 'rules/rules.md': 5500, 'rules/master.md': 6000, 'agents/rev
 const overCap = Object.entries(FILE_CAPS).filter(([f, cap]) => existsSync(join(root, f)) && chars(read(f)) > cap).map(([f]) => `${f} ${chars(read(f))}`);
 row('B8', 'file caps (rules, master, lens, review)', '5.5k / 6k / 15k / 12k', overCap.length ? overCap.join(', ') : 'all within', overCap.length === 0);
 
-// B9: each of the two rules files carries one header line "Every rule below: no incident on record, review YYYY-MM-DD, unless a line
-// names its own incident (#N) or review date." A rule line inherits the header's date; one with its own `review YYYY-MM-DD` uses that.
-// No header date and no own date counts as missing; a date before today counts as overdue.
+// B9: docs/developing.md carries the one review date of the rules files, in its line "- Every rule in `rules/`: … review YYYY-MM-DD …"
+// (not the files themselves: every session is sent those). A rule line with its own `review YYYY-MM-DD` uses that.
+// Neither date counts as missing; a date before today counts as overdue.
 const today = new Date().toISOString().slice(0, 10);
 const ruleLine = /^\s*(\d+[a-z]?\.|-) /;
 const reviewDate = /review (\d{4}-\d{2}-\d{2})/;
 let missing = 0;
 let overdue = 0;
-for (const f of ['rules/rules.md', 'rules/master.md']) {
+const DATES = 'docs/developing.md';
+const shared = existsSync(join(root, DATES)) ? reviewDate.exec(read(DATES).split('\n').find((l) => l.startsWith('- Every rule in `rules/`:')) ?? '')?.[1] : undefined;
+for (const f of ['rules/rules.md', 'rules/master.md', 'rules/session.md']) {
   if (!existsSync(join(root, f))) continue;
   const ls = read(f).split('\n');
-  const header = ls.map((l) => (/^Every rule below:/.test(l) ? reviewDate.exec(l)?.[1] : undefined)).find(Boolean);
   ls.forEach((l, i) => {
     if (!ruleLine.test(l)) return;
     // a rule line that only introduces indented bullets (a header line) needs no date of its own
     if (/^\s*\d/.test(l) && /^\s+- /.test(ls[i + 1] ?? '') && !reviewDate.test(l)) return;
-    const own = reviewDate.exec(l)?.[1] ?? header;
+    const own = reviewDate.exec(l)?.[1] ?? shared;
     if (!own) missing++;
     else if (own < today) overdue++;
   });

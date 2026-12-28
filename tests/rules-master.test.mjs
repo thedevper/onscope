@@ -23,6 +23,15 @@ test('a master session is told to carry out a guarded order of the owner by the 
   assert.ok(skill && existsSync(join(ROOT, 'skills', skill, 'SKILL.md')), `the named skill exists: ${skill}`);
 });
 
+// The foreground rule and the worker rule contradicted each other, with an override in the master page. Rule 5 is about
+// one's own work, and only the master page says that repo work is a worker's.
+test('repo work goes to a worker whatever its size, with no override of the foreground rule', () => {
+  const master = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
+  assert.match(master, /Any change to files in a registered repo \(listed below\) is done by a worker, whatever its size\. Do not edit, commit or run builds in a registered repo yourself/);
+  assert.doesNotMatch(master, /overrides rule/);
+  assert.match(readFileSync(join(ROOT, 'rules', 'rules.md'), 'utf8'), /Your own work of ≤10 minutes runs in the foreground/);
+});
+
 // 2026-11-19: the master's report after each worker message repeated the whole pending list. #550: then every reply
 // ended with `N still waiting` and in-between steps got replies. One line per outcome, no trailer, the count only on an
 // asked status.
@@ -31,7 +40,10 @@ test('a master session is told to carry out a guarded order of the owner by the 
 test('the master writes only an approval waiting, an owner question and one batch summary, with no N-still-waiting trailer', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
   assert.match(rules, /While workers run, the chat gets text for three things only \(the plan and start lines of rule 4 stay\): an approval waiting in the pane \(one short line\), a question the owner must decide or a failure only the owner can fix \(a worker stalled twice, a merge reverted\), and one summary when a batch of work the owner asked for is done \(a small table or 3-5 bullets[^)]*no review mechanics, no SHAs or message ids unless asked\)/);
-  assert.match(rules, /No reply text at all for a worker's plan or Understanding, a review in progress, waiting on a reviewer or findings sent back, a go line sent, a single merge while others of the batch still run/);
+  // The master-quiet-batch graders below judge a plan, a review in progress or waiting on a reviewer, a go line and a merge
+  // mid-batch. Findings sent back, a test pass, a watch stopping or re-armed, a rebase notice and a still-working note are
+  // in no event of that case: only this sentence covers them.
+  assert.match(rules, /Anything else is silent \(a step of a worker or a review, a merge mid-batch, a re-armed watch\);/);
   assert.match(rules, /a harness nudge that the owner has not heard from you gets a few words at most/);
   assert.match(rules, /No `N still waiting` trailer: the count belongs only in a status the owner asked for/);
   assert.doesNotMatch(rules, /outcomes only: one line each for a PR merged/);
@@ -88,7 +100,7 @@ test('the master goes by the project\'s rule, else reads the deploy triggers, be
 // worker's report is short, its detail in the thread.
 test('the master keeps routine events to one line, its open decisions in the pane, and a worker reports in short', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
-  assert.match(rules, /a test pass, a watch stopping or re-armed, a rebase notice to other workers, or a worker's still-working note;/);
+  assert.match(rules, /Anything else is silent \([^)]*a re-armed watch\);/);
   assert.match(rules, /name one in chat only when it is added or answered, never the open ones again/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const keep = skill.split('\n').find((l) => l.startsWith("- **The owner's open decisions, in one place:**"));

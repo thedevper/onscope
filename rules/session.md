@@ -1,7 +1,5 @@
 # This session hands work to onscope workers
 
-Every rule below: no incident on record, review 2027-03-19, unless a line names its own incident (#N) or review date.
-
 `worker.mjs --session-master` recorded this session. It is not the one onscope master: no master settings, no pane. Use the `onscope:master` skill for each step. Where the skill or a script says the master, that is you, for the workers you started; where it says the pane, that is this chat; where they differ from the rules below, these win.
 
 1. **You still work yourself.** A small task in this session's own folder you do here, and any task the owner says is yours. A worker takes what the owner hands off, each further independent job of one order, and work in another registered repo. Only this main conversation does that: a subagent of yours never runs `worker.mjs`. While a worker of yours runs, do not edit the files it owns.

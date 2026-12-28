@@ -184,6 +184,39 @@ test('the head fits the session: a worker goes on with its brief, an adopted or 
   assert.deepEqual(head('adopted', 'thread:mine'), { own: false, brief: false, wait: true });
 });
 
+// Rule 14: a restarted master was told to go on by one text and to wait by another. It goes on from its own thread or
+// handoff; an ordinary session still waits, one that only carries the desktop entrypoint included.
+test('the master goes on from its own thread or handoff, an ordinary session waits', () => {
+  const { start, data, cwd } = threads();
+  const waits = /then wait: do not continue/;
+  const goes = /Go on from your own thread or the handoff you are given, without waiting for a word\. Other pending work, such as a thread marked "not your own" that the handoff does not name: say in one line where it stopped \(user's language\), and leave it until the user says so/;
+  const own = start('s1', { ONSCOPE_MASTER: data });
+  assert.deepEqual(own.shown, ['mine']);
+  assert.match(own.ctx, goes);
+  assert.doesNotMatch(own.ctx, waits);
+  assert.doesNotMatch(own.ctx, /, not your own\)/);
+  // Review of PR #1421: a new master was told to go on above a thread of another session, with no mark whose it was.
+  const other = start('s2', { ONSCOPE_MASTER: data });
+  assert.match(other.ctx, goes);
+  assert.match(other.ctx, /thread "title newest" \(in-progress, updated 2026-12-20T10:00, not your own\)/);
+  assert.doesNotMatch(start('s2').ctx, /, not your own\)/, 'an ordinary session waits for either');
+  const desktop = { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' };
+  assert.match(start('desktop-1', desktop).ctx, waits, 'no record');
+  writeFileSync(join(data, 'master-session.json'), JSON.stringify({ desktop: true, sessionId: 'desktop-1', cwd }));
+  assert.match(start('desktop-1', desktop).ctx, goes);
+  for (const [id, env] of [['desktop-2', desktop], ['desktop-1', {}]]) {
+    const { ctx } = start(id, env);
+    assert.match(ctx, waits, id);
+    assert.doesNotMatch(ctx, goes, id);
+  }
+  // Each field of the record counts: one that is no desktop master's, and a desktop session in another folder.
+  for (const [what, rec] of [['not desktop', { sessionId: 'desktop-1', cwd }], ['another folder', { desktop: true, sessionId: 'desktop-1', cwd: data }]]) {
+    writeFileSync(join(data, 'master-session.json'), JSON.stringify(rec));
+    assert.match(start('desktop-1', desktop).ctx, waits, what);
+  }
+  assert.match(rules, /Work pending at start: say where it stopped, then wait\. A worker goes on with its brief, the master from its own thread or handoff, without waiting for a word\./);
+});
+
 test('two starts with the same memory print the same block, facts in a fixed order', () => {
   const { start } = twoDomains();
   start(); // the first start ever also tells of the judge default, once (#1302)
