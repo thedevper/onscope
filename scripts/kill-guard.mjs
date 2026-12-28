@@ -453,6 +453,15 @@ const unwrap = (w, onSet) => {
   while (!r.uncertain && unEquals(r.w) !== r.w) r = skipWrapper(unEquals(r.w), onSet);
   return r;
 };
+// The same, and past each wrapper named by its path (/usr/bin/env kill 1, #1201), each shown to onPath first.
+const unwrapNamed = (w, onSet, onPath = () => {}) => {
+  let r = unwrap(w, onSet);
+  while (!r.uncertain && r.w?.length && byName(r.w[0]) !== r.w[0]) {
+    onPath(r.w);
+    r = unwrap([byName(r.w[0]), ...r.w.slice(1)], onSet);
+  }
+  return r;
+};
 // A word the shell expands where pgrep would read it as it is: ~ and zsh's =cmd at its start, or a { } brace.
 const expands = (x) => x.dyn || x.sub || x.glob || x.br || /^[~=]/.test(x.src ?? x.t);
 // The compound commands a pipeline stage may be ({ }, if, while, until, for, select, case), by their first words.
@@ -494,8 +503,7 @@ export function killCommands(line, named = mentions(line)) {
     const fed = unread || c.here;
     let set = false; // a leading assignment or env word names the word (PAGER='pkill …' man ls)
     const onSet = (x) => ((set ||= mentions(x.t)), true);
-    let r = unwrap(c.w, onSet);
-    while (!r.uncertain && r.w?.length && byName(r.w[0]) !== r.w[0]) r = unwrap([byName(r.w[0]), ...r.w.slice(1)], onSet);
+    const r = unwrapNamed(c.w, onSet);
     const w = r.w;
     if (r.uncertain) {
       if (mentions(raw) || (fed && named)) out.push(unreadable(raw));
@@ -722,26 +730,36 @@ const mayKill = (s) => /kill/i.test(s.replace(/\\\n|[\\'"]/g, ''));
 // #1025: the literal pids of each plain kill on the line (kill, /bin/kill, after a wrapper, in the text a runner runs),
 // as numbers; a pid not written as a number ($PID, %1, $(pgrep …)) is not read. kill -l and -L list signals and kill
 // nothing.
-export function killPids(line, depth = 0) {
+export function killPids(line, depth = 0, seen = new Map()) {
   const out = [];
+  // A text already read at this depth or a lesser one gave its pids then; read again, a chain of runners doubles per layer.
+  const read = (t) => {
+    if (seen.get(t) <= depth + 1) return;
+    seen.set(t, depth + 1);
+    out.push(...killPids(t, depth + 1, seen));
+  };
+  // /usr/bin/nohup and its like are read as their bare name is, and by runText too, which passes an unknown option:
+  // below, the innermost first, so each tail is read once.
+  const paths = [];
+  const onPath = (w) => paths.unshift(w);
   // A text a runner runs is read only when it may hold a kill, and to a fixed depth.
   if (depth && (depth > 8 || !mayKill(line))) return out;
   for (const c of shellWords(line)) {
-    const r = unwrap(c.w, () => true);
+    const r = unwrapNamed(c.w, () => true, onPath);
     let w = r.uncertain ? undefined : r.w;
     // coproc runs the command after it, or after a NAME a compound command follows (coproc X { kill 1; }, coproc X if
     // kill 1; …), and a coproc inside its { … } is read the same way (coproc { coproc kill 1; }, #1122).
     while (w?.[0]?.t === 'coproc' && !w[0].dyn) {
       const rest = w.slice(/^[A-Za-z_]\w*$/.test(w[1]?.t ?? '') && /^(\(|(\{|\[\[|if|while|until|for|case|select)$)/.test(w[2]?.t ?? '') ? 2 : 1);
-      const r2 = unwrap(rest, () => true);
+      const r2 = unwrapNamed(rest, () => true, onPath);
       w = r2.uncertain ? undefined : r2.w;
     }
     // sudo -s, sudo -i: the wrapper's own shell reads the here-document or here-string (sudo -s <<< 'kill 1').
-    if (w && !w.length && c.body && c.w.some((x) => Object.hasOwn(WRAPPERS, basename(x.t)))) out.push(...killPids(c.body, depth + 1));
+    if (w && !w.length && c.body && c.w.some((x) => Object.hasOwn(WRAPPERS, basename(x.t)))) read(c.body);
     if (!w?.length || w[0].dyn) continue;
-    for (const t of runText(w)) out.push(...killPids(t, depth + 1));
+    runText(w).forEach(read);
     // A shell's here-document or here-string is its script (sh <<EOF … kill 1 … EOF).
-    if (c.body && SHELLS.test(progName(w[0].t))) out.push(...killPids(c.body, depth + 1));
+    if (c.body && SHELLS.test(progName(w[0].t))) read(c.body);
     // macOS finds /bin/KILL on its case-blind disk, as it finds PKILL.
     if (progName(w[0].t) !== 'kill') continue;
     const a = w.slice(1);
@@ -755,7 +773,8 @@ export function killPids(line, depth = 0) {
     // The shell reads +690 as 690, and a quoted ' 1' or '1 ' as 1.
     out.push(...a.slice(i).filter((x) => !x.dyn && !x.sub && /^\s*[+-]?\d+\s*$/.test(x.t)).map((x) => Number(x.t)));
   }
-  return out;
+  for (const w of paths) runText(w).forEach(read);
+  return [...new Set(out)];
 }
 
 // The one form a kill grant passes: the whole line is one kill of one pid, with at most a signal.

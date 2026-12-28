@@ -256,8 +256,22 @@ const codeOf = (e) => e.replace(LITERAL, (_, q, s) => ` ${(s.match(/\{[^{}]*\}|\
 const namesIn = (e) => codeOf(e).match(/[A-Za-z_]\w*/g) ?? []
 // A call whose result is what a file holds or whether it is there, not its path; a module loaded by its path is one too.
 const READ_CALL = /\b(?:(?:readFile|readJson|exists|l?stat)(?:Sync)?|read|read_text|read_bytes|readlines?|loads?|parse|open|isfile)\s*\(/
+// An assigned value with each such call taken out, its arguments and what it is called on too: the path in
+// p = '<file>' if os.path.exists('<file>') else '/tmp/x' still counts (#1201), the one in open('<file>').read() does not.
+const withoutReads = (e) => {
+  for (;;) {
+    // The code at its own places: a literal's text is blank, what it interpolates stays.
+    const m = READ_CALL.exec(e.replace(LITERAL, s => s.replace(/\{[^{}]*\}|\$\w+|[^]/g, x => (x.length > 1 ? x : ' '))))
+    if (!m) return e
+    const end = exprEnd(e, m.index + m[0].length, '') + 1
+    e = e.slice(0, e[m.index - 1] === '.' ? m.index - 1 - receiver(e, m.index - 1).length : m.index) + ' ' + e.slice(end)
+  }
+}
 const LOADED = /\b(?:require|import)\s*\(\s*(['"`])[^'"`]*\1\s*\)/g
-function writesInline(t, at) {
+// Read twice: without the assignments that hold a read, then with them. One that may not have run (if …: p = d if
+// exists(d) else None) so never hides the path the name had before it.
+const writesInline = (t, at) => [false, true].some(reads => writesNamed(t, at, reads))
+function writesNamed(t, at, reads) {
   if (!FILE_NAME.test(t) || !/onscope/i.test(at + t)) return false
   const known = new Map() // a name the code gave a path to: 'file' a switch file, 'data' its folder, 'config' the one above
   const kind = (e = '') => {
@@ -274,7 +288,9 @@ function writesInline(t, at) {
   for (const m of t.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*=(?![=>~])/g)) {
     const i = m.index + m[0].length
     const value = t.slice(i, exprEnd(t, i, ',;=\n'))
-    const is = READ_CALL.test(codeOf(value)) ? undefined : kind(value.replace(LOADED, ' '))
+    const path = withoutReads(value)
+    if (!reads && path !== value) continue
+    const is = kind(path.replace(LOADED, ' '))
     if (is) known.set(m[1], is)
   }
   const some = (re, writes) => [...t.matchAll(re)].some(m => writes(callArgs(t, m.index + m[0].length), m))

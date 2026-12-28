@@ -224,6 +224,15 @@ test('judge: a merge in any wrapping is not judged: it runs only on the master\'
   for (const c of ['git merge origin/main', 'git push origin feat/x', 'gh pr view 7', 'gh pr checks 7']) assert.equal(hardStop(bash(c)), '', c);
 });
 
+test('judge: a file named approve or merges is no merge call, an endpoint of that name is (#1201)', () => {
+  const bash = (command) => ({ tool_name: 'Bash', cwd: '/w', tool_input: { command } });
+  for (const c of ['cat skills/master/scripts/lib/approve.mjs', 'cat docs/merges.md docs/x.md', 'grep -n "x" "lib/approve.ts"', 'node --test tests/approve-merge-yes.test.mjs']) assert.equal(hardStop(bash(c)), '', c);
+  for (const c of [
+    'gh api -X POST repos/o/r/merges -f base=main', 'curl -X POST https://git.example.com/api/v4/projects/1/x/approve', 'curl https://git.example.com/x/approve?a=b.md', 'curl https://git.example.com/x/approve.js',
+    'gh api -X POST repos/o/r/merges.md', 'gh api \\\n repos/o/r/merges.md', 'curl git.example.com/x/approve.js', 'gh api repos/o/r/merges/x.md', 'gh api repos/o/r/merges.json', 'cat lib/approve.mjs; gh api -X POST repos/o/r/merges', 'cat lib/approve.mjs && gh pr merge 7', 'curl -X PUT repos/o/r/pulls/7/merge.md',
+  ]) assert.match(hardStop(bash(c)), /merge call/, c);
+});
+
 test('judge: broker.json judge is checked, and a wrong kind throws', () => {
   assert.deepEqual(configOf({ judge: { timeoutSeconds: 5 } }), { model: 'claude-opus-5-6', second: 'claude-sonnet-5-6', timeoutSeconds: 5, hosts: [], deploys: [], merges: [], spends: [] });
   assert.deepEqual(configOf({ judge: { hosts: ['hooks.example.com', 'ci.example.com:8443'] } }).hosts, ['hooks.example.com', 'ci.example.com:8443']);

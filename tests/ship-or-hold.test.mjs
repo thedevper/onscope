@@ -6,7 +6,7 @@ import { appendFileSync, chmodSync, createWriteStream, existsSync, mkdirSync, re
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { addedLines, askTask, beyondYes, holdTask, isAnswer, joinTask, landTask, laterAnswer, putBack, voidRow, SHIP_HOLD, SHIP_YES, startTask, takesShipBack, wordOn } from '../skills/master/scripts/lib/ship.mjs';
-import { goVoid, laterTagAnswer, sameTask, saidByOwner } from '../skills/master/scripts/lib/approve.mjs';
+import { goVoid, isStop, laterTagAnswer, sameTask, saidByOwner, saysNo } from '../skills/master/scripts/lib/approve.mjs';
 import { ROOT } from './helpers.mjs';
 import { adopt, AS_WORKER, listAgents, NO_THREAD, ownSession, pressRows, run, setup, threadFile, WORKER, workers } from './lib/worker-fixture.mjs';
 
@@ -1233,7 +1233,7 @@ test('#1201: a no recorded later wins though the clock stepped back', () => {
   h.yes();
   h.edit((r) => (r.id === h.id && r.kind === 'question' ? { ...r, promptAt: ago(-4000) } : r));
   h.sh(['--hold', 'refund']);
-  h.refused(/holds for the owner's word: .*hold/);
+  h.refused(/the last word on .* is a hold/); // not the refusal of a yes dated after now, which names a hold too
   const x = { id: 'a-1', names: ['refund'], repoPath: '/r' };
   const go = { id: 'go-1', kind: 'go', worker: 'refund', repoPath: '/r', at: ago(1000) };
   const hold = voidRow(x, { at: ago(DAY), worker: 'refund' });
@@ -1484,4 +1484,18 @@ test('#1201: a ready.json put back marks only the yes the go used, also when it 
     const got = sent();
     assert.deepEqual([got[t.id], got[other.id]], [12, undefined], written);
   }
+});
+
+test('#1201: a freeze on merges or on the code is a stop, and one that is over is none', () => {
+  for (const text of [
+    'code freeze', 'freeze merges', 'Code freeze!', 'we are in a code-freeze', 'merge freeze from now', 'freeze all the merges please', 'freeze everything', 'freeze', 'main is frozen', 'main is still frozen', 'code freeze แล้ว',
+    'the code freeze is over at 17:00', 'the code freeze is over for team A only', 'the code freeze is not over', 'the code freeze is over; new code freeze now', 'code freeze is over, main is still frozen', 'tomorrow, the code freeze is over',
+    'merge 3 once the code freeze is over', 'I will lift the code freeze', 'nobody may lift the code freeze', 'the code freeze is over, merge 3 once it is green', 'make sure the code freeze is over',
+    'เดี๋ยวค่อยปลด code freeze', 'พรุ่งนี้เลิก code freeze', 'เลิก code freeze แล้วค่อย merge', 'code freeze จบแล้วค่อย merge', 'code freeze จบแล้ว, เดี๋ยว merge',
+    'lift the merge freeze', 'freeze the main header row', // in doubt a stop: it only asks again
+  ]) assert.deepEqual([isStop(text), saysNo(text)], [true, true], text);
+  for (const text of [
+    'unfreeze', 'unfreeze merges', 'the freeze is over', 'the code freeze is over', 'the code freeze has been lifted', 'ok, code freeze ended.', 'code freeze lifted, merge 1 2', 'code freeze จบแล้ว', 'code freeze ปลดแล้ว, merge 1',
+    'merge freeze-clock', 'fix the screen that freezes', 'the freezer list shows wrong counts',
+  ]) assert.deepEqual([isStop(text), saysNo(text)], [false, false], text);
 });

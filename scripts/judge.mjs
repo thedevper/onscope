@@ -56,8 +56,9 @@ export function configOf(cfg) {
 // A .claude folder in any spelling of its path (the worker's own worktree may sit under one: hardStop() takes that
 // path out where it leads a path); anything inside .git; a git word followed on its line by config or remote.
 const CONTROLS = /safety\.pending\.json|broker\.json|workers\.json|(^|[^\w.-])\.claude(?![\w-])|CLAUDE_CONFIG_DIR|\.git\/|\bgit\b[^\n;&|]*\b(config|remote)\b|core\.hookspath|\.githooks/i;
-// A merge named in the text: the broker holds the plain forms it can read (mergeCall).
-const MERGE = /\bpr\b[^\n;&|]*\bmerge\b|(pulls|pull-?requests|merge_requests)\/\d+\/(merge|approve)|merge_when_pipeline|\/(approve|merges)\b|mergePullRequest|\bpush\b[^\n;&|]*\b(main|master|develop|trunk)\b/i;
+// A merge named in the text: the broker holds the plain forms it can read (mergeCall). A source file or a note named
+// approve or merges (lib/approve.mjs, docs/merges.md) is no endpoint, unless a URL, gh, glab, curl or wget leads to it (#1201).
+const MERGE = /\bpr\b[^\n;&|]*\bmerge\b|(pulls|pull-?requests|merge_requests)\/\d+\/(merge|approve)|merge_when_pipeline|(:\/\/[^\s"'\x60]*|\b(gh|glab|curl|wget)\b(\\\n|[^\n;&|])*)\/(approve|merges)\b|\/(approve|merges)\b(?![\w.-]*\.([cm]?[jt]s|md)(?![\w/.%-]))|mergePullRequest|\bpush\b[^\n;&|]*\b(main|master|develop|trunk)\b/i;
 const REQUEST_MAX = 6000; // evidence() shows this much of the request
 // The never and money rows, held in code before any model: a tool that types into a browser or the screen; text that
 // names a password, card or CAPTCHA field; a trading host; a payment host. Each [test, what it is].

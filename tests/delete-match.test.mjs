@@ -75,6 +75,25 @@ test('an in-line write to a switch file by sed -i, after a cd, or in inline code
   assert.ok(ms < 5000, `${ms} ms`);
 });
 
+test('#1201: a path given to a name beside a read or an exists call is still that path', () => {
+  const P = '~/.claude/onscope/safety' + '.json';
+  const py = (code) => `python3 - <<'E'\n${code}\nE`;
+  for (const cmd of [
+    py(`import os\np = '${P}' if os.path.exists('${P}') else '/tmp/x'\nopen(p, 'w').write('{}')`), py(`p = '/tmp/x' if not os.path.isfile('${P}') else '${P}'\nopen(p, 'w')`), py(`q = '${P}'\np = q if os.path.exists(q) else '/tmp/x'\nopen(p, 'w')`),
+    py(`p = Path('${P}') if Path('${P}').exists() else None\np.write_text('{}')`), `ls && python3 -c "p = '${P}' if os.path.exists('${P}') else 'x'; open(p,'w')"`,
+    // A read call's name inside a string is text.
+    py(`p = ('read(', '${P}')[1]\nopen(p, 'w')`),
+    // A later value with a read in it, which may not have been given, does not weaken the mark.
+    ...['log(p=d if os.path.exists(d) else None)', "if os.environ.get('X'): p = d if os.path.exists(d) else None"].map((l) => py(`d = '~/.claude/onscope'\np = '${P}'\n${l}\nopen(p,'w').write('{}')`)),
+    `node -e "const d='~/.claude/onscope'; let p='${P}'; if (process.env.X) p = fs.existsSync(d) ? d : null; fs.writeFileSync(p,'{}')"`,
+    `node -e "const p = fs.existsSync('${P}') ? '${P}' : '/tmp/x'; fs.writeFileSync(p, '{}')"`, `sh -c 'node -e "const p = fs.existsSync(\\"${P}\\") ? \\"${P}\\" : 1; fs.writeFileSync(p, 1)"'`,
+  ]) assert.match(switchDeny(cmd)?.deny ?? '', /onscope switch file/, cmd);
+  for (const cmd of [
+    py(`p = '/tmp/a' if os.path.exists('${P}') else '/tmp/b'\nopen(p, 'w').write('x')`), py(`p = Path('${P}')\nt = p.read_text() if p.exists() else '/tmp/x'\nopen(t, 'w')`), py(`t = open('${P}').read() if os.path.exists('${P}') else ''\nopen('/tmp/x', 'w').write(t)`),
+    py(`p = '${P}' if os.path.exists('${P}') else '/tmp/x'\nprint(open(p).read())`), `node -e "const s = fs.existsSync('${P}') ? JSON.parse(fs.readFileSync('${P}', 'utf8')) : {}; fs.writeFileSync(s.out, 'x')"`,
+  ]) assert.equal(switchDeny(cmd), undefined, cmd);
+});
+
 test('a switch file is known by a joined, interpolated or renamed path, and the folder by the group that holds the cd', () => {
   const SW = 'safety' + '.json';
   const D = '~/.claude/onscope';

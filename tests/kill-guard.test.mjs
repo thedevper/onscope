@@ -814,3 +814,23 @@ test("zsh's =pkill and a line after a <<$'EOF' document are read", () => {
   for (const line of ['pkill -f env =x', 'pkill -f -- env =x', 'pkill -u env =x', 'killall env =node', 'pkill -f -x env =node']) assert.deepEqual(killCommands(line), [{ unreadable: line }], line);
   for (const line of ['kill env =1', 'kill -s env =1']) assert.deepEqual([killPids(line), killCommands(line)], [[], []], line);
 });
+
+test('#1201: a kill after a wrapper named by its path is read', () => {
+  for (const line of [
+    '/usr/bin/env kill 1', '/usr/bin/sudo kill 1', '/usr/bin/time kill 1', 'ls; /usr/bin/env A=1 kill -9 1', 'ls\n/usr/bin/env kill 1', '/usr/bin/env \\\nkill 1', 'sudo /usr/bin/env kill 1', '/usr/bin/sudo -u root /usr/bin/env kill 1',
+    '=/usr/bin/env kill 1', 'coproc /usr/bin/env kill 1', '/usr/bin/env sh -c "kill 1"', "sh -c '/usr/bin/env kill 1'", '"/usr/bin/env" kill 1', "/usr/bin/sudo -s <<< 'kill 1'",
+    '/usr/bin/nohup kill 1', '/usr/bin/nohup /usr/bin/env kill 1',
+    '/usr/bin/caffeinate -t 5 kill 1', '/usr/bin/script -q /dev/null kill 1', '/usr/bin/sudo /usr/bin/caffeinate -t 5 kill 1',
+    // An option the wrapper does not know: no system reads its bare name past it, and on Windows the path is that name.
+    ...(process.platform === 'win32' ? [] : ['/usr/bin/nohup --foo kill 1', '/usr/bin/caffeinate -u root sh -c "kill 1"']),
+  ]) assert.deepEqual(killPids(line), [1], line);
+  for (const line of ['/usr/bin/env echo kill 1', 'echo /usr/bin/env kill 1', '/usr/bin/env kill -l 1', './environment kill 1', "git commit -m '/usr/bin/env kill 1'"]) assert.deepEqual(killPids(line), [], line);
+  // Each layer's tail is read once: read twice, the time doubled per layer and 26 layers passed the hook's timeout.
+  // 20 layers first, so doubling fails here in seconds and never hangs on the 100.
+  for (const n of [20, 100]) for (const chain of ['/usr/bin/nohup ', '/usr/bin/caffeinate ', '/usr/bin/env /usr/bin/nohup ', 'coproc /usr/bin/nohup ']) {
+    const at = performance.now();
+    assert.deepEqual(killPids(chain.repeat(n) + 'kill 1'), [1], `${n} x ${chain}`);
+    const ms = performance.now() - at;
+    assert.ok(ms < 1000, `${n} x ${chain}: ${ms} ms`);
+  }
+});
