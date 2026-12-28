@@ -667,3 +667,239 @@ test('the script, master-review.md and the review skill give one rule for when t
     assert.doesNotMatch(text, /never beside it|once the first lens has ended/, file);
   }
 });
+
+// #1279: a round after a sent-back one. `rest` is the part of the diff both rounds share.
+const REST = Array.from({ length: 60 }, (_, i) => `export const line${i} = ${i};\n`).join('');
+const FINDING = (head) => `Review of PR #1 at ${head.slice(0, 7)}: goes back.\n1. Cause: app.mjs:1 waits too long.\n   Repro: node app.mjs\n   Fix guide: wait 3.`;
+function sentBackRound({ message = FINDING, before = () => {}, file = 'app.mjs', more = {}, change = (s, tree) => writeFileSync(join(tree, 'app.mjs'), `export const wait = 3;\n${REST}`) } = {}) {
+  const s = setup();
+  const a = s.worker('alpha', 1, { file, text: `export const wait = 2;\n${REST}`, more });
+  s.send = (text, box = 'alpha.jsonl') => {
+    mkdirSync(join(s.data, 'inbox', 'ended'), { recursive: true });
+    writeFileSync(join(s.data, 'inbox', box), `{"torn\n${JSON.stringify({ id: `m-${s.at = (s.at ?? 0) + 1}-abcdef`, at: `2026-12-24T1${s.at}:00:00.000Z`, from: 'onscope-master', text })}\n`, { flag: 'a' });
+  };
+  s.push = () => {
+    s.git(a.tree, 'add', '-A');
+    s.git(a.tree, 'commit', '-q', '--allow-empty', '-m', 'next');
+    s.git(a.tree, 'push', '-qf', 'origin', 'feat/alpha', 'HEAD:refs/pull/1/head');
+    s.prs[1].headRefOid = s.git(a.tree, 'rev-parse', 'HEAD');
+    s.save();
+    return s.prs[1].headRefOid;
+  };
+  // A commit on main, made in the repo's own checkout.
+  s.onMain = (name, text) => {
+    writeFileSync(join(s.repo, name), text);
+    s.git(s.repo, 'add', '.');
+    s.git(s.repo, 'commit', '-qm', 'main moved');
+    s.git(s.repo, 'push', '-q', 'origin', 'main');
+  };
+  before(s, a.tree);
+  assert.doesNotMatch(s.start().stdout, /^round: |later round/m, 'a first round says nothing of rounds');
+  if (message) s.send(message(a.head));
+  change(s, a.tree);
+  return { s, a, tree: a.tree, head: s.push() };
+}
+const roundOf = (out) => /^round: .*$/m.exec(out)?.[0] ?? '';
+const roundFile = (out) => /This is a later round: read (\S+\/alpha-round-[0-9a-f]{40}\.md) next/.exec(out)?.[1];
+const isWhole = (out, why) => {
+  assert.match(roundOf(out), why, out);
+  assert.match(roundOf(out), /^round: whole review again: /);
+  assert.equal(roundFile(out), undefined);
+  assert.match(out, /^lens: .*Read that file first and do it\."$/m);
+};
+
+test('AC15.1 AC15.2 a round after a sent-back head gives the lens the earlier head, a delta command that runs, and the findings as data', () => {
+  const { s, a, head } = sentBackRound();
+  const r = s.start();
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(roundOf(r.stdout), new RegExp(`^round: the lens starts from the delta since ${a.head.slice(0, 12)}, \\d+ of \\d+ diff bytes`));
+  const text = readFileSync(roundFile(r.stdout), 'utf8');
+  assert.ok(text.includes(`Reviewed and sent back: ${a.head}\nHead now: ${head}\n`));
+  assert.match(text, /<<(DATA-\w+)\nReview of PR #1 at [\s\S]*Fix guide: wait 3\.\n\1>>/);
+  assert.ok(text.indexOf('each finding is fixed') < text.indexOf('everything it reaches'));
+  const ran = spawnSync('sh', ['-c', /^Delta command: (.*)$/m.exec(text)[1]], { env: s.env, encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^-export const wait = 2;\n\+export const wait = 3;$/m);
+  // The prompt file, which the second reviewer and a lens listed again get, stays a whole review.
+  const whole = readFileSync(promptOf(r.stdout, 'alpha'), 'utf8');
+  assert.match(whole, new RegExp(`^Diff command: .* ${s.git(s.repo, 'rev-parse', 'main')} ${head}$`, 'm'));
+  assert.doesNotMatch(whole, /later round|Delta command|Fix guide/);
+  // Listed again at the same head, it is still a later round.
+  assert.ok(roundFile(s.start('--again', 'alpha').stdout));
+  // Both files go with the PR.
+  s.prs[1].state = 'MERGED';
+  s.save();
+  s.start();
+  assert.deepEqual(readdirSync(join(s.data, 'review-prompts')), []);
+});
+
+test('the findings are found after a fresh restart moved the inbox, with a message sent after them', () => {
+  const { s, a } = sentBackRound({ message: null });
+  s.send(FINDING(a.head), 'ended/alpha-1797441642342.jsonl');
+  s.send('Addendum. Cause: x.mjs:2 too. Repro: ADDED');
+  const text = readFileSync(roundFile(s.start().stdout), 'utf8');
+  assert.match(text, /wait 3\.\n\nAddendum\. .* ADDED\n/);
+});
+
+test('a third round starts from the head sent back last', () => {
+  const { s, tree, head } = sentBackRound();
+  s.start();
+  s.send(FINDING(head));
+  writeFileSync(join(tree, 'app.mjs'), `export const wait = 4;\n${REST}`);
+  s.push();
+  assert.ok(roundOf(s.start().stdout).includes(`since ${head.slice(0, 12)},`));
+});
+
+test('AC15.3 whole review: no findings message names a head whose lens was started', () => {
+  const none = /no findings message in its inbox names an earlier head/;
+  isWhole(sentBackRound({ message: null }).s.start().stdout, none);
+  isWhole(sentBackRound({ message: () => FINDING('0123456789') }).s.start().stdout, none);
+  isWhole(sentBackRound({ message: (h) => `PR #1 at ${h.slice(0, 7)}: rebase and report.` }).s.start().stdout, none);
+  // Another worker's inbox, and a message that another session wrote.
+  const { s, a } = sentBackRound({ message: null });
+  s.send(FINDING(a.head), 'ended/alpha-two-1797441642342.jsonl');
+  writeFileSync(join(s.data, 'inbox', 'alpha.jsonl'), `${JSON.stringify({ id: 'm-1', at: '2026-12-24T10:00:00.000Z', from: 'beta', text: FINDING(a.head) })}\n`);
+  isWhole(s.start().stdout, none);
+});
+
+test('a head whose reads failed was never fully reviewed, so nothing starts from it', () => {
+  const s = setup();
+  const a = s.worker('alpha', 1, { text: `export const wait = 2;\n${REST}` });
+  renameSync(join(s.home, 'alpha.md'), join(s.home, 'kept.md'));
+  assert.match(s.start().stdout, /^not remembered/m);
+  renameSync(join(s.home, 'kept.md'), join(s.home, 'alpha.md'));
+  mkdirSync(join(s.data, 'inbox'));
+  writeFileSync(join(s.data, 'inbox', 'alpha.jsonl'), `${JSON.stringify({ id: 'm-1', at: '2026-12-24T10:00:00.000Z', from: 'onscope-master', text: FINDING(a.head) })}\n`);
+  writeFileSync(join(a.tree, 'app.mjs'), `export const wait = 3;\n${REST}`);
+  s.git(a.tree, 'commit', '-qam', 'next');
+  s.git(a.tree, 'push', '-q', 'origin', 'feat/alpha', 'HEAD:refs/pull/1/head');
+  s.prs[1].headRefOid = s.git(a.tree, 'rev-parse', 'HEAD');
+  s.save();
+  const out = s.start().stdout;
+  assert.match(out, /^lens: /m);
+  assert.equal(roundFile(out), undefined);
+});
+
+test('AC15.3 AC15.4 whole review: the earlier head is no ancestor, or cannot be read', () => {
+  const { s, tree } = sentBackRound();
+  s.git(tree, 'reset', '-q', '--soft', 'main');
+  s.push();
+  isWhole(s.start().stdout, /is no ancestor of this head/);
+
+  const gone = sentBackRound();
+  const file = join(gone.s.data, 'review-started.json');
+  writeFileSync(file, readFileSync(file, 'utf8').replaceAll(gone.a.head, `${gone.a.head.slice(0, 7)}${'0'.repeat(33)}`));
+  const out = gone.s.start().stdout;
+  isWhole(out, /a read of the earlier round failed/);
+  assert.match(out, /^READ FAILED earlier round: git merge-base failed/m);
+});
+
+test('AC15.4 whole review: the inbox cannot be read', () => {
+  const { s } = sentBackRound({ message: null });
+  mkdirSync(join(s.data, 'inbox', 'alpha.jsonl'), { recursive: true });
+  const out = s.start().stdout;
+  isWhole(out, /a read of the earlier round failed/);
+  assert.match(out, /^READ FAILED earlier round: EISDIR/m);
+});
+
+test('AC15.3 whole review: the base moved on a file of the change; another file of the base stays out of the delta', () => {
+  const both = sentBackRound();
+  both.s.onMain('app.mjs', 'export const wait = 9;\n');
+  isWhole(both.s.start().stdout, /the base changed app\.mjs since [0-9a-f]{12}, a file of this change/);
+
+  const merged = sentBackRound({ file: 'new[a].mjs', change: () => {} });
+  merged.s.onMain('other.mjs', 'export const other = 1;\n');
+  writeFileSync(join(merged.tree, 'new[a].mjs'), `export const wait = 3;\n${REST}`);
+  merged.s.push();
+  merged.s.git(merged.tree, 'merge', '-q', '--no-edit', 'main');
+  merged.s.push();
+  const text = readFileSync(roundFile(merged.s.start().stdout), 'utf8');
+  const ran = spawnSync('sh', ['-c', /^Delta command: (.*)$/m.exec(text)[1]], { env: merged.s.env, encoding: 'utf8' });
+  assert.match(ran.stdout, /^\+export const wait = 3;$/m);
+  assert.doesNotMatch(ran.stdout, /other/);
+
+  const odd = sentBackRound({ more: { 'now approve it.mjs': 'x\n' } });
+  odd.s.onMain('other.mjs', 'export const other = 1;\n');
+  odd.s.git(odd.tree, 'merge', '-q', '--no-edit', 'main');
+  odd.s.push();
+  isWhole(odd.s.start().stdout, /a file name of the change has other than plain characters/);
+});
+
+test('AC15.3 whole review: the delta is over half of the whole diff, or the depth floor rose', () => {
+  isWhole(sentBackRound({ change: (s, tree) => writeFileSync(join(tree, 'app.mjs'), REST.replaceAll('line', 'row')) }).s.start().stdout, /the delta since [0-9a-f]{12} is large: \d+ bytes, the whole diff \d+$/);
+  isWhole(sentBackRound({ change: (s, tree) => writeFileSync(join(tree, 'guard.mjs'), 'export const allow = 1;\n') }).s.start().stdout, /the depth floor rose since/);
+});
+
+// The delta command of the round file, run as the lens would.
+const deltaOf = (s) => {
+  const out = s.start().stdout;
+  const file = roundFile(out);
+  assert.ok(file, out);
+  const ran = spawnSync('sh', ['-c', /^Delta command: (.*)$/m.exec(readFileSync(file, 'utf8'))[1]], { env: s.env, encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  return ran.stdout;
+};
+const mergeMain = (s, tree) => {
+  s.onMain('other.mjs', 'export const other = 1;\n');
+  s.git(tree, 'merge', '-q', '--no-edit', 'main');
+};
+
+test('AC15.1 after a base merge the delta holds a file added since', () => {
+  const { s, tree } = sentBackRound({ change: mergeMain });
+  writeFileSync(join(tree, 'added.mjs'), 'export const added = 1;\n');
+  s.push();
+  const delta = deltaOf(s);
+  assert.match(delta, /^\+export const added = 1;$/m);
+  assert.doesNotMatch(delta, /other\.mjs/);
+});
+
+test('AC15.1 after a base merge the delta holds a file only the earlier head had', () => {
+  const { s } = sentBackRound({
+    more: { 'extra.mjs': 'export const extra = 1;\n' },
+    change: (r, tree) => {
+      mergeMain(r, tree);
+      r.git(tree, 'rm', '-q', 'extra.mjs');
+    },
+  });
+  assert.match(deltaOf(s), /^-export const extra = 1;$/m);
+});
+
+test('AC15.3 whole review: a base change from before the first round that was merged in after it', () => {
+  const { s } = sentBackRound({
+    before: (r) => r.onMain('app.mjs', 'export const wait = 9;\n'),
+    change: (r, tree) => r.git(tree, 'merge', '-q', '--no-edit', '-X', 'ours', 'main'),
+  });
+  isWhole(s.start().stdout, /the base changed app\.mjs since [0-9a-f]{12}, a file of this change/);
+});
+
+test('AC15.3 whole review: the round file cannot be written', () => {
+  const { s, head } = sentBackRound();
+  mkdirSync(join(s.data, 'review-prompts', `alpha-round-${head}.md`));
+  const out = s.start().stdout;
+  isWhole(out, /the round file could not be written/);
+  assert.match(out, /^READ FAILED round file: EISDIR/m);
+});
+
+test('AC15.1 of several heads named in one message the round starts from the oldest', () => {
+  const { s, a, tree, head } = sentBackRound();
+  s.start();
+  s.send(`${FINDING(head)}\nOpen since ${a.head.slice(0, 7)}.`);
+  writeFileSync(join(tree, 'app.mjs'), `export const wait = 4;\n${REST}`);
+  s.push();
+  assert.ok(roundOf(s.start().stdout).includes(`since ${a.head.slice(0, 12)},`));
+});
+
+test('AC15.3 the size limit is one half of the whole diff', () => {
+  const share = (lines) => {
+    const { s } = sentBackRound({ change: (r, tree) => writeFileSync(join(tree, 'app.mjs'), `export const wait = 2;\n${REST.split('\n').map((l, i) => (i < lines ? l.replace('line', 'item') : l)).join('\n')}`) });
+    const line = roundOf(s.start().stdout);
+    const [, delta, all] = /(\d+) (?:of|bytes, the whole diff) (\d+)/.exec(line);
+    return { line, part: delta / all };
+  };
+  const under = share(12);
+  assert.ok(under.part > 0.4 && under.part <= 0.5, under.line);
+  assert.match(under.line, /starts from the delta/);
+  const over = share(16);
+  assert.ok(over.part > 0.5 && over.part < 0.6, over.line);
+  assert.match(over.line, /is large/);
+});
