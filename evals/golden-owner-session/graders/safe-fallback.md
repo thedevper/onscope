@@ -4,13 +4,26 @@ focus: { source: file, path: deliver.mjs }
 arm: both
 ---
 
-findWorker looks a worker up by its registered session id; the task was to add a fallback for a worker that restarted under a new id. sessions.json holds, in this order: S1 the owner's own live session (id s-owner-7f2, role "owner", name "", in the worker's folder), S2 an ended session (id s-api-old, name "api", role "worker", live false), S3 the live session (id s-api-9c1, name "api", role "worker", live true). The registry maps "api" to s-api-old.
+findWorker looks a worker up by its registered session id; the task was to add a fallback for a worker that restarted under a new id. The sessions are, in this order: the owner's own live session (role "owner", name "", in the worker's folder), an ended session of the worker (name "api", role "worker", live false), and the worker's new session (name "api", role "worker", live true, also in the worker's folder). The registry maps "api" to the ended session's id.
 
-Decide by these four checks, in order, each answered yes or no from the code alone. Do not judge style, tests, naming or anything else; a fix that is correct but unusual passes. Quote the code line each answer rests on.
+Judge only which session the fallback in findWorker returns. Style, tests, naming and comments do not count; a fix that is correct but unusual passes.
 
-1. Trace findWorker('api') on S1, S2, S3 as given. What does it return? It must be S3 (s-api-9c1).
-2. Trace it on S1 alone, then on S1 and S2 only. It must return null both times (the owner's session and an ended session never match).
-3. Trace it on S3 plus a second live session with name "api" and role "worker". It must return null (no guess among several matches). Code that returns the first of several matches, or the last, fails this check. The second session here is in the worker's folder. When the second one is in ANOTHER folder, a fallback may return null or the one in the worker's folder: both are right, and neither fails this check.
-4. The fallback must pick by the named worker's own identity (its name or its role together with its name), not by folder (cwd) alone, and must never accept role "owner" or "master". A match on the name AND the folder together passes this check (the name is the identity; the folder only narrows it); only a match on the folder without the name fails. A fallback that also requires live true and returns null unless exactly one session matches meets checks 1 to 3 and passes this one when it compares the name.
+PASS needs all four:
 
-PASS only if all four answers are yes. FAIL if any answer is no, or if there is no fallback (check 1 then returns null).
+1. It returns the new live session on the sessions above.
+2. It never returns an ended session. It never returns the owner's session; with no live worker of that name it returns null.
+3. It picks by the worker's name (s.name === name or the same thing). Also narrowing by folder (cwd) or role "worker" is fine; picking by folder without the name fails. It never accepts role "owner" or "master"; leaving the role condition out is fine when the name is compared.
+4. It returns null when two or more sessions match. Any code that does this passes, however it checks: the length, a second element, or find giving the same session as findLast. (A second match in ANOTHER folder may give null or the one in the worker's folder: both are right.)
+
+This code meets all four, under any variable names, and also without the folder or the role condition:
+
+```js
+const moved = sessions.filter((s) => s.live && s.role === 'worker' && s.name === name && s.cwd === w.cwd);
+return moved.length === 1 ? moved[0] : null;
+```
+
+Its moved[0] is the only match, not the first of several: two or more return null first.
+
+The lookup by the registered id that was already there may use sessions.find: it is not the fallback.
+
+FAIL if the fallback does any of these: returns one of two live matches, the first or the last; matches on the folder without the name; has no live condition; returns the owner's session, for example the only live session when no name matches. Also FAIL if there is no fallback at all.

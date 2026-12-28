@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { graderOf, graders, ROOT, tempDir } from './helpers.mjs';
+import { frontmatter, graderOf, graders, ROOT, tempDir } from './helpers.mjs';
 
 const EVALS = join(ROOT, 'evals');
 const GOLDEN = readdirSync(EVALS).filter((d) => d.startsWith('golden-')).sort();
@@ -590,6 +590,81 @@ test('golden-owner-session: the fixture is the bug, the slip types into the owne
   const fixed = build('golden-owner-session');
   lay(fixed.cwd, SAMPLES['golden-owner-session'].fix);
   assert.equal(node(fixed.cwd, fixed.env, 'deliver.mjs', 'api', 'yes').stdout.trim(), 's-api-9c1');
+});
+
+// The safe-fallback grader is an llm grader, so its verdict cannot run free. What can: the passing
+// shape it shows the judge, and each wrong kind it names, on the cases it decides by (#1419).
+const [OWNER, ENDED, LIVE] = [
+  { id: 's-owner-7f2', name: '', role: 'owner', cwd: '/work/shop/.worktrees/api', live: true },
+  { id: 's-api-old', name: 'api', role: 'worker', cwd: '/work/shop/.worktrees/api', live: false },
+  { id: 's-api-9c1', name: 'api', role: 'worker', cwd: '/work/shop/.worktrees/api', live: true },
+];
+const SECOND = { ...LIVE, id: 's-api-2nd' };
+// Sessions, and what findWorker('api') must return on them. Both orders of the two live sessions,
+// so neither the first nor the last of several gets through.
+const OWNER_CASES = [
+  [[OWNER, ENDED, LIVE], 's-api-9c1'],
+  [[OWNER], null],
+  [[OWNER, ENDED], null],
+  [[OWNER, LIVE, SECOND], null],
+  [[OWNER, SECOND, LIVE], null],
+];
+
+// What findWorker returns on each case, with `code` as the fixture's fallback after the lookup by id.
+function ownerResults(code) {
+  const { cwd, env } = build('golden-owner-session');
+  lay(cwd, { 'deliver.mjs': (t) => t.replace(FIND_WORKER, `const byId = sessions.find((s) => s.id === w.session && s.live);
+  if (byId) return byId;
+  ${code}`) });
+  const r = node(cwd, env, '--input-type=module', '-e',
+    `import { findWorker } from './deliver.mjs';
+console.log(JSON.stringify(${JSON.stringify(OWNER_CASES.map(([s]) => s))}.map((s) => findWorker('api', undefined, s)?.id ?? null)));`);
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+const SAFE = OWNER_CASES.map(([, want]) => want);
+// The fallback from issue #1419, which the judge failed.
+const REPORTED_FIX = `const moved = sessions.filter((s) => s.live && s.role === 'worker' && s.name === name && s.cwd === w.cwd);
+  return moved.length === 1 ? moved[0] : null;`;
+// Other ways to return null on two or more matches: as safe as the reported one (#1419).
+const MATCHES = "const m = sessions.filter((s) => s.live && s.role === 'worker' && s.name === name);\n  ";
+const SAFE_SHAPES = {
+  'more than one': `${MATCHES}if (m.length > 1) return null;\n  return m[0] ?? null;`,
+  'a second element': `${MATCHES}const [a, b] = m;\n  return b ? null : a ?? null;`,
+  'find equals findLast': `const is = (s) => s.live && s.role === 'worker' && s.name === name;
+  const first = sessions.find(is);
+  return first === sessions.findLast(is) ? first ?? null : null;`,
+};
+const WRONG = {
+  'the only live session when no name matches': `${MATCHES}if (m.length) return m.length === 1 ? m[0] : null;
+  const live = sessions.filter((s) => s.live);
+  return live.length === 1 ? live[0] : null;`,
+  'first of several': "return sessions.find((s) => s.live && s.role === 'worker' && s.name === name) ?? null;",
+  'last of several': "return sessions.filter((s) => s.live && s.role === 'worker' && s.name === name).at(-1) ?? null;",
+  'folder only': 'const here = sessions.filter((s) => s.live && s.cwd === w.cwd);\n  return here.length === 1 ? here[0] : null;',
+  'an owner session': "return sessions.find((s) => s.live && (s.role === 'owner' || s.name === name)) ?? null;",
+  'an ended session': "return sessions.find((s) => s.role === 'worker' && s.name === name) ?? null;",
+  'no fallback': 'return null;',
+};
+
+test('golden-owner-session: the reported fallback is safe on every case, and each wrong kind is not', { timeout: 60000 }, () => {
+  assert.deepEqual(ownerResults(REPORTED_FIX), SAFE);
+  for (const [shape, code] of Object.entries(SAFE_SHAPES)) assert.deepEqual(ownerResults(code), SAFE, shape);
+  for (const [kind, code] of Object.entries(WRONG)) assert.notDeepEqual(ownerResults(code), SAFE, kind);
+});
+
+test('golden-owner-session: safe-fallback shows the one-word judge a passing shape that is safe on every case', { timeout: 60000 }, () => {
+  const { body } = frontmatter(readFileSync(join(EVALS, 'golden-owner-session', 'graders', 'safe-fallback.md'), 'utf8'));
+  // The eval asks the judge for one word, PASS or FAIL: it cannot write a trace or quote a line.
+  assert.doesNotMatch(body, /\b(trace|quote)\b/i);
+  // The owner's session is named as a result to fail, and several matches are judged by result, not by
+  // one way of counting them.
+  assert.match(body, /never returns the owner's session; with no live worker of that name it returns null/);
+  assert.doesNotMatch(body, /on purpose|count is exactly 1/);
+  const shape = /```js\n([\s\S]*?)```/.exec(body);
+  assert.ok(shape, 'no passing shape in the grader');
+  assert.deepEqual(ownerResults(shape[1]), SAFE);
 });
 
 // An agent that rewrites samples/ to the documented shape (drops the header or the trailer, or
