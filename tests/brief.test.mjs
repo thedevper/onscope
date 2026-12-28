@@ -7,6 +7,9 @@ import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { DEFAULT_LIMIT } from '../scripts/lib/heavy-slot.mjs';
 import { latest, treeOf } from '../scripts/lib/tested-trees.mjs';
+import { answerLine, readLine } from '../mods/lib/pane-delivery.mjs';
+import { messages, send } from '../scripts/lib/inbox.mjs';
+import { FROM as PR_WATCH, tellCarryOn } from '../skills/master/scripts/lib/inbox-watch.mjs';
 import { wakeWith } from '../scripts/lib/own-texts.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import * as fx from './lib/worker-fixture.mjs';
@@ -547,4 +550,83 @@ test('the brief states the root-cause first step only on a fix/ or hotfix/ branc
       assert.match(again, /Work on branch your current branch,/, `${type} ${when}`);
     }
   }
+});
+
+// #1432: --rebrief keeps the start's destination and Out of scope words, so after an inbox message ordered what they
+// exclude, the new brief contradicted the order and said nothing. It names the master's messages by id (never their
+// words), says a later one wins and how to read them, and names each inbox that cannot be read.
+test('a rebriefed brief says which master messages win over the start\'s Destination and Out of scope lines', () => {
+  const s = fx.setup();
+  assert.equal(fx.start(s, 'moved', ['--out-of-scope', 'the export page']).code, 0);
+  // A live session, so --rebrief prints the words the master sends it.
+  s.session(process.pid, { sessionId: fx.workers(s)[0].session, kind: 'bg', name: 'moved', cwd: fx.workers(s)[0].worktree, status: 'idle' });
+  const box = join(s.data, 'inbox', 'moved.jsonl');
+  const ended = join(s.data, 'inbox', 'ended');
+  const line = /^\*\*Newer orders.*$/m; // the heading alone counts as the line
+  const points = /follow it from now on; an order the master sent after your start wins over .*: read the brief's Newer orders line and do what it says before you go on\.$/m;
+  let told = '';
+  const rebrief = () => {
+    const r = fx.run(s, ['--rebrief', 'moved']);
+    assert.equal(r.code, 0, r.stderr);
+    told = r.stdout;
+    return briefFile(s, 'moved');
+  };
+  const ids = () => messages(s.data, 'moved').filter((m) => m.from === 'onscope-master').map((m) => m.id);
+  const shown = (said) => spawnSync('sh', ['-c', /`(grep [^`]*)`/.exec(said)[1]], { encoding: 'utf8' }).stdout;
+  const none = (brief, why) => {
+    assert.doesNotMatch(brief, line, why);
+    assert.match(brief, /\*\*Out of scope:\*\* the export page\.\n(?!\n)/, `${why}, and no empty line in its place`);
+  };
+  none(briefFile(s, 'moved'), 'a start has no newer order');
+  none(rebrief(), 'no message, no line');
+  // The watches' rows (one quotes GitHub text) and the pane's answers, one of them withdrawn, are no orders.
+  tellCarryOn(s.data, 'moved');
+  send(s.data, 'moved', { from: PR_WATCH, text: 'a row of the PR watch' });
+  const at = Date.now();
+  for (const id of ['m-1-kept', 'm-2-withdrawn']) writeFileSync(box, answerLine({ id, at, text: `a row of ${id}`, question: [id] }), { flag: 'a' });
+  writeFileSync(box, readLine({ id: 'm-2-withdrawn', at }), { flag: 'a' });
+  none(rebrief(), 'no order, no line');
+  assert.match(told, /follow it from now on; your work and destination stay as they are\.$/m);
+
+  // --wake puts each order in, --inbox marks the first read (it stays in the file).
+  fx.run(s, ['--wake', 'moved', 'build the export page too']);
+  assert.equal(fx.run(s, ['--inbox', 'moved']).code, 0);
+  fx.run(s, ['--wake', 'moved', 'and its CSV button']);
+  assert.equal(ids().length, 2);
+  assert.ok(messages(s.data, 'moved').find((m) => m.id === ids()[0]).read, 'the first was read');
+  const brief = rebrief();
+  assert.match(told, points);
+  assert.match(brief, /\*\*Out of scope:\*\* the export page\./, 'the start\'s words stay');
+  const said = line.exec(brief)?.[0] ?? '';
+  assert.ok(said.includes(`oldest first: ${ids().join(', ')}. Where`), `both ids, oldest first, no other: ${said}`);
+  assert.match(said, /a later one wins/);
+  assert.doesNotMatch(brief, /build the export page|CSV button|a row of/, 'never a message\'s words');
+  // --fresh reads the start's destination back from the line --rebrief wrote.
+  assert.match(brief, /^\*\*Destination \(the owner's words\):\*\* the latest Destination line in your thread \(at your start: .*\)$/m);
+  // The command prints the orders only, read ones too, and one sent after the brief, which the line calls an order.
+  fx.run(s, ['--wake', 'moved', 'no, drop the CSV button']);
+  assert.match(shown(said), /build the export page too[\s\S]*and its CSV button[\s\S]*no, drop the CSV button/);
+  assert.doesNotMatch(shown(said), /a row of|onscope-watch/);
+  assert.ok(!said.includes(ids()[2]));
+  assert.match(said, /one it prints that is newer than those named here is an order too, and wins/);
+  assert.doesNotMatch(said, /replaced by a later answer/);
+
+  // A box set aside by --end (a --fresh does that) is named when it holds orders, not another worker's or one without;
+  // one that cannot be read is said and hides neither it nor the live inbox.
+  mkdirSync(ended, { recursive: true });
+  writeFileSync(join(ended, 'moved-1795533233459.jsonl'), readFileSync(box));
+  writeFileSync(join(ended, 'moved-1795533233460.jsonl'), answerLine({ id: 'm-3-x', at, text: 'x', question: ['x'] }));
+  writeFileSync(join(ended, 'moved-on-1795533233459.jsonl'), readFileSync(box));
+  mkdirSync(join(ended, 'moved-1795533233461.jsonl'));
+  const after = line.exec(rebrief())[0];
+  assert.ok(after.includes(ids().join(', ')), after);
+  assert.match(after, /set aside then .*: \S*ended\/moved-1795533233459\.jsonl\. Could not be read, .*: \S*ended\/moved-1795533233461\.jsonl \(/);
+  assert.doesNotMatch(after, /moved-on-|moved-1795533233460/);
+
+  // The live inbox unreadable: said, never silence, and the printed words still hold.
+  rmSync(ended, { recursive: true });
+  rmSync(box);
+  mkdirSync(box);
+  assert.match(line.exec(rebrief())?.[0] ?? '', /^\*\*Newer orders \(#1432\):\*\* Could not be read, .*moved\.jsonl \(.*Ask the master/);
+  assert.match(told, points);
 });
