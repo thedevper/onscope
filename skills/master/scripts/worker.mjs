@@ -535,7 +535,9 @@ const alone = (flag, said, allowed = []) => {
 if (o.checks) {
   alone('checks', '--checks takes nothing else');
   try {
-    process.stdout.write(`${checksBlock(CWD)}\n`);
+    // The worker of this worktree, for its role's name in a repo with no done-check script (#1416).
+    const role = (readRegistry().workers ?? []).find((w) => typeof w?.worktree === 'string' && quiet(() => under(CWD, real(w.worktree)), false))?.role;
+    process.stdout.write(`${checksBlock(CWD, role)}\n`);
   } catch (err) {
     fail(`--checks reads the git worktree it runs in: ${String(err.stderr || err.message).trim().split('\n')[0]}`);
   }

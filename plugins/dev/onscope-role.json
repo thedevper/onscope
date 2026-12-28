@@ -11,9 +11,9 @@
   "doneCheck": {
     "v": 1,
     "run": "node {{plugin}}/scripts/check.mjs",
-    "pass": "it exits 0 with failed 0: the surface script it picked (app.mjs, backend.mjs or build.mjs, named on stderr) ran every format, lint, typecheck, build and test step the repo has on the PR head with at least one test run, and every changed migration has a down step (heuristic) or a comment forward-only: <why>",
+    "pass": "it exits 0 with failed 0: the surface script it picked (app.mjs, backend.mjs or build.mjs, named on stderr) ran every format, lint, typecheck, build and test step the repo has (with --changed: for the Go modules it covers) on the PR head with at least one test run, and every changed migration has a down step (heuristic) or a comment forward-only: <why>",
     "blocks": true,
-    "onFail": "exit 1: fix the code or migration the failing step names; tools, configs, lint rules and tests stay as strict as found. Exit 3: no test ran; write the tests first. Exit 2: a stack it does not automate (Swift or Xcode, Gradle, Java, Kotlin, .NET, Ruby, Elixir): run its checks by hand as the surface's reference lists and report each result in the PR. Wrong pick: rerun with --surface web|backend|app"
+    "onFail": "exit 1: fix what the failing step names; tools, configs, lint rules and tests stay as strict as found (an untouched Go module fails: --changed <PR base>). Exit 3: no test ran; write tests first. Exit 2: stack not automated (Swift, Xcode, Gradle, Java, Kotlin, .NET, Ruby, Elixir): run its checks by hand as the surface reference lists, report each. Wrong pick: --surface web|backend|app"
   },
   "review": {
     "v": 1,

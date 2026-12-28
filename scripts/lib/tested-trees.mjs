@@ -8,7 +8,7 @@
 // the machine can change a result without changing the key, and a record never expires; the file is worker-writable
 // and trusted as written (a hand-appended passing line makes --tested exit 0): it stops stale numbers, not a steered
 // worker.
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
@@ -175,13 +175,16 @@ function homeless(text) {
     .replace(DASHED_HOMES, '~')
     .replace(/~\/\.claude\/plugins\/cache(?:\/[^/\s]+){3}(?=\/)/g, '<plugin>');
 }
-export function checksBlock(dir) {
+export function checksBlock(dir, role) {
   const head = git(dir, 'rev-parse', 'HEAD'), tree = treeOf(dir, 'HEAD'), short = (h) => String(h ?? '').slice(0, 7);
   const out = ['### Checks', `Head \`${short(head)}\` (tree \`${short(tree)}\`), printed by \`worker.mjs --checks\` from the saved run output; numbers outside this block were typed by hand.`, ''];
   if (!isClean(dir)) out.push('- The worktree has uncommitted or untracked files: what follows covers the committed head only.');
   const runs = new Map();
   for (const r of allRuns(dir)) if (r.tree === tree) runs.set(r.command, r);
-  if (!runs.size) out.push(`- ${NO_RUN}: run \`node scripts/done-check.mjs\` on the committed, clean worktree.`);
+  // #1416: only a repo that has the script is told to run it; elsewhere the check is the worker's role's, or the repo's.
+  if (!runs.size) out.push(`- ${NO_RUN}: ${existsSync(join(git(dir, 'rev-parse', '--show-toplevel'), 'scripts', 'done-check.mjs'))
+    ? 'run `node scripts/done-check.mjs` on the committed, clean worktree.'
+    : `this repo has no scripts/done-check.mjs: run ${role ? `the ${role} role's done-check (your brief's "Role done-check" line)` : "the repo's own checks"} on the committed, clean worktree and write each command with its result under this block.`}`);
   for (const r of runs.values()) {
     if (r.ci) {
       const { run, parts, pass, ran, skipped } = r.ci;

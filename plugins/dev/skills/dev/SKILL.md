@@ -17,7 +17,7 @@ Build what was asked, proven by tests, in slices the user can see working. CI, d
 
 A task across surfaces (a field from the table to the screen) reads each surface it touches, one slice at a time. Each surface file holds its scope, its contract rules, its stack steps, its script and its review questions; each step there is tagged with a dated source in its `<surface>-research.md`: open that only to check a step. How to pick seams, prototype and shape modules: [discipline.md](references/discipline.md).
 
-The scripts are in `${CLAUDE_PLUGIN_ROOT}/scripts/`, run from the repo root; each prints JSON: `check.mjs` (the done-check: it picks `app.mjs`, `backend.mjs` or `build.mjs` from the repo's files; `--surface web|backend|app` picks one), and each surface's own script as its file says.
+The scripts are in `${CLAUDE_PLUGIN_ROOT}/scripts/`, run from the repo root; each prints JSON: `check.mjs` (the done-check: it picks `app.mjs`, `backend.mjs` or `build.mjs` from the repo's files; `--surface web|backend|app` picks one; `--changed <base>` checks only the Go modules touched since `<base>` and their dependents, and lists the rest as `skipped: not touched`), and each surface's own script as its file says.
 
 ## 1. Know what "done" means
 

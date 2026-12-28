@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // dev's mechanical steps for the backend surface. Run from the server's repo root (or pass --root):
-//   backend.mjs check [--timeout <minutes per step>] [--base <ref>] [--rollback <dir>]  the repo's own lint, typecheck, build and tests in every
+//   backend.mjs check [--timeout <minutes per step>] [--base <ref>] [--changed <ref>] [--rollback <dir>]  the repo's own lint, typecheck, build and tests in every
 //       ecosystem it has (package.json, go.mod, pyproject.toml, composer.json, Cargo.toml), then the migrations step below.
 //       Each Go module below the root (a Go monorepo) runs in its own folder too. A failed
 //       step prints its tail, its failure lines (go test's --- FAIL, FAIL<tab>package and panic) and, when the output is
 //       longer than the tail, the path of a file with all of it. It changes no environment outside its worktree: a uv
-//       environment linked from elsewhere fails the check, and pnpm's install-before-run is off for a linked node_modules
+//       environment linked from elsewhere fails the check, and pnpm's install-before-run is off for a linked node_modules.
+//       --changed <ref>: of the Go modules, only those changed since <ref> and those depending on them (lib/touched.mjs);
+//       the others are listed as `skipped: not touched`. A change outside every module checks everything, an unreadable
+//       <ref> fails, and the other ecosystems (their dependents cannot be told) always run whole
 //   backend.mjs migrations [--base <ref> | --all] [--rollback <dir>]  each migration changed since the default branch (or
 //       every one with --all) has a down step (a heuristic: it does not prove the step reverses the change), a reverse
 //       script in the repo's rollback folder (rollback/, rollbacks/, down/ anywhere, and --rollback <dir>), or a comment
@@ -24,6 +27,7 @@ import { parseArgs } from 'node:util';
 import { pickBase } from './lib/base.mjs';
 import { outside, pmEnv } from './lib/linked.mjs';
 import { takeSlot } from './lib/slot.mjs';
+import { changedBase, touchedModules } from './lib/touched.mjs';
 
 const TAIL = 30;
 const read = (f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
@@ -210,12 +214,31 @@ export function goModules(root) {
 // An ecosystem or step by name, with its module folder in a monorepo: `go (services/api)`.
 const label = (e) => (e.dir ? `${e.ecosystem} (${e.dir})` : e.ecosystem);
 
-function check(root, minutes, base, rollback) {
+function check(root, minutes, base, rollback, changed) {
   let found = findEcosystems(root);
   const manual = manualStacks(root);
   // Go modules below the root (its own go.mod, if any, is the root ecosystem): a Go monorepo with no go.mod at its top,
   // a root package.json kept for tooling beside Go services, or a root module with nested ones.
   found = found.concat(goModules(root).map((dir) => ({ ...findEcosystems(join(root, dir), dir.split('/').map((_, i, p) => join(root, ...p.slice(0, i + 1))).concat(root)).find((e) => e.ecosystem === 'go'), dir })));
+  // --changed narrows the Go modules only; scope says what was narrowed, or why nothing was.
+  let narrowed = {};
+  if (changed !== undefined) {
+    let t;
+    try {
+      const dirs = found.filter((e) => e.ecosystem === 'go').map((e) => e.dir ?? '.');
+      t = dirs.length ? touchedModules(root, changed, dirs, repoFiles(root)) : { ...changedBase(root, changed), all: 'no Go module to narrow by' };
+    } catch (e) {
+      return done(1, { ok: false, failed: 1, steps: [{ step: 'base', status: 'failed', why: e.message }], message: e.message });
+    }
+    const off = t.covered ? found.filter((e) => e.ecosystem === 'go' && !t.covered.has(e.dir ?? '.')) : [];
+    found = found.filter((e) => !off.includes(e));
+    const whole = found.filter((e) => e.ecosystem !== 'go').map((e) => e.ecosystem);
+    narrowed = {
+      scope: t.all ? `everything checked: ${t.all}` : `Go modules changed since ${t.ref} and those depending on them${whole.length ? `; ${whole.join(', ')} checked whole (dependents cannot be told)` : ''}`,
+      skipped: off.map((e) => `${label(e)}: skipped: not touched`),
+    };
+    base ??= changed;
+  }
   if (!found.length) {
     // Its migrations (Rails) are still checked; one that fails is a failure to fix, as anywhere.
     const step = migrationStep(root, base, rollback);
@@ -229,17 +252,18 @@ function check(root, minutes, base, rollback) {
   if (shared) return done(1, { ok: false, ecosystems: found.map(label), failed: 1, steps: [{ ecosystem: 'python', step: 'env', status: 'failed', why: shared }], message: shared });
   const missing = found.flatMap((e) => e.steps.filter((s) => !s.command).map((s) => `${label(e)}:${s.step}`));
   if (!found.some((e) => e.steps.some((s) => s.step === 'test' && s.command))) {
-    return done(3, { ok: false, ecosystems: found.map(label), failed: 0, missing, message: `no test step in any ecosystem: ${NO_TESTS}` });
+    return done(3, { ok: false, ecosystems: found.map(label), ...narrowed, failed: 0, missing, message: `no test step in any ecosystem: ${NO_TESTS}` });
   }
   const steps = [];
   for (const e of found) for (const s of e.steps) steps.push(s.command ? runStep(root, e.ecosystem, s, minutes, e.dir) : { ecosystem: e.ecosystem, dir: e.dir, step: s.step, status: 'missing' });
   steps.push(migrationStep(root, base, rollback));
   for (const s of steps) if (s.tests === 0) missing.push(`${label(s)}:test (ran no tests)`);
   const failed = steps.filter((s) => s.status === 'failed').length;
-  const value = { ok: !failed, ecosystems: found.map(label), failed, missing, steps };
+  const value = { ok: !failed, ecosystems: found.map(label), ...narrowed, failed, missing, steps };
   // A test step that passed with no tests in it (go's "[no test files]", cargo's "running 0 tests") counts as none.
   if (!failed && !steps.some((s) => s.step === 'test' && s.status === 'passed' && s.tests !== 0)) {
-    return done(3, { ...value, ok: false, message: `the test steps ran no tests: ${NO_TESTS}` });
+    const what = narrowed.skipped?.length ? `the modules --changed covers (${found.map(label).join(', ')}) have no test that ran, and the skipped modules' tests do not count` : 'the test steps ran no tests';
+    return done(3, { ...value, ok: false, message: `${what}: ${NO_TESTS}` });
   }
   // A Rails or Java app with a package.json for its assets: the automated part passed, the server's own checks did not run.
   if (!failed && manual.length) return done(2, { ...value, ok: false, automated: false, manual, message: `${manual.join(', ')} not automated: ${BY_HAND}` });
@@ -515,27 +539,29 @@ function done(code, value) {
   process.exitCode = code;
 }
 
-const USAGE = 'usage: backend.mjs check [--root <dir>] [--timeout <minutes>] [--base <ref>] [--rollback <dir>] | backend.mjs migrations [--root <dir>] [--base <ref> | --all] [--rollback <dir>]\n';
+const USAGE = 'usage: backend.mjs check [--root <dir>] [--timeout <minutes>] [--base <ref>] [--changed <ref>] [--rollback <dir>] | backend.mjs migrations [--root <dir>] [--base <ref> | --all] [--rollback <dir>]\n';
 
 // realpath: an install path through a symlink (/tmp on macOS, a linked ~/.claude) must still run the CLI.
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   let positionals = [];
   let o = {};
+  let tokens = [];
   try {
-    ({ positionals, values: o } = parseArgs({ allowPositionals: true, options: { root: { type: 'string' }, timeout: { type: 'string' }, base: { type: 'string' }, all: { type: 'boolean' }, rollback: { type: 'string' } } }));
+    ({ positionals, values: o, tokens } = parseArgs({ allowPositionals: true, tokens: true, options: { root: { type: 'string' }, timeout: { type: 'string' }, base: { type: 'string' }, changed: { type: 'string' }, all: { type: 'boolean' }, rollback: { type: 'string' } } }));
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
   }
   const root = resolve(o.root ?? process.cwd());
   const minutes = Number(o.timeout ?? 20);
   const rollback = o.rollback === undefined ? undefined : rollbackDir(root, o.rollback);
+  const since = tokens.filter((t) => t.kind === 'option' && t.name === 'changed').length;
   if (rollback === null) {
     process.stderr.write(`--rollback ${o.rollback}: name a folder inside the root (${root}), not the root itself\n`);
     process.exitCode = 64;
-  } else if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) {
+  } else if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0 && o.changed !== '' && since < 2) {
     await takeSlot('dev-backend check', root);
-    check(root, minutes, o.base, rollback);
-  } else if (positionals[0] === 'migrations') {
+    check(root, minutes, o.base, rollback, o.changed);
+  } else if (positionals[0] === 'migrations' && !since) {
     const m = migrations(root, o.base, o.all, rollback);
     done(m.problems.length ? 1 : 0, { ok: !m.problems.length, ...m });
   } else {
