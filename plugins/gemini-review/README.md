@@ -98,6 +98,14 @@ value: `a password or token value in src/app.ts:42 (key apiToken)`) on a hit:
   `'fake-api-key-123'` pass; any other word beside a marker (`test-xioaaogy…`, `whsec_test_…`), a dot, a symbol or a
   letter outside ASCII counts. A provider's prefix counts though the value says test (`sk_test_…`); the other shapes
   above (a bearer token, the npm `_authToken` key, the AWS secret key line) do not read placeholders.
+  Two more quoted values are none, when the value ends there: at the line's end, a separator, a closing mark, a comment,
+  `as const` before one of these, or a tag's next attribute with a quoted value (`type="…"`, read on its own), never a `+` or a second string on that line. One is a UI
+  label in a script other than Latin (#1414, `forgotPassword: "ลืมรหัสผ่าน"`), made of letters and marks alone (and
+  zero-width joiners and spaces), in a source code file or a JSON, ARB or YAML file under a folder such as `locales`,
+  `i18n`, `lang`, `translations` or `messages`; not in a config, settings, environments, deploy, infra or CI folder (but Rails'
+  YAML files in the repo's own `config/locales/` are fine), nor in a file named for config, settings, an environment, deploy,
+  secrets, credentials, production or staging (`settings.py`, `dbConfig.ts`, `env.ts`, `config.prod.js`). The other is one plain word of 2 to 20 letters, lower case after its first letter,
+  and a colon under a key whose last part is `prefix` (#1424, `tokenPrefix = "example:"`), on any path.
 
   In a test file of source code (a file with a code extension such as `.js`, `.ts`, `.py`, `.go` or `.rb`, in a folder
   named `test`, `tests`, `__tests__`, `spec`, `specs`, `fixtures`, `__fixtures__`, `testdata`, `test-data` or `__mocks__`,
@@ -122,7 +130,9 @@ Google; nothing stops one with no known shape, so what goes out is still the use
 review of such a diff is sent: a password in a URL for a placeholder host (`localhost`, `example.com`); any value of a
 generic shape with no provider prefix in a test file of source code; a secret made only of the placeholder words
 (`MyTestPass1`, `api-test-key`: a value of vocabulary words passes by design); a quoted value that reads as a regex source;
-an all-letter unquoted value (`DB_PASSWORD=changemeplease`); in a source code file, an unquoted value that reads a
+an all-letter unquoted value (`DB_PASSWORD=changemeplease`); a quoted password typed wholly in letters of a non-Latin
+script, in a code or locale file (it reads as a label); a string joined by a `+` on the line after such a label or
+prefix; in a source code file, an unquoted value that reads a
 member through a `.name` step, every name made of letters, `_` and `$` alone (`url.password!`, `data?.token`,
 `res.data[0].token`: an expression, not a literal; a name with a digit still counts), outside a string and with no
 comment mark before or after it on its line, and with no provider prefix; a fetch
@@ -140,8 +150,9 @@ key names `passphrase` and `auth`, and an unquoted `*_ACCESS_KEY`, `ENCRYPTION_K
 `service_account.json`, `serviceAccountKey.json`, `secrets.json`, a bare `credentials`, `.dockercfg`, `wp-config.php`,
 `gcp-key.json` and `firebase-adminsdk-*.json`; an encoded one (base64 of a key); one in a file type or under a name not listed; and any
 key shape this list does not name. It also refuses some harmless lines: a made-up secret in a test fixture with a
-value that only looks real, and source text where a written `\n` follows a key such as `password =` and counts as a
-non-letter.
+value that only looks real, a non-Latin label that holds a digit or a symbol (a `？`), is unquoted, stands in
+a file named for config or settings (`Settings.tsx`), or is followed by something else (`as string`, a tag's bare
+`required` or `onChange={…}`), and source text where a written `\n` follows a key such as `password =` and counts as a non-letter.
 
 agy gets only `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TERM` and its own
 `AGY_*` variables from the environment, never `GH_TOKEN` or another token of the calling session. The plugin never

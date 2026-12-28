@@ -1854,6 +1854,73 @@ test('#980: an obvious placeholder set to a key naming a secret passes on any pa
   assert.equal(secretIn('', ['.env'])?.kind, 'a .env file');
 });
 
+// Each case: a line and its file.
+const kindAt = ([line, file], old = file) => secretIn(`diff --git a/${old} b/${file}\n--- a/${old}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`)?.kind ?? null;
+const VALUE = 'a password or token value';
+
+test('#1414: a label in a non-Latin script under a key naming a secret passes in code and locale files; a mixed value still counts', () => {
+  const ts = 'src/login-copy.ts';
+  for (const c of [
+    ['  forgotPassword: "ลืมรหัสผ่าน",', ts], ["  resetPassword: 'Восстановить'", ts], ['const tokenLabel = "パスワードをリセット";', 'app/copy.go'],
+    ['  password: "रहस्यशब्द", // the label', ts], ['<Input password="รหัสผ่านใหม่" />', 'src/form.tsx'], ['  password: "رمز\u200cعبور",', ts],
+    ['  "forgotPassword": "ลืมรหัสผ่าน",', 'src/locales/th.json'], ['  forgot_password: "ลืมรหัสผ่าน"', 'config/locales/th.yml'],
+    // each other locale folder and file type, and each other way a value ends
+    ...['locale/th.json', 'i18n/th.yaml', 'src/l10n/app_th.arb', 'lang/th.json', 'language/th.json', 'languages/th.json',
+      'translation/th.json', 'translations/a/th.json', 'messages/th.json'].map((file) => ['"password": "รหัสผ่านใหม่"', file]),
+    ...[';', ')', '}', ']', '>', ' # c', ' /* c */', ' as const', ' as const,', ' type="password" />', " id='a'>"]
+      .map((end) => [`password="รหัสผ่านใหม่"${end}`, 'src/form.tsx']),
+    ['  password: "รหัส\u200bผ่านใหม่",', ts], // the zero-width space Thai text breaks words with
+  ]) assert.equal(kindAt(c), null, c.join(' in '));
+  for (const c of [
+    // a digit, an ASCII letter, a symbol, Latin letters outside ASCII (accented, full width)
+    ['password: "แมวกินปลา99"', ts], ['password: "แมวกินปลา๙๙"', ts], ['password: "แมวกินปลาx"', ts], ['password: "แมวกินปลา!"', ts],
+    ['password: "éèàùçôîûñ"', ts], ['password: "ｈｕｎｔｅｒａｂ"', ts],
+    // the line goes on from the value: a joined or a second string
+    ['password: "แมวกินปลา" + "hunter2x"', ts], ['password = "แมวกินปลา" "hunter2x"', 'a.py'], ['password: "แมวกินปลา".concat(x)', ts],
+    // another pair on the line is read on its own
+    ['forgotPassword: "ลืมรหัสผ่าน", password: "hunter2x9"', ts],
+    // no code or locale file, and an unquoted value
+    ['DB_PASSWORD="แมวกินปลา"', 'app.env'], ['password: "แมวกินปลา"', 'config/app.yml'], ['"password": "แมวกินปลา"', 'settings.json'],
+    ['PASSWORD=แมวกินปลา', 'src/run.py'],
+    // config code: by its folder or its own name, and a deploy folder's messages
+    ...['app/settings.py', 'config/database.rb', 'deploy/config.prod.js', 'app/settings_local.py', 'src/dbConfig.ts', 'app.config.js',
+      'wp-config.php', 'src/settings/db.ts', 'src/db.production.js', 'k8s/messages/app.yaml', 'locales/config.json', 'slang/x.json',
+      'src/configuration.py', 'src/DataSourceConfiguration.java', 'src/environments/main.ts', 'src/environment.ts', 'ci/pipeline.py',
+      'scripts/deploy.py', 'src/env.ts', 'app/secrets.py', 'src/credentials.rb', 'gunicorn.conf.py', 'scripts/deployment.py', 'ci/locales/th.json',
+      // config/ is let through only as Rails has it, first and right before locales/
+      'config/messages/db.yml', 'locales/config/th.yml', 'app/config/locales/th.yml', 'locales/th.env', 'locales/th.properties']
+      .map((file) => ['"password": "แมวกินปลา"', file]),
+    // the pair after a JSX attribute or as const is read on its own; as alone ends nothing
+    ['<Input password="รหัสผ่านใหม่" token="hunter2x9" />', 'src/form.tsx'], ['<Input password="รหัสผ่านใหม่" token={"hunter2x9"} />', 'src/form.tsx'],
+    ['password: "แมวกินปลา" as const, token: "hunter2x9"', ts],
+    ['password: "แมวกินปลา" as const + "hunter2x"', ts], ['password: "แมวกินปลา" as string', ts], ['password = "แมวกินปลา" f"hunter2x"', 'a.py'],
+  ]) assert.equal(kindAt(c), VALUE, c.join(' in '));
+  // a config file renamed into a locale folder brings its old lines
+  assert.equal(kindAt(['"password": "แมวกินปลา"', 'locales/th.json'], 'settings.json'), VALUE);
+  // a new file has no old name
+  const added = (file) => secretIn(`diff --git a/${file} b/${file}\nnew file mode 100644\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1 @@\n+"password": "แมวกินปลา"\n`)?.kind ?? null;
+  assert.equal(added('settings.json'), VALUE);
+  assert.equal(added('locales/th.json'), null);
+});
+
+test('#1424: one plain word and a colon under a key ending in prefix passes; any other value or key still counts', () => {
+  const go = 'page.go';
+  for (const c of [
+    ['const pasteTokenPrefix = "example:"', go], ["export const TOKEN_PREFIX = 'Example:';", 'a.ts'], ['  "secret-prefix": "example:",', 'a.json'],
+    ['const tokenPrefix = "example:" // shown on the page', go], ['const tokenPrefix = "example:" as const;', 'a.ts'],
+    [`const tokenPrefix = "${'abcdefghij'.repeat(2)}:"`, go],
+  ]) assert.equal(kindAt(c), null, c.join(' in '));
+  for (const c of [
+    // a key that is no prefix, or holds the word elsewhere
+    ['const pasteToken = "example:"', go], ['const prefixToken = "example:"', go], ['const tokenPrefixed = "example:"', go], ['const tokenNoprefix = "example:"', go],
+    // letters with no colon, a provider's prefix, a run after the colon, random case, a digit, two colons, a long run
+    ['const tokenPrefix = "kqzvxwjhplm"', go], [`const tokenPrefix = "${'sk'}_live_"`, go], [`const tokenPrefix = "${'glpat'}-abc"`, go],
+    ['const tokenPrefix = "example:kqzvxwjh"', go], ['const tokenPrefix = "kQzVxWjH:"', go], ['const tokenPrefix = "exampl3:"', go],
+    ['const tokenPrefix = "example::"', go], [`const tokenPrefix = "${'abcdefghij'.repeat(2)}k:"`, go], [`const tokenPrefix = "${'kqzvxwjh'.repeat(3)}:"`, go],
+    ['const tokenPrefix = "example:" + "hunter2x"', go],
+  ]) assert.equal(kindAt(c), VALUE, c.join(' in '));
+});
+
 test('run log: a run that sent a diff logs bytes, files, findings, agy version and the token counts, numbers only', () => {
   const dir = repo();
   on(dir);

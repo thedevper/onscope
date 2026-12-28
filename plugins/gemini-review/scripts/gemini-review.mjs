@@ -473,6 +473,22 @@ const NOT_TEST = /(?:^|\/)(?:\.github|\.gitlab|\.circleci|config|configs|conf|se
 const testPath = (p) => CODE.test(p) && !NOT_TEST.test(p)
   && (/(?:^|\/)(?:tests?|__tests__|specs?|fixtures|__fixtures__|testdata|test-data|__mocks__)\//i.test(p)
     || /(?:^|\/)(?:[^/]+[._-](?:test|spec)\.[^/]+|test_[^/]+\.py)$/i.test(p));
+// #1414: a quoted UI label in a script other than Latin (forgotPassword: "ลืมรหัสผ่าน"): letters and marks alone, and the
+// joiners Persian and Indic words hold and the zero-width space of Thai; no digit, symbol, ASCII or accented Latin letter.
+// Only in a code file or a locale data file (labelPath), never one that holds settings: a folder or a name NOT_TEST knows,
+// a ci or environments folder, or a file named for one (settings.py, dbConfig.ts, env.ts). Rails keeps its locale files in
+// config/locales/, so that one path passes.
+const LOCALE = /(?:^|\/)(?:locales?|i18n|l10n|lang|languages?|translations?|messages)\/(?:.*\/)?[^/]+\.(?:json|arb|ya?ml)$/i;
+const CONFIG_PATH = /(?:^|\/)(?:ci|environments?)\/|(?:config|configuration|conf|setting|environment|env|deploy|deployment|secret|credential)s?[._-][^/]*$/i;
+const labelPath = (p) => (LOCALE.test(p) || CODE.test(p)) && !CONFIG_PATH.test(p) && !NOT_TEST.test(p.replace(/^config\/(?=locales\/.*\.ya?ml$)/, ''));
+const label = (v) => /^(?:(?!\p{Script=Latin})[\p{L}\p{M}\u200b-\u200d])+$/u.test(v);
+// #1424: a public scheme-like prefix (pasteTokenPrefix = "example:"): one plain word, lower case but for its first letter,
+// and a colon, under a key whose last part is prefix.
+const schemePrefix = (k, v) => /(?:^|_)prefix$/.test(parts(k)) && /^[A-Za-z][a-z]{1,19}:$/.test(v);
+// Both hold only when nothing is joined to the value: the line ends there, or goes on with a separator, a closing mark or a
+// comment, TypeScript's as const before any of them, or a tag's next attribute with a quoted value (its own pair is
+// read on its own; one in braces is not read, so it ends nothing).
+const standsAlone = (rest) => /^(?:\s+[A-Za-z][\w:-]{0,80}=["']|\s*(?:as\s+const\s*)?(?:$|[,;)}\]>#]|\/[/*>]))/.test(rest);
 // Names compared lower case (.ENV, key.PEM), a backup's suffix taken off first (id_rsa.bak, secrets.yml.orig).
 const SECRET_FILES = [
   ['a .env file', (n) => /^\.env(\..+)?$/.test(n) && !/\.(example|sample|template)$/.test(n)],
@@ -524,6 +540,7 @@ export function secretIn(diff, files = []) {
     const where = (found) => ({ file, ...found, ...(at !== undefined ? { line: at } : {}) });
     const test = testPath(file) && (old === null || testPath(old));
     const code = CODE.test(file) && (old === null || CODE.test(old));
+    const text = labelPath(file) && (old === null || labelPath(old)); // a file that may hold UI labels
     for (const [kind, re, generic] of SECRETS) if (!(generic && test) && re.test(line)) return where({ kind });
     if (urlPassword(line)) return where({ kind: 'a password in a URL' });
     // A URL's query pairs are read on their own too: in `https://h/x?token=v` the scheme reads as a key whose value
@@ -534,6 +551,7 @@ export function secretIn(diff, files = []) {
       const value = m[3] ?? m[4];
       const read = m[4] && code && i < own.length && !PROVIDER.test(value) && memberRead(value) && inCode(line.slice(1, m.index))
         && !/#|\/\/|\/\*/.test(line.slice(m.index + m[0].length));
+      if (m[3] && ((text && label(value)) || schemePrefix(m[1], value)) && standsAlone(line.slice(m.index + m[0].length))) continue;
       if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && !fetchCredentials(m[1], value)
         && !read && !(code && i < own.length && verdictLabel(line, m)) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return where({ kind: 'a password or token value', key: shownKey(m[1]) });
     }
