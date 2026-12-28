@@ -2,7 +2,7 @@
 // parsed and checked, and whether the request is destructive. Reads only; this file never writes.
 // A request that does not parse, or that misses a field, is an error the pane shows with Deny only.
 import { bare, INTERP, readings, type segments } from '../safety-guard'
-import { base } from '../../scripts/delete-match.mjs'
+import { base, inPlace } from '../../scripts/delete-match.mjs'
 import { absDir } from './paths'
 
 export type Request = {
@@ -147,8 +147,8 @@ export function destructive(req: Request, clone: string | undefined, tmp?: strin
     }
     if (c.w.some(x => x.sub)) return 'มี command substitution ที่ตัดสินไม่ได้'
     // Writes outside the clone: redirects, and absolute or home paths given to a writing program.
-    // Every non-option argument of a writing program, relative ones resolved against the cwd.
-    const targets = [...c.out.map(x => x.t), ...(WRITERS.test(name) ? args.filter(a => !a.startsWith('-') && !a.includes('://')) : [])]
+    // Every non-option argument of a writing program and every file sed -i edits (#1422), relative ones resolved against the cwd.
+    const targets = [...c.out.map(x => x.t), ...inPlace(w).map(x => x.t), ...(WRITERS.test(name) ? args.filter(a => !a.startsWith('-') && !a.includes('://')) : [])]
     for (const t of targets) {
       if (/^\/dev\/(null|stdout|stderr)$/.test(t)) continue
       if (/^[~$]/.test(t) || !own(resolve(t, req.cwd))) return 'เขียนนอก clone ของ worker'

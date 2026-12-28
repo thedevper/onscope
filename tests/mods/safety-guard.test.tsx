@@ -96,7 +96,8 @@ test('a folder tree deleted by an interpreter\'s inline code is denied; a single
 
 test('a Bash write to a switch file is denied; a read of one runs', async ($, on) => {
   const ran = world(on)
-  for (const command of [`cp /dev/null ${DATA}/safety.json`, `sh -c 'echo {} > ${DATA}/workers.json'`]) {
+  for (const command of [`cp /dev/null ${DATA}/safety.json`, `sh -c 'echo {} > ${DATA}/workers.json'`,
+    `sed -i '' 's/a/b/' ${DATA}/safety.json`, `cd ${DATA} && echo '{}' > safety.json`, `python3 -c "open('${DATA}/safety.json','w').write('{}')"`, `node -e "require('fs').writeFileSync('${DATA}/safety.json','{}')"`]) { // #1422
     expect(text(await $.tool.call({ tool: 'Bash', command }))).toContain('writes an onscope switch file')
   }
   expect([...ran]).toEqual([])

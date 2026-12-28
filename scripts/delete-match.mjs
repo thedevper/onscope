@@ -102,47 +102,192 @@ export function readings(command) {
 
 // The commands a line runs, with the strings of sh/bash -c, eval, and here-strings or here-documents
 // fed to a shell opened up as commands of their own (xargs and the other wrappers come off in
-// bare), each with the `line` it was read from: for the switch-file check below and the mod's nested-claude and
+// bare), each with the `line` it was read from and its `run`, one object per opened line with `up`, the command that opened it: for the switch-file check below and the mod's nested-claude and
 // safety.mjs checks. With n, a command behind onscope's own runner is read in its place (behind); see readings.
-export function segments(command, depth = 0, n = 0) {
+export function segments(command, depth = 0, n = 0, up = undefined) {
   const out = []
+  const run = { up }
   const cs = n ? commands(command).map(c => behind(c, n)) : commands(command)
   for (const [i, c] of cs.entries()) {
-    out.push({ ...c, line: command })
+    const own = { ...c, line: command, run }
+    out.push(own)
     if (depth > 4) continue
     const { w, inner } = bare(c.w)
-    if (inner && inner !== c.raw) out.push(...segments(inner, depth + 1, n)) // env -S 'python3 -c …'
+    if (inner && inner !== c.raw) out.push(...segments(inner, depth + 1, n, own)) // env -S 'python3 -c …'
     const name = progName(w[0]?.t ?? '')
     const k = w.findIndex((x, j) => j > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
     // The -c string comes after any option words (sh -c -- 'x'); with no -c, a shell reads an echo or printf piped into
     // it (echo 'x' | sh). Code review of the 2026-11-26 trim: both wrote a switch file.
     const script = k > 0 ? w.slice(k + 1).find(x => x.dyn || !/^(--?|[-+][a-zA-Z]+)$/.test(x.t)) : undefined
-    if (SHELLS.test(name) && script) out.push(...segments(script.t, depth + 1, n))
-    const up = cs[i - 1]
-    if (SHELLS.test(name) && k < 0 && c.piped && up && /^(echo|printf)$/.test(progName(up.w[0]?.t ?? ''))) {
-      out.push(...segments(up.w.slice(1).filter(x => !/^-[neE]+$/.test(x.t)).map(x => x.t).join(' '), depth + 1, n))
+    if (SHELLS.test(name) && script) out.push(...segments(script.t, depth + 1, n, own))
+    const fed = cs[i - 1]
+    if (SHELLS.test(name) && k < 0 && c.piped && fed && /^(echo|printf)$/.test(progName(fed.w[0]?.t ?? ''))) {
+      out.push(...segments(fed.w.slice(1).filter(x => !/^-[neE]+$/.test(x.t)).map(x => x.t).join(' '), depth + 1, n, own))
     }
-    if (name === 'eval') out.push(...segments(w.slice(1).map(x => x.t).join(' '), depth + 1, n))
-    if (SHELLS.test(name) && c.here && c.body) out.push(...segments(c.body, depth + 1, n))
+    if (name === 'eval') out.push(...segments(w.slice(1).map(x => x.t).join(' '), depth + 1, n, own))
+    if (SHELLS.test(name) && c.here && c.body) out.push(...segments(c.body, depth + 1, n, own))
   }
   return out
 }
 
 // A command that writes an onscope switch file (safety*.json, workers.json, setup-state.json in an onscope data folder),
 // as an Edit or Write of one is refused (#394: mv /dev/null, cp /dev/null and : > on safety.json ran; no other hook
-// reads a Bash write). Read by its text, as no path is resolved here: a redirect target, the destination of cp, mv,
+// reads a Bash write). Read by its text, as no path is looked up here: a redirect target, the destination of cp, mv,
 // install or ln (or a switch file moved into the folder), any operand of mv (moving one away resets it), tee's files,
-// dd's of= and truncate's files.
+// dd's of=, truncate's files, a file sed, perl or ruby edits in place, and a write in an interpreter's inline code
+// (#1422); a relative path counts from the folder the line's own cd went to.
+// Threat model: a careless write typed in the command itself. Not read: a script file, a path in a shell variable or
+// built at run time, a command the inline code starts, a cd of an earlier call.
 const SWITCHES = String.raw`(?:safety\.[\w.]*json|workers\.json|setup-state\.json)`
 const SWITCH_PATH = new RegExp(String.raw`(?:^|\/)onscope\/+${SWITCHES}$`, 'i')
 const SWITCH_FILE = new RegExp(String.raw`(?:^|\/)${SWITCHES}$`, 'i')
-const switchWrite = (c, whole) => {
-  // Every path refused here names onscope, so a line without it is not read further.
-  if (!/onscope/i.test(whole)) return false
+// A path's text as read from the folder text `at`, its . and .. parts taken out; one from /, ~, $ or a drive stands alone.
+const placed = (at, p) => {
+  const full = at && !/^(?:[/~$]|[A-Za-z]:)/.test(p) ? `${at}/${p}` : p
+  const parts = []
+  for (const part of full.split('/')) {
+    if (part === '..' && /^[^.$~]|^\.[^.]/.test(parts.at(-1) ?? '')) parts.pop()
+    else if (part !== '.' && part) parts.push(part)
+  }
+  return (full.startsWith('/') ? '/' : '') + parts.join('/')
+}
+// The folders each command of a reading may run in, as far as the line's own cd and pushd tell ('' before any; '-' after a
+// cd - or popd). A cd in a ( ) or a sh -c string ends with it. shell-words gives a command's depth, not its group, so a
+// group's end is read from the text between two commands: only operators and brackets there, and it is sure; with other
+// text (a here-document, a case pattern) the folders on both sides of the ) count, so a write is refused when either is ours.
+const folders = (all) => {
+  const runs = new Map()
+  const at = new Map()
+  for (const c of all) {
+    if (!runs.has(c.run)) runs.set(c.run, { stack: [at.get(c.run.up) ?? ['']] })
+    const run = runs.get(c.run)
+    const { stack, prev } = run
+    const gap = prev ? c.line.slice(prev.end, c.start) : ''
+    const closed = gap.split(')').length - 1
+    const outer = closed ? Math.max(0, prev.depth - closed) : stack.length
+    for (let i = outer + 1; i < stack.length; i++) stack[i] = /^[\s;&|()]*$/.test(gap) ? stack[outer] : [...new Set([...stack[i], ...stack[outer]])]
+    stack.length = Math.min(stack.length, c.depth + 1)
+    while (stack.length <= c.depth) stack.push(stack.at(-1))
+    run.prev = c
+    at.set(c, stack[c.depth])
+    const w = bare(c.w, c.line).w
+    const name = w[0]?.t
+    if (name !== 'cd' && name !== 'pushd' && name !== 'popd') continue
+    const src = (w.slice(1).find(x => !/^-./.test(x.t))?.src ?? '~').replace(/["']/g, '')
+    const to = MAYBE_WIN && /^[A-Za-z]:\\/.test(src) ? src.replace(/\\/g, '/') : src.replace(/\\/g, '')
+    // Only the end of a path is ever judged, so a long chain of cd keeps the last 1000 characters.
+    const next = name === 'popd' || to === '-' ? ['-'] : stack[c.depth].map(from => placed(from, to).slice(-1000))
+    // In a pipe or in the background it moves a shell of its own: both folders count.
+    const apart = c.piped || /^\s*(?:\|(?!\|)|&(?!&))/.test(c.line.slice(c.end, c.end + 40))
+    stack[c.depth] = [...new Set(apart ? [...stack[c.depth], ...next] : next)]
+  }
+  return at
+}
+// The files sed -i, perl -i or ruby -i edits in place (words w, wrappers off): its operands less its script, which is the
+// word after an option group ending in e (sed: e or f), else the first operand. BSD sed's backup suffix (-i .bak) is no
+// file either. Shared with the pane's destructive mark (mods/lib/requests.ts).
+export function inPlace(w) {
+  const name = progName(w[0]?.t ?? '')
+  const [edits, script] = /^(perl|ruby)$/.test(name) ? [/^-[acnplsStTuUwWX\d]*i/, /^-[acnplsStTuUwWX\d]*[eE]/]
+    : /^g?sed$/.test(name) ? [/^-[nErsuz]*[iI]|^--in-place/, /^-[nErsuz]*[ef]|^--(?:expression|file)/] : []
+  const args = w.slice(1)
+  if (!edits || !args.some(x => edits.test(x.t))) return []
+  const opens = (x) => !!x && script.exec(x.t)?.[0] === x.t // its script is the next word, not attached (-edie)
+  const files = args.filter((x, j) => x.t && !x.t.startsWith('-') && !opens(args[j - 1]))
+  const suffix = args.findIndex((x, j) => /^\.[^/]*$/.test(x.t) && /^-[nErsuz]*[iI]$/.test(args[j - 1]?.t ?? ''))
+  if (files.length > 1 && name.endsWith('sed') && files[0] === args[suffix]) files.shift()
+  return args.some(x => script.test(x.t)) ? files : files.slice(1)
+}
+
+// A write to a switch file in an interpreter's inline code (#1422): a call that writes, deletes or moves, whose target is
+// the file: its path in one literal ('/x/config/onscope/safety.json'), joined from .claude or the process's own
+// CLAUDE_CONFIG_DIR (join(home, '.claude', 'onscope', 'safety.json')), given to a name first, or relative to the folder
+// the line went to. A read, and a copy or write elsewhere, is none; nor is a file under a folder the text does not tell
+// (join(cfg, 'onscope', 'safety.json')): in a week of the guard replay every such write was a test's fixture.
+const GLUE = String.raw`['"\x60)\]}\s,+/\\]*` // what stands between two parts of a joined path
+const CONFIG = String.raw`(?:\.claude|(?:process\.env|environ|getenv|(?<!\.)ENV(?=\[))[\w.(\['"]*CLAUDE_CONFIG_DIR)${GLUE}`
+const DATA = String.raw`(?:${CONFIG}|[\w.~-][/\\]+)onscope${GLUE}`
+const FILE = `${SWITCHES}(?![\\w.-])`
+const FILE_NAME = new RegExp(String.raw`(?<![\w.-])${FILE}`, 'i')
+const [IS_FILE, IN_CONFIG, IS_DATA, ENDS_DATA, IS_CONFIG] = [DATA + FILE, String.raw`(?<![\w.-])onscope${GLUE}${FILE}`, `${DATA}$`, String.raw`(?<![\w.-])onscope${GLUE}$`, `${CONFIG}$`].map(x => new RegExp(x, 'i'))
+// More joined after the name makes it another file: p + '.bak', `${p}.bak`, Path(p).with_suffix('.bak').
+const JOINED = String.raw`['"\x60)\s]*(?:\+|\}[\w.-]|\.(?:with_suffix|with_name|concat|parent)\b)`
+const WRITE_CALL = /\b(?:(?:writeFile|appendFile|writeTextFile|writeJson|outputFile|outputJson|truncate|unlink|rm)(?:Sync)?|createWriteStream|os\.remove|(?:File|IO|Bun)\.write|file_put_contents)\s*\(/g
+const COPY_CALL = /\b(?:(?:copyFile|cp|symlink|link|rename)(?:Sync)?|shutil\.(?:copy\w*|move)|os\.replace)\s*\(/g
+const OPEN_CALL = /(?<!\w)f?open(?:Sync)?\s*\(/g
+const METHOD_CALL = /\.(?:write_text|write_bytes|unlink|touch|rename)\s*\(/g
+const WRITE_MODE = /^\s*(?:mode\s*=\s*)?(['"`])(?:(?=[rbts]*[wax+])[rwaxbts+]+(?::[^'"`]*)?|(?:\+<|\+?>)[^'"`]*)\1\s*$/
+const SPAN = 400 // how far one call's or assignment's text is read, so a long text stays linear
+// The index where the expression at i ends: a top-level character of `stop`, the bracket that closes around it, or SPAN.
+const exprEnd = (t, i, stop) => {
+  const end = Math.min(t.length, i + SPAN)
+  for (let d = 0; i < end; i++) {
+    const ch = t[i]
+    if (`'"\``.includes(ch)) for (i++; i < end && t[i] !== ch; i++) i += t[i] === '\\' ? 1 : 0
+    else if ('([{'.includes(ch)) d++
+    else if (')]}'.includes(ch) ? !d-- : !d && stop.includes(ch)) break
+  }
+  return Math.min(i, end)
+}
+const callArgs = (t, i) => {
+  const out = []
+  while (out.length < 6) {
+    const e = exprEnd(t, i, ',')
+    out.push(t.slice(i, e))
+    if (t[e] !== ',') break
+    i = e + 1
+  }
+  return out
+}
+// What a method is called on, read back from its dot: names, dots and whole ( ) or [ ].
+const receiver = (t, dot) => {
+  let j = dot
+  for (let d = 0; j > 0 && dot - j < SPAN; j--) {
+    const ch = t[j - 1]
+    if (')]'.includes(ch)) d++
+    else if ('(['.includes(ch) && !d--) break
+    else if (!d && !/[\w.$([]/.test(ch)) break
+  }
+  return t.slice(j, dot)
+}
+// The names an expression uses: its words outside string literals, and those a literal interpolates.
+const LITERAL = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/gs
+const codeOf = (e) => e.replace(LITERAL, (_, q, s) => ` ${(s.match(/\{[^{}]*\}|\$\w+/g) ?? []).join(' ')} `)
+const namesIn = (e) => codeOf(e).match(/[A-Za-z_]\w*/g) ?? []
+// A call whose result is what a file holds or whether it is there, not its path; a module loaded by its path is one too.
+const READ_CALL = /\b(?:(?:readFile|readJson|exists|l?stat)(?:Sync)?|read|read_text|read_bytes|readlines?|loads?|parse|open|isfile)\s*\(/
+const LOADED = /\b(?:require|import)\s*\(\s*(['"`])[^'"`]*\1\s*\)/g
+function writesInline(t, at) {
+  if (!FILE_NAME.test(t) || !/onscope/i.test(at + t)) return false
+  const known = new Map() // a name the code gave a path to: 'file' a switch file, 'data' its folder, 'config' the one above
+  const kind = (e = '') => {
+    const has = new Set(known.size ? namesIn(e).map(n => known.get(n)) : [])
+    if (IS_FILE.test(e) || has.has('file') || (has.has('data') && FILE_NAME.test(e)) || (has.has('config') && IN_CONFIG.test(e)) ||
+      (at && [...e.matchAll(LITERAL)].some(m => SWITCH_PATH.test(placed(at, m[2]))))) {
+      const names = [...known.keys()].filter(n => known.get(n) === 'file').map(n => String.raw`|\b${n}\b`).join('')
+      return new RegExp(`(?:${FILE}${names})${JOINED}`, 'i').test(e) ? undefined : 'file'
+    }
+    if (IS_DATA.test(e) || has.has('data') || (has.has('config') && ENDS_DATA.test(e))) return 'data'
+    return IS_CONFIG.test(e) || has.has('config') ? 'config' : undefined
+  }
+  const target = (e) => kind(e) === 'file'
+  for (const m of t.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*=(?![=>~])/g)) {
+    const i = m.index + m[0].length
+    const value = t.slice(i, exprEnd(t, i, ',;=\n'))
+    const is = READ_CALL.test(codeOf(value)) ? undefined : kind(value.replace(LOADED, ' '))
+    if (is) known.set(m[1], is)
+  }
+  const some = (re, writes) => [...t.matchAll(re)].some(m => writes(callArgs(t, m.index + m[0].length), m))
+  return some(WRITE_CALL, a => target(a[0])) ||
+    some(COPY_CALL, (a, m) => target(a[1]) || (/^shutil/.test(m[0]) && kind(a[1]) === 'data' && FILE_NAME.test(a[0])) || (/rename|move|replace/.test(m[0]) && target(a[0]))) ||
+    some(OPEN_CALL, (a, m) => a.some(x => WRITE_MODE.test(x)) && (a.some(x => target(x)) || (t[m.index - 1] === '.' && target(receiver(t, m.index - 1))))) ||
+    some(METHOD_CALL, (_, m) => target(receiver(t, m.index)))
+}
+const switchWrite = (c, at, code) => {
   // A \ is taken out as the shell does; on Windows a quoted path keeps it, as its / ("C:\Users\x\.claude\onscope\…").
-  const is = (re, x, cut = 0) => [x.src.replace(/["'\\]/g, ''), ...(MAYBE_WIN ? [x.src.replace(/["']/g, '').replace(/\\/g, '/')] : [])].some(p => re.test(p.slice(cut)))
+  const is = (re, x, cut = 0) => [x.src.replace(/["'\\]/g, ''), ...(MAYBE_WIN ? [x.src.replace(/["']/g, '').replace(/\\/g, '/')] : [])].some(p => re.test(placed(at, p.slice(cut))))
   if (c.out.some(x => is(SWITCH_PATH, x))) return true
-  const w = bare(c.w, whole).w
+  const w = bare(c.w, c.line).w
   const name = progName(w[0]?.t ?? '')
   const ops = w.slice(1).filter(x => !/^-/.test(x.t))
   if (/^(cp|mv|install|ln|gcp|gmv|ginstall)$/.test(name)) {
@@ -151,6 +296,7 @@ const switchWrite = (c, whole) => {
     const into = dest && is(/(?:^|\/)onscope\/*$/, dest) && ops.some(x => is(SWITCH_FILE, x))
     return !!dest && (is(SWITCH_PATH, dest) || into || (name.endsWith('mv') && ops.some(x => is(SWITCH_PATH, x))))
   }
+  if (inPlace(w).some(x => is(SWITCH_PATH, x)) || (INTERP.test(name) && writesInline(code(), at))) return true
   if (name === 'tee' || name === 'truncate') return ops.some(x => is(SWITCH_PATH, x))
   if (name === 'dd') return w.some(x => /^of=/.test(x.t) && is(SWITCH_PATH, x, 3))
   return false
@@ -159,7 +305,12 @@ const SWITCH_DENY = { deny: 'onscope: this command writes an onscope switch file
 // The deny for a Bash write to a switch file, read inside sh -c, eval and shell here-documents too (security review: sh -c
 // 'cp /dev/null …/onscope/safety.json' ran once those were no longer opened), or undefined.
 export function switchDeny(command) {
-  return /onscope/i.test(command) && readings(command).flat().some(c => switchWrite(c, c.line)) ? SWITCH_DENY : undefined
+  // Every path refused here names onscope, so a line without it is not read further.
+  if (!/onscope/i.test(command)) return undefined
+  return readings(command).some(all => {
+    const at = folders(all)
+    return all.some((c, i) => at.get(c).some(from => switchWrite(c, from, () => codeTexts(all, i, command).join('\n'))))
+  }) ? SWITCH_DENY : undefined
 }
 
 // #830: a folder tree deleted by an interpreter's inline code, which neither Claude Code's rm approval nor a deny rule on
@@ -272,17 +423,27 @@ export function interpDelete(command) {
   }
   return undefined
 }
+// The texts command i of a reading hands its interpreter (or Windows shell) as code: its code words, its here-document or
+// here-string, and an echo or printf piped into it, less the stdin of a script file. None for any other program.
+function codeTexts(all, i, command) {
+  const c = all[i]
+  const w = bare(c.w).w
+  const name = progName(w[0]?.t ?? '')
+  const shell = winShell(name)
+  if (!shell && !INTERP.test(name)) return []
+  const texts = shell ? [w.slice(1).map(x => x.t).join(' ')] : codeWords(name, w.slice(1)).map(x => x.t)
+  if (!shell && runsFile(name, w.slice(1)) && !outputRuns(all, i, command)) return texts
+  if (c.here && c.body) texts.push(c.body)
+  const up = all[i - 1]
+  if (c.piped && up?.line === c.line && /^(echo|printf)$/.test(progName(bare(up.w).w[0]?.t ?? ''))) texts.push(...bare(up.w).w.slice(1).map(x => x.t))
+  return texts
+}
 function treeDelete(all, command) {
   for (const [i, c] of all.entries()) {
-    const w = bare(c.w).w
-    const name = progName(w[0]?.t ?? '')
+    const texts = codeTexts(all, i, command)
+    if (!texts.length) continue
+    const name = progName(bare(c.w).w[0]?.t ?? '')
     const shell = winShell(name)
-    if (!shell && !INTERP.test(name)) continue
-    const texts = shell ? [w.slice(1).map(x => x.t).join(' ')] : codeWords(name, w.slice(1)).map(x => x.t)
-    const data = !shell && runsFile(name, w.slice(1)) && !outputRuns(all, i, command)
-    if (!data && c.here && c.body) texts.push(c.body)
-    const up = all[i - 1]
-    if (!data && c.piped && up?.line === c.line && /^(echo|printf)$/.test(progName(bare(up.w).w[0]?.t ?? ''))) texts.push(...bare(up.w).w.slice(1).map(x => x.t))
     // Each text alone, then all together: a runner and its string may sit in two -e words (osascript -e 'set c to "rm -rf x"'
     // -e 'do shell script c') or two echo arguments.
     if (shell && texts.length > 1) texts.push(texts.join(' ')) // echo rmdir /s x | cmd: one command, a word each
