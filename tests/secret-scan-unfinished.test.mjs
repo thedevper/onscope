@@ -66,6 +66,7 @@ test('#1280: out of time twice: denied with the reason and what to do, for a com
     const res = scan(s, cmd, { budget: 1 });
     assert.equal(res.decision, 'deny', `${cmd}: ${res.stdout}`);
     assert.match(res.reason, /ran out of time twice[\s\S]*fewer commits/, cmd);
+    assert.doesNotMatch(res.reason, /If you invented this value/, 'no value was found');
   }
   // Outside bypassPermissions it asks after the one scan, as before.
   assert.equal(scan(s, 'git commit -m x', { budget: 1, mode: 'default' }).decision, 'ask');

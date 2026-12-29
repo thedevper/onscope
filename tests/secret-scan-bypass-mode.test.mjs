@@ -35,6 +35,28 @@ test('bypassPermissions: a credential in a commit is denied, not asked', () => {
   assert.match(bypass.out.hookSpecificOutput.permissionDecisionReason, /credential/);
 });
 
+// Owner decision (2026-12-29): the deny says how to write a value made up for a test, and that way passes the scan.
+test('bypassPermissions: a denied commit and push say how to write an invented value, print no value, and the example passes', () => {
+  const value = `AKIA${'Z'.repeat(16)}`;
+  const s = sandbox();
+  s.stage('config.js', `const key = "${value}";\n`);
+  const reasons = [run(s, 'git commit -m x', s.repo, 'bypassPermissions')];
+  assert.doesNotMatch(run(s, 'git commit -m x', s.repo, 'default').stdout, /If you invented this value/);
+  git(s.repo, 'commit', '-q', '-m', 'key');
+  reasons.push(run(s, 'git push origin main', s.repo, 'bypassPermissions'));
+  for (const r of reasons) {
+    assert.equal(r.out.hookSpecificOutput?.permissionDecision, 'deny', r.stdout);
+    const reason = r.out.hookSpecificOutput.permissionDecisionReason;
+    assert.equal(reason.split('If you invented this value for a test, build it from pieces at run time').length, 2, reason);
+    assert.match(reason, /never do this with a value that came from anywhere else, that one goes to an environment variable or a secret store\./);
+    assert.ok(!(r.stdout + r.stderr).includes(value));
+    const example = /at run time, such as (.+?); never/.exec(reason)[1];
+    const clean = sandbox();
+    clean.stage('config.js', ['key', 'password', 'api_key', 'token'].map((n) => `const ${n} = ${example};\n`).join(''));
+    for (const mode of ['default', 'bypassPermissions']) assert.equal(run(clean, 'git commit -m x', clean.repo, mode).stdout.trim(), '', mode);
+  }
+});
+
 // Incident 2026-11-13: a worker's map.mjs call whose quoted note named the upload commands was
 // read as "a git command it could not read with certainty", the whole repo was scanned and an old
 // fake key made it a deny. Only a commit or push read with certainty is denied.

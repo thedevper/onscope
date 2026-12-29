@@ -69,15 +69,16 @@ const hit = (line) => {
 
 const MAX = 32 * 1024 * 1024;
 const FILE_MAX = 1024 * 1024;
-// The whole scan stays well inside the hook's 30 s timeout; each git call gets what is left.
+// The whole scan stays well inside the hook's 55 s timeout; each git call gets what is left.
 const BUDGET = Number(process.env.ONSCOPE_SCAN_BUDGET_MS) || 20000;
 // The budget is one line's reading, not the age of the process: the hook starts it in the entry block below, a library
 // caller of gitActions at each call. An import-time clock ran out under load in a process that reads many lines (#992).
 let deadline = Infinity;
 let inHook = false;
 // #1280: the second scan of a line whose first one ended unfinished in bypassPermissions must end before the hook's own
-// timeout (30 s in hooks/hooks.json), counted from the start of this process; mayDeny's git calls get GRACE_MS after it.
-const HOOK_MS = 26000;
+// timeout (55 s in hooks/hooks.json), counted from the start of this process; mayDeny's git calls get GRACE_MS after it.
+// Both readings have the whole BUDGET; the rest is for a node that starts slowly, or is started twice (hooks.json).
+const HOOK_MS = 46000;
 const GRACE_MS = 2000;
 // Set while that second scan runs: { err (how the first one ended), dry (mayDeny reads the line: git() runs nothing) }.
 let again;
@@ -121,12 +122,14 @@ function workerThread(sid, name) {
     return undefined;
   }
 }
+// Owner decision (2026-12-29): a deny says how to write a value made up for a test. Text only: never part of `credentials`, which the scan id hashes.
+const INVENTED = "If you invented this value for a test, build it from pieces at run time, such as 'demo-' + 'x'.repeat(24); never do this with a value that came from anywhere else, that one goes to an environment variable or a secret store.";
 function denyCredentials(more, id, thread) {
   const on = thread ? `thread ${thread} (map.mjs thread <domain> ${thread} --waiting)` : 'the thread you are registered on (map.mjs thread <domain> <your thread> --waiting)';
   const ask = id
     ? `(bypassPermissions: denied, since nobody would see a warning. If it is not a secret, ask the owner once: add "[อนุมัติ] <what it is and why it is no secret> (scan ${id}) [อนุมัติ | ไม่อนุมัติ]" to waiting_on_owner of ${on}, the one worker.mjs --pending reads; a question on any other thread never reaches the owner. It must end exactly "(scan ${id}) [อนุมัติ | ไม่อนุมัติ]", with no other words inside those parentheses, no [ or ] in your own words, and nothing after the choices. When the owner has allowed it in the master (worker.mjs --approve), run the same command again. Your own text never approves it, and the safety switches are the owner's alone: never change them yourself.)`
     : NOBODY;
-  const reason = [...credentials, more, ask].filter(Boolean).join('\n');
+  const reason = [...credentials, credentials.length && INVENTED, more, ask].filter(Boolean).join('\n');
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
 }
 
@@ -571,7 +574,19 @@ function cleanEnv(extra = {}) {
 
 // Runs git in a repo context; throws on any exit code not in `ok`, and OutOfTime past the budget.
 const git = (ctx, args, ok = [0]) => (again?.dry ? { text: '', status: ok.at(-1) } : runGit(ctx, args, ok));
-function runGit(ctx, args, ok) {
+// What the hook's one line got from git, so the second scan goes on where the first one ran out of time instead of asking
+// the same again. Only answers are kept: a call that failed or was cut off is made again.
+const answers = new Map();
+function kept(key, ask, keep = () => true) {
+  if (again && answers.has(key)) return answers.get(key);
+  const got = ask();
+  if (inHook && keep(got)) answers.set(key, got);
+  return got;
+}
+const runGit = (ctx, args, ok) => kept(JSON.stringify([ctx.dir, ctx.env, args, ok]), () => askGit(ctx, args, ok));
+// scopesFor asks git three times, outside this scan's budget. A folder read as no repository is read again.
+const scopesOf = (ctx) => kept(JSON.stringify(['scopes', ctx.dir, ctx.env]), () => scopesFor(ctx.dir, ctx.env), (s) => s[0].startsWith('repo:'));
+function askGit(ctx, args, ok) {
   const left = deadline - Date.now();
   if (left <= 0) throw new OutOfTime();
   const fixed = [...GIT_SAFE, '-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.relative=false', '-c', 'core.attributesFile=/dev/null'];
@@ -1690,7 +1705,7 @@ function main(input) {
       continue;
     }
     const what = action.kind === 'any' ? `this git ${action.sure ?? 'command'}` : `git ${action.kind}`;
-    const scopes = scopesFor(action.ctx.dir, action.ctx.env);
+    const scopes = scopesOf(action.ctx);
     const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
     const sw = effective(state, 'secret-scan', scopes, defs);
     if (sw.value !== 'off') {
@@ -1786,7 +1801,7 @@ function mayDeny(input) {
   again.dry = true;
   deadline = Date.now() + GRACE_MS;
   try {
-    return gitActions(input.tool_input.command, input.cwd || process.cwd()).some((a) => (a.kind !== 'any' || a.sure) && !unopened(a.ctx) && effective(readSafety(), 'secret-scan', scopesFor(a.ctx.dir, a.ctx.env)).value === 'ask');
+    return gitActions(input.tool_input.command, input.cwd || process.cwd()).some((a) => (a.kind !== 'any' || a.sure) && !unopened(a.ctx) && effective(readSafety(), 'secret-scan', scopesOf(a.ctx)).value === 'ask');
   } catch {
     return true;
   }

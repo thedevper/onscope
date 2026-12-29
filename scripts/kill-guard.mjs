@@ -183,7 +183,7 @@ const INERT = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'git', 
 // git's global options before the subcommand that take the next word as their value.
 const GIT_VALUE = /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source|--super-prefix)$/;
 // git subcommands that run no command of the line's own but through the options below.
-const GIT_SAFE = new Set(['add', 'blame', 'branch', 'cat-file', 'checkout', 'cherry', 'cherry-pick', 'commit', 'describe', 'diff', 'diff-tree', 'fetch', 'for-each-ref', 'grep', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'merge', 'merge-base', 'mv', 'name-rev', 'notes', 'pull', 'push', 'range-diff', 'rebase', 'reflog', 'remote', 'reset', 'restore', 'rev-list', 'rev-parse', 'rm', 'shortlog', 'show', 'show-ref', 'stash', 'status', 'switch', 'tag', 'worktree']);
+const GIT_SAFE = new Set(['add', 'blame', 'branch', 'cat-file', 'checkout', 'cherry', 'cherry-pick', 'commit', 'describe', 'diff', 'diff-tree', 'fetch', 'for-each-ref', 'grep', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'merge', 'merge-base', 'mv', 'name-rev', 'notes', 'patch-id', 'pull', 'push', 'range-diff', 'rebase', 'reflog', 'remote', 'reset', 'restore', 'rev-list', 'rev-parse', 'rm', 'shortlog', 'show', 'show-ref', 'stash', 'status', 'switch', 'tag', 'worktree']);
 // The options of those that run a program: long names (git takes any unique start of one, --rec), and short letters in a
 // bundle before a letter that takes a value (rebase -ix, grep -nOpkill; a bare -O opens the configured pager).
 const GIT_RUN_LONG = ['exec', 'extcmd', 'receive-pack', 'upload-pack', 'open-files-in-pager'];
@@ -476,13 +476,66 @@ const opens = (w) => {
   return n;
 };
 
+// Python code that only reads and edits data, told by Python's own parser: the code is parsed, never run. Every module,
+// every name after a dot and every imported name is on a list, so os.system, subprocess, a __dunder__ or a name built at
+// run time (getattr, eval) is off it. A list, not a search for what is bad: what it does not know refuses.
+const PYTHON_READS = `
+import ast, base64, collections, csv, datetime, difflib, fnmatch, functools, glob, io, itertools, json, math, pathlib, random, re, statistics, string, sys, textwrap
+lists = [base64, collections, csv, difflib, fnmatch, functools, glob, json, random, re, statistics, string, textwrap]
+kinds = [str, bytes, int, float, list, dict, set, tuple, re.Pattern, re.Match, io.TextIOWrapper, io.BufferedReader, io.StringIO, pathlib.Path, collections.Counter, collections.OrderedDict, collections.defaultdict, collections.deque, datetime.datetime, datetime.timedelta]
+names = set('Path StringIO BytesIO path datetime date timedelta timezone utc argv stdin stdout stderr exit buffer listdir makedirs getcwd sep linesep exists expanduser basename dirname isfile isdir getsize getmtime abspath realpath splitext relpath time sleep strftime localtime gmtime perf_counter sha1 sha256 md5 hexdigest name normalize category'.split())
+for m in lists: names |= set(m.__all__)
+for m in [itertools, math] + kinds: names |= {n for n in dir(m) if n[0] != '_'}
+modules = {m.__name__ for m in lists} | set('datetime hashlib io itertools math os os.path pathlib sys time unicodedata'.split())
+banned = set('eval exec compile getattr setattr delattr vars globals locals breakpoint help input'.split())
+def reads(n):
+    if isinstance(n, ast.Import): return all(a.name in modules for a in n.names)
+    if isinstance(n, ast.ImportFrom): return n.level == 0 and n.module in modules and all(a.name in names for a in n.names)
+    if isinstance(n, ast.Attribute): return n.attr in names
+    if isinstance(n, ast.Name): return n.id not in banned and (not n.id.startswith('__') or n.id == '__name__')
+    return type(n).__name__ != 'MatchClass'
+code = sys.stdin.buffer.read()
+if sys.argv[1:] == ['-c']: code = code.decode() # python3 -c reads text, and heeds no coding line; a here-document is bytes
+sys.exit(0 if all(reads(n) for n in ast.walk(ast.parse(code))) else 1)
+`;
+const PYTHON = /^python3(\.\d+)?$/;
+const PYTHON_MS = 3000;
+// Whether a python3 command of the line runs only such code: python3 -c '…', or python3 [-] <<'EOF' with the delimiter
+// quoted. Not behind a wrapper, an assignment, or a line that may make python3 another program. When the code or what it
+// is given may hold the tool's name, every other command must be a plain reader, so the line does not run a script it
+// wrote by naming it. Not stopped (the header's same-line limit): a git hook it writes that a git commit then runs, or a
+// module it writes that a python3 of the line then imports. cmds: the line's commands; ctx.nested: the line is itself a shell's text, whose outer commands are not seen.
+function pythonReads(c, line, cmds, unread, ctx) {
+  const w = c.w; // as written: skipWrapper takes a ) off the last word
+  if (!PYTHON.test(w[0].t) || c.tick || ctx.python >= 3) return false;
+  if (/\bPYTHON\w*=|\bPATH=|\balias\b|\bpython[\d.]*\s*(\(\s*\)|\{)/.test(line.slice(0, c.start))) return false;
+  let i = 1;
+  while (/^-[BEIPSsu]+$/.test(w[i]?.t ?? '')) i++;
+  const inline = w[i]?.t === '-c';
+  if (inline ? c.here || !w[i + 1] || w[i + 1].dyn || w[i + 1].sub : !c.hereQuoted || unread || !/^-?$/.test(w[i]?.t ?? '') || !/^[^<]*[^<\d]<<[^<-][^<]*$/.test(c.raw)) return false;
+  const code = inline ? w[i + 1].t : c.body;
+  const given = w.slice(i + (inline ? 2 : 1));
+  if (given.some((x) => mentions(x.src ?? x.t))) return false;
+  const plain = (x) => {
+    const r = unwrapNamed(x.w, () => true);
+    if (!r.w?.length || r.w[0].dyn || r.w[0].sub) return false; // no words: a wrapper it cannot follow
+    const name = progName(r.w[0].t);
+    return reads(name, r.w) || /^(pkill|killall|sleep|true)$/.test(name);
+  };
+  const holds = mentions(code) || unread || [...given, ...c.out].some((x) => x.dyn || mentions(x.src ?? x.t));
+  if (holds && (ctx.nested || !cmds.every((x) => x === c || plain(x)))) return false;
+  ctx.python++;
+  return spawnSync('python3', ['-I', '-S', '-c', PYTHON_READS, ...(inline ? ['-c'] : [])], { input: code, cwd: '/', timeout: PYTHON_MS, stdio: ['pipe', 'ignore', 'ignore'] }).status === 0;
+}
+
 // The pkill and killall commands of a line, as { prog, args } with literal args, or { unreadable } for a form whose
 // targets the guard cannot read. named: the whole line names pkill or killall.
-export function killCommands(line, named = mentions(line)) {
+export function killCommands(line, named = mentions(line), ctx = { python: 0 }) {
   const out = [];
   const groups = []; // [open, close] of each ( ) group fed a pipe, or a >(…): every command inside reads that input
   let stage = 0; // the compounds still open in a pipeline stage fed a pipe (| { a; sh; }, | while …; do sh; done)
-  for (const c of shellWords(line)) {
+  const cmds = shellWords(line);
+  for (const c of cmds) {
     const raw = c.raw ?? '';
     // A $(( )) whose end sh, bash and zsh may read differently (a quote, a backslash, a backquote or ${ } in it) can hide
     // a command, in any word of the command (#1006).
@@ -542,15 +595,16 @@ export function killCommands(line, named = mentions(line)) {
       const body = name === 'eval' ? { t: w.slice(1).map((x) => x.t).join(' '), dyn: w.slice(1).some((x) => x.dyn || x.sub) } : SHELLS.test(name) ? shellBody(w) : undefined;
       if (body?.dyn || body?.sub || (unread && named)) out.push(unreadable(raw));
       else {
-        if (body) out.push(...killCommands(body.t, named));
-        if (c.body) out.push(...killCommands(c.body, named));
+        ctx.nested = true;
+        if (body) out.push(...killCommands(body.t, named, ctx));
+        if (c.body) out.push(...killCommands(c.body, named, ctx));
       }
     } else if (name === 'xargs') {
       if (named && !xargsSafe(w)) out.push(unreadable(raw)); // xargs pkill, xargs sh -c, xargs -I{} {}
     }
     // Any other program fed input on such a line, or naming the word, may run it (trap, a function, find -exec, coproc,
     // su -c, at); a plain reader does not.
-    else if (!reads(name, w) && ((fed && named) || says(c, name, before))) out.push(unreadable(raw));
+    else if (!reads(name, w) && ((fed && named) || says(c, name, before)) && !pythonReads(c, line, cmds, unread, ctx)) out.push(unreadable(raw));
   }
   return out;
 }
@@ -637,6 +691,8 @@ function targets(k) {
 }
 
 const UNREAD = 'cannot tell which processes this reaches';
+// An interpreter's code on the line: node -e, python3 -c, node - <<'EOF'.
+const CODE_LINE = /^\s*(node|nodejs|bun|deno|python[\d.]*|ruby|perl)\s+(?:-\S+\s+)*?(-[a-zA-Z]*[ceEp]\b|--eval|--print|eval\s|-\s[^\n]*<<|<<)/;
 
 export function check(command) {
   return checkWhy(command).why;
@@ -651,7 +707,7 @@ export function checkWhy(command) {
   // A line that names none of the tools is here for a Windows shell: a $ program on it counts only with a kill word of its own.
   if (!mentions(command)) kills = kills.filter((k) => k.win || winKill(k.unreadable ?? ''));
   const unread = kills.find((k) => k.unreadable);
-  if (unread) return { why: `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`, rule: 'unreadable' };
+  if (unread) return { why: `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`, rule: 'unreadable', code: CODE_LINE.test(unread.unreadable) };
   for (const k of kills.filter((x) => x.prog === 'taskkill')) {
     const { error, pids, tree } = taskkillArgs(k.args);
     if (error) return { why: `taskkill ${k.args.join(' ')}: ${error}`, rule: 'target-unread' };
@@ -844,7 +900,7 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   }
   const command = input?.tool_input?.command;
   if (typeof command !== 'string') process.exit(0);
-  const { why, rule } = checkWhy(command);
+  const { why, rule, code } = checkWhy(command);
   const k = why ? null : killPid(command, { session: input.session_id, agent: input.agent_id });
   // Logged when the guard read something: a deny, a grant's allow, or a line naming pkill or killall (or a kill it read
   // pids from) that it let through. A line with no kill in it was not checked, so it is not logged.
@@ -865,7 +921,9 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
   if (why) {
     // #1242: what is enforced and the way that works: a kill by PID passes outside the session's tree too (killPid).
     const BY_PID = WIN ? 'find the PID (tasklist //V //FI "IMAGENAME eq node.exe"), check it is the process you or the user mean, and run taskkill //PID <number> //F in the Bash tool.' : 'find the PID (pgrep -fl <pattern>, or $! of what you start), check it is the process you or the user mean, and kill <pid>.';
-    const fix = why.startsWith(UNREAD)
+    const fix = code
+      ? 'This line hands an interpreter code the guard cannot show to kill nothing, on a line that names the word. If it kills nothing, write the code to a file with the Write tool and run that file in a call of its own that does not name the word (node tmp/check.mjs, python3 tmp/check.py), or run the part that names the word in another call; if it kills, ' + BY_PID
+      : why.startsWith(UNREAD)
       ? `This line names ${WIN ? 'a command that ends processes' : 'pkill or killall'} in a form` + ' the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable); if the word is only text a program reads (a message, a note), not code it or a shell runs, write that text to a file and pass "$(cat file)"; if it kills, ' + BY_PID
       : BY_PID[0].toUpperCase() + BY_PID.slice(1);
     const RULE = WIN ? "on Windows kill only the PIDs you have checked, never by name, and never a claude's or another user's" : "pkill and killall run only when every process they reach is this session's own; else kill only the PIDs you have checked";
