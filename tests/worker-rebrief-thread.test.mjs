@@ -35,7 +35,7 @@ test('#1201: --rebrief keeps a branch with a dot in its name', () => {
     assert.equal(run(s, ['--rebrief', 'refund']).code, 0);
     const now = readFileSync(file, 'utf8');
     assert.ok(now.includes(`Work on branch ${branch}, created`), /Work on branch \S+/.exec(now)[0]);
-    assert.ok(now.includes(`branch (${branch}), your first step`));
+    assert.ok(now.includes(`branch (${branch}), show the cause`));
   }
 });
 

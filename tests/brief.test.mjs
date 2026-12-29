@@ -517,22 +517,25 @@ test('a start reads the registry under the settings lock, so a worker registered
 });
 
 // #1413: brief.md filled the fix/hotfix first step with any branch, so a feat worker was told "On a `fix/` or `hotfix/`
-// branch (feat/x)". Only those two branch types get the first step, at a start and a rebrief.
-test('the brief states the root-cause first step only on a fix/ or hotfix/ branch', () => {
+// branch (feat/x)". Only those two branch types get that line, at a start and a rebrief. The skill is for a bug that
+// resisted, on every branch: never the first step, never every bug (evals/root-cause-vs-none-2).
+test('the brief sends only a resisting bug to root-cause, and states the proof of a fix on a fix/ or hotfix/ branch', () => {
   const s = fx.setup();
-  const first = /your first step before any edit is the Skill tool call `onscope:root-cause`/;
-  const any = /any bug or failing test goes through (it too|`onscope:root-cause`)/i;
+  const proof = /show the cause with something that ran before the fix, and a test that fails before it/;
+  const resists = /a bug that resists \(a first fix failed, it cannot be reproduced, or it is a flake whose cause is not found\) goes through `onscope:root-cause`/i;
+  const every = /first step before any edit|any bug or failing test goes through/i;
   for (const type of ['feat', 'fix', 'hotfix']) {
     const name = `rc-${type}`;
     assert.equal(fx.start(s, name, ['--type', type, '--thread', `shop-demo/${name}`]).code, 0);
     const check = (when) => {
       const brief = readFileSync(join(s.data, 'briefs', `${name}.md`), 'utf8');
-      assert.match(brief, any, `${type} ${when}`);
+      assert.match(brief, resists, `${type} ${when}`);
+      assert.doesNotMatch(brief, every, `${type} ${when}`);
       if (type === 'fix' || type === 'hotfix') {
-        assert.match(brief, first, `${type} ${when}`);
-        assert.ok(brief.includes(`branch (${type}/${name}), your first step`), `${type} ${when} names the branch`);
+        assert.match(brief, proof, `${type} ${when}`);
+        assert.ok(brief.includes(`branch (${type}/${name}), show the cause`), `${type} ${when} names the branch`);
       } else {
-        assert.doesNotMatch(brief, first, `${type} ${when}`);
+        assert.doesNotMatch(brief, proof, `${type} ${when}`);
         assert.doesNotMatch(brief, /`hotfix\/` branch/, `${type} ${when}`);
       }
     };
@@ -546,7 +549,8 @@ test('the brief states the root-cause first step only on a fix/ or hotfix/ branc
     for (const when of ['rebrief with no old brief', 'the rebrief after it']) {
       if (when === 'the rebrief after it') assert.equal(fx.run(s, ['--rebrief', name]).code, 0);
       const again = readFileSync(join(s.data, 'briefs', `${name}.md`), 'utf8');
-      assert.equal(first.test(again), type === 'fix' || type === 'hotfix', `${type} ${when}`);
+      assert.equal(proof.test(again), type === 'fix' || type === 'hotfix', `${type} ${when}`);
+      assert.match(again, resists, `${type} ${when}`);
       assert.match(again, /Work on branch your current branch,/, `${type} ${when}`);
     }
   }
