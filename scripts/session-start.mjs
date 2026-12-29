@@ -20,10 +20,25 @@ const SUBAGENT = `You are a subagent; you report to the session that started you
 - Least code, with its floor: where input crosses a boundary, check it is validated and add the check if missing; never cut data-loss handling or anything asked for. (rule 6a)
 - Green from a changed test argument, expected value or skip fails: it is a weakened check. If a test conflicts with the code and the task asked for no test change, leave the test and report the conflict.
 - Your last message is your result.`;
+// Where a Bash(rm *) deny rule holds, a long command that ends in an rm of temporary files is refused whole: said
+// before the first one, in the main session, a worker and a subagent.
+const RM_DENY = /^Bash\(rm[ :]\*\)$/
+function rmDenied(cwd) {
+  const files = [join(configDir(), 'settings.json'), ...(cwd ? ['settings.json', 'settings.local.json'].map((f) => join(cwd, '.claude', f)) : [])];
+  return files.some((f) => {
+    try { return JSON.parse(readFileSync(f, 'utf8')).permissions?.deny?.some?.((r) => RM_DENY.test(r)) ?? false } catch { return false }
+  });
+}
+const RM_HELD = 'onscope: a Bash(rm *) deny rule holds, so a Bash call that holds rm is refused whole. Remove temporary files too with `trash <path>` (older macOS `mv <path> ~/.Trash/`, Linux `gio trash <path>`) in a Bash call of its own, or leave them in the session\'s scratch folder.';
 if (process.argv.includes('--subagent')) {
-  await readStdin(); // drained, so the hook's writer never meets a closed pipe
+  const sub = await readStdin(); // drained, so the hook's writer never meets a closed pipe
+  let held = '';
+  // Not a fork: it carries its parent's context, the line included.
+  try {
+    if (sub?.agent_type !== 'fork' && rmDenied(sub?.cwd)) held = `\n${RM_HELD}`;
+  } catch {}
   // writeSync: process.stdout to a pipe is async on macOS, so an exit right after write() could cut it.
-  writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: SUBAGENT } }));
+  writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: `${SUBAGENT}${held}` } }));
   process.exit(0);
 }
 
@@ -214,17 +229,13 @@ const rules = readFileSync(join(pluginRoot(), 'rules', 'rules.md'), 'utf8').trim
 // #867: a plugin cannot ship a permission rule, so a machine that never ran /setup has no Bash(rm *) deny rule unless the
 // user wrote one. Claude is told at each start (compacted too: the line is for Claude, not a once-only note to the user),
 // with the fallback where trash is missing: it ships with macOS 15 and later. Not in a worker (its master was told), and
-// ahead of the rules page, out of the memory part and its budget (PR #925 review).
-const RM_DENY = /^Bash\(rm[ :]\*\)$/
-function rmDenied(cwd) {
-  const files = [join(configDir(), 'settings.json'), ...(cwd ? ['settings.json', 'settings.local.json'].map((f) => join(cwd, '.claude', f)) : [])];
-  return files.some((f) => {
-    try { return JSON.parse(readFileSync(f, 'utf8')).permissions?.deny?.some?.((r) => RM_DENY.test(r)) ?? false } catch { return false }
-  });
-}
+// ahead of the rules page, out of the memory part and its budget (PR #925 review). Where the rule does hold, RM_HELD
+// takes that place instead, in a worker too.
 let noSetup = '';
+let rmHeld = '';
 try {
-  if (!process.env.ONSCOPE_CLAIM && !existsSync(setupStatePath()) && !rmDenied(input.cwd)) noSetup = `onscope: /setup has not run on this machine, so no Bash(rm *) deny rule holds and a plain rm deletes outright. Move user files to the Trash: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`). If the user asks about onscope's safety lines, offer /setup: it adds that rule, shown as a diff first, and never changes the permission mode.\n\n`;
+  if (rmDenied(input.cwd)) rmHeld = `${RM_HELD}\n\n`;
+  else if (!process.env.ONSCOPE_CLAIM && !existsSync(setupStatePath())) noSetup = `onscope: /setup has not run on this machine, so no Bash(rm *) deny rule holds and a plain rm deletes outright. Move user files to the Trash: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`). If the user asks about onscope's safety lines, offer /setup: it adds that rule, shown as a diff first, and never changes the permission mode.\n\n`;
 } catch {}
 // #1302: approvals is judge by default: told once per machine (safety.mjs judgeDefaultNotice), ahead of the rules as above,
 // and not in a worker, a compacted session or a headless run (`claude -p` and the Agent SDK set an `sdk-…` entrypoint;
@@ -233,7 +244,7 @@ let judgeNote = '';
 try {
   if (input.source !== 'compact' && !process.env.ONSCOPE_CLAIM && !process.env.CLAUDE_CODE_ENTRYPOINT?.startsWith('sdk-') && !existsSync(join(dataDir(), 'judge-default-told.json'))) judgeNote = (await import('./safety.mjs')).judgeDefaultNotice();
 } catch {}
-let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${noSetup}${judgeNote && `${judgeNote}\n\n`}${rules}`;
+let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${noSetup}${rmHeld}${judgeNote && `${judgeNote}\n\n`}${rules}`;
 try {
   const memory = resume(input);
   if (memory) context += `\n\n${memory}`;

@@ -594,6 +594,32 @@ test('a machine with no /setup record is told no rm deny rule holds, and how to 
   }
 });
 
+// Where the rule holds, a long command ending in an rm of temporary files is refused whole: say so before the first one.
+test('where the rm deny rule holds, a session, a worker and a subagent are told once to use trash in its own call', () => {
+  const line = /^onscope: a Bash\(rm \*\) deny rule holds, so a Bash call that holds rm is refused whole\. Remove temporary files too with `trash <path>` \(older macOS `mv <path> ~\/\.Trash\/`, Linux `gio trash <path>`\) in a Bash call of its own, or leave them in the session's scratch folder\.$/gm;
+  const count = (text) => text.match(line)?.length ?? 0;
+  const sub = (cfg, extra = {}) => {
+    const res = run('scripts/session-start.mjs', { args: ['--subagent'], env: { HOME: tempDir(), CLAUDE_CONFIG_DIR: cfg }, input: JSON.stringify({ hook_event_name: 'SubagentStart', agent_type: 'Explore', ...extra }) });
+    assert.equal(res.code, 0, res.stderr);
+    return JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+  };
+  for (const rule of ['Bash(rm *)', 'Bash(rm:*)']) {
+    const held = oldDefault({ ours: false, settings: { permissions: { deny: [rule] } } });
+    for (const source of ['startup', 'compact']) assert.equal(count(held.start({ source })), 1, `${rule} ${source}`);
+    assert.equal(count(held.start({ env: { ONSCOPE_CLAIM: 'w' } })), 1, 'a worker');
+    assert.equal(count(sub(held.cfg)), 1, 'a subagent');
+    assert.equal(count(sub(held.cfg, { agent_type: 'fork' })), 0, 'a fork already has its parent\'s line');
+  }
+  const none = oldDefault({ ours: false });
+  assert.equal(count(none.start()), 0, 'no rule');
+  assert.equal(count(sub(none.cfg)), 0, 'no rule, a subagent');
+  // The rule in the project's own settings counts for a subagent too: it is read from the hook input's cwd.
+  const repo = tempDir();
+  mkdirSync(join(repo, '.claude'));
+  writeFileSync(join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Bash(rm *)'] } }));
+  assert.equal(count(sub(none.cfg, { cwd: repo })), 1, 'project settings');
+});
+
 test('a session whose record does not hold the push ask rule never loads safety.mjs for it', () => {
   const preload = { NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'log-safety-load.mjs')}` };
   const none = oldDefault({ ours: false });
