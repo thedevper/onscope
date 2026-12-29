@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
+import { AS_WORKER, approvals, gitIn, map, run as worker, setup, threadFile, workers } from './lib/worker-fixture.mjs';
 import { MASTER_BOX, send, take, unread } from '../scripts/lib/inbox.mjs';
+import { questionId } from '../skills/master/scripts/lib/approve.mjs';
 import { FROM, MARK, PR_LOG, PR_STATE, PUSH_CAP, prWatch, readAs, replyDirect, snapshot, step } from '../skills/master/scripts/lib/pr-watch.mjs';
 
 // gh's GraphQL answer for one PR, as `gh api graphql` prints it (shape read from a real run on 2026-11-25).
@@ -142,6 +145,7 @@ function watcher(D, answers, wakeCode = 0, o = {}) {
   const lines = prWatch({
     D, everyMs: 1000, now: o.now ?? (() => (t += 1000)), owners: o.owners ?? (async () => ['acme']), ghAs: o.ghAs,
     pushed: (dir) => ({ branch: 'feat/x', head: H1, time: 0, repo: dir === '/wt/refund' ? 'acme/app' : 'acme/mine' }),
+    withdraw: async () => ({ gone: [] }), // the real one is run by the #1454 tests
     gh: async (repo, branch) => {
       calls.gh.push([repo, branch]);
       const a = answers.shift();
@@ -589,4 +593,269 @@ echo "HTTP 401 for token $GH_TOKEN" >&2; exit 1
   } finally {
     for (const [k, v] of Object.entries(keep)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
+});
+
+// #1454: a merge question whose PR was merged or closed elsewhere stayed in the pane and --pending. The watch runs the
+// real worker.mjs here (its default `withdraw`), on a thread holding every kind of question that must stay.
+const Q7 = '[อนุมัติ] merge PR #7 into main (deploys to live)? [merge | not yet]';
+const STAY = [
+  'which region? [eu | us]',
+  '[อนุมัติ] push feat/x and open the PR? [push | wait]',
+  '[อนุมัติ] merge the release branch into main? [merge | not yet]',
+  '[อนุมัติ] merge PR #8 into main? [merge | not yet]',
+  '[อนุมัติ] merge PR #8 after #7? [merge | not yet]',
+  '[อนุมัติ] merge PR #7 and #8? [merge | not yet]',
+  '[อนุมัติ] once PR #7 lands, merge the docs branch? [merge | not yet]',
+  '[อนุมัติ] merge PR #70 into main? [merge | not yet]',
+  '[อนุมัติ] merge acme/other#7 into main? [merge | not yet]',
+  '[อนุมัติ] merge PR #7 of acme/other? [merge | not yet]',
+  '[อนุมัติ] merge the revert of PR #7? [merge | not yet]',
+  '[อนุมัติ] delete the preview database of PR #7? [delete | keep]',
+  // The master's review of #1455: a merge of #7 is only part of what each asks, or not what it asks.
+  ...['deploy production after merge #7?', 'After the merge of #7, run the database migration?', 'merge #7 แล้ว deploy production ไหม', 'merge PR #7 and release v1.2?', 'reopen and merge #7?',
+    'cherry-pick #7 and merge it into release/1.x?', 'merge thedevper/dotclaude PR #7?', 'merge PR #7 (repo other/tool)?', 'merge #7 and 8?', 'merge PRs #7, 8?', 'merge #7-#9?', 'merge #9-#7?',
+    'merge PR #7 https://github.com/other/tool/pull/9?', 'merge https://github.com/other/tool/pull/7?', 'merge PR #7 into main (deploys to live) then delete the old bucket?', 'merge PR #7 into main after #6?',
+  ].map((q) => `[อนุมัติ] ${q} [merge | not yet]`),
+  // Round 2: another choice, or words after the choices, ask for more.
+  '[อนุมัติ] merge PR #7? [merge | merge and deploy production]',
+  '[อนุมัติ] merge PR #7? [merge | merge, then delete the branch and tag v2]',
+  '[อนุมัติ] merge PR #7? [merge | wait until 23:00]',
+  '[อนุมัติ] merge PR #7? [merge | not yet] and delete the database [merge | no]',
+  '[รีวิว] is the title of PR #7 right? [yes | no]',
+];
+// Round 3: the questions of STAY that start as a merge of #7 of this repo and ask for more: they stay, and are said stale once.
+const NOTICED = STAY.filter((q) => /^\[อนุมัติ\] merge (?:PR )?#7(?!\d| of acme\/other| \(repo other| https)/.test(q));
+// A worker whose thread holds `waiting`, each stamped a minute ago.
+function asking(waiting) {
+  const s = setup();
+  map(s, ['init', 'shop-demo']);
+  const a = approvals(s);
+  const stamp = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: waiting\nowner: ${a.w.session}\nsession: ${a.w.session}\nwaiting_on_owner: ${waiting.join(' ;; ')}\nwaiting_at: ${stamp}\nwaiting_stamps: ${waiting.map(() => stamp).join(' ;; ')}\nwaiting_stamps_at: ${stamp}\n---\n# refund\n`);
+  return { s, a };
+}
+// `on`: a fixture of an earlier call, for a watch started again on it.
+async function closedElsewhere(answers, { waiting = [STAY[0], Q7, ...STAY.slice(1)], before = () => {}, passes = answers.length, on } = {}) {
+  const { s, a } = on ?? asking(waiting);
+  if (!on) before(s, a);
+  let t = 0;
+  const lines = prWatch({
+    D: s.data, everyMs: 1000, now: () => (t += 1000), owners: async () => ['acme'], wake: async () => ({ code: 0, out: '' }),
+    pushed: () => ({ branch: 'feat/x', head: H1, time: 0, repo: 'acme/app' }),
+    gh: async () => { const x = answers.shift(); if (x instanceof Error) throw x; return x; },
+  });
+  // The default runs worker.mjs with this process's environment, as the broker's watch does.
+  const was = { ...process.env };
+  Object.assign(process.env, s.env);
+  const said = [];
+  try {
+    for (let i = 0; i < passes; i++) said.push(...((await lines()) ?? []));
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in was)) delete process.env[k];
+    Object.assign(process.env, was);
+  }
+  const open = () => /^waiting_on_owner: (.*)$/m.exec(readFileSync(threadFile(s, 'refund'), 'utf8'))[1].split(' ;; ');
+  return { s, a, said, open, id: questionId(Q7) };
+}
+
+for (const [state, word] of [['MERGED', 'merged'], ['CLOSED', 'closed']]) {
+  test(`#1454: the merge question of a PR ${word} elsewhere is withdrawn and the worker told; every other question stays`, async () => {
+    const { s, a, said, open, id } = await closedElsewhere([answer(), answer({ state })]);
+    assert.deepEqual(open(), STAY);
+    const pending = worker(s, ['--pending']).stdout;
+    assert.doesNotMatch(pending, new RegExp(id), 'not listed, nor as dropped before an answer');
+    assert.match(pending, /^refund 1763300000000-4242 request /m, 'the permission request stays');
+    const [rec, ...more] = a.records();
+    assert.deepEqual(more, []);
+    assert.deepEqual([rec.worker, rec.id, rec.kind, rec.what, rec.decision, rec.by, rec.pr, rec.why], ['refund', id, 'withdrawn', Q7, 'withdrawn', 'pr-watch', 7, `PR #7 was ${word} elsewhere`]);
+    const [m, stale, ...others] = unread(s.data, 'refund');
+    assert.deepEqual(others, []);
+    assert.equal(m.from, FROM);
+    assert.match(m.text, new RegExp(`pull/7 is ${word}.*withdrawn.*not approved.*merge PR #7 into main`, 's'));
+    // Round 3: a question that starts as that merge and asks for more stays and is named; one that only mentions the PR is not.
+    assert.deepEqual([...stale.text.matchAll(/\ba-[0-9a-f]{8}\b/g)].map((x) => x[0]), NOTICED.map(questionId));
+    assert.deepEqual(said.map(([k]) => k), [`pr-withdrawn:refund:${id}:${rec.at}`, ...NOTICED.map((q) => `pr-stale:refund:${questionId(q)}`)]);
+    assert.deepEqual(unread(s.data, MASTER_BOX).map((x) => [x.from, x.kind]), [[FROM, 'note'], [FROM, 'note']], 'the master has both in its inbox');
+  });
+}
+
+test('#1454: an open PR and a failed read take no question out', async () => {
+  for (const answers of [[answer(), answer()], [answer(), new Error('HTTP 502: Bad Gateway')]]) {
+    const { a, open } = await closedElsewhere(answers);
+    assert.ok(open().includes(Q7));
+    assert.deepEqual(a.records(), []);
+  }
+});
+
+const says = (x, w, over = {}) => {
+  const at = new Date().toISOString();
+  writeFileSync(join(x.data, 'approvals.jsonl'), `${JSON.stringify({ at, worker: 'refund', id: questionId(Q7), kind: 'question', what: Q7, decision: 'allow', choice: 'merge', by: 'owner', via: 'pane', promptAt: at, session: w.session, ...over })}\n`);
+};
+test('#1454: a question the owner already answered is left for --approved: no withdrawn record, no message', async () => {
+  for (const [over, code, word] of [[{}, 0, /^APPROVED /], [{ decision: 'deny', choice: 'not yet' }, 2, /^DENIED /]]) {
+    const { s, a, said, open, id } = await closedElsewhere([answer({ state: 'MERGED' })], { waiting: [STAY[0], Q7], before: (x, { w }) => says(x, w, over) });
+    assert.ok(open().includes(Q7));
+    assert.equal(a.records().length, 1);
+    assert.deepEqual([said, unread(s.data, 'refund')], [[], []]);
+    const read = worker(s, ['--approved', 'refund', id], AS_WORKER);
+    assert.equal(read.code, code, read.stdout + read.stderr);
+    assert.match(read.stdout, word);
+  }
+});
+
+test('#1454: a press the worker has not read yet, either choice, is an answer: nothing withdrawn, --approved reads it', async () => {
+  for (const [choice, code, word] of [['merge', 0, /^APPROVED /], ['not yet', 2, /^DENIED /]]) {
+    const { s, a, said, open, id } = await closedElsewhere([answer({ state: 'MERGED' })], {
+      waiting: [STAY[0], Q7],
+      before: (x) => writeFileSync(join(x.data, 'pane-presses.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), by: 'pane', worker: 'refund', what: Q7, choice, text: choice })}\n`),
+    });
+    assert.ok(open().includes(Q7), choice);
+    assert.deepEqual([a.records(), said, unread(s.data, 'refund')], [[], [], []], choice);
+    const read = worker(s, ['--approved', 'refund', id], AS_WORKER);
+    assert.equal(read.code, code, read.stdout + read.stderr);
+    assert.match(read.stdout, word);
+  }
+});
+
+test('#1454: with no stamp on the question, an answer within the hour is its answer, an older one is not', () => {
+  for (const [min, withdrawn] of [[30, 0], [90, 1]]) {
+    const s = setup();
+    map(s, ['init', 'shop-demo']);
+    const { w } = approvals(s, { question: Q7 });
+    const f = threadFile(s, 'refund');
+    writeFileSync(f, readFileSync(f, 'utf8').replace('\n---\n# refund', `\nwaiting_at: ${new Date(Date.now() - 60_000).toISOString()}\n---\n# refund`));
+    const at = new Date(Date.now() - min * 60_000).toISOString();
+    says(s, w, { at, promptAt: at });
+    const r = worker(s, ['--withdraw', 'refund', '7', 'merged', 'acme/app']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).length, withdrawn, `${min} minutes ago`);
+  }
+});
+
+test('#1454: words after the choices keep the question, one the master asked with --ask too', () => {
+  const s = setup();
+  approvals(s);
+  const q = '[อนุมัติ] merge PR #7? [merge | not yet] then delete the database';
+  const ask = worker(s, ['--ask', 'refund', q]);
+  assert.equal(ask.code, 0, ask.stderr);
+  assert.match(worker(s, ['--pending']).stdout, /then delete the database/);
+  const r = worker(s, ['--withdraw', 'refund', '7', 'merged', 'acme/app']);
+  // Round 3: it stays, and is said stale.
+  assert.deepEqual([r.code, JSON.parse(r.stdout).map((x) => [x.id, x.stale])], [0, [[questionId(q), true]]], r.stderr);
+  assert.match(worker(s, ['--pending']).stdout, /then delete the database/);
+});
+
+test('#1454: a yes to an earlier ask of the same words is none for this one: withdrawn, and --approved, --go and --approve refuse', async () => {
+  const old = new Date(Date.now() - 5 * 60_000).toISOString(); // the question is stamped a minute ago
+  const { s, a, open, id } = await closedElsewhere([answer({ state: 'MERGED' })], { before: (x, { w }) => says(x, w, { at: old, promptAt: old }) });
+  assert.ok(!open().includes(Q7));
+  assert.deepEqual(a.records().map((r) => r.decision), ['allow', 'withdrawn']);
+  const read = worker(s, ['--approved', 'refund', id], AS_WORKER);
+  assert.equal(read.code, 1, read.stdout);
+  assert.match(read.stdout, new RegExp(`^NOT APPROVED: ${id} was withdrawn at \\S+: PR #7 was merged elsewhere\\. Do not do the step, and do not put ${id} back in waiting_on_owner\\n$`));
+  const approve = worker(s, ['--approve', 'refund', id, 'allow', 'merge']);
+  assert.notEqual(approve.code, 0);
+  assert.match(approve.stderr, /was decided already \(withdrawn by pr-watch/);
+  const [w] = workers(s);
+  const go = worker(s, ['--go', 'refund', gitIn(w.worktree, 'rev-parse', 'HEAD').stdout.trim(), '--deploys', id]);
+  assert.notEqual(go.code, 0);
+  assert.match(go.stderr, /is no merge the owner allowed for refund \(its last decision is withdrawn by pr-watch/);
+});
+
+test('#1454: every merge question in the shape the worker rules give is withdrawn, and no other PR of a range', async () => {
+  const shapes = ['merge PR #7 into main (deploys to live)', 'merge PR #7 into main (deploys to live)?', 'merge PR #7?', 'Merge #7', 'squash-merge PR #7 into main?', 'squash and merge PR #7 into the default branch?', 'squash PR #7 into develop',
+    'merge acme/app#7 into main?', 'merge PR Acme/App#7?', 'merge https://github.com/acme/app/pull/7 into main?', 'merge PR #7 เข้า main ไหม', 'เมิร์จ PR #7 ขึ้น production ได้เลยไหม?'].map((q) => `[อนุมัติ] ${q} [merge (แนะนำ) | not yet]`);
+  shapes.push(...['merge | no', 'Merge เลย | ยังไม่ merge', 'merge | wait', 'merge รอบนี้ | ไม่', 'merge | merge in window | not now'].map((c, i) => `[อนุมัติ] merge PR #7 into ${['main', 'master', 'production', 'live', 'the default branch'][i]} [${c}]`));
+  const { s, a, open } = await closedElsewhere([answer({ state: 'MERGED' })], { waiting: [STAY[0], ...shapes, ...STAY.slice(1)] });
+  assert.deepEqual(open(), STAY);
+  assert.deepEqual(a.records().map((r) => r.what), shapes);
+  const nine = worker(s, ['--withdraw', 'refund', '9', 'merged', 'acme/app']);
+  // Round 3: the one question that starts as a merge of #9 stays and is said stale; none is withdrawn.
+  assert.deepEqual([nine.code, JSON.parse(nine.stdout).map((x) => [x.what, x.stale])], [0, [['[อนุมัติ] merge #9-#7? [merge | not yet]', true]]]);
+  assert.deepEqual(open(), STAY);
+});
+
+test('#1454: a first choice that is no merge keeps the question (a thread not written by map.mjs, which refuses it)', () => {
+  const s = setup();
+  const { records } = approvals(s, { question: '[อนุมัติ] merge PR #7? [delete the branch | merge]' });
+  const r = worker(s, ['--withdraw', 'refund', '7', 'merged', 'acme/app']);
+  assert.deepEqual([r.code, JSON.parse(r.stdout).map((x) => x.stale), r.stderr, records()], [0, [true], '', []]);
+  assert.match(worker(s, ['--pending']).stdout, /delete the branch \| merge/);
+});
+
+test('--withdraw refuses a line that is not the watch\'s', () => {
+  const s = setup();
+  approvals(s);
+  for (const args of [[], ['7'], ['7', 'merged'], ['0', 'merged', 'acme/app'], ['7x', 'merged', 'acme/app'], ['7', 'open', 'acme/app'], ['7', 'merged', 'app'], ['7', 'merged', 'acme/app', 'more']]) {
+    const r = worker(s, ['--withdraw', 'refund', ...args]);
+    assert.equal(r.code, 1, args.join(' '));
+    assert.match(r.stderr, /--withdraw takes the worker, its PR's number, merged or closed, and the repo/, args.join(' '));
+  }
+  assert.match(worker(s, ['--withdraw', 'nobody', '7', 'merged', 'acme/app']).stderr, /no worker named nobody/);
+});
+
+test('#1454: a question that could not be taken out is said, not recorded, and tried again', async () => {
+  const other = 'dddddddd-0000-4000-8000-000000000001';
+  const { a, said, open } = await closedElsewhere([answer({ state: 'MERGED' })], {
+    waiting: [STAY[0], Q7],
+    before: (x) => writeFileSync(threadFile(x, 'refund'), readFileSync(threadFile(x, 'refund'), 'utf8').replace(/^owner: .*$/m, `owner: ${other}`)),
+  });
+  assert.ok(open().includes(Q7));
+  assert.deepEqual(a.records(), []);
+  assert.match(said[0][0], /^pr-withdraw-failed:refund:7:\d+$/);
+  assert.match(said[0][1], /does not own that thread/);
+});
+
+test('#1454 round 3: a withdrawal that keeps failing is said once a day, not at every read of the ended PR', async () => {
+  const other = 'dddddddd-0000-4000-8000-000000000001';
+  const { a, said, open } = await closedElsewhere(Array.from({ length: 3 }, () => answer({ state: 'MERGED' })), {
+    waiting: [Q7], passes: 25, // an ended PR is read every tenth pass: three reads
+    before: (x) => writeFileSync(threadFile(x, 'refund'), readFileSync(threadFile(x, 'refund'), 'utf8').replace(/^owner: .*$/m, `owner: ${other}`)),
+  });
+  assert.deepEqual([open(), a.records()], [[Q7], []]);
+  assert.equal(said.filter(([k]) => k.startsWith('pr-withdraw-failed:')).length, 1, JSON.stringify(said));
+});
+
+// Round 3, measured: both real merge questions on the master's machine say more than the taught shape, so they stay.
+const MORE = [
+  '[อนุมัติ] Merge PR #7 (head 0a1b2c3) into acme/app main; a merge may deploy (the api host) [merge | not yet]',
+  '[อนุมัติ] merge PR #7 into main (deploys to live: the host redeploys the api; set API_KEY first or the start fails) [merge | not yet]',
+];
+test('#1454 round 3: a merge question of an ended PR that asks for more stays, and the worker and the master are told once', async () => {
+  const waiting = [MORE[0], '[อนุมัติ] delete the preview database of PR #7? [delete | keep]', MORE[1]];
+  const three = () => Array.from({ length: 3 }, () => answer({ state: 'MERGED' }));
+  const first = await closedElsewhere(three(), { waiting, passes: 25 });
+  const again = await closedElsewhere(three(), { on: first, passes: 25 }); // a watch started again
+  const { s, a, open } = first;
+  assert.deepEqual([open(), a.records()], [waiting, []], 'nothing is removed, nothing recorded');
+  const keys = MORE.map((q) => `pr-stale:refund:${questionId(q)}`);
+  assert.deepEqual([...first.said, ...again.said].map(([k]) => k), keys);
+  assert.match(first.said[0][1], /pull\/7 is merged, and refund still asks to merge it.*asks for more than the merge.*reword or drop/s);
+  const direct = worker(s, ['--withdraw', 'refund', '7', 'merged', 'acme/app']);
+  assert.deepEqual([direct.code, direct.stdout], [0, '[]\n'], direct.stderr);
+  const [m, ...others] = unread(s.data, 'refund');
+  assert.deepEqual(others, []);
+  assert.match(m.text, /pull\/7 is merged.*asks for more than the merge.*Nothing was taken out/s);
+  for (const q of MORE) assert.ok(m.text.includes(questionId(q)), q);
+  assert.equal(unread(s.data, MASTER_BOX).length, 1);
+});
+
+test('#1454 round 3: the withdrawal is told by --withdraw itself, also when the watch that started it is gone before it ends', async () => {
+  const { s, a } = asking([Q7]);
+  // The watch reads the merged PR, starts worker.mjs --withdraw and exits at once, as a --once watch does a second after another wake line.
+  const parent = [
+    `import { prWatch } from ${JSON.stringify(new URL('../skills/master/scripts/lib/pr-watch.mjs', import.meta.url).href)};`,
+    `const lines = prWatch({ D: ${JSON.stringify(s.data)}, everyMs: 1000, now: () => 1000, owners: async () => ['acme'], wake: async () => ({ code: 0, out: '' }),`,
+    `  pushed: () => ({ branch: 'feat/x', head: '${H1}', time: 0, repo: 'acme/app' }),`,
+    `  gh: async () => (setImmediate(() => process.exit(0)), ${JSON.stringify(answer({ state: 'MERGED' }))}) });`,
+    'lines();',
+  ].join('\n');
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', parent], { env: { ...process.env, ...s.env }, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r.status, 0, r.stderr);
+  // The child goes on alone: wait for its record, the real end of its work, never for a fixed time.
+  for (let i = 0; i < 300 && !a.records().length; i++) await new Promise((res) => setTimeout(res, 100));
+  assert.deepEqual(a.records().map((x) => x.decision), ['withdrawn']);
+  for (let i = 0; i < 50 && !unread(s.data, 'refund').length; i++) await new Promise((res) => setTimeout(res, 100));
+  assert.match(unread(s.data, 'refund').map((m) => m.text).join('\n'), /pull\/7 is merged.*withdrawn.*not approved/s, 'the worker is told');
+  assert.match(unread(s.data, MASTER_BOX).map((m) => m.text).join('\n'), /refund's merge question left the pane, withdrawn/, 'the master is told');
 });

@@ -70,6 +70,8 @@
 //                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
 //   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
+//   node worker.mjs --withdraw <worker> <pr> merged|closed <owner/name>   run by the PR watch (#1454): the worker's open merge question
+//                                       about that PR leaves its thread, recorded withdrawn, never as an answer
 //   node worker.mjs --after-merge <worker>   after a merge on a judged go (#1277): waits for the deploy, reads the health check, rolls back once when red
 //   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|full-control|judged   the master's merge go (#573, #674): the broker passes that worker's next
 //                                       <branch>:main push that fast-forwards origin/main, once
@@ -135,7 +137,8 @@ import { openWindow } from './terminal.mjs';
 import { answerOf, gitCommonDirArgs, inOrcaSession, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
-import { adoptedFresh, asksFresh, githubRepo, KINDS, watchRuns } from './lib/inbox-watch.mjs';
+import { adoptedFresh, asksFresh, FROM as PR_WATCH, githubRepo, KINDS, watchRuns } from './lib/inbox-watch.mjs';
+import { quoteText } from './lib/pr-watch.mjs';
 import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, dropPointers, foreignRepo, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { missingTool, STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
@@ -513,7 +516,7 @@ try {
     args: process.argv.slice(2).map((a, i, all) => (a === '--takeover' && (all[i + 1] === undefined || all[i + 1].startsWith('-')) ? '--takeover=' : a)),
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover', 'qa-for'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover', 'qa-for', 'withdraw'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }], ['jobs', { type: 'boolean' }], ['no-qa', { type: 'boolean' }]]),
     ),
   });
@@ -683,9 +686,9 @@ if (o.sweep || o.deps) {
   process.exit(0);
 }
 // Only --wake, --ask, --approve, --approved, --go, --report and --missed-done take words that are no option's value.
-if (positionals.length && !shipCmd && !jobCmd && !(o['no-qa'] && positionals.length === 1) && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>" and --missed-done <worker> <id> take one`);
+if (positionals.length && !shipCmd && !jobCmd && !(o['no-qa'] && positionals.length === 1) && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined && o['missed-done'] === undefined && o.withdraw === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control, --report <worker> "<report>", --missed-done <worker> <id> and --withdraw <worker> <pr> merged|closed <owner/name> take one`);
 // #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
-const boxCmds = ['inbox', 'report', 'nudge', 'missed-done'].filter((k) => o[k] !== undefined);
+const boxCmds = ['inbox', 'report', 'nudge', 'missed-done', 'withdraw'].filter((k) => o[k] !== undefined);
 if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0] && !(k === 'kind' && boxCmds[0] === 'report'));
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
@@ -1892,6 +1895,8 @@ function pressedLines(w, q, last) {
     : `${said}, over an hour ago and never read by the worker; ${typed ? 'that answer no longer approves' : 'the press no longer approves and the pane has nothing to press'}: ask it in chat (AskUserQuestion), then --approve and --wake: ${q}`];
 }
 // One worker's --pending lines (`all`: the broker queue, read once for every worker).
+// Whether the recorded decision `d` answers a question's current ask: made at or after its own stamp, else within the hour.
+const answersAsk = (d, stamp) => (stamp ? Date.parse(d?.at) >= Date.parse(stamp) : Date.now() - Date.parse(d?.at) < RELAY_MS);
 function pendingOf(w, all = queued(D)) {
   return [
     ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied)`),
@@ -1905,7 +1910,7 @@ function pendingOf(w, all = queued(D)) {
       const when = Date.parse(d?.at);
       const age = Date.now() - when;
       const open = [`${w.name} ${questionId(q)} question ${q}`];
-      if (!(stamp ? when >= Date.parse(stamp) : age < RELAY_MS)) return pressedLines(w, q, d) ?? open;
+      if (!answersAsk(d, stamp)) return pressedLines(w, q, d) ?? open;
       // #994: an allow the worker read with --approved was used: it is no longer listed, nor offered for a resend.
       if (transcriptEntries(join(D, USED_FILE)).some((r) => r?.worker === w.name && r.id === questionId(q) && r.of === d.at)) return [];
       const said = `${w.name} ${questionId(q)} answered ${d.decision}${d.choice ? ` (${d.choice})` : ''} at ${hhmm(when)}`;
@@ -3115,9 +3120,11 @@ function closeEndedThread(w, others, gone) {
 // Only for the allow of the question's current ask: one older than its stamp (the same words asked again) answers an
 // earlier ask, and taking the new one out would hide it from the owner. Only in a thread the session owns: map.mjs
 // would make the caller the owner of a thread with none.
-function takeOut(w, id, sid, decidedAt) {
+// #1454: map.mjs writes only over the line read here (--waiting-was), so a question written meanwhile is never lost; the
+// thread is then read again, three times at most. Returns 'took' once it took the question out, 'gone' when no thread holds it any more.
+function takeOut(w, id, sid, decidedAt, tries = 3) {
   const text = heldTexts(w).find((t) => approvalsOf(rawLine(t, 'waiting_on_owner')).some((x) => questionId(x) === id));
-  if (!text) return;
+  if (!text) return 'gone';
   const f = frontmatter(text);
   const thread = typeof f.id === 'string' ? f.id.replace(/^thread:/, '') : '';
   const asked = Date.parse(askedAt(text, approvalsOf(rawLine(text, 'waiting_on_owner')).find((x) => questionId(x) === id)));
@@ -3125,8 +3132,91 @@ function takeOut(w, id, sid, decidedAt) {
   if (!(Date.parse(decidedAt) >= asked)) return void process.stderr.write(Number.isFinite(asked) ? `${id} stays in ${f.id ?? 'its thread'}'s waiting_on_owner: it was asked again after this allow, so it waits for the owner's answer to that ask\n` : `${id} stays in ${f.id ?? 'its thread'}'s waiting_on_owner: the allow cannot be matched to its ask (no stamp or waiting_at); take it out yourself once you acted on it\n`);
   if (!sid || typeof f.owner !== 'string' || slug(f.owner) !== slug(sid)) return void process.stderr.write(`${id} stays in ${f.id ?? 'its thread'}'s waiting_on_owner: this session does not own that thread; take it out from the session that does\n`);
   const rest = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim()).filter((x) => x && x !== 'null' && questionId(x) !== id);
-  const r = !f.domain || !thread ? { status: 1, stderr: 'no thread to write' } : spawnSync(process.execPath, [MAP, 'thread', f.domain, thread, '--session', sid, ...(rest.length ? rest.flatMap((q) => ['--waiting', q]) : ['--waiting', ''])], { encoding: 'utf8', timeout: 15000 });
-  if (r.status !== 0) process.stderr.write(`${id} is still in ${f.id ?? 'its thread'}'s waiting_on_owner (${firstLine(r)}): take it out with map.mjs thread … --waiting, keeping the other questions\n`);
+  const r = !f.domain || !thread ? { status: 1, stderr: 'no thread to write' } : spawnSync(process.execPath, [MAP, 'thread', f.domain, thread, '--session', sid, '--waiting-was', rawLine(text, 'waiting_on_owner'), ...(rest.length ? rest.flatMap((q) => ['--waiting', q]) : ['--waiting', ''])], { encoding: 'utf8', timeout: 15000 });
+  if (r.status !== 0 && tries > 1 && /changed meanwhile/.test(r.stderr)) return takeOut(w, id, sid, decidedAt, tries - 1);
+  if (r.status !== 0) return void process.stderr.write(`${id} is still in ${f.id ?? 'its thread'}'s waiting_on_owner (${firstLine(r)}): take it out with map.mjs thread … --waiting, keeping the other questions\n`);
+  return 'took';
+}
+// #1454: whether question `q` asks to merge PR `pr` of `repo` and nothing else, so it is moot once that PR has ended. The
+// whole line, its choices too, must be the one shape workers are told to write (worker-rules.md Merge), never a list of
+// words that would make it more: any other question stays, since a stale one costs a glance and a lost one costs the work.
+const MERGE_OF = [
+  String.raw`^\s*(?:squash(?:[- ](?:and[- ])?merge)?|merge|เมิร์จ|เมิร์ส)\s+(?:PR\s*)?`,
+  String.raw`(?:(?<repo>[\w.-]+\/[\w.-]+)?#(?<n>\d+)|https:\/\/github\.com\/(?<urlRepo>[\w.-]+\/[\w.-]+)\/pull\/(?<urlN>\d+))`,
+];
+const MERGE_ONE = new RegExp([
+  ...MERGE_OF,
+  String.raw`(?:\s+(?:into|to|เข้า|ขึ้น)\s*(?:main|master|develop|production|live|(?:the )?default branch))?`,
+  String.raw`(?:\s*\((?:deploys to live|does not deploy|no deploy)\))?`,
+  String.raw`\s*(?:(?:ได้)?(?:เลย)?(?:ไหม|มั้ย))?\s*\??\s*(?:\[(?<choices>[^[\]]*)\])?\s*$`,
+].join(''), 'i');
+const PLAIN_NO = /^(?:no|not yet|not now|wait|later|hold|(?:ยังไม่|ไม่|ยัง)(?:ต้อง)?(?:\s*(?:merge|เมิร์จ|เมิร์ส))?|ยังก่อน|รอ|รอก่อน|ไว้ก่อน)$/i;
+function asksMergeOf(q, pr, repo) {
+  const m = MERGE_ONE.exec(unTagged(q))?.groups;
+  if (!m || Number(m.n ?? m.urlN) !== pr || (m.repo ?? m.urlRepo ?? repo).toLowerCase() !== repo.toLowerCase()) return false;
+  const [yes, ...others] = (m.choices ?? '').split('|').map(choiceLabel).filter(Boolean);
+  return mergeYes(q, yes) && others.every((c) => PLAIN_NO.test(c) || mergeYes(q, c));
+}
+// Round 3 of #1454: whether `q` starts as a merge of PR `pr` of `repo`, whatever else it asks (`(head …)`, an instruction, another
+// choice): asksMergeOf keeps such a one, and it is stale all the same. One whose other words name another repo is not counted.
+const MERGE_MORE = new RegExp(`${MERGE_OF.join('')}(?<rest>.*)$`, 'is');
+function startsMergeOf(q, pr, repo) {
+  const m = MERGE_MORE.exec(unTagged(q))?.groups;
+  const same = (x) => x.replace(/\.+$/, '').toLowerCase() === repo.toLowerCase();
+  return !!m && Number(m.n ?? m.urlN) === pr && same(m.repo ?? m.urlRepo ?? repo) && [...m.rest.matchAll(/(?:\b(?:of|in|into|repo)\s+|github\.com\/)([\w.-]+\/[\w.-]+)/gi)].every((x) => same(x[1]));
+}
+// #1454: --withdraw, run by the PR watch (lib/pr-watch.mjs) when it read that the worker's PR is merged or closed: its open
+// merge question about that PR leaves the thread (takeOut) and is recorded in approvals.jsonl with a kind and decision of
+// its own, `withdrawn`: lastDecision reads it, so an allow of an earlier ask of the same words approves nothing more, and no
+// reader of the owner's answers (kind question) takes it for one. One whose current ask is answered, on record or by a
+// press or typed answer the worker has not read yet (as --pending finds them), is left as it is for --approved. Prints the questions
+// withdrawn, as JSON. One that could not leave its thread is not recorded: exit 1, and the watch's next read tries again.
+// Round 3: this run tells the worker and the master itself, in their inboxes (`msg`, the worker's message, for the watch's
+// wake): a --once watch may be gone before this ends, and no later read finds the question to say it. A merge question of
+// that PR that asks for more (startsMergeOf) stays and is said stale, once: the worker's inbox keeps what was said.
+function withdraw(name, [n, how, repo, ...more]) {
+  if (!/^[1-9]\d{0,8}$/.test(n ?? '') || !/^(?:merged|closed)$/.test(how ?? '') || !/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || more.length) fail('--withdraw takes the worker, its PR\'s number, merged or closed, and the repo: --withdraw <worker> <pr> merged|closed <owner/name>');
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name) ?? fail(`no worker named ${name}`);
+  const slug = (x) => quiet(() => sessionSlug(x), x);
+  const all = openQuestions(w);
+  const open = all.filter((x) => asksMergeOf(x.what, Number(n), repo));
+  const url = `https://github.com/${repo}/pull/${n}`;
+  const gone = [];
+  let left = false;
+  for (const q of new Set(open.map((x) => x.what))) {
+    const id = questionId(q);
+    const d = lastDecision(D, name, id);
+    const stamp = newestAsk(w, id, open.filter((x) => x.what === q && x.stamp).map((x) => x.stamp).sort((x, y) => Date.parse(y) - Date.parse(x))[0]);
+    if ((d?.kind === 'question' && answersAsk(d, stamp)) || pressOf(name, id, d, { within: Infinity }).decision) continue;
+    const at = new Date().toISOString();
+    let took = false;
+    // The thread's owner is the worker's registered session or the one it was resumed under.
+    for (let t; !left && (t = heldTexts(w).find((x) => approvalsOf(rawLine(x, 'waiting_on_owner')).includes(q))); ) {
+      const sid = [w.session, lastLive(lastLiveIds(), w)].find((x) => x && slug(x) === slug(frontmatter(t).owner));
+      const r = takeOut(w, id, sid, at);
+      if (r === 'took') took = true;
+      left = !r;
+    }
+    if (left) break;
+    // Gone by itself since it was read (the worker reworded or dropped it): nothing to withdraw, nothing to say.
+    if (!took && !asksOf(w).some((r) => r.id === id)) continue;
+    recordApproval(D, { at, worker: name, id, kind: 'withdrawn', what: q, decision: 'withdrawn', by: 'pr-watch', pr: Number(n), why: `PR #${n} was ${how} elsewhere` });
+    gone.push({ id, what: q, at });
+  }
+  const tell = (rows, master, worker) => {
+    if (!rows.length) return;
+    sendInbox(D, boxOf(w), { from: PR_WATCH, kind: 'note', text: master });
+    const m = sendInbox(D, name, { from: PR_WATCH, text: `PR event from onscope's PR watch: ${url} is ${how}, ${worker}` });
+    for (const r of rows) r.msg = m.id;
+  };
+  tell(gone, `${name}'s merge question left the pane, withdrawn, not answered: ${url} is ${how} already; ${name} was told in its inbox`,
+    `so your open merge question about it left waiting_on_owner, recorded as withdrawn, not approved: ${gone.map((q) => `"${quoteText(q.what)}"`).join('; ')}. Do not merge that PR and do not ask again. ${how === 'merged' ? 'Go on with what comes after the merge.' : 'If your work still needs it, tell the master in your report.'}`);
+  const said = inboxMessages(D, name).filter((m) => m.from === PR_WATCH && /asks for more than the merge/.test(m.text)).map((m) => m.text).join('\n');
+  const stale = [...new Set(all.map((x) => x.what))].filter((q) => !asksMergeOf(q, Number(n), repo) && startsMergeOf(q, Number(n), repo) && !said.includes(questionId(q))).map((q) => ({ id: questionId(q), what: q, stale: true }));
+  tell(stale, `${url} is ${how}, and ${name} still asks to merge it (${stale.map((q) => q.id).join(', ')}): the question asks for more than the merge, so it stays in the pane; ${name} was told in its inbox to reword or drop it`,
+    `and your open question about merging it asks for more than the merge: ${stale.map((q) => `${q.id} "${quoteText(q.what)}"`).join('; ')}. Nothing was taken out. Do not merge that PR; reword the question to what you still need from the owner, or drop it.`);
+  process.stdout.write(`${JSON.stringify([...gone, ...stale])}\n`);
+  process.exit(left ? 1 : 0);
 }
 function approvedCheck(name, [id, ...more]) {
   if (!id || more.length) fail('--approved takes the worker and the id: --approved <worker> <id>');
@@ -3148,6 +3238,11 @@ function approvedCheck(name, [id, ...more]) {
     process.exit(1);
   }
   const r = pressed.rec ?? (last && !expired(last) ? stillYes(w, id, last) : last);
+  // #1454: the PR watch withdrew it, its PR having ended: no answer is coming, so it does not go back into the thread.
+  if (r?.kind === 'withdrawn') {
+    process.stdout.write(`NOT APPROVED: ${id} was withdrawn at ${r.at}: ${r.why}. Do not do the step, and do not put ${id} back in waiting_on_owner\n`);
+    process.exit(1);
+  }
   const recent = r && !expired(r);
   const ok = recent && r.decision === 'allow' && r.by === 'owner';
   if (recent && r.decision === 'deny') {
@@ -3646,6 +3741,7 @@ try {
   if (o['rule-set'] !== undefined) ruleSet(o['rule-set'], positionals);
   if (o.pending) pendingList();
   if (o['missed-done'] !== undefined) missedDone(o['missed-done'], positionals);
+  if (o.withdraw !== undefined) withdraw(o.withdraw, positionals);
   if (o.fresh !== undefined) await freshWith({ CWD, D, fail, firstLine, handoffLine, lastLiveIds, liveOf, logNumbers, o, pendingOf, reopenAt, runningTasks, SELF, splitNotes, startArgs, threadText, turnEnded, WORKER_SH, writeAll })(o.fresh);
   if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);

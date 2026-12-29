@@ -10,9 +10,12 @@
 // UNREAD_MS, a wake that failed, or a ready PR whose checks went red after the worker reported done. The state per
 // worker is D/pr-watch.json, so a re-armed watch sends no event twice; a merged or closed PR is polled no more and
 // leaves one line in D/pr-care.jsonl (time from red to green, pushes, reruns, escalations, threads), for rule 7.
+// #1454: each read that finds it merged or closed also withdraws the worker's open [อนุมัติ] merge question about it
+// (worker.mjs --withdraw) and tells the worker, so nobody is asked to merge it a second time.
 // Ideas borrowed, no code: Claude Code's /ship and /pr-steward (https://code.claude.com/docs/en/ship-command).
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { appendFileSync, mkdirSync, renameSync } from 'node:fs';
 import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
 import { boxOf, messages, send, unread } from '../../../../scripts/lib/inbox.mjs';
@@ -54,7 +57,7 @@ comments(last:30){nodes{databaseId url body author{login} authorAssociation}}
 reviews(last:30){nodes{databaseId url body state author{login} authorAssociation}}}}}}`;
 
 // One line of quoted GitHub text: credentials dropped (redact.mjs), control and bidi characters out, cut short.
-const quoteText = (s, max = 400) => {
+export const quoteText = (s, max = 400) => {
   const t = clean(String(s ?? '').replace(MARK, '')).replace(/[\u0000-\u001f\u007f​-‏‪-‮⁦-⁩]+/g, ' ').replace(/\s+/g, ' ').trim();
   return t.length > max ? `${t.slice(0, max)}…` : t;
 };
@@ -108,6 +111,19 @@ export async function readAs(account, repo, branch, cwd) {
   if (r.err) throw new Error(firstLine(r).replaceAll(token, '<token>'));
   return JSON.parse(r.stdout);
 }
+
+// #1454: worker.mjs --withdraw, with the watch's own environment, as broker.mjs runs --nudge: { gone, why }, the questions it
+// withdrew ([{ id, what, at, msg }]) or said stale ([{ id, what, stale, msg }]; `msg`: its message to the worker) and, when
+// one had to stay or the run failed, why. That run tells the worker and the master itself: it outlives a --once watch.
+const WORKER_JS = fileURLToPath(new URL('../worker.mjs', import.meta.url));
+const runWithdraw = (name, pr, how, repo) =>
+  new Promise((res) => execFile(process.execPath, [WORKER_JS, '--withdraw', name, String(pr), how, repo], { encoding: 'utf8', timeout: 60_000, maxBuffer: 1_000_000 }, (err, stdout, stderr) => {
+    let gone = [];
+    try {
+      gone = JSON.parse(stdout);
+    } catch {} // a run that failed before its answer: `why` says so
+    res({ gone, why: err ? String(stderr).trim().split('\n')[0] || (err.killed ? 'ran past 60 s' : `exit ${err.code}`) : '' });
+  }));
 
 // The PR as the watch compares it, from gh's GraphQL answer; null when the branch has no PR. Throws on a shape it
 // cannot read, which the watch reports as a failed read, never as "no PR". `head` (owner/name): only a PR from that repo
@@ -243,8 +259,9 @@ function load(file, out, t) {
 // The watcher: `prLines()` runs one pass when its time has come and returns [key, line] pairs for the master (a failed
 // read, an event its worker did not read, red checks after done: an event that reached its worker costs nothing). `gh(repo,
 // branch)` returns gh's GraphQL answer or throws; `ghAs(account, repo, branch, D)` the same read as a broker.json
-// prAccounts account; `mine(w)` picks the workers this watch looks after (all by default); `wake(name)` returns { code, out } from worker.mjs --nudge.
-export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], bots = [], mine: isMine = () => true, now = Date.now, everyMs = 180_000, pushed = pushedTree }) {
+// prAccounts account; `mine(w)` picks the workers this watch looks after (all by default); `wake(name)` returns { code, out } from worker.mjs --nudge;
+// `withdraw(name, pr, 'merged' | 'closed', repo)` is runWithdraw.
+export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], bots = [], mine: isMine = () => true, now = Date.now, everyMs = 180_000, pushed = pushedTree, withdraw = runWithdraw }) {
   let at = 0;
   let mine; // the owners, read once per watch
   const file = join(D, PR_STATE);
@@ -303,13 +320,27 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
           out.push([`pr-owners-failed:${t}`, `the PR watch could not read the account gh is signed in as (${String(err.message).split('\n')[0].slice(0, 160)}): PR replies wait for the owner's yes until it can; check gh auth status`]);
         }
       }
+      // #1454: on every read of a PR no longer open, so a question that could not leave, or was asked since, goes at the next.
+      const how = snap.state === 'OPEN' ? '' : String(snap.state).toLowerCase();
+      const { gone, why } = how ? await withdraw(w.name, snap.number, how, p.repo) : { gone: [] };
+      for (const q of gone) {
+        if (q.stale) out.push([`pr-stale:${w.name}:${q.id}`, `${snap.url} is ${how}, and ${w.name} still asks to merge it (${q.id}): the question asks for more than the merge, so it stays in the pane; ${w.name} was told in its inbox to reword or drop it`]);
+        else out.push([`pr-withdrawn:${w.name}:${q.id}:${q.at}`, `${w.name}'s merge question left the pane, withdrawn, not answered: ${snap.url} is ${how} already; ${w.name} was told in its inbox`]);
+      }
+      // Said once a day, as a failed read is: an ended PR is read again every tenth pass.
+      const stuck = `withdraw ${w.name} ${p.repo}#${snap.number}`;
+      if (why) {
+        if (!failed(stuck, true, out, t)) out.push([`pr-withdraw-failed:${w.name}:${snap.number}:${t}`, `${snap.url} is ${how}, but ${w.name}'s merge question about it could not be withdrawn and may still show in the pane (${quoteText(why, 300)}): do not press it; the watch tries again at each read of that PR and says this once a day`]);
+      } else if (how && before[FAILED]?.[stuck] !== undefined) failed(stuck, false, out, t);
+      // The worker's message, sent by --withdraw itself: held for the wake below, as an event of this pass is.
+      const toldId = gone.findLast((q) => q.msg)?.msg;
       // Under the state file's lock: two watches never send one event twice.
       const { redAt } = withLock(file, () => {
         const all = load(file, out, t);
         const r = step(all[w.name], snap, { repo: p.repo, branch: p.branch, now: t, owners: who });
         const next = { ...r.next, readAt: t };
         if (next.done) next.local = p.head;
-        let m = null;
+        let m = toldId ? { id: toldId } : null;
         if (r.lines.length) m = send(D, w.name, { from: FROM, text: r.lines.join('\n') });
         // Held with the event itself, so a watch that ends before the wake loses nothing. A newer event is waited for
         // anew, on the older one's clock, and woken for at once.

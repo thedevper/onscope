@@ -371,6 +371,26 @@ test('thread --done leaves an item open when its check counts failures; an hones
   assert.deepEqual(lines, Object.entries(cases).map(([check, box], i) => `- [${box}] item ${i} | ${check}`));
 });
 
+test('#1454: thread --waiting-was writes nothing when the open questions changed since they were read', () => {
+  const { ok, map, data } = setup();
+  ok(['init', 'shop-demo']);
+  const text = () => readFileSync(join(data, 'domains', 'shop-demo', 'threads', 'bots.md'), 'utf8');
+  const write = (...a) => ['thread', 'shop-demo', 'bots', '--session', 'sess-t', ...a];
+  ok(write('--waiting', 'a? [1 | 2]', '--waiting', 'b? [1 | 2]'));
+  const before = text();
+  const r = map(write('--waiting-was', 'a? [1 | 2]', '--waiting', ''));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /waiting_on_owner changed meanwhile.*Nothing was written/);
+  assert.equal(text(), before);
+  // Alone it guards nothing: refused, never ignored.
+  const alone = map(write('--waiting-was', 'a? [1 | 2] ;; b? [1 | 2]', '--next', 'go on'));
+  assert.notEqual(alone.status, 0);
+  assert.match(alone.stderr, /--waiting-was goes with --waiting/);
+  assert.equal(text(), before);
+  ok(write('--waiting-was', 'a? [1 | 2] ;; b? [1 | 2]', '--waiting', 'b? [1 | 2]'));
+  assert.match(text(), /^waiting_on_owner: b\? \[1 \| 2\]$/m);
+});
+
 // #685: an [อนุมัติ] question a worker took out of its thread left no trace, so worker.mjs --pending lost it unrecorded.
 test('thread --waiting keeps each [อนุมัติ] question a write takes out in dropped-asks.jsonl, with when it was asked', () => {
   const { ok, map, data } = setup();

@@ -18,7 +18,7 @@ import { isGate, isReview, MARKS, oneMark, typedChoice } from '../../../mods/lib
 const MANY = ['folder', 'alias', 'waiting', 'decision', 'blocker', 'park', 'note', 'done'];
 // The flags that change a thread's content: only its owner writes them (a --note is anyone's).
 const EDITS = ['title', 'destination', 'check', 'next', 'blocker', 'decision', 'park', 'status', 'waiting', 'nodes', 'done'];
-const ONE = ['kind', 'session', 'title', 'destination', 'next', 'check', 'status', 'nodes', 'from', 'domain', 'thread', 'cwd', 'items'];
+const ONE = ['kind', 'session', 'title', 'destination', 'next', 'check', 'status', 'nodes', 'from', 'domain', 'thread', 'cwd', 'items', 'waiting-was'];
 const parsed = (() => {
   try {
     return parseArgs({
@@ -324,6 +324,7 @@ const cmds = {
       // button per choice (owner 2026-11-03: four questions came with no choices, so the owner had to type).
       // A "question" with no words before its brackets (`[]`, 2026-11-03: a worker cleared with it) asks
       // nothing: it is dropped, so `--waiting "[]"` clears like `--waiting ""`.
+      if (o['waiting-was'] !== undefined && o.waiting === undefined) fail('--waiting-was goes with --waiting: it guards that write and does nothing alone. Nothing was written.');
       const qs = (o.waiting ?? []).map((q) => oneMark(S.oneLine(q, 1200).replaceAll(';;', ';'))).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(MARKS, '').trim());
       const bare = qs.find((q) => !/\[[^\]]*\]\s*$/.test(q));
       if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with its choices in brackets, [choice 1 | choice 2]; a question is at most 200 characters and each choice at most 60 (or [] for an open question with none). Nothing was written.`);
@@ -346,6 +347,8 @@ const cmds = {
       const raw = (k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(/^---\n([\s\S]*?)\n---/.exec(t.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))?.[1] ?? '')?.[1].trim() ?? '';
       let dropRows = '';
       if (o.waiting !== undefined) {
+        // #1454: a script that takes one question out read the others first; one written since would be lost with its write.
+        if (o['waiting-was'] !== undefined && raw('waiting_on_owner') !== o['waiting-was'].trim()) fail(`thread ${name}: waiting_on_owner changed meanwhile: read it again. Nothing was written.`);
         const was = raw('waiting_on_owner').split(' ;; ');
         const open = raw('waiting_set').replace(/^null$/, '');
         const at = new Date().toISOString();
@@ -660,7 +663,7 @@ function roduOnPath() {
 // before anything runs, never dropped ('park onscope "<text>"' saved 'onscope' as the idea and lost the text,
 // 2026-11-17); search, asked and answer take any number of words or ids. An option another command takes is
 // refused too, never ignored ('thread <name> --domain <domain>' read the name as the domain, #360).
-const THREAD_OPTS = ['session', ...EDITS, 'note', 'take'];
+const THREAD_OPTS = ['session', ...EDITS, 'waiting-was', 'note', 'take'];
 const FORMS = {
   domains: [0, 'domains', []],
   init: [1, 'init <domain> [--kind tech|non-tech] [--folder <path>] [--alias <name>]', ['kind', 'folder', 'alias']],
@@ -688,6 +691,7 @@ const HELP = {
   check: '"<text>"  the Check line (⏳, ✅ or ⚠️ with the gap)',
   status: 'in-progress|waiting|done|parked',
   waiting: '"<question> [choice 1 | choice 2]"  one per open question, all of them in each call (it replaces the open ones); "" clears them',
+  'waiting-was': '"<waiting_on_owner as read>"  with --waiting: write nothing when the thread\'s line is another by now (for scripts)',
   decision: '"<text>"  appended to Decisions (may repeat)',
   blocker: '"<text>"  replaces Blockers (may repeat)',
   park: '"<idea>"  appended to the thread\'s Parked (may repeat)',

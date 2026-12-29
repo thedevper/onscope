@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { AS_WORKER, NO_THREAD, PUSH_Q, approvals, gitIn, map, run, setup, threadFile, workers } from './lib/worker-fixture.mjs';
 
@@ -246,4 +247,70 @@ test('#1122 an APPROVED of another id beside a mention of this one is no read; a
   const f = join(s.cfg, 'projects', '-example-app-worktree', `${w.session}.jsonl`);
   writeFileSync(f, readFileSync(f, 'utf8').trimEnd());
   assert.match(run(s, ['--pending']).stdout, READ(id));
+});
+
+// #1454: takeOut reads the questions, then map.mjs writes the rest back: one the worker's thread got in between was lost.
+// A preload adds it as map.mjs starts, before its lock, so every run has the bad order.
+const NEW_Q = 'which colour? [red | blue]';
+function writtenMeanwhile(s, times = 1) {
+  const file = join(s.home, 'meanwhile.mjs');
+  const left = join(s.home, 'meanwhile-left');
+  writeFileSync(left, String(times));
+  writeFileSync(file, `import { readFileSync, writeFileSync } from 'node:fs';
+const n = Number(readFileSync(${JSON.stringify(left)}, 'utf8'));
+if (/map\\.mjs$/.test(process.argv[1] ?? '') && process.argv[2] === 'thread' && n > 0) {
+  writeFileSync(${JSON.stringify(left)}, String(n - 1));
+  const f = ${JSON.stringify(threadFile(s, 'refund'))};
+  writeFileSync(f, readFileSync(f, 'utf8').replace(/^waiting_on_owner: .*$/m, (l) => l + ' ;; ' + n + ' ' + ${JSON.stringify(NEW_Q)}).replace(/^waiting_stamps: .*$/m, (l) => l + ' ;; ' + new Date().toISOString()));
+}
+`);
+  return { NODE_OPTIONS: `--import=${pathToFileURL(file).href}` };
+}
+const waitingOf = (s) => /^waiting_on_owner: (.*)$/m.exec(readFileSync(threadFile(s, 'refund'), 'utf8'))[1];
+
+test('#1454: a question written while another is taken out is never lost, by --approved and by --withdraw', () => {
+  {
+    const { s, id } = allowed();
+    map(s, ['init', 'shop-demo']);
+    const read = run(s, ['--approved', 'refund', id], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: workers(s)[0].session, ...writtenMeanwhile(s) });
+    assert.match(read.stdout, /^APPROVED /, read.stderr);
+    assert.equal(waitingOf(s), `1 ${NEW_Q}`);
+  }
+  const ask = '[อนุมัติ] merge PR #7 into main? [merge | not yet]';
+  for (const [times, code, left] of [[1, 0, `1 ${NEW_Q}`], [3, 1, `${ask} ;; 3 ${NEW_Q} ;; 2 ${NEW_Q} ;; 1 ${NEW_Q}`]]) {
+    const { s } = allowed();
+    map(s, ['init', 'shop-demo']);
+    writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(PUSH_Q, ask));
+    const r = run(s, ['--withdraw', 'refund', '7', 'merged', 'acme/app'], writtenMeanwhile(s, times));
+    assert.equal(r.code, code, r.stderr);
+    assert.equal(waitingOf(s), left, 'changed at each of the three tries: the question stays, and nothing is lost');
+    assert.equal(/"kind":"withdrawn"/.test(readFileSync(join(s.data, 'approvals.jsonl'), 'utf8')), code === 0);
+  }
+});
+
+test('#1454: a question the worker took out by itself meanwhile is no failure, and nothing is recorded', () => {
+  const { s } = allowed();
+  map(s, ['init', 'shop-demo']);
+  writeFileSync(join(s.data, 'approvals.jsonl'), '');
+  const ask = '[อนุมัติ] merge PR #7 into main? [merge | not yet]';
+  writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(PUSH_Q, ask));
+  const file = join(s.home, 'gone.mjs');
+  writeFileSync(file, `import { readFileSync, writeFileSync } from 'node:fs';
+const f = ${JSON.stringify(threadFile(s, 'refund'))};
+if (/map\\.mjs$/.test(process.argv[1] ?? '')) writeFileSync(f, readFileSync(f, 'utf8').replace(/^waiting_on_owner: .*$/m, 'waiting_on_owner: null'));
+`);
+  const r = run(s, ['--withdraw', 'refund', '7', 'merged', 'acme/app'], { NODE_OPTIONS: `--import=${pathToFileURL(file).href}` });
+  assert.deepEqual([r.code, r.stdout, r.stderr], [0, '[]\n', '']);
+  assert.equal(readFileSync(join(s.data, 'approvals.jsonl'), 'utf8'), '');
+});
+
+test("#1454: the master's own --ask of that merge, in no thread, is withdrawn too", () => {
+  const s = setup();
+  approvals(s);
+  const ask = run(s, ['--ask', 'refund', '[อนุมัติ] merge PR #7 into main?', 'merge', 'not yet']);
+  assert.equal(ask.code, 0, ask.stderr);
+  assert.match(run(s, ['--pending']).stdout, /merge PR #7/);
+  const r = run(s, ['--withdraw', 'refund', '7', 'closed', 'acme/app']);
+  assert.equal(JSON.parse(r.stdout).length, 1, r.stderr);
+  assert.doesNotMatch(run(s, ['--pending']).stdout, /merge PR #7/);
 });

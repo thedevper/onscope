@@ -29,6 +29,14 @@ as yours.
 - Something could not be read. A failed read never counts as a yes.
 - The yes was never given a go for an earlier version, so nothing shows which change it was for.
 
+## The question goes away by itself
+
+When the pull request was already merged or closed somewhere else, its merge question leaves the pane within a few minutes (up to about
+30 for one asked after the pull request ended), and the master says so in one line. It is recorded as withdrawn, never as your yes. This holds only for a plain merge question you
+have not answered, such as "merge PR #12 into main (deploys to live)"; one that asks for anything more stays, and so do your other
+questions. For a merge question that stays, the master and the worker are told once that its pull request has ended, so the
+worker rewords or drops it.
+
 ## To change your mind
 
 Say so in the master's chat before the merge runs. Once the go is recorded, the master must put it on hold for your stop to count.
