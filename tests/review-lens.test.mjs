@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { interpDelete } from '../scripts/delete-match.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
@@ -185,7 +186,7 @@ const samplesRule = () => read('agents/review-lens.md').split('\n').find((l) => 
 test('the lens never lets a shell parse a sample and runs probes inside the throwaway copy', () => {
   const l = samplesRule();
   assert.ok(l, 'the lens has the samples-are-data paragraph');
-  assert.match(l, /write a file only with `node -e` inside the throwaway copy \(a sample file from `JSON\.stringify` of data, a mutation as `readFileSync`, a replace and `writeFileSync` of the copy's source\), or not at all/);
+  assert.match(l, /write a file only inside the throwaway copy, with `node -e` \(a sample file from `JSON\.stringify` of data, a mutation as `readFileSync`, a replace and `writeFileSync` of the copy's source\) or the one `cat` form below, or not at all/);
   assert.match(l, /a raw `'` ends the shell quote/);
   // 2026-12-20: guard inputs run through guard-probe.mjs (#1212), which spawns the hook with the sample on stdin, not by hand.
   assert.match(l, /guard-probe\.mjs <guard script> \[--class <name>\]` on the `lens-copy\.mjs` copy and quote its `guards <class> …` lines in `Runs:`; a crashed run \(exit 2\) is `unchecked` with its reason/);
@@ -195,6 +196,37 @@ test('the lens never lets a shell parse a sample and runs probes inside the thro
   // PR #1084 reworded this paragraph and lost these; a trim keeps them.
   assert.match(l, /\(on 2026-12-01 a lens wrote samples with a here-document closed by `EOF`; one sample held its own `EOF` line, so the outer one closed early and the lines after it ran as commands in the session's folder and deleted it\)/);
   assert.match(l, /; none runs in the session's folder\./);
+});
+
+// #1457: in 14 days the delete guard refused 91 commands (88 still are), most of them probes of the lens: a delete in a
+// probe's own cleanup, in a sample or in a line of a written file. The lens runs no recursive delete, and writes a probe that names one with the form guard-inputs.md shows. That form is run here:
+// both guards that read it pass it, the shell keeps a sample's own EOF line as text, and each part of it is needed.
+test('the lens runs no recursive delete and writes a probe that names one as a file, in a form that holds', () => {
+  const l = samplesRule();
+  assert.match(l, /\*\*No probe, and no file it writes, runs a recursive delete \(#1457\):\*\* a probe cleans nothing up \(`--remove` takes the whole copy\), and one that needs a folder gone moves it aside with `renameSync`\./);
+  assert.match(l, /`cat` with the quoted here-document the guard-inputs file shows, in a Bash call of its own, and run it with `node <file>` in the next call/);
+  const form = /```sh\n(cat > '<copy>\/probe\.mjs' <<'LENS_<suffix>'\n<the probe, its samples as JS strings>\nLENS_<suffix>)\n```/.exec(guardInputs())?.[1];
+  assert.ok(form, 'guard-inputs.md shows the form');
+  // The words that hold the form up, and the one exception to a cd first.
+  assert.match(guardInputs(), /`cat` only, the delimiter quoted and made of the copy's own random suffix \(`LENS_k18EEz` for the copy `onscope-lens\.k18EEz`\), so no sample can hold that line and end the text early, and nothing after the closing line\./);
+  assert.match(guardInputs(), /has no `cd`, the one command that does not start with `cd <copy> &&`: .* Then run it in the next Bash call: `cd <copy> && node probe\.mjs`\./);
+  assert.match(l, /\(the `cat` form alone has no `cd`: it names the copy's path\)/);
+  const dir = tempDir();
+  const probe = "const s = [\"rm -rf /tmp/example $HOME\", `cat > x <<'EOF'\nEOF\necho ESCAPED`, 'fs.rmSync(d, { recursive: true })'];\nconsole.log(JSON.stringify(s));";
+  const fill = (delimiter) => form.replace('<copy>', () => dir).replaceAll('LENS_<suffix>', delimiter).replace('<the probe, its samples as JS strings>', () => probe);
+  const cmd = fill('LENS_k18EEz');
+  const home = tempDir();
+  const heredoc = (command) => spawnSync(process.execPath, [join(ROOT, 'scripts/heredoc-guard.mjs')], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: home } }).stdout;
+  assert.equal(interpDelete(cmd), undefined);
+  assert.equal(heredoc(cmd), '');
+  const wrote = spawnSync('bash', ['-c', cmd], { encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: home } });
+  assert.deepEqual([wrote.status, wrote.stdout, wrote.stderr], [0, '', ''], 'nothing of the text ran');
+  assert.equal(readFileSync(join(dir, 'probe.mjs'), 'utf8'), `${probe}\n`);
+  assert.equal(JSON.parse(spawnSync(process.execPath, ['probe.mjs'], { cwd: dir, encoding: 'utf8' }).stdout).length, 3);
+  // The same text in node -e or fed to node is refused, and so is the form with a delimiter a sample holds.
+  assert.match(interpDelete(`node -e '${probe.replaceAll("'", '\\x27')}'`)?.deny ?? '', /deletes a folder tree/);
+  assert.match(interpDelete(cmd.replace(/^cat > '[^']*'/, 'node'))?.deny ?? '', /deletes a folder tree/);
+  assert.match(heredoc(fill('EOF')), /"permissionDecision":"deny"/);
 });
 
 // lens-trim (2026-12-11): the lens is short principles; domain items live in references/lens-<domain>.md beside

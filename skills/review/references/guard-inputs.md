@@ -14,7 +14,14 @@ cd <copy> && node --input-type=module -e 'import { readFileSync } from "node:fs"
 - A guard function: replace `<fn>` with its exported name.
 - A hook: drop the import and pass no module; in place of the call, spawn the hook's entry as `hooks/hooks.json` lists it, so an `sh -c` prefilter before node runs too: `spawnSync(command, args, { input: c === "tool-input" ? i : JSON.stringify({ tool_name: "Bash", tool_input: { command: i } }), cwd: process.cwd(), env: { ...process.env, CLAUDE_PLUGIN_ROOT: process.cwd(), HOME: <a folder in the copy>, CLAUDE_CONFIG_DIR: <another> }, encoding: "utf8" })` from `node:child_process`, with `${CLAUDE_PLUGIN_ROOT}` in `args` replaced by `process.cwd()`, and print its `status`, `stdout` and `stderr` (a hook may deny through JSON on stdout with status 0). The sample stays in `input`, never in `args`; never `shell: true`.
 - A regex: `new RegExp(<source>).test(i)` in the same loop.
-- Inputs of your own go in the same loop as JS strings, with made-up paths such as `/tmp/example`. The limit of the single-quoted program: it cannot hold a raw `'`, which would end the shell quote, so each `'` is written `\x27` (a JS escape the shell leaves alone); anything longer goes in a JSON file the program reads, written by node, never by a shell.
+- Inputs of your own go in the same loop as JS strings, with made-up paths such as `/tmp/example`. The limit of the single-quoted program: it cannot hold a raw `'`, which would end the shell quote, so each `'` is written `\x27` (a JS escape the shell leaves alone); anything longer goes in a JSON file the program reads, written by node, or in a probe file as below.
+- **A probe whose samples name a delete (#1457)** is refused as a `node -e` program, by onscope's own delete guard. Write it as a file in the copy, the one exception to the ban above: `cat` only, the delimiter quoted and made of the copy's own random suffix (`LENS_k18EEz` for the copy `onscope-lens.k18EEz`), so no sample can hold that line and end the text early, and nothing after the closing line. It names the copy's path and has no `cd`, the one command that does not start with `cd <copy> &&`: Claude Code asks before a line that changes folder and redirects output. Then run it in the next Bash call: `cd <copy> && node probe.mjs`.
+
+```sh
+cat > '<copy>/probe.mjs' <<'LENS_<suffix>'
+<the probe, its samples as JS strings>
+LENS_<suffix>
+```
 
 - To run every sample below against a guard hook script in one go: `node skills/review/scripts/guard-probe.mjs <guard script> [--class <name>...] [--cwd <copy>]` (reads this file's JSON block, spawns the guard as a hook from node, no shell; one `guards <class> <run>/<listed>` line per class, exit 1 when a `refuse` sample is let through; `mask` samples and the classes with no sample are still yours to run).
 
