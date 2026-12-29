@@ -22,6 +22,19 @@ test('a stop takes an early ship yes back; the go-ahead itself and a plain messa
   assert.equal(takesShipBack('stop invoice', { ...at, own: true }), true);
 });
 
+test('#1201: a freeze takes an early ship yes back, and one that is over does not', () => {
+  const at = { name: 'refund', pr: 12, workers: ['refund', 'invoice'] };
+  for (const t of [
+    'code freeze', 'freeze merges', 'Code freeze!', 'freeze all the merges please', 'main is frozen', 'main is still frozen', 'code freeze แล้ว', 'the header is blue now. code freeze from now',
+    'the code freeze is not over', 'the code freeze is over at 17:00', 'the code freeze is over; new code freeze now', 'พรุ่งนี้เลิก code freeze', 'code freeze for invoice', 'merge freeze, #13 too',
+    'ship refund when done, code freeze tomorrow', 'ship refund once the code freeze is over', 'code freeze. ship refund when done',
+  ]) for (const own of [false, true]) assert.equal(takesShipBack(t, { ...at, own }), true, t);
+  for (const t of [
+    'unfreeze', 'unfreeze merges', 'the code freeze is over', 'the code freeze has been lifted', 'code freeze จบแล้ว', 'the code freeze is over, ship refund', 'ok, code freeze ended. ship PR #12',
+    'fix the screen that freezes', 'the freezer list shows wrong counts', 'ship the freezer page', 'freeze the first column of the table',
+  ]) for (const own of [false, true]) assert.equal(takesShipBack(t, { ...at, own }), false, t);
+});
+
 test('what the owner typed as an answer is read as their words, a pressed label with its question', () => {
   const [, row] = pressRows('invoice (a-1): which color?', 'stop, do not ship refund', { labels: ['blue', 'red'] });
   assert.deepEqual(saidByOwner(row), [{ text: 'stop, do not ship refund', at: row.timestamp, to: 'invoice (a-1): which color?', first: 'blue' }]);

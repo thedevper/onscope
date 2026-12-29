@@ -3,7 +3,7 @@
 // ship yes given earlier, and what in a finished diff that yes did not name. worker.mjs
 // reads and writes the files (docs/formats.md, "Ship or hold").
 import { NT, foldQuotes } from '../../../../scripts/lib/not-words.mjs';
-import { choiceLabel, GO, SHIP, sameRepo, sameTask, STOP_EN, STOP_TH } from './approve.mjs';
+import { choiceLabel, GO, isFreeze, SHIP, sameRepo, sameTask, STOP_EN, STOP_TH } from './approve.mjs';
 import { RELAY_MS } from './approvals.mjs';
 import { globsOf, ownsMatcher } from './globs.mjs';
 
@@ -179,6 +179,8 @@ export function shipOrder(said, { rows, shown, reply = '' }) {
 export function takesShipBack(said, { name, pr, workers = [], own = false, beside = false }) {
   const text = foldQuotes(String(said));
   if (goAhead(text, name)) return false;
+  // #1201: a freeze is for every worker, whichever it names, and is read in the whole text: another clause may bound its end.
+  if (isFreeze(text)) return true;
   const mine = (t) => isAbout(t, { name, pr });
   const theirs = (t) => !mine(t) && !EVERY.test(t) && (workers.some((w) => w !== name && names(t, w)) || (pr !== undefined && prsIn(t).length > 0));
   const about = own || mine(text);

@@ -151,7 +151,11 @@ function land(name) {
   }
   process.stdout.write(`${name}'s merge is ${merged.slice(0, 12)} on ${ref}, with the change of the reviewed head ${go.head.slice(0, 12)}; ${main} is at ${ref}\n${note}`);
   // #1327: merged, so the ship questions about that branch are over. Any other of its name stays open, and so does one held since the merge.
-  const left = setReady((tasks) => landTask(tasks, { repoPath: w.repoPath, github: originOf(w.repoPath), branch: go.branch ?? w.branch, pr: go.pr, at: go.at, merged: when })).filter((x) => sameTask(x, seenAt(w)));
+  // #1201: a hold set since the go and before a merge the guard did not see (`when`) goes with it, and is said.
+  let wasHeld;
+  const isHeld = (x) => sameTask(x, seenAt(w, { pr: go.pr })) && ((x.own ?? []).includes(go.branch ?? w.branch) || (go.pr !== undefined && x.ready?.pr === go.pr)) && Date.parse(x.heldAt) >= Date.parse(go.at) && Date.parse(x.heldAt) < Date.parse(when);
+  const left = setReady((tasks) => landTask((wasHeld = tasks.filter(isHeld), tasks), { repoPath: w.repoPath, github: originOf(w.repoPath), branch: go.branch ?? w.branch, pr: go.pr, at: go.at, merged: when })).filter((x) => sameTask(x, seenAt(w)));
+  if (wasHeld.length) process.stdout.write(`it was on hold when it was merged, out of the guard's sight: ${wasHeld.map((x) => `${x.id} ("${plain(x.line || 'held')}", held ${x.heldAt})`).join(', ')}: tell the owner\n`);
   if (left.length) process.stdout.write(`still open under its name, for work not merged: ${left.map((x) => `${x.id} ("${plain(x.line || 'held')}")`).join(', ')}\n`);
   process.stdout.write(jobsDone(w, `merged as ${merged.slice(0, 12)}`, go.at));
   for (const step of ['--reported', '--end']) {

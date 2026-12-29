@@ -2297,6 +2297,14 @@ const startOf = (w) => ({
   domain: (typeof w.thread === 'string' && frontmatter(threadText(w.thread)).domain) || /^\*\*Domain:\*\* (.+)$/m.exec(quiet(() => readFileSync(w.brief, 'utf8'), ''))?.[1].trim(),
   type: /^(feat|fix|hotfix|release|chore)\//.exec(w.branch ?? '')?.[1],
 });
+// What takes the PR of row `r` up again: the worker of its name that runs on the PR's branch (`wake`: what it is told), else a start. One on
+// another branch has its own task (#1201), and a start waits until it has ended. The branch is the one checked out, else the one it started on.
+function takeUp(r, sid, repoPath, wake, kept) {
+  const w = (readRegistry().workers ?? []).find((x) => x.name === r.worker && x.repoPath === repoPath);
+  const on = w && seenAt(w).branches.at(-1);
+  if (w && on === r.branch) return wake;
+  return `${w ? `${plain(r.worker)} runs on another branch (${plain(on ?? 'unknown')}): once it has ended, ` : ''}${shipStart(r, sid, repoPath, kept)}`;
+}
 // The line that starts the worker of a held PR again: the start must stand, so its model is one today's proposal lets it run on.
 // A row that kept no start, or one no line can be made of, is started by hand from what the row says.
 function shipStart(r, sid, repoPath, kept = 'kept at --ship') {
@@ -2567,7 +2575,6 @@ function jobsAtEnd(w, removed) {
 }
 // --teammates: the PRs that wait on a teammate, oldest first. Merged or closed ones leave the list; a failed read keeps its row.
 function teammatesList() {
-  const workers = readRegistry().workers ?? [];
   const sid = process.env.CLAUDE_CODE_SESSION_ID;
   const merged = [];
   const { lines, gone } = teammateView(teammateRows(D).filter(askShown), {
@@ -2577,7 +2584,7 @@ function teammatesList() {
       return p;
     },
     clean: plain,
-    start: (r) => (workers.some((w) => w.name === r.worker && w.repoPath === r.repoPath) ? `${plain(r.worker)} runs: --wake it to take origin/${plain(r.base)} in, run its checks and push` : shipStart(r, sid, r.repoPath, 'kept at --teammates')),
+    start: (r) => takeUp(r, sid, r.repoPath, `${plain(r.worker)} runs: --wake it to take origin/${plain(r.base)} in, run its checks and push`, 'kept at --teammates'),
   });
   if (gone.length) setTeammateRows(D, (rows) => rows.filter((x) => !gone.some((g) => samePr(g, x) && g.at === x.at)));
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on a teammate\n');
@@ -2674,8 +2681,7 @@ function shipOrdered() {
       why = `READ FAILED (${firstWords(err)}): run --ship again`;
     }
     if (why) return left.push(`${tag}: ${why}`), [];
-    const start = (readRegistry().workers ?? []).some((w) => w.name === r.worker && w.repoPath === x.repoPath) ? `it runs: --wake it to take origin/${plain(r.base)} in, run its checks, push and report the head`
-      : shipStart(r, sid, x.repoPath);
+    const start = takeUp(r, sid, x.repoPath, `it runs: --wake it to take origin/${plain(r.base)} in, run its checks, push and report the head`);
     const step = `${tag} of ${plain(r.repo)}, branch ${plain(r.branch)}: ${start}\n   A diff changed since ${r.head.slice(0, 12)} is reviewed again (same-change.mjs), then --go ${r.worker} <reviewed head> --deploys ${SHIP}, and --land ${r.worker} once merged`;
     recordApproval(D, rec);
     return [step];
@@ -3688,6 +3694,7 @@ try {
         }
       } else roleText = fittedRoleBrief(fitRoles(w.repoPath, w.owns));
       const field = (re) => re.exec(old)?.[1]?.trim();
+      const branch = field(/Work on branch (?!your )(\S+?)[,.]?(?=\s|$)/); // a dot inside it is the branch's own (#1201)
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
         name: w.name, ...briefMaster(w.master), inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(w.repoPath), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, newer: newerOrders(w.name), skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
@@ -3695,9 +3702,9 @@ try {
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
-        branch: field(/Work on branch (?!your )(\S+?)[,. ]/) ?? 'your current branch',
+        branch: branch ?? 'your current branch',
       };
-      fill.rootCause = rootCauseLine(field(/Work on branch (?!your )(\S+?)[,. ]/) ?? w.branch);
+      fill.rootCause = rootCauseLine(branch ?? w.branch);
       fill.git = gitLine(fill.branch);
       fill.handoff = handoffLine(fill.domain, w.thread);
       fill.restart = restartLine(w.kind);
@@ -4378,7 +4385,7 @@ function briefFor(where, kind, refuse = fail) {
 // and an adoption fail without it (an adoption leaves the master's own session out by it).
 function recordedMaster() {
   const file = masterRecordFile();
-  const what = o.bind ? `--bind ${o.bind} --adopt ${o.adopt}` : o.approve !== undefined ? `--approve ${o.approve}` : o.name;
+  const what = o.bind ? `--bind ${o.bind} --adopt ${o.adopt}` : o.approve !== undefined ? `--approve ${o.approve}` : o.ship ? '--ship' : o['rule-set'] !== undefined ? '--rule-set' : o.name ?? 'the same command';
   let recorded;
   try {
     recorded = readJson(file)?.sessionId;

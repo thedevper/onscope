@@ -24,7 +24,8 @@ export const RISKY_ROWS = [
   {
     row: 'approvals', says: ['matches, dedupes or relays the owner'],
     words: /\bapprovals? (?:check|judge|gate|switch|rule|record|flow)s?\b|\b(?:match|dedupe|relay)\w*\b[^.;]{0,40}\b(?:answers?|approvals?)\b/i,
-    files: [named('approv\\w*|judge|broker|push-grant|kill-grant')],
+    // go, land and ship carry or spend the owner's merge yes (#1201): by path, as their names are ordinary words.
+    files: [named('approv\\w*|judge|broker|push-grant|kill-grant'), /(?:^|\/)master\/scripts\/lib\/(?:go|land|ship)\.mjs$/],
   },
   {
     row: 'guards', says: ['allows or blocks a merge, push'],
@@ -59,7 +60,7 @@ export const RISKY_ROWS = [
   {
     row: 'processes', says: ['spawns, waits on or kills processes'],
     words: /\b(?:spawn|kill)(?:s|ed|ing)?\b[^.;]{0,30}\bprocess(?:es)?\b|\borphan(?:ed)? process/i,
-    files: [named('kill|spawn|proc|heavy-slot|subprocess|child[-_]process|process[-_](?:start|spawn|runner|manager)|start[-_]process|daemon')],
+    files: [named('kill|spawn|proc|heavy-slot|subprocess|child[-_]process|process[-_](?:start|spawn|runner|manager)|start[-_]process|daemon'), /(?:^|\/)master\/scripts\/lib\/fresh\.mjs$/],
   },
   {
     row: 'lock', says: ['lock'],

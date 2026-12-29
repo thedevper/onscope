@@ -364,10 +364,12 @@ const FROZEN = '(?:merg(?:e|es|ing)|deploy(?:s|ment|ments|ing)?|releas(?:e|es|in
 const FREEZE = new RegExp(String.raw`(?<![\w-])(?:${FROZEN}[\s-]+freeze|freeze\s+(?:(?:all|any|every|the|our|on)\s+)*${FROZEN}|${FROZEN}\s+(?:is|are|stays?)\s+(?:(?:now|still)\s+)?frozen)(?![\w-])|^\s*(?:freeze|frozen)[\s.!]*$`, 'i');
 const FREEZE_OVER = new RegExp(String.raw`(?<=^|[.,;!\n])[ \t]*(?:(?:ok|okay|so|and|now)[ \t,]+)*(?:(?:the|our|this)\s+)?${FROZEN}[\s-]+freeze(?:\s+(?:(?:is|has|has been)\s+)?(?:now\s+)?(?:over|lifted|ended|finished)|\s*(?:จบ|ปลด|หมด|เลิก)\s*แล้ว)(?=\s*(?:$|[.,;!\n]))`, 'gi');
 const MAY_BOUND = /\b(?:once|when|whenever|while|until|till|after|before|if|unless|will|would|may|might|should|can|could|soon|then|by)\b|ถ้า|หาก|เมื่อ|พอ|จน|หลัง|ก่อน|ค่อย|เดี๋ยว|จะ|อาจ|คง|ตอน/i;
-export const isStop = (text) => {
+// Read by the stop of an early ship yes too (ship.mjs).
+export const isFreeze = (text) => {
   const t = foldQuotes(text);
-  return STOP.test(t) || (FREEZE.test(t) && (MAY_BOUND.test(t) || NOT_NOW.test(t) || FREEZE.test(t.replace(FREEZE_OVER, ' ; '))));
+  return FREEZE.test(t) && (MAY_BOUND.test(t) || NOT_NOW.test(t) || FREEZE.test(t.replace(FREEZE_OVER, ' ; ')));
 };
+export const isStop = (text) => STOP.test(foldQuotes(text)) || isFreeze(text);
 // #1135: when a merge yes lapses, as ms, if its question names a window: a range ("05:00-12:00", "05:00 ถึง 12:00")
 // ends at its end, "until"/"ถึง"/"ก่อน" a time at that time, "at"/"ตอน"/"เวลา" a time an hour after it. Times are the
 // master's local time (as the owner reads the pane), HH:MM only; the day is a YYYY-MM-DD before the time, else a weekday

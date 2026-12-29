@@ -25,6 +25,20 @@ test('--rebrief rewrites a running worker’s brief from the current template an
   assert.notEqual(run(s, ['--rebrief', 'nobody']).code, 0);
 });
 
+test('#1201: --rebrief keeps a branch with a dot in its name', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const file = workers(s)[0].brief;
+  const plain = readFileSync(file, 'utf8');
+  for (const [said, branch] of [['fix/v0.5.3-notes,', 'fix/v0.5.3-notes'], ['fix/notes.', 'fix/notes'], ['fix/a,b.c', 'fix/a,b.c']]) {
+    writeFileSync(file, plain.replace(/Work on branch \S+/, `Work on branch ${said}`));
+    assert.equal(run(s, ['--rebrief', 'refund']).code, 0);
+    const now = readFileSync(file, 'utf8');
+    assert.ok(now.includes(`Work on branch ${branch}, created`), /Work on branch \S+/.exec(now)[0]);
+    assert.ok(now.includes(`branch (${branch}), your first step`));
+  }
+});
+
 test('--who prints a worker’s current session name by its id, after a resume renamed it', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);

@@ -32,6 +32,15 @@ test('a riskiest row is proposed from the destination or from an owned code file
   }
 });
 
+test('#1201: the master files that carry a go, a ship yes or a worker\'s end are risky, a file of that name elsewhere is not', () => {
+  for (const [file, row] of [['go', 'approvals'], ['land', 'approvals'], ['ship', 'approvals'], ['fresh', 'processes']]) {
+    const owns = `skills/master/scripts/lib/${file}.mjs`;
+    const p = proposeTier({ owns, destination: 'a tidier message' });
+    assert.deepEqual([p.tier, p.risky, p.reasons], ['opus', true, [`${row}: owns ${owns}`]]);
+  }
+  for (const owns of ['cmd/go/main.ts', 'src/lib/go.mjs', 'src/land.ts', 'skills/master/scripts/lib/teammate.mjs']) assert.equal(tier({ owns }), 'sonnet', owns);
+});
+
 // #1335: --owns and --shares are split by spaces and commas, as worker.mjs reads them elsewhere.
 test('a space or comma separated list is read file by file', () => {
   const risky = 'scripts/kill-guard.mjs';

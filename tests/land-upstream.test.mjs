@@ -269,3 +269,32 @@ test('--land ends nothing when a later commit deletes a file of the change', () 
   const m = moved({ change, later: (d) => rmSync(join(d, 'app.txt')) });
   refuses(m, /later commit.*app\.txt.*feat: later/);
 });
+
+test('#1201: --land says that a PR held after its go was merged, when the guard did not see the merge', () => {
+  // `others`: more held rows; `stay`: the ids still open after the merge.
+  const held = (heldAt, others = () => [], stay = []) => {
+    const m = merged({ spent: false });
+    const row = { id: 's-1', at: heldAt, heldAt, line: '', repoPath: m.s.repo, names: ['refund'], branches: ['feat/refund'], prs: [], own: ['feat/refund'] };
+    writeFileSync(join(m.s.data, 'ready.json'), JSON.stringify({ version: 1, written: new Date().toISOString(), tasks: [row, ...others(row)] }));
+    // The merge is dated by whole seconds: well after the hold.
+    const go = JSON.parse(readFileSync(join(m.s.data, 'approvals.jsonl'), 'utf8').trim());
+    writeFileSync(join(m.s.data, 'approvals.jsonl'), `${JSON.stringify({ ...go, at: new Date(Date.now() - 60_000).toISOString() })}\n`);
+    const reg = join(m.s.data, 'workers.json');
+    const all = JSON.parse(readFileSync(reg, 'utf8'));
+    all.workers[0].started = new Date(Date.now() - 120_000).toISOString();
+    writeFileSync(reg, JSON.stringify(all));
+    const r = run(m.s, ['--land', 'refund']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(join(m.s.data, 'ready.json'), 'utf8')).tasks.map((x) => x.id), stay);
+    return /^it was on hold when.*$/m.exec(r.stdout)?.[0] ?? '';
+  };
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  assert.match(held(ago(30_000)), /it was on hold when it was merged.*s-1.*tell the owner/);
+  assert.equal(held(ago(90_000)), '');
+  // A hold set after the merge was not on it.
+  assert.equal(held(ago(-60_000), undefined, ['s-1']), '');
+  // Another task's hold is not this merge's: the same name's on another branch, and the same branch name's in another repo.
+  const line = held(ago(30_000), (row) => [{ ...row, id: 's-2', branches: ['fix/refund'], own: ['fix/refund'] }, { ...row, id: 's-3', repoPath: '/tmp/example' }], ['s-2', 's-3']);
+  assert.match(line, /s-1/);
+  assert.doesNotMatch(line, /s-[23]/);
+});

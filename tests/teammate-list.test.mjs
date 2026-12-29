@@ -163,3 +163,37 @@ test('a shared code file is told by function, a list file by entry; the master r
   assert.match(brief('messages/*.json CHANGELOG.md'), /keep both sides' entries\.$/);
   assert.match(readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8'), /different functions of one file/);
 });
+
+test('#1201: a worker of the same name on another branch is not told to take the base in for this PR', () => {
+  const t = world();
+  t.gh();
+  t.sh(['--teammate', 'refund']);
+  t.sh(['--repo', t.s.repo, '--name', 'refund', '--type', 'fix', ...NO_THREAD]);
+  // A kept worktree opens on the branch it was left on: the new task's own branch is made in it.
+  t.git(t.tree, 'switch', '-qc', 'fix/refund');
+  const other = t.sh(['--teammates']).stdout;
+  assert.doesNotMatch(other, /--wake it/);
+  assert.match(other, /refund runs on another branch \(fix\/refund\): once it has ended, start it again: node .*--name=refund/);
+  // --ship says the same of a held PR.
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const [parked] = t.rows();
+  writeFileSync(join(t.s.data, 'ready.json'), JSON.stringify({ version: 1, written: at, tasks: [{ id: 's-1', at, heldAt: at, line: '', repoPath: t.s.repo, github: GH, names: ['refund'], branches: ['feat/refund'], prs: [12], own: ['feat/refund'], ready: { ...parked, at, head: 'a'.repeat(40) } }] }));
+  mkdirSync(join(t.s.cfg, 'projects', '-desk'), { recursive: true });
+  const order = () => writeFileSync(join(t.s.cfg, 'projects', '-desk', 'master-sid.jsonl'), `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'ship refund' }, origin: { kind: 'human' }, promptSource: 'typed', timestamp: new Date().toISOString() })}\n`);
+  order();
+  assert.match(t.sh(['--ship']).stdout, /branch feat\/refund: refund runs on another branch \(fix\/refund\): once it has ended, start it again: node /);
+  // On the PR's own branch it is that worker.
+  t.git(t.tree, 'switch', '-q', 'feat/refund');
+  assert.match(t.sh(['--teammates']).stdout, /refund runs: --wake it to take origin\/main in/);
+  order();
+  assert.match(t.sh(['--ship']).stdout, /branch feat\/refund: it runs: --wake it to take origin\/main in/);
+});
+
+test('#1201: a command of the master with no recorded session names itself in the refusal', () => {
+  const s = setup({ master: false });
+  for (const args of [['--ship'], ['--rule-set', s.repo, '{}']]) {
+    const r = run(s, args);
+    assert.equal(r.code, 1, r.stdout);
+    assert.match(r.stderr, new RegExp(`then run this again for ${args[0]}`));
+  }
+});
