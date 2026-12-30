@@ -1,11 +1,11 @@
 ---
 name: root-cause
-description: Use only for a bug that resisted - a first fix failed, it cannot be reproduced, or it is a flake whose cause is not found. Not the first step of an ordinary bug. บั๊กที่แก้แล้วไม่หาย, ทำซ้ำไม่ได้, หรือเทสต์พังบ้างไม่พังบ้างที่ยังหาสาเหตุไม่เจอ.
+description: Use first for any flaky failure - a test or bug that fails now and then, a race, a timing bug - even when the cause looks clear from reading. Also for a bug that resisted - a first fix failed, or it cannot be reproduced. Not the first step of an ordinary reproducible bug. เทสต์พังบ้างไม่พังบ้าง, บั๊กที่เกิดเป็นบางครั้ง, race, ปัญหาจังหวะเวลา, บั๊กที่แก้แล้วไม่หาย, ทำซ้ำไม่ได้.
 ---
 
 # root-cause
 
-For a bug that resisted: a first fix failed, it cannot be reproduced, or it is a flake with no found cause. Change no more code until something that ran shows the cause.
+For a flaky failure (fails now and then, a race, a timing bug), even when the cause looks clear from reading, and for a bug that resisted: a first fix failed, or it cannot be reproduced. Change no code until something that ran shows the cause.
 
 ## 1. Loop and hypotheses
 - One command that shows the symptom red with the same verdict each run (a flake: a pinned, high rate). Every probe and the fix run on it.
@@ -29,6 +29,7 @@ A retry, a longer timeout or sleep, a looser assertion, a skip or rerunning unti
 
 ## 4. Fix
 - First a regression test that fails on the current code for the confirmed reason; if it passes, it does not test the cause. For a guard or filter, one case per shape of the input (`${CLAUDE_PLUGIN_ROOT}/skills/review/references/guard-inputs.md`). No seam a test can reach: report that, never bend the test.
+- For a flake, the test you leave behind forces the bad order itself on every run, never one that waits for luck.
 - Smallest change that removes the cause; the loop and the related suite pass; `grep -rn 'DEBUG-<tag>'` finds nothing.
 - **Link the escape** (once the cause is shown): find the commit that brought in the faulty line (`git log -S '<text>' -- <file>`, or `git blame -L <n>,<n> HEAD -- <file>` before the fix is committed) and its PR (`gh pr list --state merged --search <sha> --json number`), then log the miss: `echo '[{"check":"<the check that should have caught it, else other>","finding":"<the bug in one line>","outcome":"missed","cause":{"repo":"<repo>","pr":<n>,"sha":"<sha>","depth":<0-2>}}]' | node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" add --depth <that PR's review depth, else 1>`. Leave out what you could not find. Skip when that change got no review (no PR, an installed library) or the miss is already logged.
 - Report symptom, cause (file:line, or `unproven` with the next probe), the probe's output, the fix, and the test failing before and passing after.

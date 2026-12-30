@@ -517,12 +517,12 @@ test('a start reads the registry under the settings lock, so a worker registered
 });
 
 // #1413: brief.md filled the fix/hotfix first step with any branch, so a feat worker was told "On a `fix/` or `hotfix/`
-// branch (feat/x)". Only those two branch types get that line, at a start and a rebrief. The skill is for a bug that
-// resisted, on every branch: never the first step, never every bug (evals/root-cause-vs-none-2).
-test('the brief sends only a resisting bug to root-cause, and states the proof of a fix on a fix/ or hotfix/ branch', () => {
+// branch (feat/x)". Only those two branch types get that line, at a start and a rebrief. On every branch the skill comes
+// first for a flaky failure, and otherwise only for a bug that resisted, never for every bug (evals/root-cause-vs-none-2).
+test('the brief sends a flaky failure and a resisting bug to root-cause, and states the proof of a fix on a fix/ or hotfix/ branch', () => {
   const s = fx.setup();
   const proof = /show the cause with something that ran before the fix, and a test that fails before it/;
-  const resists = /a bug that resists \(a first fix failed, it cannot be reproduced, or it is a flake whose cause is not found\) goes through `onscope:root-cause`/i;
+  const resists = /a flaky failure \(a test or bug that fails now and then, a race, a timing bug\) goes through `onscope:root-cause` before any edit, even when the cause looks clear from reading; so does a bug that resists \(a first fix failed, or it cannot be reproduced\), but not an ordinary reproducible bug/i;
   const every = /first step before any edit|any bug or failing test goes through/i;
   for (const type of ['feat', 'fix', 'hotfix']) {
     const name = `rc-${type}`;
@@ -633,4 +633,16 @@ test('a rebriefed brief says which master messages win over the start\'s Destina
   mkdirSync(box);
   assert.match(line.exec(rebrief())?.[0] ?? '', /^\*\*Newer orders \(#1432\):\*\* Could not be read, .*moved\.jsonl \(.*Ask the master/);
   assert.match(told, points);
+});
+
+// A narrower description (#1452) left a flaky test to be fixed from reading the code: no probe ran and the test left
+// behind waited for luck. The description is all the model sees when it picks a skill.
+test('the root-cause skill names a flaky failure as a first step, and its test forces the bad order', () => {
+  const skill = readFileSync(join(ROOT, 'skills/root-cause/SKILL.md'), 'utf8');
+  const description = skill.match(/^description: (.*)$/m)[1];
+  assert.match(description, /^Use first for any flaky failure - a test or bug that fails now and then, a race, a timing bug - even when the cause looks clear from reading/);
+  assert.match(description, /a first fix failed, or it cannot be reproduced\. Not the first step of an ordinary reproducible bug\./);
+  assert.match(description, /เทสต์พังบ้างไม่พังบ้าง/);
+  assert.match(skill, /^For a flaky failure .* even when the cause looks clear from reading/m);
+  assert.match(skill, /forces the bad order itself on every run, never one that waits for luck/);
 });

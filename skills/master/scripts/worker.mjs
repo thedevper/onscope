@@ -246,8 +246,8 @@ const handoffLine = (domain, thread, sid = '"${CLAUDE_CODE_SESSION_ID}"', next =
 // brief.md's {{restart}}: a background worker asks for a fresh restart; an adopted one, the owner's own open session that
 // --fresh never restarts, carries on (#1136).
 const restartLine = (kind) => (kind === 'adopted' ? "then go on: you are the owner's own open session, which the master never restarts fresh: carry on; Claude Code compacts your context itself (the owner may also type /compact in your session)" : '`--report` `restart me fresh` (the whole report, or its end after `;`): the master starts you again under your name on that handoff (a resume would carry the whole context over)');
-// brief.md's {{rootCause}}: only a bug that resisted loads the skill; a fix/ or hotfix/ branch also states the proof a fix owes (#1413).
-const RESISTS = 'a bug that resists (a first fix failed, it cannot be reproduced, or it is a flake whose cause is not found) goes through `onscope:root-cause`';
+// brief.md's {{rootCause}}: a flaky failure or a bug that resisted loads the skill, never an ordinary bug; a fix/ or hotfix/ branch also states the proof a fix owes (#1413).
+const RESISTS = 'a flaky failure (a test or bug that fails now and then, a race, a timing bug) goes through `onscope:root-cause` before any edit, even when the cause looks clear from reading; so does a bug that resists (a first fix failed, or it cannot be reproduced), but not an ordinary reproducible bug';
 const rootCauseLine = (branch) => (/^(fix|hotfix)\//.test(branch ?? '') ? `**On a \`fix/\` or \`hotfix/\` branch (${branch}), show the cause with something that ran before the fix, and a test that fails before it**; ${RESISTS}.` : `${RESISTS[0].toUpperCase()}${RESISTS.slice(1)}.`);
 const CHECKS_LINE = `node ${WORKER_SH} --checks`; // brief.md's {{checks}} (#821)
 const CONTEXT_LINE = `node ${WORKER_SH} --context "\${CLAUDE_CODE_SESSION_ID}"`; // brief.md's {{context}} (#964)
