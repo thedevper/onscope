@@ -1,6 +1,6 @@
 // Which Go modules a branch touches (#1416): those holding a changed file and those in the repo that depend on them,
-// through any number of steps. Whatever cannot be told answers "check everything"; a git read that fails throws, so it
-// is never read as "nothing changed".
+// through any number of steps. A document outside every module is left out and named (#1465). Whatever else cannot be
+// told answers "check everything"; a git read that fails throws, so it is never read as "nothing changed".
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -10,6 +10,10 @@ import { pickBase } from './base.mjs';
 const read = (f) => { try { return readFileSync(f, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return ''; throw e; } };
 const real = (p) => { try { return realpathSync.native(p); } catch { return p; } };
 const moduleName = (text) => /^module\s+"?([^\s"]+)"?/m.exec(text)?.[1];
+
+// What no build or test is taken to read: Markdown, and the requirements the dev skill writes. A test's data folder and
+// any other text file (a golden file, vendor/modules.txt, requirements.txt) are not documents.
+const isDocument = (f) => (/\.(?:md|markdown)$/i.test(f) || /(?:^|\/)qa\/requirements\//.test(f)) && !/(?:^|\/)(?:testdata|fixtures|__fixtures__)\//i.test(f);
 
 // The merge base to compare with; throws when it cannot be read (no such ref, no git, a shallow clone).
 export function changedBase(root, base) {
@@ -34,7 +38,7 @@ function otherGoWork(root, dirs, top) {
 }
 
 // dirs: the repo's Go module folders from root ('.' for a go.mod at the root). files: every file of the repo, from root.
-// -> { ref, all: <why> } to check everything, or { ref, covered: Set of dirs }.
+// -> { ref, all: <why> } to check everything, or { ref, covered: Set of dirs, leftOut: the documents not counted }.
 export function touchedModules(root, base, dirs, files) {
   const picked = changedBase(root, base);
   try {
@@ -72,15 +76,22 @@ function narrow(root, { ref, mergeBase }, dirs, files) {
   }
 
   const touched = new Set();
+  const leftOut = new Set();
   for (const path of changed) {
-    if (!path.startsWith(prefix)) return all(`${path} is outside the root`);
+    if (!path.startsWith(prefix)) {
+      if (!isDocument(path)) return all(`${path} is outside the root`);
+      leftOut.add(path);
+      continue;
+    }
     const f = path.slice(prefix.length);
     // A module added, removed or renamed changes who imports what.
     if (posix.basename(f) === 'go.mod') {
       const was = spawnSync('git', ['show', `${mergeBase}:${path}`], { cwd: root, encoding: 'utf8' });
       if (was.status !== 0 || moduleName(was.stdout) !== moduleName(read(join(root, f)))) return all(`${f} was added, removed or renamed`);
     }
-    const d = owner(f);
+    // With a root module every document outside the others is its own: it may be embedded or read by its tests.
+    const d = owner(f) ?? (isDocument(f) && dirs.includes('.') ? '.' : null);
+    if (d === null && isDocument(f)) { leftOut.add(f); continue; }
     if (d === null) return all(`${f} is outside every module`);
     touched.add(d);
   }
@@ -115,5 +126,5 @@ function narrow(root, { ref, mergeBase }, dirs, files) {
     grew = false;
     for (const [d, on] of uses) if (!touched.has(d) && [...on].some((x) => touched.has(x))) { touched.add(d); grew = true; }
   }
-  return { ref, covered: touched };
+  return { ref, covered: touched, leftOut: [...leftOut].sort() };
 }

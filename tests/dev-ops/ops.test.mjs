@@ -412,7 +412,8 @@ test('a check leaves the module as it was: providers go to a temp dir, a lock fi
   assert.ok(calls().includes('terraform init -backend=false -input=false -no-color'), calls().join('\n'));
   // docker/Dockerfile built from the repo top: its own folder fails as the context, the root passes.
   const build = out.checks.find((c) => c.check === 'docker build');
-  assert.deepEqual([build.status, build.note], ['pass', 'context .']);
+  assert.equal(build.status, 'pass');
+  assert.match(build.note, /^failed with context needs-root \(COPY failed: file not found in build context\), passed with context \.$/);
 });
 
 test('onscope reads the role file: the skill, the rules, a blocking done-check on changed files, seven review questions', () => {
@@ -446,4 +447,129 @@ test('the skill: short, names the production and money gate, and every reference
   }
   for (const f of ['LICENSE', 'CREDITS.md', 'README.md']) assert.ok(existsSync(join(PLUGIN, f)), f);
   assert.equal(JSON.parse(readFileSync(join(PLUGIN, '.claude-plugin', 'plugin.json'), 'utf8')).name, 'dev-ops');
+});
+
+// A docker stand-in that builds only from a context listed in GOOD, and logs each build's arguments.
+function pickyDocker() {
+  const { bin, calls } = fakes([]);
+  writeFileSync(join(bin, 'docker'), `#!/bin/sh
+echo "docker $*" >> "${join(bin, 'calls.log')}"
+[ "$1" = build ] || exit 0
+for last; do :; done
+for c in $GOOD; do [ "$c" = "$last" ] && exit 0; done
+echo "COPY failed from $last: /lib: not found"
+exit 1
+`);
+  chmodSync(join(bin, 'docker'), 0o755);
+  return { bin, builds: () => calls().filter((l) => l.startsWith('docker build')).map((l) => l.split(' ').at(-1)) };
+}
+
+const NESTED = {
+  'services/api/server/Dockerfile': 'FROM scratch\nCOPY --from=build /out /out\nCOPY server/ server/\nCOPY ["lib/a*.ts", "lib/"]\n',
+  'services/api/server/main.ts': '1\n', 'services/api/lib/a.ts': '1\n', 'services/api/notes.ts': '1\n', 'other.sh': 'echo\n',
+};
+
+test('docker build tries each folder from the Dockerfile up to the root, nearest first, and a failure lists them (#1442)', () => {
+  const { bin, builds } = pickyDocker();
+  const root = repo(NESTED);
+  let r = ops(root, ['check', '--trusted'], { bin, env: { GOOD: 'services/api' } });
+  let build = r.out.checks.find((c) => c.check === 'docker build');
+  assert.equal(build.status, 'pass');
+  assert.equal(build.note, 'failed with context services/api/server (COPY failed from services/api/server: /lib: not found), passed with context services/api');
+  assert.deepEqual(builds(), ['services/api/server', 'services/api']);
+
+  const none = pickyDocker();
+  r = ops(root, ['check', '--trusted'], { bin: none.bin });
+  build = r.out.checks.find((c) => c.check === 'docker build');
+  assert.equal(r.code, 1);
+  assert.equal(build.status, 'fail');
+  assert.equal(build.note, 'contexts tried: services/api/server, services/api, services, .');
+  for (const c of ['services/api/server', 'services/api', 'services', '.']) assert.ok(build.output.includes(`from ${c}:`), build.output);
+
+  // --root inside the repo: nothing above it is ever a context.
+  const inner = pickyDocker();
+  ops(root, ['check', '--trusted', '--root', 'services/api'], { bin: inner.bin });
+  assert.deepEqual(inner.builds(), ['server', '.']);
+});
+
+test('--changed selects a build when a file the context above the Dockerfile copies changed (#1442)', () => {
+  const run = (change) => {
+    const { bin, builds } = pickyDocker();
+    const root = repo(NESTED);
+    g(root, 'init', '-q', '-b', 'main');
+    g(root, 'add', '.');
+    g(root, 'commit', '-qm', 'base');
+    g(root, 'switch', '-qc', 'feat/x');
+    change(root);
+    const r = ops(root, ['check', '--changed', '--trusted'], { bin, env: { GOOD: 'services/api' } });
+    return { built: builds().length > 0, r };
+  };
+  assert.ok(run((d) => writeFileSync(join(d, 'services/api/lib/a.ts'), '2\n')).built, 'a copied file outside the Dockerfile folder');
+  assert.ok(run((d) => rmSync(join(d, 'services/api/lib/a.ts'))).built, 'a deleted copy source');
+  assert.ok(run((d) => { g(d, 'rm', '-q', 'services/api/lib/a.ts'); g(d, 'commit', '-qm', 'gone'); }).built, 'a committed delete of a copy source');
+  assert.ok(run((d) => writeFileSync(join(d, 'services/api/.dockerignore'), 'lib\n')).built, 'the context\'s .dockerignore');
+  assert.ok(!run((d) => writeFileSync(join(d, 'services/api/notes.ts'), '2\n')).built, 'a file the image does not copy');
+  assert.ok(!run((d) => writeFileSync(join(d, 'other.sh'), 'echo 2\n')).built, 'a file outside the context');
+});
+
+test('--changed still builds a Dockerfile in a folder whose name starts with "-"', () => {
+  const { bin, builds } = pickyDocker();
+  const root = repo({ '-x/Dockerfile': 'FROM scratch\n', '-x/a': '1\n' });
+  g(root, 'init', '-q', '-b', 'main');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'base');
+  g(root, 'switch', '-qc', 'feat/x');
+  writeFileSync(join(root, '-x/a'), '2\n');
+  ops(root, ['check', '--changed', '--trusted'], { bin, env: { GOOD: './-x' } });
+  assert.deepEqual(builds(), ['./-x']);
+});
+
+test('--changed: a COPY source moved away, or one with [ ] in its name, selects the build', () => {
+  const run = (files, change) => {
+    const { bin, builds } = pickyDocker();
+    const root = repo(files);
+    g(root, 'init', '-q', '-b', 'main');
+    g(root, 'add', '.');
+    g(root, 'commit', '-qm', 'base');
+    g(root, 'switch', '-qc', 'feat/x');
+    change(root);
+    const r = ops(root, ['check', '--changed', '--trusted'], { bin, env: { GOOD: 'api' } });
+    assert.equal(r.code, 0, r.stderr || JSON.stringify(r.out));
+    return builds().length > 0;
+  };
+  const moved = { 'api/server/Dockerfile': 'FROM scratch\nCOPY server/ s/\nCOPY lib/a.ts lib/\n', 'api/lib/a.ts': 'export const a = 1;\n' };
+  assert.ok(run(moved, (d) => g(d, 'mv', 'api/lib/a.ts', 'api/b.ts')), 'moved away');
+  for (const name of ['[id]', '[user-id]']) {
+    const files = { 'api/server/Dockerfile': `FROM scratch\nCOPY server/ s/\nCOPY ["app/${name}/", "./x/"]\n`, [`api/app/${name}/p.ts`]: '1\n' };
+    assert.ok(run(files, (d) => writeFileSync(join(d, `api/app/${name}/p.ts`), '2\n')), name);
+  }
+  const range = { 'api/server/Dockerfile': 'FROM scratch\nCOPY server/ s/\nCOPY lib/v[0-9].ts lib/\n', 'api/lib/v1.ts': '1\n' };
+  assert.ok(run(range, (d) => writeFileSync(join(d, 'api/lib/v1.ts'), '2\n')), 'a character class still matches');
+});
+
+test('a build that times out is not tried again in the folders above', () => {
+  const { bin, calls } = fakes([]);
+  writeFileSync(join(bin, 'docker'), `#!/bin/sh\necho "docker $*" >> "${join(bin, 'calls.log')}"\n[ "$1" = build ] && exec /bin/sleep 20\nexit 0\n`);
+  chmodSync(join(bin, 'docker'), 0o755);
+  const r = ops(repo({ 'a/b/Dockerfile': 'FROM scratch\n' }), ['check', '--trusted'], { bin, env: { OPS_TIMEOUT_SECONDS: '1' } });
+  assert.equal(r.code, 1, r.stderr);
+  assert.equal(calls().filter((l) => l.startsWith('docker build')).length, 1, calls().join('\n'));
+});
+
+test('--changed: ** in a COPY source matches any depth, none included', () => {
+  const files = {
+    'api/server/Dockerfile': 'FROM scratch\nCOPY server/ s/\nCOPY --parents lib/**/*.ts ./\n',
+    'api/lib/a.ts': '1\n', 'api/lib/x/a.ts': '1\n', 'api/lib/x/y/a.ts': '1\n', 'api/other/a.ts': '1\n',
+  };
+  for (const [file, selected] of [['api/lib/a.ts', true], ['api/lib/x/a.ts', true], ['api/lib/x/y/a.ts', true], ['api/other/a.ts', false]]) {
+    const { bin, builds } = pickyDocker();
+    const root = repo(files);
+    g(root, 'init', '-q', '-b', 'main');
+    g(root, 'add', '.');
+    g(root, 'commit', '-qm', 'base');
+    g(root, 'switch', '-qc', 'feat/x');
+    writeFileSync(join(root, file), '2\n');
+    ops(root, ['check', '--changed', '--trusted'], { bin, env: { GOOD: 'api' } });
+    assert.equal(builds().length > 0, selected, file);
+  }
 });

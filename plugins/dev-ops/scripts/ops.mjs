@@ -13,7 +13,7 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { pickBase } from './lib/base.mjs';
@@ -60,7 +60,7 @@ function changedFiles(root, base) {
   if (base.startsWith('-')) throw new Error(`--base ${base}: a branch or commit, not an option`);
   const mb = git(root, ['merge-base', 'HEAD', base]);
   if (mb.status !== 0) throw new Error(`--changed: cannot find where HEAD left ${base}: ${mb.stderr.trim() || 'no common commit'}`);
-  const diff = git(root, ['diff', '--relative', '--name-only', '-z', mb.stdout.trim()]);
+  const diff = git(root, ['diff', '--relative', '--name-only', '--no-renames', '-z', mb.stdout.trim()]);
   const extra = git(root, ['ls-files', '-o', '--exclude-standard', '-z']);
   if (diff.status !== 0 || extra.status !== 0) throw new Error(`--changed: git diff failed: ${(diff.stderr || extra.stderr).trim()}`);
   const all = new Set([...diff.stdout.split('\0'), ...extra.stdout.split('\0')].filter(Boolean));
@@ -160,13 +160,63 @@ function exec(cmd, args, cwd, env, timeout = 5 * 60_000) {
   if (cap > 0) timeout = Math.min(timeout, cap);
   const r = spawnSync(cmd, args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 32 * 1024 * 1024 });
   const output = tail(`${r.stdout ?? ''}\n${r.stderr ?? ''}`);
-  if (r.error) return { ok: false, output: `${cmd}: ${r.error.code === 'ETIMEDOUT' ? `timed out after ${timeout / 1000}s` : r.error.message}` };
+  if (r.error) return { ok: false, stop: true, output: `${cmd}: ${r.error.code === 'ETIMEDOUT' ? `timed out after ${timeout / 1000}s` : r.error.message}` };
   return { ok: r.status === 0, output };
 }
 
+// A Dockerfile's folder, then each folder above it up to the root ('.'), nearest first: where its context may be.
+const upFrom = (dir) => (dir === '.' ? ['.'] : [dir, ...upFrom(posix.dirname(dir))]);
+
+// The local sources of a Dockerfile's COPY and ADD lines. One from a stage, a URL, a heredoc or a variable is left out.
+export function copySources(text) {
+  const out = [];
+  for (const [, rest] of text.replace(/^[ \t]*#.*(?:\r?\n|$)/gm, '').replace(/\\[ \t]*\r?\n/g, ' ').matchAll(/^[ \t]*(?:COPY|ADD)[ \t]+(.+?)[ \t\r]*$/gim)) {
+    const flags = /^(?:--\S+\s+)*/.exec(rest)[0];
+    if (/--from=/.test(flags)) continue;
+    let words = rest.slice(flags.length).split(/\s+/);
+    if (rest.slice(flags.length).startsWith('[')) {
+      try { words = JSON.parse(rest.slice(flags.length)); } catch { continue; }
+    }
+    out.push(...words.slice(0, -1).filter((w) => typeof w === 'string' && !/\$|^<<|:\/\/|^git@/.test(w)));
+  }
+  return out;
+}
+
+// A test for "path is this COPY source (or inside it) when ctx is the context"; null when the source leaves the context.
+function sourceIn(ctx, source) {
+  const rel = posix.normalize(source.replace(/^\/+/, '') || '.').replace(/\/$/, '');
+  if (rel === '..' || rel.startsWith('../')) return null;
+  const target = posix.join(ctx, rel);
+  if (target === '.') return () => true;
+  // **/ is any depth, none included; a ** left over is anything. Both are set aside first: what stands for them holds ? and *.
+  const regex = (s) => new RegExp(`^${s.replace(/\*\*\//g, '\0').replace(/\*\*/g, '\x01').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\0/g, '(?:.*/)?').replace(/\x01/g, '.*')}(?:/|$)`);
+  // [ ] may be part of a folder's name (app/[id]/) or a character class (v[0-9].ts): either reading selects the build.
+  const literal = regex(target.replace(/[.+^${}()|[\]\\]/g, '\\$&'));
+  let ranged = null;
+  try { ranged = regex(target.replace(/[.+^${}()|\\]/g, '\\$&')); } catch { /* [user-id] is no valid range: a name only */ }
+  return (path) => literal.test(path) || Boolean(ranged?.test(path));
+}
+
+// Whether a changed file reaches what a Dockerfile builds. Any file in its own folder does. For a context above it,
+// taken as the nearest folder holding the most of its COPY and ADD sources: a file one of those copies, or the
+// context's .dockerignore. paths: every file of the repo, and the changed ones (a deleted source still counts).
+function builtFrom(root, dockerfile, paths, changed) {
+  // A path from a "-" folder arrives as ./-x (safe); git and the changed list name it -x.
+  const file = posix.normalize(dockerfile);
+  const own = posix.dirname(file);
+  if (changed.some((f) => own === '.' || f.startsWith(`${own}/`))) return true;
+  const sources = copySources(head(root, file));
+  let best = { ctx: own, hits: [] };
+  for (const ctx of upFrom(own)) {
+    const hits = sources.map((s) => sourceIn(ctx, s)).filter((is) => is && paths.some(is));
+    if (hits.length > best.hits.length) best = { ctx, hits };
+  }
+  return best.ctx !== own && changed.some((f) => f === posix.join(best.ctx, '.dockerignore') || best.hits.some((is) => is(f)));
+}
+
 // The targets a branch's changed files reach: a file to lint when it changed, a folder (a Terraform module, a Helm
-// chart, a Dockerfile's build context) when any file inside it changed.
-function reached(found, changedList) {
+// chart) when any file inside it changed, a Dockerfile to build as builtFrom says.
+function reached(root, found, changedList, listed) {
   const files = new Set(changedList.map(safe));
   const inside = (dir) => [...files].some((f) => dir === '.' || f.startsWith(`${dir}/`));
   // Each key keeps the files that changed, except the folders and the lock below.
@@ -175,7 +225,7 @@ function reached(found, changedList) {
     ...out,
     // The lock is checked when it changed or a workflow or local action it covers did.
     actionsLock: files.has(LOCK) || out.workflows.length || [...files].some((f) => f.startsWith('.github/actions/')) ? found.actionsLock : [],
-    builds: found.dockerfiles.filter((f) => inside(dirname(f))),
+    builds: found.dockerfiles.filter((f) => builtFrom(root, f, [...listed, ...changedList], changedList)),
     terraform: found.terraform.filter(inside),
     helm: found.helm.filter(inside),
   };
@@ -195,7 +245,7 @@ function check(root, { trusted = false, env: given = process.env, changed } = {}
   // With --changed only a changed file is read: reached() drops the rest anyway.
   const toRead = changedList && new Set(changedList.map(safe));
   const all = detect(listed.filter((f) => !links.has(f)), (f) => (!toRead || toRead.has(f) ? head(root, f) : ''));
-  const found = changed ? reached(all, changedList) : all;
+  const found = changed ? reached(root, all, changedList, listed) : all;
   const results = [];
   const add = (check, tool, target, r, note) => results.push({ check, tool, target, status: r.ok ? 'pass' : 'fail', note, output: r.ok ? undefined : r.output });
   const skip = (check, tool, target, note) => results.push({ check, tool, target, status: 'skipped', note });
@@ -248,14 +298,23 @@ function check(root, { trusted = false, env: given = process.env, changed } = {}
   if (builds.length) {
     const why = !trusted ? UNTRUSTED : !docker ? 'docker is not installed' : exec('docker', ['info'], root, env, 30_000).ok ? '' : 'the docker daemon is not running';
     if (why) skip('docker build', 'docker', name(builds), why);
-    // No tag and no push: a check that it builds, nothing more. The context is the Dockerfile's own folder; when that
-    // fails, the repo root, since many repos keep docker/Dockerfile and build from the top.
+    // No tag and no push: a check that it builds, nothing more. No file says which folder is the context, so each is
+    // tried from the Dockerfile's own up to the root, nearest first (docker/Dockerfile built from the top, a service
+    // built from the folder that also holds its shared code).
     else for (const f of builds) {
-      const build = (ctx) => exec('docker', ['build', '--quiet', '-f', f, ctx], root, env, 15 * 60_000);
-      let ctx = dirname(f);
-      let r = build(ctx);
-      if (!r.ok && ctx !== '.') { const top = build('.'); if (top.ok) [ctx, r] = ['.', top]; }
-      add('docker build', 'docker', f, r, `context ${ctx}`);
+      const tried = [];
+      for (const ctx of upFrom(posix.dirname(f))) {
+        const r = exec('docker', ['build', '--quiet', '-f', f, ctx], root, env, 15 * 60_000);
+        tried.push({ ctx, ...r });
+        // A build that did not run or timed out says nothing about the context.
+        if (r.ok || r.stop) break;
+      }
+      const last = tried.at(-1);
+      // A pass in a folder above still says what failed first: the nearer context may be the one the repo builds with.
+      const why = (t) => `failed with context ${t.ctx} (${tail(t.output, 1)})`;
+      if (tried.length === 1) add('docker build', 'docker', f, last, `context ${last.ctx}`);
+      else if (last.ok) add('docker build', 'docker', f, last, `${tried.slice(0, -1).map(why).join(', ')}, passed with context ${last.ctx}`);
+      else add('docker build', 'docker', f, { ok: false, output: tried.map((t) => `--- context ${t.ctx}:\n${tail(t.output, 15)}`).join('\n') }, `contexts tried: ${tried.map((t) => t.ctx).join(', ')}`);
     }
   }
 

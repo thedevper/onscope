@@ -17,7 +17,7 @@ Build what was asked, proven by tests, in slices the user can see working. CI, d
 
 A task across surfaces (a field from the table to the screen) reads each surface it touches, one slice at a time. Each surface file holds its scope, its contract rules, its stack steps, its script and its review questions; each step there is tagged with a dated source in its `<surface>-research.md`: open that only to check a step. How to pick seams, prototype and shape modules: [discipline.md](references/discipline.md).
 
-The scripts are in `${CLAUDE_PLUGIN_ROOT}/scripts/`, run from the repo root; each prints JSON: `check.mjs` (the done-check: it picks `app.mjs`, `backend.mjs` or `build.mjs` from the repo's files; `--surface web|backend|app` picks one; `--changed <base>` checks only the Go modules touched since `<base>` and their dependents, and lists the rest as `skipped: not touched`), and each surface's own script as its file says.
+The scripts are in `${CLAUDE_PLUGIN_ROOT}/scripts/`, run from the repo root; each prints JSON: `check.mjs` (the done-check: it picks `app.mjs`, `backend.mjs` or `build.mjs` from the repo's files; `--surface web|backend|app` picks one; `--changed <base>` checks only the Go modules touched since `<base>` and their dependents, and lists the rest as `skipped: not touched`; a Markdown or `qa/requirements/` file outside every module does not widen that, and a test that reads one from another folder is not run), and each surface's own script as its file says.
 
 ## 1. Know what "done" means
 
@@ -53,6 +53,6 @@ Done when the slice's criteria and the earlier tests pass. Keep modules deep ([d
 
 ## 6. Finish
 
-Run `node ${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs`. Done when it exits 0 with `"ok": true`; exit 3 means no test ran, so write the tests first; exit 2 and the rest of what each surface's check runs are in its file. A failing step is fixed in the code: the check, its config, the lint rules and the tests stay as strict as you found them. Name any step reported `missing` in your summary.
+Run `node ${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs`; in a Go monorepo add `--changed <the PR's base branch>`, and `GOFLAGS=-p=1` where a service's CI runs `go test -p 1`. Done when it exits 0 with `"ok": true`; exit 3 means no test ran, so write the tests first; exit 2 and the rest of what each surface's check runs are in its file. A failing step is fixed in the code: the check, its config, the lint rules and the tests stay as strict as you found them. Name any step reported `missing` in your summary.
 
 Hand off in one line: the PR, the criteria built (ids), the bugs set fixed, and what the surface's file says its hand-off carries. With the qa plugin installed, the user says "QA PR <n>".

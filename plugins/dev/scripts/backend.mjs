@@ -7,8 +7,9 @@
 //       longer than the tail, the path of a file with all of it. It changes no environment outside its worktree: a uv
 //       environment linked from elsewhere fails the check, and pnpm's install-before-run is off for a linked node_modules.
 //       --changed <ref>: of the Go modules, only those changed since <ref> and those depending on them (lib/touched.mjs);
-//       the others are listed as `skipped: not touched`. A change outside every module checks everything, an unreadable
-//       <ref> fails, and the other ecosystems (their dependents cannot be told) always run whole
+//       the others are listed as `skipped: not touched`. A change outside every module checks everything, but for a
+//       document (Markdown, qa/requirements/), which is listed in leftOut, or belongs to the root module when there is one; an unreadable <ref> fails, and the other ecosystems (their
+//       dependents cannot be told) always run whole
 //   backend.mjs migrations [--base <ref> | --all] [--rollback <dir>]  each migration changed since the default branch (or
 //       every one with --all) has a down step (a heuristic: it does not prove the step reverses the change), a reverse
 //       script in the repo's rollback folder (rollback/, rollbacks/, down/ anywhere, and --rollback <dir>), or a comment
@@ -214,6 +215,9 @@ export function goModules(root) {
 // An ecosystem or step by name, with its module folder in a monorepo: `go (services/api)`.
 const label = (e) => (e.dir ? `${e.ecosystem} (${e.dir})` : e.ecosystem);
 
+// What to try when a Go monorepo's tests fail for what the branch did not do (#1444).
+const monoHint = (changed) => `${changed === undefined ? 'in a monorepo, --changed <base> (the PR\'s base branch) checks only the modules the branch touches and their dependents; ' : ''}when a service's packages share one test database and its CI runs go test -p 1, run this check with GOFLAGS=-p=1`;
+
 function check(root, minutes, base, rollback, changed) {
   let found = findEcosystems(root);
   const manual = manualStacks(root);
@@ -222,6 +226,7 @@ function check(root, minutes, base, rollback, changed) {
   found = found.concat(goModules(root).map((dir) => ({ ...findEcosystems(join(root, dir), dir.split('/').map((_, i, p) => join(root, ...p.slice(0, i + 1))).concat(root)).find((e) => e.ecosystem === 'go'), dir })));
   // --changed narrows the Go modules only; scope says what was narrowed, or why nothing was.
   let narrowed = {};
+  let documentsOnly = false;
   if (changed !== undefined) {
     let t;
     try {
@@ -233,11 +238,20 @@ function check(root, minutes, base, rollback, changed) {
     const off = t.covered ? found.filter((e) => e.ecosystem === 'go' && !t.covered.has(e.dir ?? '.')) : [];
     found = found.filter((e) => !off.includes(e));
     const whole = found.filter((e) => e.ecosystem !== 'go').map((e) => e.ecosystem);
+    const left = t.leftOut?.length ? t.leftOut : null;
+    documentsOnly = Boolean(left) && !t.covered.size;
     narrowed = {
-      scope: t.all ? `everything checked: ${t.all}` : `Go modules changed since ${t.ref} and those depending on them${whole.length ? `; ${whole.join(', ')} checked whole (dependents cannot be told)` : ''}`,
+      scope: t.all ? `everything checked: ${t.all}` : `Go modules changed since ${t.ref} and those depending on them${whole.length ? `; ${whole.join(', ')} checked whole (dependents cannot be told)` : ''}${left ? `; left out, documents outside every module: ${left.join(', ')}` : ''}`,
+      ...(left ? { leftOut: left } : {}),
       skipped: off.map((e) => `${label(e)}: skipped: not touched`),
     };
     base ??= changed;
+  }
+  // Only documents changed in a repo of Go modules: there is no code to prove, and no other ecosystem to run.
+  if (!found.length && documentsOnly && !manual.length) {
+    const step = migrationStep(root, base, rollback);
+    const failed = step.status === 'failed' ? 1 : 0;
+    return done(failed, { ok: !failed, ecosystems: [], ...narrowed, failed, missing: [], steps: [step], message: 'only documents changed: no Go module is touched, so none was built or tested' });
   }
   if (!found.length) {
     // Its migrations (Rails) are still checked; one that fails is a failure to fix, as anywhere.
@@ -259,7 +273,8 @@ function check(root, minutes, base, rollback, changed) {
   steps.push(migrationStep(root, base, rollback));
   for (const s of steps) if (s.tests === 0) missing.push(`${label(s)}:test (ran no tests)`);
   const failed = steps.filter((s) => s.status === 'failed').length;
-  const value = { ok: !failed, ecosystems: found.map(label), ...narrowed, failed, missing, steps };
+  const hint = steps.some((s) => s.ecosystem === 'go' && s.step === 'test' && s.status === 'failed') && found.some((e) => e.dir);
+  const value = { ok: !failed, ecosystems: found.map(label), ...narrowed, failed, ...(hint ? { hint: monoHint(changed) } : {}), missing, steps };
   // A test step that passed with no tests in it (go's "[no test files]", cargo's "running 0 tests") counts as none.
   if (!failed && !steps.some((s) => s.step === 'test' && s.status === 'passed' && s.tests !== 0)) {
     const what = narrowed.skipped?.length ? `the modules --changed covers (${found.map(label).join(', ')}) have no test that ran, and the skipped modules' tests do not count` : 'the test steps ran no tests';
