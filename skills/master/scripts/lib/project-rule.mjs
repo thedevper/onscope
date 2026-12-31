@@ -12,7 +12,7 @@ import { githubRemote } from './remote-host.mjs';
 import { defaultBase, git, mainTree } from './worktrees.mjs';
 
 export const RULES_FILE = 'project-rules.json';
-const FORM = '{"merge":"<the merge rule>","by":"worker|teammate","deploys":"yes|no|unknown","read":"<what each trigger file does, and where a host with no file was looked up>","files":[],"done":"merge|ask|hold|judged"}';
+const FORM = '{"merge":"<the merge rule>","by":"worker|teammate","deploys":"yes|no|unknown","read":"<what each trigger file does, and where a host with no file was looked up>","files":[],"deployPaths":["<only with deploys yes, and only when merges elsewhere deploy nothing: each folder that deploys, as folder/**>"],"done":"merge|ask|hold|judged"}';
 // What a finished PR may do by default, by whether a merge deploys, and the --deploys each stands for (none: no go by itself).
 const DONE = { no: ['merge', 'hold'], yes: ['ask', 'judged', 'hold'], unknown: ['hold'] };
 const DEPLOYS = { merge: 'no', ask: SHIP, judged: JUDGED };
@@ -55,17 +55,20 @@ function check(r) {
     throw new Error(`the rule ${why}`);
   };
   if (!r || typeof r !== 'object' || Array.isArray(r)) bad(`must be an object: ${FORM}`);
-  const { merge, by, deploys, read, files = [], done, ...rest } = r;
+  const { merge, by, deploys, read, files = [], deployPaths, done, ...rest } = r;
   if (Object.keys(rest).length) bad(`has a key it does not know (${Object.keys(rest)[0]}): ${FORM}`);
   if (!oneLine(merge, 300) || /[<>]/.test(merge)) bad('needs merge: the merge rule in one line of up to 300 characters, with no < or >');
   if (!['worker', 'teammate'].includes(by)) bad('needs by: worker or teammate, who merges');
   if (!Object.hasOwn(DONE, deploys)) bad('needs deploys: yes, no or unknown, whether a merge into the default branch deploys');
   if (!oneLine(read, 2000)) bad('needs read: in one line of up to 2000 characters, what was read to say whether a merge deploys');
-  if (!Array.isArray(files) || files.length > 50 || !files.every((g) => typeof g === 'string' && /^[^\s,/][^\s,]*$/.test(g))) bad('files must be a list of globs from the root of the repo, with no space or comma');
+  const globs = (l) => Array.isArray(l) && l.length <= 50 && l.every((g) => typeof g === 'string' && /^[^\s,/][^\s,]*$/.test(g));
+  if (!globs(files)) bad('files must be a list of globs from the root of the repo, with no space or comma');
+  // #1443: an empty list would say that no file deploys, which is deploys: no and needs that read.
+  if (deployPaths !== undefined && (deploys !== 'yes' || !globs(deployPaths) || !deployPaths.length)) bad('deployPaths goes only with deploys: yes, and must be a list of one or more globs from the root of the repo, with no space or comma');
   const may = by === 'teammate' ? ['hold'] : DONE[deploys];
   if (!may.includes(done)) bad(`needs done: ${may.join(' or ')}, where ${by === 'teammate' ? 'a teammate merges' : `deploys is ${deploys}`}`);
   if (hasCredential(`${merge}\n${read}`)) bad('holds a text shaped like a credential: take it out');
-  return { merge: merge.trim(), by, deploys, read: read.trim(), files, done };
+  return { merge: merge.trim(), by, deploys, read: read.trim(), files, ...(deployPaths && { deployPaths }), done };
 }
 
 function rows(D) {
@@ -103,6 +106,24 @@ function stale(dir, rule, refs = []) {
   }
 }
 
+// #1443: the first file of the PR at `head` that a rule's deployPaths hold ('' for none: this merge deploys nothing), or a throw
+// when they cannot be told. The files are those the merge itself changes on the default branch just fetched (stale): a change
+// follows a file the default branch moved since, so the PR's own list is not enough. Read by git, so the list is never cut;
+// with no rename detection a rename is its old and its new path. Limit: a move on the default branch after the go is not seen.
+function deploying(dir, rule, head) {
+  const into = `origin/${rule.into}`;
+  let tree;
+  try {
+    // Renames followed as GitHub's merge does, whatever this machine's config says; a folder's move is a conflict.
+    tree = gitOut(dir, ['-c', 'merge.renames=true', '-c', 'merge.directoryRenames=conflict', 'merge-tree', '--write-tree', '--no-messages', into, head]).trim();
+  } catch {
+    throw new Error('git could not merge it cleanly: a conflict, no common commit, or a git older than 2.38');
+  }
+  const files = gitOut(dir, ['diff-tree', '-r', '-z', '--no-renames', '--name-only', '--ignore-submodules=none', into, tree]).split('\0').filter(Boolean);
+  if (!files.length) throw new Error('it changes no file');
+  return files.find(matches(rule.deployPaths)) ?? '';
+}
+
 // What the repo's rule says of a go. `said`: the --deploys given, `target`: () => goTarget(). { deploys, send, at } to go by, { why }
 // for no go, or { note } where the go is as it was before there were rules, with what to record.
 export function ruleForGo({ D, w, github, said, target, command }) {
@@ -119,16 +140,27 @@ export function ruleForGo({ D, w, github, said, target, command }) {
   if (into !== rule.into) return { note: `the project's rule is for merges into ${rule.into}, not ${into}, so it is not used` };
   const why = stale(w.worktree, rule, [head]);
   if (why) return { note: `the project's rule of ${rule.at} is stale and not used: ${why}. Read the deploy triggers again, then record it with ${set}` };
-  if (said === 'no') return rule.deploys === 'yes' ? { why: `the project's rule of ${rule.at} says a merge into ${into} deploys ("${rule.read}"), and its trigger files are unchanged: go by the owner's yes, or, where that read is wrong, read them again and set the rule with ${set}` } : {};
+  let outside = false; // a merge that deploys nothing, by deployPaths
+  let inside = '';
+  if (rule.deployPaths) {
+    try {
+      const file = deploying(w.worktree, rule, head);
+      outside = !file;
+      inside = `this PR changes ${JSON.stringify(file)}, inside its deployPaths, `;
+    } catch (err) {
+      inside = `this PR's files could not be compared with its deployPaths (${first(err)}), `;
+    }
+  }
+  if (said === 'no') return rule.deploys === 'yes' && !outside ? { why: `the project's rule of ${rule.at} says a merge into ${into} deploys ("${rule.read}"), ${inside}and its trigger files are unchanged: go by the owner's yes, or, where that read is wrong, read them again and set the rule with ${set}` } : {};
   if (rule.by === 'teammate') return { why: `by the project's rule a teammate merges here: ${command} --teammate ${w.name}` };
   if (rule.done === 'hold') return { why: `by the project's rule a finished PR here is held: ${command} --hold ${w.name} ${head.slice(0, 12)}. For this one PR a go still takes --deploys` };
-  return { deploys: DEPLOYS[rule.done], send: rule.merge, at: rule.at };
+  return { deploys: outside ? 'no' : DEPLOYS[rule.done], outside, send: rule.merge, at: rule.at };
 }
 
 const text = (r, why) => [
   `rule of ${r.repoPath}${r.github ? ` (${r.github})` : ''}, for merges into ${r.into}, set ${r.at}: ${why ? `STALE, so --go does not use it: ${why}` : 'fresh'}`,
   `  merge: ${r.merge}, by the ${r.by}`,
-  `  a merge deploys: ${r.deploys}. Read: ${r.read}`,
+  `  a merge deploys: ${r.deploys}${r.deployPaths ? `, only when it changes a file in ${r.deployPaths.join(', ')}` : ''}. Read: ${r.read}`,
   `  trigger files: ${names(r.triggers.map((t) => `${t.path}${t.unread ? ` (${t.unread}, not read)` : ''}`)) || 'none found'}`,
   `  a finished PR: ${r.done}`,
   '',
@@ -158,8 +190,10 @@ export function setRule({ D, path, json, declared, master }) {
   const rule = check(given);
   const triggers = triggersOf(here.repoPath, base.ref, rule.files);
   const paths = lsTree(here.repoPath, base.ref).flatMap(pathsOf);
-  const idle = rule.files.filter((g) => !paths.some(matches([g])));
-  if (idle.length) throw new Error(`files names what matches no file on ${base.ref}, so it would watch nothing: ${names(idle)}. A folder is given as folder/**, with no ./ before it`);
+  for (const key of ['files', 'deployPaths']) {
+    const idle = (rule[key] ?? []).filter((g) => !paths.some(matches([g])));
+    if (idle.length) throw new Error(`${key} names what matches no file on ${base.ref}, so it would watch nothing: ${names(idle)}. A folder is given as folder/**, with no ./ before it`);
+  }
   if (rule.deploys === 'no') {
     const unread = triggers.filter((t) => t.unread);
     if (unread.length) throw new Error(`deploys: no cannot rest on what is not in the repo: ${names(unread.map((t) => `${t.path} is ${t.unread}`))}. Give yes or unknown`);

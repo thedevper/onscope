@@ -61,7 +61,7 @@ async function go(name, [rev, ...more]) {
   if (rule.deploys) {
     o.deploys = rule.deploys;
     o.send ??= rule.send;
-    process.stdout.write(`by the project's rule of ${rule.at}: --deploys ${rule.deploys}, merge by ${plain(o.send)}\n`);
+    process.stdout.write(`by the project's rule of ${rule.at}: --deploys ${rule.deploys}${rule.outside ? ' (no file of this PR is in its deployPaths)' : ''}, merge by ${plain(o.send)}\n`);
   }
   if (o.seen !== undefined && o.deploys !== undefined && o.deploys !== SHIP) fail(`--seen goes only with a go by the owner's ship yes, and the project's rule makes this one --deploys ${o.deploys}: run it again without --seen. Nothing was changed`);
   const early = asked.length || o.deploys === SHIP ? shipYes(w, asked, target()) : undefined;

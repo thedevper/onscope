@@ -289,3 +289,99 @@ test('a row edited by hand to loosen, or a damaged file, is not used and not wri
   t.asBefore(/not valid JSON/);
   t.no(NO, /not valid JSON/);
 });
+
+// #1443: a rule may name the folders that deploy: a PR with no file in them goes as deploys: no.
+const PATHS = { ...YES, deployPaths: ['services/api/**', 'services/jobs/**'] };
+// The rule set on a main that has both folders, and the worker's branch on it with the PR's changes: [file, text or null].
+function pathWorld(rule = PATHS) {
+  const t = world();
+  for (const f of ['services/api/a.ts', 'services/jobs/j.ts', 'docs/a.md']) t.push(f, `${f}\n`.repeat(20));
+  t.ok(rule);
+  gitIn(t.tree, 'fetch', '-q', 'origin');
+  assert.equal(gitIn(t.tree, 'rebase', '-q', 'origin/main').status, 0);
+  t.pr = (...changes) => {
+    for (const [file, text] of changes) t.head = t.commit(t.tree, file, text);
+    assert.equal(gitIn(t.tree, 'push', '-q', '-f', 'origin', 'HEAD').status, 0);
+    t.head = gitIn(t.tree, 'rev-parse', 'HEAD').stdout.trim();
+    return t;
+  };
+  return t;
+}
+
+test('#1443: a PR with no file in the deployPaths goes as deploys: no, said or by the rule', () => {
+  const t = pathWorld().pr(['scripts/readme.md', 'x\n']);
+  assert.match(t.show().stdout, /a merge deploys: yes, only when it changes a file in services\/api\/\*\*, services\/jobs\/\*\*\. Read:/);
+  assert.equal(t.go('--deploys', 'no').code, 0);
+  const r = t.go();
+  assert.ok([0, 3].includes(r.code), r.stderr);
+  assert.match(r.stdout, /^by the project's rule of \S+: --deploys no \(no file of this PR is in its deployPaths\), merge by/);
+  assert.deepEqual(t.gos().map((g) => g.deploys), ['no', 'no']);
+});
+
+test('#1443: a PR with a file in them is as with no deployPaths: added, deleted, or renamed in or out', () => {
+  for (const [name, change] of [
+    ['added', (t) => t.pr(['scripts/readme.md', 'x\n'], ['services/api/b.ts', 'x\n'])],
+    ['deleted', (t) => t.pr(['services/jobs/j.ts', null])],
+    ['letter case', (t) => t.pr(['Services/API/c.ts', 'x\n'])],
+    ...[['services/api/a.ts', 'docs/moved.ts'], ['docs/a.md', 'services/api/moved.md']].map(([from, to]) => [`${from} renamed to ${to}`, (t) => {
+      assert.equal(gitIn(t.tree, 'mv', from, to).status, 0);
+      assert.equal(gitIn(t.tree, 'commit', '-qm', 'move').status, 0);
+      return t.pr();
+    }]),
+  ]) {
+    const t = change(pathWorld());
+    const no = t.go('--deploys', 'no');
+    assert.equal(no.code, 1, name);
+    assert.match(no.stderr, /says a merge into main deploys .*this PR changes "services\/(api|jobs)\/[^"]+", inside its deployPaths/i, name);
+    assert.match(t.go().stderr, /the owner was never asked whether it ships when done/, name);
+    assert.deepEqual(t.gos(), [], name);
+  }
+});
+
+// The merge follows a file main moved since the branch left it.
+test('#1443: a file main moved into the deployPaths counts where the merge changes it; a conflict is as before', () => {
+  const t = pathWorld();
+  const move = (from, to) => {
+    assert.equal(gitIn(t.s.repo, 'mv', from, to).status, 0);
+    assert.equal(gitIn(t.s.repo, 'commit', '-qm', 'move').status, 0);
+    assert.equal(gitIn(t.s.repo, 'push', '-q', 'origin', 'HEAD:main').status, 0);
+  };
+  t.pr(['docs/a.md', `${'docs/a.md\n'.repeat(20)}one more\n`]);
+  assert.equal(t.go('--deploys', 'no').code, 0, 'before the move');
+  move('docs/a.md', 'services/api/a.md');
+  gitIn(t.tree, 'config', 'merge.renames', 'false'); // this machine's config changes nothing
+  assert.match(t.go('--deploys', 'no').stderr, /this PR changes "services\/api\/a\.md", inside its deployPaths/);
+  t.push('services/api/a.md', 'other\n');
+  assert.match(t.go('--deploys', 'no').stderr, /could not be compared with its deployPaths \(git could not merge it cleanly/);
+  assert.equal(t.gos().length, 1);
+});
+
+test('#1443: files that cannot be told, or a changed trigger file, are as before', () => {
+  // A head that is the base of the default branch itself changes no file.
+  const t = pathWorld();
+  const rule = JSON.parse(t.stored()).rules[0];
+  const D = t.s.data;
+  const w = { name: 'refund', repoPath: rule.repoPath, worktree: t.tree };
+  const ask = (head, said) => ruleForGo({ D, w, github: rule.github, said, command: 'w', target: () => ({ into: 'main', head }) });
+  const main = gitIn(t.tree, 'rev-parse', 'origin/main').stdout.trim();
+  assert.match(ask(main, 'no').why, /files could not be compared with its deployPaths \(it changes no file\)/);
+  assert.notEqual(ask(main).deploys, 'no');
+  // No common commit: git makes no merge to list the files of.
+  const orphan = gitIn(t.tree, 'commit-tree', '-m', 'orphan', 'HEAD^{tree}').stdout.trim();
+  assert.match(ask(orphan, 'no').why, /could not be compared with its deployPaths/);
+  const ci = pathWorld().pr(['scripts/readme.md', 'x\n'], [CI, 'on: push # deploy\n']);
+  ci.asBefore(/trigger files differ in this PR/);
+});
+
+test('#1443: the rule still holds a teammate\'s repo and done: hold, whatever the PR changes', () => {
+  assert.match(pathWorld({ ...PATHS, done: 'hold' }).pr(['scripts/readme.md', 'x\n']).go().stderr, /is held: /);
+  assert.match(pathWorld({ ...PATHS, by: 'teammate', done: 'hold' }).pr(['scripts/readme.md', 'x\n']).go().stderr, /a teammate merges here/);
+});
+
+test('#1443: deployPaths that would let everything through are refused', () => {
+  const t = pathWorld(YES);
+  for (const [deployPaths, why] of [[[], /deployPaths goes only with deploys: yes/], ['services/**', /must be a list/], [['service/api/**'], /deployPaths names what matches no file on origin\/main.*service\/api/], [['services/api'], /matches no file/], [['./services/**'], /matches no file/], [['a b'], /no space/]]) t.no({ ...YES, deployPaths }, why);
+  t.no({ ...NO, deployPaths: ['services/**'] }, /deployPaths goes only with deploys: yes/);
+  t.edit({ deployPaths: [] }); // a row edited by hand holds to the same
+  t.pr(['scripts/readme.md', 'x\n']).asBefore(/does not hold/);
+});

@@ -18,6 +18,7 @@ One row per repo in `project-rules.json` in the onscope data folder (`docs/forma
 | `deploys` | whether a merge into the default branch deploys: `yes`, `no` or `unknown` |
 | `read`, `triggers` | what was read to say so, and each trigger file with its git blob id |
 | `files` | globs of more files to watch (a script a workflow calls) |
+| `deployPaths` | optional, with `deploys: yes`: the globs whose change deploys, where the triggers are filtered by path (#1443) |
 | `done` | what a finished PR does by default: `merge`, `ask`, `hold` or `judged` |
 
 It is its own file: `broker.json` is the owner's to edit, and its `repos` is a plain list of paths.
@@ -52,6 +53,8 @@ With no record, or a stale one, `--go` behaves as before the record existed, and
   read kept. A repo whose finished PRs wait for the owner has `done: hold`. A PR the owner holds, or a ship question they
   have not answered, wins over the record, as over a typed `--deploys no`.
 - `done: judged` needs the owner's declaration in `broker.json`, as today.
+- `deployPaths` lets a PR with no file in them go as `deploys: no`. Each glob must match a file when the rule is set, and a changed
+  trigger file ends the rule as always. A list that leaves out a folder that deploys is not caught.
 - An explicit `--deploys no` against a fresh record that says `yes` is refused.
 - Money, a permanent delete, a migration and sending to other people ask as before: no field speaks of them.
 

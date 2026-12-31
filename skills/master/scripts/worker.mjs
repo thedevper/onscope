@@ -3267,6 +3267,8 @@ function approvedCheck(name, [id, ...more]) {
   process.exit(ok ? 0 : 1);
 }
 
+// #1466: a listed background job of worker w's own session id that has no process and is not done.
+const ownJob = (a, w) => a.kind === 'background' && a.sessionId === w.session && !a.pid && a.state !== 'done' && /^[0-9a-f]{8,}$/.test(a.id ?? '');
 // A worker's running session, found as --who and --wake find it (scripts/lib/live.mjs liveAgents: under its registry
 // id, or under a moved one by its name, then its worktree; one listed with its process ended runs nothing), as its
 // <config>/sessions file (kind, name, jobId); else its registry id's file. `read`: claude agents --json could be read;
@@ -3279,6 +3281,7 @@ async function liveOf(reg) {
     // The running sessions as listed, for sendTo's twin check, as --who and --wake pass it; unread: sendTo reads its own.
     running: list ? list.filter((x) => !ended(x)) : undefined,
     read: Boolean(list),
+    listed: list ?? [],
     blind: list ? '' : ' (claude agents --json could not be read, so a session it moved to was not looked for)',
     of: (w) => {
       const a = found?.get(w.name);
@@ -3525,6 +3528,25 @@ try {
       for (let i = 0; i < 20 && bgOf(); i++) sleep(250); // gone within a second when measured
       if (bgOf()) fail(`could not stop ${o.end}'s background session (${(stop.stderr || stop.stdout || '').trim().split('\n')[0] || `claude stop exited ${stop.status}`}); it stays in the registry`);
     }
+    // #1466: Claude Code retires an idle session and keeps its job listed as it stood (blocked) with no process, so nothing
+    // above stops it and it reads as stuck for good. Stopped here, then looked for again: claude stop exits 1 while Claude
+    // Code's background service is down. The end goes on either way.
+    const retired = run ? [] : (live?.listed ?? []).filter((a) => ownJob(a, w));
+    let retiredNote = '';
+    if (retired.length) {
+      const claude = which('claude');
+      for (const a of retired) spawnSync(claude, ['stop', a.id], { encoding: 'utf8', timeout: 15000 });
+      const ids = retired.map((a) => a.id).join(', ');
+      let now = await quiet(() => listAgents(runFor, claude));
+      for (let i = 0; i < 4 && now?.some((a) => ownJob(a, w)); i++) { // a stop shows in the list within a second or so
+        sleep(250);
+        now = await quiet(() => listAgents(runFor, claude));
+      }
+      const left = now?.filter((a) => ownJob(a, w)) ?? [];
+      retiredNote = !now ? `${o.end}'s retired job ${ids} was told to stop, but claude agents --json could not be read after it, so it may still be listed`
+        : left.length ? `${o.end}'s retired job is still listed (${left.map((a) => `${a.id} ${a.state ?? ''}`.trim()).join(', ')}): Claude Code's background service may be down. While any background session runs, run ${left.map((a) => `claude stop ${a.id}`).join(' && ')}`
+        : `cleared ${o.end}'s retired job ${ids} from claude agents`;
+    }
     // #1316: a yes the owner took back in this session is recorded as the deny now, while the session can still be read:
     // a new start under this name that carries the question over reads another transcript.
     for (const { what } of w ? quiet(() => openQuestions(w), []) : []) {
@@ -3585,6 +3607,7 @@ try {
     const late = first?.gone && existsSync(ended?.worktree ?? '') ? { keep: 'it appeared after the first check' } : undefined;
     const tree = ended && first ? (first.keep ? first : (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first)))) : undefined;
     process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' || ended.kind === 'headless' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}${boxNote}\n` : `no worker named ${o.end}\n`);
+    if (retiredNote) process.stdout.write(`${retiredNote}\n`);
     // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
     // #792: a worktree that stays for its own work alone loses its build output once its session is stopped; never while
     // any session (its own resumed in a terminal included) works in it, or when that cannot be read.

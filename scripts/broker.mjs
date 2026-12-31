@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { LEASE_FLAG, leaseNames } from './lib/lease.mjs';
 import { BRANCH, RESERVED } from './lib/merge-push.mjs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { configDir, dataDir, settingsPath } from './lib/paths.mjs';
 import { quote } from './lib/quote.mjs';
 import { isoLocal } from './lib/time.mjs';
@@ -344,6 +344,169 @@ async function joinedPush(input, worker, own, why) {
     }
   }
   return proof;
+}
+// #1445: a push into a scratch repo on this disk (a script's test) waited 600 s for the owner, and one of main was read as a
+// merge. localPushes(command, cwd, worktree) tells of each step whether it is a push that surely stays on this disk: git
+// [-C <dir>] push [-q|--all|--tags] <path> [<ref>[:<ref>]…], every word literal; the path with a slash and no colon (else it
+// may be a remote's name or a URL) and no .. part, by its links inside the worktree or the temp folder, in no .git folder,
+// and there a repo of its own, never this clone or one of its remotes, or one an earlier git init of the line makes; no url.*.insteadOf or
+// pushInsteadOf that begins it, no remote of that name, and no submodule recursion, each as git reads its config where the
+// push runs. `folders`: what git init steps make, by real path. Anything else is not local. As ownRepoPush, it trusts the
+// repos' hooks: the guard is against a worker's own wrong push, not a steered one.
+const LOCAL_WORD = /^(?![-=])[\w./@+,%=-]+$/;
+const LOCAL_REF = /^(?!-)[\w./@^~-]+(?::(?!-)[\w./-]+)?$/;
+const REROUTES = /insteadof|\bremote\s+(?:add|set-url|rename)\b|\bconfig\b.*\bremote\./i; // a step that may change where the path leads
+const literal = (s) => !s.depth && !s.here && !/[<]/.test(s.raw) && s.w.every((x) => !(x.dyn || x.sub || x.glob || x.br || x.assign));
+// The common git folder of the repo at `dir` (what a clone and its worktrees share), by real path; undefined for none.
+const commonDirOf = (dir) => {
+  const r = spawnSync('git', ['-C', dir, 'rev-parse', '--git-common-dir'], { encoding: 'utf8', timeout: 5000 });
+  return r.status === 0 ? real(resolve(dir, r.stdout.trim())) : undefined;
+};
+// The common git folders that are never a scratch repo: this clone's, and each its remotes name on this disk, where a push of
+// main is the merge itself. undefined when one cannot be told: a remote that looks local and is not found, or one git cannot
+// name. git gives each URL with its rewrites (insteadOf) done, and reads a file: URL with its host dropped and its %xx decoded.
+function ownRepos(worktree) {
+  const run = (...a) => spawnSync('git', ['-C', worktree, ...a], { encoding: 'utf8', timeout: 5000 });
+  const clone = commonDirOf(worktree);
+  const remotes = run('remote');
+  if (!clone || remotes.status !== 0) return undefined;
+  const own = new Set([clone]);
+  const names = remotes.stdout.split('\n').filter(Boolean);
+  const urls = [];
+  const read = (...args) => {
+    const r = run(...args);
+    if (r.status === 0) urls.push(...r.stdout.split('\n').filter(Boolean));
+    return r.status === 0;
+  };
+  for (const name of names) for (const side of [[], ['--push']]) if (!read('remote', 'get-url', ...side, '--all', name)) return undefined;
+  // A branch's remote or push remote, and the default one, may be a path or URL itself (git push -u <path> writes one).
+  const set = run('config', '-z', '--get-regexp', '^(remote\\.pushdefault|branch\\..*\\.(remote|pushremote))$');
+  if (![0, 1].includes(set.status)) return undefined; // 1: none
+  for (const value of new Set(set.stdout.split('\0').filter(Boolean).map((l) => l.slice(l.indexOf('\n') + 1)))) {
+    if (value === '.' || names.includes(value) || (!value.includes('/') && !existsSync(resolve(worktree, value)))) continue; // this clone, a remote read above, or one since removed
+    if (!read('ls-remote', '--get-url', value)) return undefined; // its rewrites done; nothing is asked of it
+  }
+  for (const url of urls) {
+    const file = /^file:\/\/[^/]*(\/.*)$/is.exec(url);
+    if (!file && /^(?!file:)[^/]*:/i.test(url)) continue; // another scheme or host:path
+    let at;
+    try {
+      at = file ? decodeURIComponent(file[1]) : url;
+    } catch {}
+    if (!at || /^~|^file:/i.test(at)) return undefined;
+    const found = [at, `${at}.git`].map((p) => resolve(worktree, p)).filter((p) => existsSync(p)).map(commonDirOf);
+    if (!found.length || found.includes(undefined)) return undefined;
+    for (const g of found) own.add(g);
+  }
+  return own;
+}
+async function localPushes(command, cwd, worktree) {
+  const [{ shellWords }, { realPath }] = await Promise.all([import('./shell-words.mjs'), import('./gate.mjs')]);
+  const roots = [worktree, tmpdir()].map((d) => (typeof d === 'string' && isAbsolute(d) ? real(d) : undefined)).filter((d) => d && d !== sep && !inside(homedir(), d)); // the home folder, or one above it, bounds nothing
+  const own = ownRepos(worktree);
+  // The real path of a word from the call's folder, strictly inside a root and in no .git folder, or undefined.
+  const place = (word) => {
+    if (!LOCAL_WORD.test(word) || word.split('/').includes('..')) return undefined;
+    const r = realPath(resolve(cwd, word));
+    const root = roots.find((d) => r === d || r.startsWith(`${d}${sep}`));
+    return root && !/(?:^|\/)\.git(?:\/|$)/i.test(r.slice(root.length)) ? r : undefined;
+  };
+  const folders = new Set();
+  const steps = shellWords(command);
+  let moved = !own || !roots.some((d) => inside(cwd, d)) || REROUTES.test(command);
+  const configSends = (dir, target, fresh) => {
+    const r = spawnSync('git', ['-C', dir, 'config', '--list', '-z'], { encoding: 'utf8', timeout: 5000 });
+    if (r.status !== 0) return true;
+    return r.stdout.split('\0').filter(Boolean).some((l) => {
+      const [key, ...value] = l.split('\n');
+      if (/^url\..*\.(?:push)?insteadof$/s.test(key)) return target.startsWith(value.join('\n'));
+      // A repo the line makes has no config yet, but an includeIf may name its folder.
+      return key.startsWith(`remote.${target}.`) || /^(?:push\.recursesubmodules|submodule\.recurse)$/.test(key) || (fresh && key.startsWith('includeif.'));
+    });
+  };
+  return {
+    steps, folders, place,
+    local(s) {
+      const words = s.w.map((x) => x.t);
+      const at = words[1] === '-C' ? words[2] ?? '' : '.';
+      const rest = words.slice(words[1] === '-C' ? 3 : 1);
+      if (words[0] !== 'git' || rest.shift() !== 'push' || moved || !literal(s) || s.out.length) return false;
+      while (/^(?:-q|--quiet|--all|--tags)$/.test(rest[0] ?? '')) rest.shift();
+      const [target = '', ...refs] = rest;
+      const [dir, to] = [place(at), target.includes('/') ? place(target) : undefined];
+      if (!dir || !to || !refs.every((x) => LOCAL_REF.test(x))) return false;
+      // git reads a relative path from the top of the repo it runs in, not from the call's folder.
+      if (target[0] !== '/' && (at !== '.' || real(cwd) !== real(worktree))) return false;
+      const there = existsSync(to);
+      const repo = there ? gitDirOf(to) : undefined;
+      const shared = there ? commonDirOf(to) : undefined; // none (git failed, or ran out of its time): not local
+      if (there ? !repo || !shared || own.has(shared) || ![to, join(to, '.git')].includes(repo) : !folders.has(to)) return false;
+      const fresh = !existsSync(dir);
+      if (fresh && !folders.has(dir)) return false;
+      return !configSends(fresh ? cwd : dir, target, fresh);
+    },
+    // Each step but a push, in order: what it does to the pushes after it.
+    pass(s) {
+      const words = s.w.map((x) => x.t);
+      // The word anywhere: behind {, builtin or command it moves the pushes after it too.
+      const moves = words.some((x) => /^(?:cd|pushd|popd)$/.test(x)) || /^(?:eval|source|\.|export)$/.test(words[0] ?? '') || (words.includes('env') && words.some((x) => /^(?:-C|--chdir)/.test(x)));
+      if (moves && !(words[0] === 'cd' && words.length === 2 && isAbsolute(words[1]) && real(words[1]) === real(cwd))) moved = true;
+      if (words[0] !== 'git' || words[1] !== 'init' || !literal(s) || s.out.length) return false;
+      const rest = words.slice(2);
+      while (/^(?:-q|--quiet|--bare|-b|--initial-branch=[\w./-]+)$/.test(rest[0] ?? '')) if (rest.shift() === '-b' && !/^\w[\w./-]*$/.test(rest.shift() ?? '')) return false;
+      const made = rest.length === 1 ? place(rest[0]) : undefined;
+      if (made) folders.add(made);
+      return Boolean(made);
+    },
+  };
+}
+const isPushStep = (s) => s.w[0]?.t === 'git' && (s.w[1]?.t === 'push' || (s.w[1]?.t === '-C' && s.w[3]?.t === 'push'));
+// Whether a whole line runs unasked for its local pushes: each push local, and each other step one of git init of a folder
+// there, git add of named files and git commit -m (git -C <dir> too), a line gate.mjs reads as one that only reads, echo,
+// exit, true and a cd to the call's own folder, joined by ;, &&, || or a new line, its output at most cut by | tail or
+// | head. An allow answers the whole call, so a part an ask rule or a declared command names waits, as in joinedPush.
+async function localPush(input, worker) {
+  try {
+    const command = String(input.tool_input?.command ?? '').trim();
+    if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions' || !worker?.worktree || !/\bpush\b/.test(command)) return false;
+    if (/[^\S \n]|[\x00-\x09\x0b-\x1f\x7f]/.test(command)) return false; // as joinedPush
+    const cwd = resolve(String(input.cwd || '.'));
+    const line = await localPushes(command, cwd, worker.worktree);
+    const { readsOnly } = await import('./gate.mjs');
+    const { steps } = line;
+    if (!steps.some(isPushStep) || !/^[ \n;]*$/.test(command.slice(steps.at(-1).end))) return false;
+    const others = [];
+    for (const [i, s] of steps.entries()) {
+      const join = i ? command.slice(steps[i - 1].end, s.start).trim() : '';
+      const text = command.slice(s.start, s.end).trim();
+      if (i && !/^(?:;|&&|\|\||\|)?$/.test(join)) return false;
+      if (join === '|') {
+        if (!CUT_STEP.test(text)) return false;
+        continue;
+      }
+      if (isPushStep(s)) {
+        if (!line.local(s)) return false;
+        continue;
+      }
+      others.push(text);
+      if (line.pass(s)) continue;
+      if (ECHO.test(text) || /^(?:exit(?: \d{1,3})?|true)$/.test(text)) continue;
+      if (!literal(s)) return false;
+      const words = s.w.map((x) => x.t);
+      if (words[0] === 'cd') {
+        if (words.length === 2 && !s.out.length && isAbsolute(words[1]) && real(words[1]) === real(cwd)) continue;
+        return false;
+      }
+      const at = /^git -C (\S+) /.exec(text);
+      const plain = at && line.place(unquote(at[1])) ? `git ${text.slice(at[0].length)}` : text;
+      const add = ADD.exec(`${plain} && `);
+      if (add?.[0] === `${plain} && ` ? !add[1].trim().split(' ').some(badPath) : COMMIT.exec(`${plain} && `)?.[0] === `${plain} && `) continue;
+      if (neverEnds(words) || !plainPart(text) || !readsOnly(text, { cwd, root: worker.worktree })) return false;
+    }
+    return !askedBySettings(worker.worktree, others) && !(await ofDeclared(input, dataDir()));
+  } catch {
+    return false; // as before there was this rule: the line goes on to the other rules and the owner
+  }
 }
 // The branch a bare `git push` in the worktree sends, when git's own reading of the config (push.default, the branch's
 // upstream and pushRemote, a push mapping) sends that one branch to its own name on origin, else undefined. push.default
@@ -872,7 +1035,11 @@ async function mergeCall(input, worker, ghOf) {
       defaults ??= (worker.worktree && defaultOf((_, ...a) => run(...a), worker.worktree, headBranch(worker.worktree) ?? '')) || '';
       return Boolean(defaults) && name === defaults;
     };
-    for (const step of shellWords(String(input.tool_input?.command ?? ''))) {
+    // #1445: a push that surely stays on this disk is no merge, whatever branch it names.
+    const command = String(input.tool_input?.command ?? '');
+    const near = /\bpush\b/.test(command) && worker.worktree ? await localPushes(command, resolve(cwd), worker.worktree) : undefined;
+    for (const step of near?.steps ?? shellWords(command)) {
+      if (near && isPushStep(step) ? near.local(step) : near?.pass(step)) continue;
       let words = step.w.filter((x, i) => !(x.assign && step.w.slice(0, i).every((y) => y.assign))).map((x) => x.t);
       if (words[0] === 'env') words.shift();
       words = ghOf(words);
@@ -922,7 +1089,8 @@ async function mergeCall(input, worker, ghOf) {
   } catch {}
   return '';
 }
-const HELD = (what) => `${what} is a merge, and a merge runs only on the master's recorded go (worker.mjs --go), never on a press in the pane or a master --approve: the owner's press is the deploy yes, not the go (#1132). Nothing ran. Report the merge as ready to the master, and run it again as the go line names it once the go is recorded.`;
+const SCRATCH = " If this push goes into a scratch repo on this machine, write the folder's path out in full (no variable, inside your worktree or the temp folder), and it needs no question.";
+const HELD = (what) => `${what} is a merge, and a merge runs only on the master's recorded go (worker.mjs --go), never on a press in the pane or a master --approve: the owner's press is the deploy yes, not the go (#1132). Nothing ran. Report the merge as ready to the master, and run it again as the go line names it once the go is recorded.${what.startsWith('a push') ? SCRATCH : ''}`;
 
 // #625: the merge rule's last push, `git push origin <branch>:main` after the squash, runs on the master's go
 // (worker.mjs --go, a `go` line in approvals.jsonl): a plain push (no force, no +) of the worker's own branch to main,
@@ -1396,6 +1564,15 @@ async function serve(input, worker, D) {
   // #1132: a merge call runs only on the go (goPush, goMerge below), never on a re-offer or an allow in the queue.
   const held = await mergeCall(input, worker, await asGh(D));
   if (!held && (await reoffered(input, worker, D))) answer('allow');
+  // #1445: pushes that stay on this disk ask nobody, whatever the push switch says.
+  if (!held && (await localPush(input, worker))) {
+    try {
+      await recordAllow(input, worker, D, { by: 'switch', proof: 'local-push' });
+    } catch (err) {
+      process.stderr.write(`onscope broker: the push's allow was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
+    }
+    answer('allow');
+  }
   const why = {};
   // Owner 2026-11-27: a worker's own push of its own branch, plain or with a lease (ownPush), runs whatever the push
   // switch says; the switch still rules every other push line (pushRunsBySwitch) and the owner's own sessions.
@@ -1521,12 +1698,12 @@ async function serve(input, worker, D) {
     if (Date.now() >= expires) {
       // #823: the owner sees it on the next prompt in the master chat; a write that fails never holds up the deny.
       try {
-        recordMissed(D, { at: new Date().toISOString(), worker: worker.name, id, what: requestLine(request), why: `no answer within ${waitSeconds} s`, ...missedCall(request) });
+        recordMissed(D, { at: new Date().toISOString(), worker: worker.name, id, what: requestLine(request), why: `no answer within ${waitSeconds} s`, ...missedCall(request), ...(held && { input: undefined }) }); // #1445: held, no allow could run it, so its row offers none
       } catch (err) {
         process.stderr.write(`onscope broker: the missed call was not recorded (${err.message})\n`);
       }
       const lead = why.text ? '' : reason.asks ? `${reason.asks}. ` : reason.pushAsks ? `${asksLead('line')}: ${reason.pushAsks}. ` : '';
-      answer('deny', split ? unansweredSplit(waitSeconds, split) : `${lead}${unansweredBy(waitSeconds, why.text, why.by, asksLead)}`);
+      answer('deny', split ? unansweredSplit(waitSeconds, split) : `${lead}${unansweredBy(waitSeconds, why.text, why.by, asksLead)}${!why.text && held.startsWith('a push') ? SCRATCH : ''}`);
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }
