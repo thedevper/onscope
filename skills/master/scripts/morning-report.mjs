@@ -259,20 +259,37 @@ export function github(repos, since, { gh = ghCall, slug = slugOf, base = defaul
   return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.fails.length ? { rows: v.rows, fail: v.fails.join('; ') } : { rows: v.rows }]));
 }
 
+// The mounted volume a repo is on (/Volumes/<name>), or undefined for the startup disk.
+const volumeOf = (dir) => /^\/Volumes\/[^/]+/.exec(realOr(dir))?.[0];
+
 // The repos git can read, and one line for each it cannot (#1013): a read that fails or times out leaves that repo out
 // of the GitHub and worktree reads instead of holding up the report. Every later git call has the same limit.
-export function readable(repos) {
+// #1458: a volume whose first read spends the whole limit (`limit`, not a shorter end of the total budget) is most
+// likely held by macOS's privacy check, which asks per program path (a node upgrade is a new one): its other repos are
+// not tried, and it gets one line naming the program and the settings page. `held` lists those volumes.
+export function readable(repos, limit = GIT_MS) {
   const ok = [];
   const unread = [];
+  const answered = new Set();
+  const held = new Map();
+  const hung = `git timed out after ${Math.ceil(limit / 1000)} s`;
   for (const dir of repos) {
+    const vol = volumeOf(dir);
+    if (held.has(vol)) {
+      held.get(vol).push(dir);
+      continue;
+    }
     try {
       git(['-C', dir, 'rev-parse', '--git-common-dir']);
       ok.push(dir);
+      answered.add(vol);
     } catch (err) {
-      unread.push(`${dir}: could not read (${first(err.reason || err)})`);
+      if (vol && !answered.has(vol) && err.reason === hung) held.set(vol, [dir]);
+      else unread.push(`${dir}: could not read (${first(err.reason || err)})`);
     }
   }
-  return { ok, unread };
+  for (const [vol, dirs] of held) unread.push(`${vol}: ${hung} จึงข้ามทั้ง volume (${dirs.join(', ')}). น่าจะยังไม่ได้สิทธิ์ของโปรแกรม ${process.execPath}: กด Allow ถ้า macOS ถามค้างอยู่ หรือเปิด System Settings > Privacy & Security > Files & Folders > node > Removable Volumes (ดิสก์ในเครือข่าย: Network Volumes) หรือให้ Full Disk Access; อัปเกรด node แล้วอาจต้องให้ใหม่ ถ้าให้สิทธิ์แล้ว ให้ตรวจว่าดิสก์ยังตอบ`);
+  return { ok, unread, held: new Set(held.keys()) };
 }
 
 // New learn proposals: the items of learn.md's sections whose window ends after `since`. No rows when there is no file.
@@ -375,8 +392,15 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   gitDeadline(Date.now() + (deps.totalMs ?? TOTAL_MS)); // the real clock: deps.now is a test's stand-in for the report's time
   let s;
   try {
-    const { ok, unread } = readable(repos);
+    const { ok, unread, held } = readable(repos, deps.gitTimeout);
+    const skipped = repos.length - ok.length;
     repos = ok;
+    // A worker's repo on a held volume would spend the limit again.
+    const prOf = (w) => {
+      const vol = volumeOf(w.repoPath ?? '');
+      if (held.has(vol)) throw new Error(`ข้าม ${vol}: ดูบรรทัด FAIL ด้านบน`);
+      return branchPr(w);
+    };
     let workers;
     let regFail = '';
     try {
@@ -390,7 +414,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     s = {
       ...(repoFail ? { merged: noRepos, open: noRepos, red: noRepos } : github(repos, since, { ...pick('gh'), ...pick('slug') })),
       // Without the registry a registered worktree would read as left behind, and could be offered for the sweep.
-      workers: regFail ? { fail: regFail } : workerRows(D, { reg: workers, agents: live, now }),
+      workers: regFail ? { fail: regFail } : workerRows(D, { reg: workers, agents: live, now, prOf }),
       denied: deniedOnTimeout(D, since),
       quiet: queuedQuiet(D, since),
       worktrees: regFail || repoFail ? { fail: regFail || repoFail } : leftBehind({ repos, live, workers }),
@@ -400,7 +424,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
       unread,
     };
     // A section that left a repo out says so, never "none"; its merged PRs unread also keep the mark.
-    if (unread.length) for (const k of ['merged', 'open', 'red', 'worktrees']) s[k] = { ...s[k], fail: [s[k].fail, `${unread.length} repo อ่านไม่ได้ (บรรทัด FAIL ด้านบน)`].filter(Boolean).join('; ') };
+    if (unread.length) for (const k of ['merged', 'open', 'red', 'worktrees']) s[k] = { ...s[k], fail: [s[k].fail, `${skipped} repo อ่านไม่ได้ (บรรทัด FAIL ด้านบน)`].filter(Boolean).join('; ') };
   } finally {
     gitDeadline(undefined); // #1122: a throw never leaves the deadline set for an in-process caller
   }

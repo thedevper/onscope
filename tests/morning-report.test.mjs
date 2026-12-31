@@ -331,6 +331,41 @@ main([], { now: ${NOW}, repos: ${JSON.stringify([hang, ok])}, live: [], gh: () =
   assert.throws(() => readFileSync(join(D, 'morning-report.json')), /ENOENT/, 'the mark stays');
 });
 
+// #1458: macOS holds every read of a volume the job has no permission for, so after the first repo of a /Volumes volume
+// spends the whole git limit the rest of that volume is not tried. The stand-in git answers by path alone, so the paths
+// need not exist: *held* sleeps, *fine* succeeds.
+test('main: a volume whose first read hangs is one line naming the permission, and its other repos are not read', () => {
+  const config = tempDir();
+  const D = join(config, 'onscope');
+  mkdirSync(D, { recursive: true });
+  const [held1, held2, worker] = ['one', 'two', 'work'].map((n) => `/Volumes/disk/held-${n}`);
+  const [fine, slow, after] = ['fine', 'held-slow', 'fine-after'].map((n) => `/Volumes/Data/${n}`);
+  const [broken, next] = ['broken', 'fine-next'].map((n) => `/Volumes/x/${n}`);
+  const started = new Date(NOW - 5 * 24 * 3600_000).toISOString();
+  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'w1', repoPath: worker, branch: 'fix/x', started }] }));
+  const bin = tempDir();
+  const calls = join(bin, 'calls.log');
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$*" >> '${calls}'\ncase "$*" in *held*) exec sleep 60;; *fine*) echo .git; exit 0;; esac\nexec ${which('git')} "$@"\n`);
+  chmodSync(join(bin, 'git'), 0o755);
+  const script = `import { main } from ${JSON.stringify(join(ROOT, 'skills/master/scripts/morning-report.mjs'))};
+main([], { now: ${NOW}, repos: ${JSON.stringify([held1, held2, fine, slow, after, broken, next])}, live: [], gh: () => [], slug: () => 'o/app', gitTimeout: 1000 });`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', env: { ...process.env, CLAUDE_CONFIG_DIR: config, PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.status, 0, r.stderr);
+  const text = readFileSync(join(D, 'morning-report.md'), 'utf8');
+  const lines = text.split('\n').filter((l) => l.startsWith('- FAIL: /Volumes/'));
+  assert.equal(lines.length, 3, text);
+  const [volume] = lines.filter((l) => l.startsWith('- FAIL: /Volumes/disk:'));
+  for (const part of ['git timed out after 1 s', 'Privacy & Security', 'Removable Volumes', process.execPath, held1, held2]) assert.ok(volume?.includes(part), `${part} in: ${volume}`);
+  // A volume that has answered once is not held back for a later slow repo: that one keeps its own line.
+  assert.ok(lines.includes(`- FAIL: ${slow}: could not read (git timed out after 1 s)`), text);
+  // A first read that fails at once (the stand-in passes it to real git: no such folder) holds nothing back.
+  const ran = readFileSync(calls, 'utf8');
+  assert.ok(ran.includes(held1) && ran.includes(after) && ran.includes(next), ran);
+  assert.ok(!ran.includes(held2) && !ran.includes(worker), `no git call on the held volume after the first:\n${ran}`);
+  assert.match(text, /## PR ที่ merge แล้ว\n- FAIL: 4 repo อ่านไม่ได้/, 'the count is of repos, not lines');
+  assert.match(text, /w1: PR อ่านไม่ได้ \(ข้าม \/Volumes\/disk/);
+});
+
 // gemini review of #1014: the launchd job names the script through the install record's path, which may run through a
 // link; the entry check compared it with node's real path as written, so the job ran nothing and exited 0.
 test('morning-report.mjs run through a linked folder still runs', () => {

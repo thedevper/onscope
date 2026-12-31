@@ -13,7 +13,8 @@
   Its errors go to ~/Library/Logs/onscope-morning-report.log.
   A registered repo on an external volume (/Volumes/...) needs the node this job runs to have Removable Volumes (or Full
   Disk Access) in System Settings, Privacy &amp; Security: without it git waits on macOS's privacy check, the report stops
-  that read at its timeout and lists the repo as "could not read".
+  that volume's first read at its timeout, skips its other repos and says which program to permit. macOS grants this per
+  program path, so a node upgrade that moves node (Homebrew's Cellar) may need it again.
 -->
 <plist version="1.0">
 <dict>
