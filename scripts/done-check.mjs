@@ -28,7 +28,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:os';
 import { resolve } from 'node:path';
-import { GATE, endedRun, gateRepo, localRuns, neededHere, patient, readRun, shownHere, testSources, unread, verify } from './lib/ci-run.mjs';
+import { GATE, endedRun, failures, gateRepo, localRuns, neededHere, patient, readRun, shownHere, testSources, unread, verify } from './lib/ci-run.mjs';
 import { changes, ciOnly, cleanEnv, git, hidesEdits, isClean, ledgerPath, mutantsOf, newestRun, record, recordCi, recordMutant, redHere, releaseOnly, totals, treeOf } from './lib/tested-trees.mjs';
 
 const argv = process.argv.slice(2);
@@ -266,7 +266,9 @@ if (o.ci) {
   for (const args of localRuns(need)) {
     const r = await runCheck([process.execPath, GATE.runner, ...args], (b) => (text += b));
     if (r.exit || r.error || stoppedBy) {
-      console.log(`done-check: the tests CI skipped did not pass here (exit ${r.exit}); nothing recorded.`);
+      // Their names on this line: a caller that cuts the output keeps its end (#1436).
+      const failed = failures(text.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/));
+      console.log(`done-check: the tests CI skipped did not pass here (exit ${r.exit})${failed.length ? `: ${failed.join(', ')}` : ''}; nothing recorded.`);
       await end(r.exit || 1);
     }
   }

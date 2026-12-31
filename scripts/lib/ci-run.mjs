@@ -68,10 +68,10 @@ export function gateRepo(dir, tree) {
 }
 
 // The newest PR run of this head that was not cancelled or skipped (closing a PR starts one that is), once it has ended.
-// One `gh run watch` waits for it, to `until` at most.
-export async function endedRun(repo, head, { until, say, appearS = 180 }) {
+// One `gh run watch` waits for it, to `until` at most; the run is read again as soon as that ends. `pause`: for tests.
+export async function endedRun(repo, head, { until, say, appearS = 180, pause = sleep }) {
   const appear = Math.min(until, Date.now() + appearS * 1000);
-  let told = false;
+  let told = false, watched = false;
   for (;;) {
     const { workflow_runs: all = [] } = await patient(() => api(`repos/${repo}/actions/runs?head_sha=${head}&event=pull_request&per_page=100`), { until, say });
     const mine = all.filter((r) => r.head_sha === head && r.path?.split('@')[0] === GATE.workflow).sort((a, b) => b.id - a.id);
@@ -82,13 +82,17 @@ export async function endedRun(repo, head, { until, say, appearS = 180 }) {
       if (run) throw new Error(`CI run ${run.id} had not ended by the deadline (ONSCOPE_CI_WAIT_S)`);
       throw new Error(mine.length ? `CI run ${mine[0].id} of this head was ${mine[0].conclusion}` : 'no CI run of a pull request for this head (no open PR, a conflict with the base, or a change the workflow skips)');
     }
-    if (run) {
+    // After a read that shows the watch ended before its run (it failed), the pause comes first.
+    if (run && !watched) {
       if (!told) say(`waiting for CI run ${run.id}, at most ${Math.round(left / 60000)} min`);
       told = true;
       // Its exit is not read: the run is read again above, whether the watch ended, failed or ran out of time.
       await exec('gh', ['run', 'watch', String(run.id), '-R', repo, '-i', '30'], { timeout: left, maxBuffer: 256 * 1024 * 1024 }).catch(() => {});
+      watched = true;
+      continue;
     }
-    await sleep(Math.max(0, Math.min(15_000, (run ? until : appear) - Date.now())));
+    watched = false;
+    await pause(Math.max(0, Math.min(15_000, (run ? until : appear) - Date.now())));
   }
 }
 

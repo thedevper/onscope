@@ -7,6 +7,7 @@ import { renameOver } from '../scripts/lib/io.mjs';
 import { withLock } from '../scripts/lib/lock.mjs';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
+import { uncollected } from './lib/uncollected.mjs';
 
 const LIB = join(ROOT, 'scripts/lib/heavy-slot.mjs');
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -453,9 +454,11 @@ test('AC13.9 a check that waits under two bad values says each once, not at ever
   assert.ok(!held(a), a.out);
 });
 
+// In the command line of each process of a pool, and of no other process on the machine.
+const POOL_MARK = `pool-of-${process.pid}-${Date.now()}`;
 // A command that starts three children, prints their pids, then does `then`. `kid` is what each child runs.
 const POOL = (then, kid = 'setInterval(() => {}, 1000)') => `const { spawn } = require('child_process');
-const kids = [1, 2, 3].map(() => spawn(process.execPath, ['-e', ${JSON.stringify(kid)} + ';console.log(1)'], { stdio: ['ignore', 'pipe', 'ignore'] }));
+const kids = [1, 2, 3].map(() => spawn(process.execPath, ['-e', ${JSON.stringify(kid)} + ';console.log(1) // ${POOL_MARK}'], { stdio: ['ignore', 'pipe', 'ignore'] }));
 Promise.all(kids.map((k) => new Promise((r) => k.stdout.once('data', r)))).then(() => {
   console.log('pool ' + [process.pid, ...kids.map((k) => k.pid)].join(' ') + ' .');
   ${then}
@@ -464,23 +467,42 @@ const poolOf = (out) => (/pool ([\d ]+) \./.exec(out)?.[1] ?? '').split(' ').fil
 // `run` over a pool; what the pool leaves is ended after the test, or its open pipes would hold this file.
 function runPool(t, m, args, extra, opts) {
   const r = m.run(args, extra, opts);
-  t.after(() => poolOf(r.out).filter(alive).forEach((p) => process.kill(p, 'SIGKILL')));
+  t.after(() => running(poolOf(r.out)).forEach((p) => process.kill(p, 'SIGKILL')));
   return r;
 }
 // The guard processes of the run with this pid, as ps lines that start with the guard's own pid.
 const guards = (pid) => spawnSync('ps', ['-A', '-ww', '-o', 'pid=,command='], { encoding: 'utf8' }).stdout.split('\n').filter((l) => l.includes(`heavy-slot-guard-${pid} `));
+// Those of `pids` that still run a pool's code. A pid that answers signal 0 is not enough (#1473): one that has ended keeps
+// its pid until it is collected (state Z), just after its group reads as gone, and a pid may be given out again.
+function running(pids) {
+  const r = spawnSync('ps', ['-ww', '-o', 'pid=,stat=,command=', '-p', [...pids, process.pid].join(',')], { encoding: 'utf8' });
+  const rows = new Map(r.stdout.split('\n').map((l) => /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(l)).filter(Boolean).map((m) => [Number(m[1]), m]));
+  assert.ok(rows.has(process.pid), `ps could not be read: ${r.stderr}`);
+  return pids.filter((p) => rows.has(p) && !rows.get(p)[2].startsWith('Z') && rows.get(p)[3].includes(POOL_MARK));
+}
 // The pool's processes still alive.
 function survivors(out) {
   const pids = poolOf(out);
   assert.equal(pids.length, 4, out);
-  return pids.filter(alive);
+  return running(pids);
 }
+
+test('AC13.8 a survivor is a process that runs the pool\'s code: not one that has ended and is not collected yet, nor another with its pid (#1473)', async (t) => {
+  const pool = [process.execPath, '-e', `setInterval(() => {}, 1000); // ${POOL_MARK}`];
+  const live = spawn(pool[0], pool.slice(1), { stdio: 'ignore' });
+  t.after(() => endChild(live));
+  const { pid, parent } = await uncollected([process.execPath, '-e', `// ${POOL_MARK}`], { holdMs: 60_000 });
+  t.after(() => endChild(parent));
+  await until(() => spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.startsWith('Z'), 'it has ended');
+  assert.ok(alive(pid), 'its pid still answers');
+  assert.deepEqual(running([live.pid, pid, process.pid]), [live.pid]);
+});
 
 test('AC13.8 a caller whose spawnSync times out over `run` leaves no worker pool alive', (t) => {
   const m = machine(t);
   const r = spawnSync(process.execPath, [LIB, 'run', '--', process.execPath, '-e', POOL('setInterval(() => {}, 1000);')], { env: m.env, encoding: 'utf8', timeout: 4000 });
   assert.equal(r.error?.code, 'ETIMEDOUT');
-  t.after(() => poolOf(r.stdout).filter(alive).forEach((p) => process.kill(p, 'SIGKILL')));
+  t.after(() => running(poolOf(r.stdout)).forEach((p) => process.kill(p, 'SIGKILL')));
   assert.deepEqual(survivors(r.stdout), []);
   assert.deepEqual(JSON.parse(readFileSync(m.file, 'utf8')).holders, [], 'the slot is free');
 });

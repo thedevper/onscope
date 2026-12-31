@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { GATE, declared, failures, neededHere, patient, results, shownHere, testSources, unread } from '../scripts/lib/ci-run.mjs';
+import { GATE, declared, endedRun, failures, neededHere, patient, results, shownHere, testSources, unread } from '../scripts/lib/ci-run.mjs';
 import { checksBlock, latest } from '../scripts/lib/tested-trees.mjs';
 import { verdict } from '../skills/review/scripts/checks-head.mjs';
 import { repoFiles } from './mods/helpers/roots.mjs';
@@ -23,7 +23,7 @@ const write = (repo, p, c) => {
 
 // A pushed repo with the gate's files, whose runner logs its arguments and runs node --test on them; its test "mac only"
 // fails when <home>/red exists. `gh` answers from <home>/gh.json: { api: { path start: answer }, logs: { job: text } };
-// `run watch` puts <home>/after.json in its place, as a run that ends does.
+// `run watch` puts <home>/gh.json.after in its place, as a run that ends does, after `watchMs`.
 function setup() {
   const home = tempDir('onscope-ci-run-');
   const repo = join(home, 'repo'), bare = join(home, 'origin.git'), bin = join(home, 'bin');
@@ -61,7 +61,7 @@ fs.appendFileSync(${JSON.stringify(join(home, 'gh.log'))}, a.join(' ') + '\\n');
 if (s.flaky) { fs.writeFileSync(file, JSON.stringify({ ...s, flaky: s.flaky - 1 })); console.error('HTTP 502'); process.exit(1); }
 if (s.down) { console.error(s.down === true ? 'HTTP 502' : s.down); process.exit(1); }
 if (a[0] === 'api') { const k = Object.keys(s.api).find((p) => a[1].startsWith(p)); if (!k) { console.error('HTTP 404'); process.exit(1); } console.log(JSON.stringify(s.api[k])); }
-else if (a[1] === 'watch') { if (fs.existsSync(file + '.after')) fs.renameSync(file + '.after', file); }
+else if (a[1] === 'watch') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.watchMs ?? 0); if (fs.existsSync(file + '.after')) fs.renameSync(file + '.after', file); }
 else process.stdout.write(s.logs[a[a.indexOf('--job') + 1]]);
 `);
   chmodSync(join(bin, 'gh'), 0o755);
@@ -204,7 +204,8 @@ test('a red CI run, or a skipped test that fails here, exits 1 with the failed t
   writeFileSync(join(s.home, 'red'), '');
   r = s.dc('--ci');
   assert.equal(r.code, 1, r.stdout);
-  assert.match(r.stdout, /did not pass here \(exit 1\); nothing recorded/);
+  // On the closing line itself, so it outlives an output cut to its tail (#1436).
+  assert.match(r.stdout.trimEnd().split('\n').at(-1), /did not pass here \(exit 1\): \S*tests\/a\.test\.mjs:\d+:\d+ {2}mac only \(a "quoted" one\)[^;]*; nothing recorded/);
   assert.deepEqual(s.ledger(), []);
 });
 
@@ -314,11 +315,34 @@ test('a test CI ran and this machine skipped is named by --ci and in the Checks 
 
 test('--ci waits for a run that has not ended with one gh run watch', () => {
   const s = setup();
-  s.gh(green(s, { over: { status: 'in_progress', conclusion: null } }));
+  // The watch takes longer than the 1 s the other tests give --ci in all, as it may on a loaded machine (#1449).
+  s.gh({ ...green(s, { over: { status: 'in_progress', conclusion: null } }), watchMs: 1200 });
   s.gh(green(s), 'gh.json.after');
-  const r = s.dc('--ci');
+  const r = s.dcWait('60');
   assert.equal(r.code, 0, r.stdout);
   assert.equal(s.asked().filter((l) => l.startsWith('run watch 77 -R acme/app')).length, 1);
+});
+
+test('a run is read again as soon as its watch ends, with no pause before (#1449)', async (t) => {
+  const s = setup();
+  s.gh(green(s, { over: { status: 'in_progress', conclusion: null } }));
+  s.gh(green(s), 'gh.json.after');
+  const was = process.env.PATH;
+  t.after(() => (process.env.PATH = was));
+  process.env.PATH = s.env.PATH;
+  assert.equal(await endedRun('acme/app', s.head, { until: Date.now() + 60_000, say: () => {}, pause: () => assert.fail('it paused first') }), 77);
+});
+
+test('a watch that ends before its run pauses before the next one, so a failing watch never spins', async (t) => {
+  const s = setup();
+  s.gh(green(s, { over: { status: 'in_progress', conclusion: null } }));
+  const was = process.env.PATH;
+  t.after(() => (process.env.PATH = was));
+  process.env.PATH = s.env.PATH;
+  let pauses = 0;
+  const pause = async () => ++pauses === 2 && s.gh(green(s));
+  assert.equal(await endedRun('acme/app', s.head, { until: Date.now() + 60_000, say: () => {}, pause }), 77);
+  assert.deepEqual([pauses, s.asked().filter((l) => l.startsWith('run watch')).length], [2, 2]);
 });
 
 test('results and failures read the spec reporter and the mod runner', () => {
@@ -413,4 +437,15 @@ test('every test of this suite that can skip, or branches on the OS, is one --ci
   neededHere(repoFiles(ROOT).filter((f) => /^(tests|evals\/reviewer-replay)\/.*\.([cm]?js|tsx?)$/.test(f)).map((file) => ({ file, helper: !/\.test\.[cm]?js$/.test(file), source: readFileSync(join(ROOT, file), 'utf8') })), []);
   const mods = repoFiles(ROOT).filter((f) => /^tests\/.*\.test\.tsx?$/.test(f) && /\.skip\(|\.skipIf\(/.test(readFileSync(join(ROOT, f), 'utf8')));
   assert.deepEqual(mods, [], 'the mod runner names no skipped test, so a mod test may not skip');
+});
+
+// Such a name takes every other file's result as its own, so a file to run whole reads as not run and --ci records nothing (#1481).
+test('no test of this suite has a name that fits any text: each holds a word outside its ${…}', () => {
+  const wide = (source) => declared(source).filter((d) => !/\w/.test(d.name.source.replaceAll('[\\s\\S]*', '')));
+  assert.equal(wide("test(`${a}: ${b}`, () => {});\ntest(`${a}`, () => {});\ntest(`guard ${a}: ${b}`, () => {});\n").length, 2, 'control');
+  const files = repoFiles(ROOT).filter((f) => /^(tests|evals\/reviewer-replay)\/.*\.test\.[cm]?js$/.test(f));
+  assert.deepEqual(files.flatMap((f) => {
+    const source = readFileSync(join(ROOT, f), 'utf8');
+    return wide(source).map((d) => `${f}:${source.slice(0, d.at).split('\n').length}`);
+  }), []);
 });

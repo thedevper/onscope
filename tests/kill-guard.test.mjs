@@ -826,11 +826,18 @@ test('#1201: a kill after a wrapper named by its path is read', () => {
   ]) assert.deepEqual(killPids(line), [1], line);
   for (const line of ['/usr/bin/env echo kill 1', 'echo /usr/bin/env kill 1', '/usr/bin/env kill -l 1', './environment kill 1', "git commit -m '/usr/bin/env kill 1'"]) assert.deepEqual(killPids(line), [], line);
   // Each layer's tail is read once: read twice, the time doubled per layer and 26 layers passed the hook's timeout.
-  // 20 layers first, so doubling fails here in seconds and never hangs on the 100.
+  // Counted in the map killPids keeps of the texts it read, not timed: time also depends on the machine's load (#1456).
+  // It stops at the first read too many, so doubling fails here at once and never hangs.
   for (const n of [20, 100]) for (const chain of ['/usr/bin/nohup ', '/usr/bin/caffeinate ', '/usr/bin/env /usr/bin/nohup ', 'coproc /usr/bin/nohup ']) {
-    const at = performance.now();
-    assert.deepEqual(killPids(chain.repeat(n) + 'kill 1'), [1], `${n} x ${chain}`);
-    const ms = performance.now() - at;
-    assert.ok(ms < 1000, `${n} x ${chain}: ${ms} ms`);
+    let reads = 0;
+    const seen = new (class extends Map {
+      set(text, depth) {
+        assert.ok(++reads <= n + 4, `${n} x ${chain}: more than one read a layer`); // 4: the line's own, once each
+        return super.set(text, depth);
+      }
+    })();
+    assert.deepEqual(killPids(chain.repeat(n) + 'kill 1', 0, seen), [1], `${n} x ${chain}`);
+    // On Windows the path is the bare name to the first look, so no layer is read again at all.
+    assert.equal(reads > 0, process.platform !== 'win32', `the reads are counted: ${reads}`);
   }
 });

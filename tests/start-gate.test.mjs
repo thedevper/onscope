@@ -8,8 +8,9 @@ import { test } from 'node:test';
 import { inboxFile, messages } from '../scripts/lib/inbox.mjs';
 import { create, withLock } from '../scripts/lib/lock.mjs';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
-import { ROOT } from './helpers.mjs';
+import { ROOT, endChild } from './helpers.mjs';
 import { endQueue } from './lib/start-queue.mjs';
+import { uncollected } from './lib/uncollected.mjs';
 import { NO_THREAD, run, setup, start, threadFile, workers } from './lib/worker-fixture.mjs';
 
 const GATED = { ONSCOPE_HEAVY_SLOTS: '', ONSCOPE_START_LOAD: '0', ONSCOPE_START_POLL_MS: '100' };
@@ -187,6 +188,21 @@ for (const [what, leave, left] of [
   const { pid } = queue(s).runner;
   leave(s);
   await until('the runner is on its way out', () => left(s));
+  await endQueue(s);
+  assert.ok(!alive(pid));
+});
+
+// The same with the gap held open: a process that has ended keeps its pid until its parent collects it, and no list names
+// it by its folder any more (#1447). Here the parent collects it 1.5 s after the queue was emptied.
+test('the end of a test waits for a runner that has ended and is not collected yet (#1447)', async (t) => {
+  const s = short(t);
+  mkdirSync(s.data, { recursive: true });
+  writeFileSync(file(s), JSON.stringify({ version: 1, entries: [{}] }));
+  const runner = join(s.home, 'start-gate.mjs');
+  writeFileSync(runner, `import { readFileSync } from 'node:fs';
+setInterval(() => { try { if (!JSON.parse(readFileSync(${JSON.stringify(file(s))}, 'utf8')).entries.length) process.exit(); } catch {} }, 20);`);
+  const { pid, parent } = await uncollected([process.execPath, runner, 'run'], { env: { CLAUDE_CONFIG_DIR: s.cfg }, until: `!JSON.parse(fs.readFileSync(${JSON.stringify(file(s))}, 'utf8')).entries.length`, holdMs: 1500 });
+  t.after(() => endChild(parent));
   await endQueue(s);
   assert.ok(!alive(pid));
 });

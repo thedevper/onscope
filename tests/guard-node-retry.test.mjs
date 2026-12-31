@@ -41,7 +41,7 @@ const GUARDS = { 'kill-guard.mjs': 'pkill -f "$X"', 'heredoc-guard.mjs': HEREDOC
 const inputOf = (command, cwd = '/') => JSON.stringify({ session_id: 's1', hook_event_name: 'PreToolUse', cwd, tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command } });
 
 test('a node that cannot start is run once more with the same input, then decides as ever', posix, async (t) => {
-  await Promise.all(Object.entries(GUARDS).flatMap(([file, command]) => ['kill -ABRT $$', 'exit 127'].map((fail) => t.test(`${file}: ${fail}`, async () => {
+  await Promise.all(Object.entries(GUARDS).flatMap(([file, command]) => ['kill -ABRT $$', 'exit 127'].map((fail) => t.test(`guard ${file}: ${fail}`, async () => {
     const env = { HOME: tempDir(), CLAUDE_CONFIG_DIR: tempDir() };
     const whole = await runHook(entryOf(file), { env: { ...env, PATH: process.env.PATH }, input: inputOf(command) });
     // The wrapper hands on the guard's own answer, byte for byte.
@@ -67,7 +67,7 @@ test('a node that cannot start twice refuses in one plain line, with no page of 
 // Two answers on stdout are no JSON to Claude Code, which would then drop the refusal.
 test('a node that answers and is then killed is refused: never two answers, never a half one', posix, async (t) => {
   const key = `AKIA${'Z'.repeat(16)}`;
-  await Promise.all(Object.entries({ ...GUARDS, 'secret-scan.mjs': `git commit -m ${key}` }).flatMap(([file, command]) => ['KILL', 'ABRT'].map((sig) => t.test(`${file}: ${sig}`, async () => {
+  await Promise.all(Object.entries({ ...GUARDS, 'secret-scan.mjs': `git commit -m ${key}` }).flatMap(([file, command]) => ['KILL', 'ABRT'].map((sig) => t.test(`guard ${file}: ${sig}`, async () => {
     const s = sandbox();
     const input = inputOf(command, s.repo);
     const whole = await runHook(entryOf(file), { env: { ...s.env, PATH: process.env.PATH }, input });

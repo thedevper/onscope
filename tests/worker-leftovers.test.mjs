@@ -2,8 +2,9 @@
 // that the worker started it, checked again by start time and command before each signal; everything else is only named.
 // Real processes and the real ps: the proof is what ps shows.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import cp, { spawn } from 'node:child_process';
 import { chmodSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { familyOf, processes, sortLeftovers, startedBefore, stopLeftovers } from '../skills/master/scripts/lib/leftovers.mjs';
@@ -312,7 +313,20 @@ test('a process that carries another session\'s id is not the worker\'s, though 
   assert.equal(sort(['another']), 1);
 });
 
+// Each reading takes as long as it takes: the limits on one (5 s for the start times) are not what the test below asks,
+// and a loaded machine passes them (#1436).
+function noTimeLimits(t) {
+  const real_ = cp.spawnSync;
+  cp.spawnSync = (cmd, args, opts) => real_(cmd, args, { ...opts, timeout: undefined });
+  syncBuiltinESMExports();
+  t.after(() => {
+    cp.spawnSync = real_;
+    syncBuiltinESMExports();
+  });
+}
+
 test('a failed reading of the terminals, the folders or the start times is said, and stops nothing', async (t) => {
+  noTimeLimits(t);
   const k = await node(t, ['server.mjs'], { env: { CLAUDE_CODE_SESSION_ID: 'the-worker' }, cwd: ROOT });
   const rows = [(await listed(k)).row];
   const sort = (names) => sortLeftovers(rows, { tree: ROOT, names: () => names, sessions: ['the-worker'], family: new Map() });

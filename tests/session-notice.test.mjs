@@ -153,7 +153,7 @@ test('a recorded session needs the transcript\'s proof for a safety yes, with no
 });
 
 // The watch goes by its caller. The fake claude lists no session; gh is never asked (no PR watch).
-function watch(s, sid, secs = 2, env = {}, { once = true, fresh = false, config = {}, agents = [], gh = 'echo "no gh here" >&2\nexit 1' } = {}) {
+function watch(s, sid, secs = 2, env = {}, { once = true, fresh = false, config = {}, agents = [], enough, gh = 'echo "no gh here" >&2\nexit 1' } = {}) {
   const bin = join(s.home, 'watch-bin');
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(bin, 'claude'), `#!/bin/sh\necho '${JSON.stringify(agents)}'\n`, { mode: 0o755 });
@@ -163,9 +163,13 @@ function watch(s, sid, secs = 2, env = {}, { once = true, fresh = false, config 
     const c = spawn(process.execPath, [join(ROOT, 'scripts', 'broker.mjs'), '--watch', ...(once ? ['--once'] : []), ...(fresh ? ['--fresh'] : []), '--for', String(secs)], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, CLAUDE_CODE_SESSION_ID: sid, CLAUDE_PID: String(process.pid), ...env } });
     let out = '';
     let err = '';
-    c.stdout.on('data', (d) => (out += d));
+    let ending; // `enough(out)`: all is said, so the watch ends 2 s later, time for a line that should not be there
+    c.stdout.on('data', (d) => {
+      out += d;
+      if (enough?.(out)) ending ??= setTimeout(() => c.kill(), 2000);
+    });
     c.stderr.on('data', (d) => (err += d));
-    c.on('close', (code) => done({ code, out, err }));
+    c.on('close', (code) => (clearTimeout(ending), done({ code, out, err })));
   });
 }
 const deadPid = () => spawnSync('/bin/sh', ['-c', 'exit 0']).pid;
@@ -251,7 +255,7 @@ test("one gone session's box that cannot be read is said once, and stops no othe
 // Each kind of line the watch has, for a worker of a running session (wa), of a gone one (wb) and of the master (wm).
 test('each line about a worker goes to the session that runs, or to the master for its own and a gone session\'s', async () => {
   const kinds = { request: (n) => `^${n} (?:\\d-1 request|waits on permission request \\d-1) `, pr: (n) => `could not read ${n}'s PR on acme/${n} `, dead: (n) => `${n}'s session died mid-turn`, context: (n) => `${n} context 300k past`, start: (n) => `q${n} has waited in the start queue` };
-  const hears = async (sid, env) => {
+  const hears = async (sid, env, want) => {
     const s = setup();
     after(() => endQueue({ cfg: s.cfg, data: s.D })); // the watch wakes the start queue's runner (#1417)
     const names = { wa: A, wb: B, wm: null };
@@ -272,10 +276,13 @@ test('each line about a worker goes to the session that runs, or to the master f
     const at = new Date(Date.now() - 31 * 60_000).toISOString();
     writeFileSync(join(s.D, 'heavy-slots.json'), JSON.stringify({ floor: 100 }));
     writeFileSync(join(s.D, 'start-queue.json'), JSON.stringify({ version: 1, runner: null, entries: Object.entries(names).map(([n, owner]) => ({ id: `q${n}`, name: `q${n}`, priority: 'normal', argv: [], cwd: s.home, script: '/nowhere.mjs', mode: 'bypass', at, why: 'no room', ...(owner ? { session: true, owner } : {}) })) }));
-    const { out } = await watch(s, sid, 16, { ...env, ONSCOPE_START_POLL_MS: '100' }, { once: false, config: { prWatch: true }, agents: list.map((w) => ({ kind: 'background', state: 'working', sessionId: w.session, name: w.name })) });
-    return Object.fromEntries(Object.entries(kinds).map(([k, re]) => [k, Object.keys(names).filter((n) => new RegExp(re(n), 'm').test(out)).join(' ')]));
+    const heard = (out) => Object.fromEntries(Object.entries(kinds).map(([k, re]) => [k, Object.keys(names).filter((n) => new RegExp(re(n), 'm').test(out)).join(' ')]));
+    // Until all is said, not a fixed time: a dead worker is named 10 s after its first listing, which load makes late (#1473).
+    const enough = (out) => Object.values(heard(out)).every((l) => want.split(' ').every((n) => l.split(' ').includes(n)));
+    const { out } = await watch(s, sid, 180, { ...env, ONSCOPE_START_POLL_MS: '100' }, { once: false, enough, config: { prWatch: true }, agents: list.map((w) => ({ kind: 'background', state: 'working', sessionId: w.session, name: w.name })) });
+    return heard(out);
   };
-  const [session, master] = await Promise.all([hears(A, {}), hears('master-sid-0001', { ONSCOPE_MASTER: '1' })]);
+  const [session, master] = await Promise.all([hears(A, {}, 'wa'), hears('master-sid-0001', { ONSCOPE_MASTER: '1' }, 'wb wm')]);
   const all = (v) => Object.fromEntries(Object.keys(kinds).map((k) => [k, v]));
   assert.deepEqual(session, all('wa'));
   assert.deepEqual(master, all('wb wm'));
