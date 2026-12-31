@@ -366,6 +366,74 @@ test('text piped or fed to an interpreter is code unless the interpreter runs a 
     assert.equal(interpDelete(cmd), undefined, cmd);
 });
 
+// #1460: cat hands its here-document on whole, so an interpreter or a shell behind the pipe runs it as code.
+test('a here-document that cat pipes into an interpreter is code; one it writes to a file or a reader is not', () => {
+  const V = '/tmp/example/build';
+  const js = `require('fs').rmSync('${V}', { recursive: true })`;
+  const py = `import shutil; shutil.rmtree('${V}')`;
+  const doc = (first, rest, text = js) => `${first} <<'X'${rest}\n${text}\nX`;
+  for (const cmd of [
+    doc('cat', ' | node'), doc('cat', ' | python3', py), doc('cat', ' | sh', `node -e "${js}"`), doc('cat', ' | bash -s', `python3 -c "${py}"`),
+    doc('cat -', ' | node -'), doc('cat', ' |& node'), `cat <<< "${js}" | node`, `cat <<X | node\n${js}\nX`,
+    // Through stages that pass the text on whole, and an echo through them.
+    doc('cat', ' | cat | node'), doc('cat', ' | tee /tmp/example/a.log | node'), doc('cat', ' | cat - | tee -a a.log | cat | node'),
+    doc('tee a.log', ' | node'), doc('cat head.js -', ' | node'), `echo "${js}" | cat | node`, doc('cat', ' | cat | sh', `node -e "${js}"`),
+    // In other places of a line: after a command, over a line break, wrapped, in sh -c, and a script file whose output runs.
+    doc('git status\ncat', ' | node'), doc('cd /tmp/example && cat', ' \\\n  | node'), doc('command cat', ' | sudo env A=1 node'), `sh -c "cat <<X | python3\n${py}\nX"`,
+    `${doc('cat', ' | node')}\necho done`, doc('cat', ' | node x.mjs | sh', `rm -rf ${V}`), doc('cat', ' 2>/dev/null | node'),
+  ])
+    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+  for (const cmd of [
+    doc('cat > /tmp/example/probe.mjs', ''), doc('cat', ' > /tmp/example/probe.mjs'), doc('cat', ''), `${doc('cat > probe.mjs', '')}\nnode probe.mjs`,
+    doc('cat', ' | grep rmSync'), doc('cat', ' | wc -l'), doc('cat', ' | tee notes.md'), doc('cat', ' | cat | head -3'), doc('cat', ' | git commit -F -'),
+    'cat probe.mjs | node', `${doc('cat', ' | grep rm')}\ncat probe.mjs | node`, doc('cat', ' && node'), doc('cat', '; echo 1 | node'), doc('cat probe.mjs', ' | node'),
+    doc('cat', ' | node scripts/x.mjs'), doc('cat', ' | cat | python3 tools/report.py', py), doc('cat', ' | node scripts/log.mjs add | tail -3'),
+    doc('cat', ' | grep -c rm | node'), doc('cat', ' | node', "console.log('rm -rf is risky')"), doc('cat', ' | node', `fs.rmSync('${V}/a.txt')`),
+  ])
+    assert.equal(interpDelete(cmd), undefined, cmd);
+  // A shell's text is opened for the other checks too.
+  assert.ok(segments(doc('cat', ' | bash', 'git push')).some(c => c.raw === 'git push'));
+  assert.match(switchDeny(doc('cat', ' | bash', 'cp /dev/null ~/.claude/onscope/safety.json'))?.deny ?? '', /./);
+  assert.equal(switchDeny(doc('cat', ' | grep cp', 'cp /dev/null ~/.claude/onscope/safety.json')), undefined);
+});
+
+// #1460, the master's review: the stage before a pipe is found past the commands of a $(…) in the stage behind it, a line
+// that opens with a pipe is no crash, and a shell that runs a script file keeps its stdin as that script's data.
+test('the piped text is found past a substitution, and a line that starts with a pipe never throws', () => {
+  const js = "require('fs').rmSync('/tmp/example/build', { recursive: true })";
+  const doc = (rest, text = js) => `cat <<'X'${rest}\n${text}\nX`;
+  const run = `node -e "${js}"`;
+  for (const cmd of ['| sh', '| node', 'bash -c "| sh"', 'echo "| bash" | sh', "bash <<'X'\n| bash\nX", doc(' | sh', '| bash'), "sh -c '| cat | node'"]) {
+    assert.equal(interpDelete(cmd), undefined, cmd);
+    assert.equal(switchDeny(`${cmd} # onscope`), undefined, cmd);
+  }
+  for (const cmd of [
+    doc(' | tee "/tmp/example/$(date +%s).log" | node'), doc(' | NODE_PATH="$(npm root -g)" node'), doc(' | node - "$(pwd)"'), doc(' | node - `pwd`'),
+    doc(' | node > "/tmp/example/a$(date | cat).log"'), doc(' | tee "$(echo "$(pwd)").log" | cat | node - "$(echo "$(pwd)")"'), doc(' | bash -s "$(pwd)"', run),
+    `echo "${js}" | node - "$(pwd)"`, `printf "${js}" | tee "$(date).log" | node`, `echo '${run.replaceAll("'", '"')}' | sh -s "$(pwd)"`,
+    // A cat that reads its stdin by name, and one that numbers lines: read, the safe side.
+    doc(' /dev/stdin | node'), doc(' -n | node'),
+    // The number before a redirect is its descriptor, no file.
+    `sh 0<<'X'\n${run}\nX`, `cat 0<<'X' | node\n${js}\nX`,
+    // A shell that reads its stdin as commands.
+    ...['bash -', 'bash -s', 'bash -e', 'bash -o pipefail', 'bash --norc', 'bash /dev/stdin', 'bash "$F"', 'bash -s run.sh', 'sudo sh', 'bash -n -i',
+      // An option that may take a value: the word after it is no script file.
+      "fish -C 'set x 1'", 'fish -N -d 3', 'zsh --emulate sh', 'bash -o pipefail run.sh'].map(sh => doc(` | ${sh}`, run)),
+  ])
+    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+  for (const cmd of [
+    ...['bash ./run.sh', 'bash -eu ./run.sh', 'bash -e -x run.sh --all', 'bash -- run.sh', 'bash -n', 'bash -en', 'sudo bash run.sh'].map(sh => doc(` | ${sh}`, run)),
+    `bash run.sh <<'X'\n${run}\nX`,
+    // The echo runs inside bash -c and writes a file: it is no stage of the outer pipe.
+    `bash -c 'echo "${js.replaceAll("'", '')}" > /tmp/example/a.txt' | node`, doc(' | grep "$(whoami)" | node'), `cat <<'X' > a.txt; date | node - "$(pwd)"\n${js}\nX`,
+  ])
+    assert.equal(interpDelete(cmd), undefined, cmd);
+  const sw = 'cp /dev/null ~/.claude/onscope/safety.json';
+  assert.ok(switchDeny(doc(' | tee "$(date).log" | bash -s "$(pwd)"', sw)));
+  assert.equal(switchDeny(doc(' | bash run.sh', sw)), undefined);
+  for (const cmd of [`echo '${sw}' | fish -C 'set x 1'`, `echo '${sw}' | fish -N -d 3`, `echo '${sw}' | zsh --emulate sh`, `sh 0<<'X'\n${sw}\nX`]) assert.ok(switchDeny(cmd), cmd);
+});
+
 // #1258: worker.mjs --report <name> - keeps its stdin as the report's text, so a report may name a delete. Only that
 // call of onscope's own script, by its full path; any other script, path, option or shape is read as before.
 test("the report text onscope's own worker.mjs reads from stdin is data", () => {

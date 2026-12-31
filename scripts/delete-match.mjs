@@ -100,6 +100,47 @@ export function readings(command) {
   }
 }
 
+const STDIN = /^(?:-|\/dev\/(?:stdin|fd\/0)|\/proc\/self\/fd\/0)$/
+// The command before all[i] on its own opened line, -1 for none. The commands of a $(…) in all[i] come before it in the
+// list but start inside it, and are no stage of its pipe.
+const before = (all, i) => {
+  let j = i - 1
+  while (j >= 0 && (all[j].run !== all[i].run || all[j].start >= all[i].start)) j--
+  return j
+}
+// The texts piped into command i of a line: the words of an echo or printf, or the here-document or here-string of a cat
+// or tee (#1460), also through cat and tee stages between them, which hand their stdin on whole. A cat of files alone
+// reads no stdin. Any other stage (grep, head, sed) may drop or change the text, so what is behind it is not read.
+const pipedIn = (all, i) => {
+  for (let j = i; all[j].piped;) {
+    j = before(all, j)
+    if (j < 0) return [] // a line that starts with a pipe
+    const w = bare(all[j].w).w
+    const name = progName(w[0]?.t ?? '')
+    const args = w.slice(1).map(x => x.t)
+    if (/^(echo|printf)$/.test(name)) return args
+    const files = args.filter(t => !/^-.|^\d+$/.test(t)) // a number is a redirect's descriptor (cat 0<<X)
+    if (name !== 'tee' && (name !== 'cat' || (files.length && !files.some(t => STDIN.test(t))))) return []
+    if (all[j].here) return [all[j].body]
+  }
+  return []
+}
+// True when a shell with these arguments (no -c) surely does not run its stdin: it runs a script file, whose data the
+// stdin is, or only checks syntax (-n). Only flags known to take no value may stand before the file; at any other option
+// (its value would read as the file: fish -C 'x', zsh --emulate sh), a name built at run time, a name of stdin or the
+// descriptor number of a redirect (sh 0<<X), the stdin is commands.
+const shellFile = (args) => {
+  let checks = false
+  for (const [j, x] of args.entries()) {
+    if (/^-[eunvx]+$/.test(x.t)) checks ||= x.t.includes('n')
+    else {
+      const file = x.t === '--' ? args[j + 1] : x
+      return !!file?.t && !/^[-+]|^\d+$/.test(file.t) && !file.dyn && !file.br && !file.glob && !STDIN.test(file.t)
+    }
+  }
+  return checks
+}
+
 // The commands a line runs, with the strings of sh/bash -c, eval, and here-strings or here-documents
 // fed to a shell opened up as commands of their own (xargs and the other wrappers come off in
 // bare), each with the `line` it was read from and its `run`, one object per opened line with `up`, the command that opened it: for the switch-file check below and the mod's nested-claude and
@@ -116,16 +157,15 @@ export function segments(command, depth = 0, n = 0, up = undefined) {
     if (inner && inner !== c.raw) out.push(...segments(inner, depth + 1, n, own)) // env -S 'python3 -c …'
     const name = progName(w[0]?.t ?? '')
     const k = w.findIndex((x, j) => j > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
-    // The -c string comes after any option words (sh -c -- 'x'); with no -c, a shell reads an echo or printf piped into
-    // it (echo 'x' | sh). Code review of the 2026-11-26 trim: both wrote a switch file.
+    // The -c string comes after any option words (sh -c -- 'x'); with no -c and no script file, a shell reads the text
+    // piped into it (echo 'x' | sh, cat <<X | sh). Code review of the 2026-11-26 trim: both wrote a switch file.
     const script = k > 0 ? w.slice(k + 1).find(x => x.dyn || !/^(--?|[-+][a-zA-Z]+)$/.test(x.t)) : undefined
     if (SHELLS.test(name) && script) out.push(...segments(script.t, depth + 1, n, own))
-    const fed = cs[i - 1]
-    if (SHELLS.test(name) && k < 0 && c.piped && fed && /^(echo|printf)$/.test(progName(fed.w[0]?.t ?? ''))) {
-      out.push(...segments(fed.w.slice(1).filter(x => !/^-[neE]+$/.test(x.t)).map(x => x.t).join(' '), depth + 1, n, own))
-    }
+    const reads = SHELLS.test(name) && !(k < 0 && shellFile(w.slice(1)))
+    const fed = reads && k < 0 ? pipedIn(cs, i).filter(t => !/^-[neE]+$/.test(t)).join(' ') : ''
+    if (fed) out.push(...segments(fed, depth + 1, n, own))
     if (name === 'eval') out.push(...segments(w.slice(1).map(x => x.t).join(' '), depth + 1, n, own))
-    if (SHELLS.test(name) && c.here && c.body) out.push(...segments(c.body, depth + 1, n, own))
+    if (reads && c.here && c.body) out.push(...segments(c.body, depth + 1, n, own))
   }
   return out
 }
@@ -334,7 +374,7 @@ export function switchDeny(command) {
 // Node fs rm, rmSync, rmdir or rmdirSync with recursive: true, Deno.remove(Sync) with recursive: true, fs-extra remove,
 // removeSync and emptyDir(Sync), rimraf, R unlink with recursive = TRUE and fs::dir_delete (#867), and a recursive shell
 // rm in a string or an argv list anywhere in the code but a printed literal (PRINTED). Read in the interpreter's code words (python3 -c, node -e or --eval, perl -e, ruby -e, R or Rscript -e, osascript
-// -e, deno eval, python -m timeit), the here-document or here-string it reads, and an echo or printf piped into it, also inside sh -c, eval
+// -e, deno eval, python -m timeit), the here-document or here-string it reads, and an echo, a printf or a cat's here-document piped into it (#1460), also inside sh -c, eval
 // and shell here-documents. A script file's own arguments are its data, not code (node x.mjs --note "… rm -rf …", #867),
 // and so is its stdin (runsFile, #1244).
 // Threat model: a careless delete written in the command itself. A script file that deletes, and code built at run time
@@ -440,7 +480,7 @@ export function interpDelete(command) {
   return undefined
 }
 // The texts command i of a reading hands its interpreter (or Windows shell) as code: its code words, its here-document or
-// here-string, and an echo or printf piped into it, less the stdin of a script file. None for any other program.
+// here-string, and the text piped into it (pipedIn), less the stdin of a script file. None for any other program.
 function codeTexts(all, i, command) {
   const c = all[i]
   const w = bare(c.w).w
@@ -450,9 +490,7 @@ function codeTexts(all, i, command) {
   const texts = shell ? [w.slice(1).map(x => x.t).join(' ')] : codeWords(name, w.slice(1)).map(x => x.t)
   if (!shell && runsFile(name, w.slice(1)) && !outputRuns(all, i, command)) return texts
   if (c.here && c.body) texts.push(c.body)
-  const up = all[i - 1]
-  if (c.piped && up?.line === c.line && /^(echo|printf)$/.test(progName(bare(up.w).w[0]?.t ?? ''))) texts.push(...bare(up.w).w.slice(1).map(x => x.t))
-  return texts
+  return [...texts, ...pipedIn(all, i)]
 }
 function treeDelete(all, command) {
   for (const [i, c] of all.entries()) {
