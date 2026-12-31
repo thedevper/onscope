@@ -150,7 +150,7 @@ const rules = (over) => ({ 'project-rules.json': { version: 1, rules: [{ ...RULE
 const mates = (over) => ({ 'teammate.json': { version: 1, rows: [{ github: 'acme/app', pr: 7, ...over }] } });
 
 test('#1450: today\'s rebase order stays where nothing says the method is another\'s', async () => {
-  for (const files of [{}, rules(), mates({ pr: 8 }), mates({ github: 'acme/other' }), rules({ by: 'teammate', into: 'develop' }), rules({ by: 'teammate', repoPath: '/repos/other', github: 'acme/other' })]) {
+  for (const files of [{}, rules(), mates({ pr: 8 }), mates({ github: 'acme/other' }), rules({ by: 'teammate', into: 'develop' }), rules({ by: 'teammate', repoPath: '/repos/other', github: 'acme/other' }), rules({ merge: 'rebase, squash, fast-forward main; never the GitHub merge button' })]) {
     assert.match(await methodLine(files), /^- Conflict with main: fetch, rebase onto origin\/main .*--force-with-lease origin feat\/x \[push 1 of 3 for it\]\.$/, JSON.stringify(files));
   }
 });
@@ -161,6 +161,12 @@ test('#1450: a PR left to a teammate, or a rule that names no rebase, gets the s
     assert.equal(await methodLine(files), `- Conflict with main: ${theirs}`, JSON.stringify(files));
   }
   assert.equal(await methodLine(mates(), { mss: 'BEHIND' }), `- Behind main: ${theirs}`);
+});
+
+test('#1482: a rule that refuses a rebase in other words gets no rebase or force order', async () => {
+  for (const merge of ['squash; don\'t rebase', 'squash; don’t rebase', 'do not ever rebase, merge main in', 'merge main in, rebase is not allowed', 'merge the base in without rebasing', 'merge main in. Avoid rebasing', 'a rebase is forbidden here', 'rebase, squash\nyou cannot rebase a shared branch']) {
+    assert.match(await methodLine(rules({ merge })), /^- Conflict with main: bring your branch up to date /, merge);
+  }
 });
 
 // The watcher with gh, the worktree read and the wake mocked: the event lands in the worker's inbox and wakes it.

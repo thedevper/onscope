@@ -251,12 +251,19 @@ export function step(prev, snap, { repo, branch, now, owners = [], theirs = fals
 // #1450: whether how PR `pr` takes in its base `base` is left to the worker's brief and the repo's rule: the PR waits on a
 // teammate (teammate.json), or the repo's recorded rule for that base has a teammate merge or names no rebase. A file
 // that cannot be read counts as yes: the watch never orders a force push on a rule it could not read.
+// #1482: a rule names a rebase only where some clause (split at ; , . and line ends) says rebase and none that says it
+// also holds a word of refusal: in doubt, no force push is ordered.
+const REFUSAL = /\b(?:no|not|never|without|cannot|dont|avoid\w*|forbid\w*|prohibit\w*|disallow\w*)\b|n['’]t\b/i;
+const namesRebase = (merge) => {
+  const clauses = merge.split(/[;,.\n]/).filter((c) => /\brebas/i.test(c));
+  return clauses.length > 0 && !clauses.some((c) => REFUSAL.test(c));
+};
 export function methodIsTheirs(D, w, repo, pr, base) {
   try {
     const github = repo.toLowerCase();
     if (teammateRows(D).some((r) => r.github === github && r.pr === pr)) return true;
     return (readJson(join(D, RULES_FILE))?.rules ?? []).some((r) => r.into === base && sameRepo(r, { repoPath: w.repoPath, github })
-      && (r.by === 'teammate' || !/(?<!\b(?:no|never|not) )\brebas/i.test(r.merge)));
+      && (r.by === 'teammate' || !namesRebase(r.merge)));
   } catch {
     return true;
   }
