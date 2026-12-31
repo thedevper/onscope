@@ -422,10 +422,37 @@ test('an empty assignment in prose is kept; a real value after = is still droppe
   assert.equal(clean(J('X_TO', 'KEN=\n\nsunshine is here')), '');
 });
 
+test('tokenize, tokenizer and tokenization before = or : are no credential names; a token name and a real token still are (#1461)', () => {
+  for (const line of ["create virtual table notes using fts5(body, tokenize='trigram')", 'tokenizer=porter_stem', 'Tokenizer = "unicode61"',
+    'run it with --tokenizer=unicode61', 'TOKENIZATION=wordpiece', '"tokenize"="trigram"',
+    "tokenize: 'trigram'", 'tokenizer: unicode61', '"tokenizer": "porter_stem"']) assert.equal(clean(line), line, line);
+  const v = 'abc123' + 'def456';
+  for (const line of [`tokenized_card='${v}'`, `tokenizer_key=${v}`, `api-tokenizer=${v}`, `tokenizers=${v}`, `token=${v}`,
+    `tokenize='trigram', token='${v}'`, `tokenized_card: '${v}'`, `tokenizer_key: ${v}`, `tokenize: 'trigram', token: '${v}'`, `tokenize='${FAKES.github}'`]) assert.equal(clean(`a\n${line}\nb`), 'a\nb', line);
+});
+
+test('a URL with a password and no user is a credential; compact JSON with a port and an address is not (#1461)', () => {
+  const pw = 'pw-' + fill(8, 'q');
+  const at = '@';
+  for (const url of [`redis://:${pw}${at}cache.example.test:6379/0`, `redis://app:${pw}${at}cache.example.test`, `https://shop:a,b'${pw}${at}example.test/x`]) {
+    for (const text of [url, `{"port":1,"url":"${url}","n":2}`]) assert.ok(hasCredential(text), text);
+  }
+  for (const text of [`{"url":"http://localhost:3000","email":"ann${at}example.test"}`, `["http://localhost:3000/","ann${at}example.test"]`,
+    `{"u":"redis://:6379","m":"ann${at}example.test"}`,
+    `"git://example",mailto:bob.smith${at}example.test`]) assert.ok(!hasCredential(text), text); // the user part stops at a quote too
+  // a stand-in password with no user (.env.example, docs) passes; a real one after it, or a word before a real host, does not
+  for (const p of ['<password>', '***', '[password]', 'password', '${REDIS_PASS}', '$REDIS_PASS', '{cfg.pass}']) {
+    const line = `REDIS_URL=redis://:${p}${at}localhost:6379/0`;
+    assert.ok(!hasCredential(line), line);
+    assert.ok(hasCredential(`${line},redis://:${pw}${at}localhost`), p);
+  }
+  for (const p of ['password', '$ecret9xQ', '<Xq7mP2>', '[Xq7mP2]', '**x9']) assert.ok(hasCredential(`redis://:${p}${at}cache.example.test`), p);
+});
+
 // #713 item 4: the URL user:password shape read each start of a long dotted line on to its end (27 s for 100k characters
 // on the developer Mac). Capped, it is linear: the bound is far above a linear read and far below the old one.
 test('a long dotted line is read in linear time', () => {
-  for (const l of ['a.'.repeat(50000), 'ab-'.repeat(33000), `${'a.'.repeat(50000)}https://shop:pw-${fill(8, 'q')}@example.invalid`]) {
+  for (const l of ['a.'.repeat(50000), 'ab-'.repeat(33000), 'a://:'.repeat(20000), 'a://:$'.repeat(16000), `a://:$${'pass'.repeat(25000)}`, `a://${':'.repeat(100000)}`, `${'a.'.repeat(50000)}https://shop:pw-${fill(8, 'q')}@example.invalid`]) {
     const t = Date.now();
     hasCredential(l);
     assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);

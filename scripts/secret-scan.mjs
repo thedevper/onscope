@@ -48,7 +48,8 @@ function placeholder(value, word = true) {
 // URL match ran a placeholder URL into a real one after it). A one-word password is a stand-in only for this machine
 // or a service name with no dot (localhost, db), or the user name itself (postgres:postgres).
 function standIn(text) {
-  const urls = [...text.matchAll(/[a-z][a-z0-9+.-]*:\/\/([^\s:/@]+):([^\s@/]+)@([^\s/:?#"',]*)/gi)];
+  // The user and password classes of redact's URL shape (#1461: a user may be empty, no double quote).
+  const urls = [...text.matchAll(/[a-z][a-z0-9+.-]*:\/\/([^\s:/@"]*):([^\s@/"]+)@([^\s/:?#"',]*)/gi)];
   if (urls.length) return urls.every(([, user, pass, host]) => placeholder(pass, pass === user || /^(localhost|127(\.\d+){3}|0\.0\.0\.0|\[::1\]|[\w-]+)$/i.test(host)));
   const bearer = /^Bearer\s+(\S+)$/i.exec(text)?.[1];
   return bearer !== undefined && placeholder(bearer);

@@ -66,6 +66,16 @@ test('a placeholder URL password or Bearer token passes; a real one, or one besi
   for (const line of secrets) assert.deepEqual(findInDiff(diffOf([line])), ['f.txt:1'], `missed ${line}`);
 });
 
+test('a URL with a password and no user is caught, its stand-in passes, and compact JSON with a port and an address passes (#1461)', () => {
+  const R = 'Xq7mP2' + 'vL9rT4';
+  const url = (p, host = 'cache.example.com') => `redis:\x2f/:${p}@${host}:6379/0`;
+  const json = '{"url":"http:\x2f/localhost:3000","email":"ann@example.com"}';
+  const standIns = ['<password>', '***', '[password]', 'password'].map((p) => `REDIS_URL\x3d${url(p, 'localhost')}`);
+  for (const line of [...standIns, `REDIS_URL \x3d "${url('${REDIS_PASS}')}"`, `u \x3d "${url('secret', 'localhost')}"`, json,
+    `{"db":"postgres:\x2f/u:test@localhost","url":"http:\x2f/localhost:3000","email":"ann@example.com"}`]) assert.deepEqual(findInDiff(diffOf([line])), [], `caught ${line}`);
+  for (const line of [`REDIS_URL \x3d "${url(R)}"`, `{"port":1,"url":"${url(R)}"}`, `${url('test', 'localhost')},${url(R)}`]) assert.deepEqual(findInDiff(diffOf([line])), ['f.txt:1'], `missed ${line}`);
+});
+
 // #513: a lower-case kebab-case note slug after sk- passes; a real sk- key stops.
 test('a kebab-case sk- slug passes; a real sk- key stops', () => {
   const sk = 's' + 'k-';

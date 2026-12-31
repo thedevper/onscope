@@ -386,13 +386,15 @@ const SECRETS = [
 // subdomains, and names under .test, .example, .invalid or .localhost (RFC 2606, 6761). Every other password counts,
 // one with a literal # or ? or one of digits (admin:1234#abc@) too: a false refusal only skips Gemini, a false pass
 // sends a secret out.
-const URL_PASS = /\b[a-z][a-z0-9+.-]{0,30}:\/\/(?!\[)([^\s:@/#?]{1,200}):(?![$<{%*])([^\s@/]{1,500})@(?=[^\s/])(\[[0-9a-f:.]{2,45}\]|[^\s/?#:'"`)\]]{0,253})/gi;
+// #1461: the user may be empty (redis://:x9…@host), then a stand-in is no password: [password], or a word for one before a
+// host name with no dot; nor is a run across a double quote (compact JSON).
+const URL_PASS = /\b[a-z][a-z0-9+.-]{0,30}:\/\/(?!\[)(?:([^\s:@/#?]{1,200}):|:(?!\[[A-Za-z_-]{1,40}\]@|(?:password|passwd|pass|secret|changeme)@[\w-]{1,253}(?![\w.-])|[^\s@/"]{0,500}"))(?![$<{%*])([^\s@/]{1,500})@(?=[^\s/])(\[[0-9a-f:.]{2,45}\]|[^\s/?#:'"`)\]]{0,253})/gi;
 const hostLike = (u) => /^localhost$/i.test(u) || u.includes('.');
 const PLACEHOLDER_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|(?:[\w-]{1,63}\.){0,10}(?:example\.(?:com|org|net)|[\w-]{1,63}\.(?:test|example|invalid|localhost)))$/i;
 // A host list (h1:27017,h2:27017 after the @) passes only when every host in it is a placeholder (the master's review).
 const otherHosts = (rest) => (/^[^\s/?#'"`)]*/.exec(rest)[0].split(',').slice(1)).map((h) => h.replace(/:\d{0,5}$/, ''));
 const urlPassword = (line) => [...line.matchAll(URL_PASS)].some((m) => {
-  const [, user, pass, host] = m;
+  const [, user = '', pass, host] = m;
   if (PLACEHOLDER_HOST.test(host) && otherHosts(line.slice(m.index + m[0].length)).every((h) => PLACEHOLDER_HOST.test(h))) return false;
   const port = /^\d{1,5}[#?](.*)$/.exec(pass);
   return !(hostLike(user) && port && (!port[1] || /[=&]/.test(port[1]) || !host.includes('.')));
@@ -485,7 +487,26 @@ const label = (v) => /^(?:(?!\p{Script=Latin})[\p{L}\p{M}\u200b-\u200d])+$/u.tes
 // #1424: a public scheme-like prefix (pasteTokenPrefix = "example:"): one plain word, lower case but for its first letter,
 // and a colon, under a key whose last part is prefix.
 const schemePrefix = (k, v) => /(?:^|_)prefix$/.test(parts(k)) && /^[A-Za-z][a-z]{1,19}:$/.test(v);
-// Both hold only when nothing is joined to the value: the line ends there, or goes on with a separator, a closing mark or a
+// #1453: words, not random letters: 2 to 15 letters whose every pair of neighbours stands in some English word. PAIRS
+// lists, after each first letter, the second ones, as counted in the 3942 English words of this repo's docs and code. Random
+// letters that still pass, in 1000 (20,000 values a cut): a label cut 4-3 106, 4-2-2 90, 4-4 67, 5-5 31, 4-4-4 18, 8-8 2; a
+// header name, which needs no part of 4 letters, 2-2-2-2 119. A vowel and consonant-run rule passed 106 or more of 8-8.
+const PAIRS = new Set(('abcdefghijklmnprstuvwxyz babeijlmorstuvy cacehiklmorstuy dabdegijlmnorstuvwy eabcdefghijklmnopqrstuvwxyz faefilorstuwy '
+  + 'gaeghiklmnorstuy habdefilmnorstuy iabcdefgklmnopqrstuvxz jaeosu kadefgiklnosuy labcdefiklmoprstuvwy mabeilmnopsuy nabcdefghijklmnopqrstuvwy '
+  + 'oabcdefghijklmnoprstuvwxyz padeghilmoprstuy qsu rabcdefgiklmnoprstuvwy sacefhiklmnopqrstuvwy tabcefhilmnoprstuwy uabcdefgilmnoprstxyz '
+  + 'vaeiosy waehilnorst xaceipsty yabcdegilmnopstwz zaeilouyz').split(' ').flatMap((r) => [...r.slice(1)].map((c) => r[0] + c)));
+const word = (w) => /^[a-z]{2,15}$/.test(w) && [...w.slice(1)].every((c, i) => PAIRS.has(w[i] + c));
+// A request header's name (TOKEN_HEADER = 'X-Example-Token') under a key ending in header or header_name: such words joined
+// by -, each in one case, capitalised or of two capitalised halves (GitHub), or a short part known from header names; or
+// Authorization alone.
+const HEADER_PART = /^(?:x|cf|jwt|amz|gcp|sdk|grpc)$/i;
+const headerName = (k, v) => /(?:^|_)header(?:_name)?$/.test(parts(k)) && (/^authorization$/i.test(v) || (v.includes('-')
+  && v.split('-').every((w) => HEADER_PART.test(w) || (/^(?:[a-z]+|[A-Z]+|(?:[A-Z][a-z]+){1,2})$/.test(w) && word(w.toLowerCase())))));
+// A label of lowercase words joined by _ or - (guestToken = "guest_user_token"), no digit, one word of 4 letters or more,
+// in the files that may hold labels (labelPath), never a config or deploy file. A password made only of such
+// words passes too, by design; an unquoted one (an .env line) still counts.
+const wordLabel = (v) => /[_-]/.test(v) && /[a-z]{4}/.test(v) && v.split(/[_-]/).every(word);
+// These hold only when nothing is joined to the value: the line ends there, or goes on with a separator, a closing mark or a
 // comment, TypeScript's as const before any of them, or a tag's next attribute with a quoted value (its own pair is
 // read on its own; one in braces is not read, so it ends nothing).
 const standsAlone = (rest) => /^(?:\s+[A-Za-z][\w:-]{0,80}=["']|\s*(?:as\s+const\s*)?(?:$|[,;)}\]>#]|\/[/*>]))/.test(rest);
@@ -551,7 +572,7 @@ export function secretIn(diff, files = []) {
       const value = m[3] ?? m[4];
       const read = m[4] && code && i < own.length && !PROVIDER.test(value) && memberRead(value) && inCode(line.slice(1, m.index))
         && !/#|\/\/|\/\*/.test(line.slice(m.index + m[0].length));
-      if (m[3] && ((text && label(value)) || schemePrefix(m[1], value)) && standsAlone(line.slice(m.index + m[0].length))) continue;
+      if (m[3] && ((text && (label(value) || (!PROVIDER.test(value) && wordLabel(value)))) || schemePrefix(m[1], value) || (!PROVIDER.test(value) && headerName(m[1], value))) && standsAlone(line.slice(m.index + m[0].length))) continue;
       if (((!test && !placeholder(value)) || PROVIDER.test(value)) && !reference(value) && !regexLike(value) && !fetchCredentials(m[1], value)
         && !read && !(code && i < own.length && verdictLabel(line, m)) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return where({ kind: 'a password or token value', key: shownKey(m[1]) });
     }

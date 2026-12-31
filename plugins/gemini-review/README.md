@@ -98,14 +98,20 @@ value: `a password or token value in src/app.ts:42 (key apiToken)`) on a hit:
   `'fake-api-key-123'` pass; any other word beside a marker (`test-xioaaogy…`, `whsec_test_…`), a dot, a symbol or a
   letter outside ASCII counts. A provider's prefix counts though the value says test (`sk_test_…`); the other shapes
   above (a bearer token, the npm `_authToken` key, the AWS secret key line) do not read placeholders.
-  Two more quoted values are none, when the value ends there: at the line's end, a separator, a closing mark, a comment,
+  Four more quoted values are none, when the value ends there: at the line's end, a separator, a closing mark, a comment,
   `as const` before one of these, or a tag's next attribute with a quoted value (`type="…"`, read on its own), never a `+` or a second string on that line. One is a UI
   label in a script other than Latin (#1414, `forgotPassword: "ลืมรหัสผ่าน"`), made of letters and marks alone (and
   zero-width joiners and spaces), in a source code file or a JSON, ARB or YAML file under a folder such as `locales`,
   `i18n`, `lang`, `translations` or `messages`; not in a config, settings, environments, deploy, infra or CI folder (but Rails'
   YAML files in the repo's own `config/locales/` are fine), nor in a file named for config, settings, an environment, deploy,
-  secrets, credentials, production or staging (`settings.py`, `dbConfig.ts`, `env.ts`, `config.prod.js`). The other is one plain word of 2 to 20 letters, lower case after its first letter,
-  and a colon under a key whose last part is `prefix` (#1424, `tokenPrefix = "example:"`), on any path.
+  secrets, credentials, production or staging (`settings.py`, `dbConfig.ts`, `env.ts`, `config.prod.js`). The second is one plain word of 2 to 20 letters, lower case after its first letter,
+  and a colon under a key whose last part is `prefix` (#1424, `tokenPrefix = "example:"`), on any path. The third is a request header's name (#1453,
+  `TOKEN_HEADER = 'X-Example-Token'`) under a key ending in `header` or `header_name` in any case style: words joined by `-`, or
+  `Authorization` alone, on any path; capitalised words pass there too. The last is a label of two or more lowercase words
+  joined by `_` or `-` with no digit and one word of 4 letters or more (#1453, `guestToken = "guest_user_token"`), under any
+  key, only in the files that may hold a UI label above, so never in a config or deploy file. A word is 2 to 15 letters whose
+  every pair of neighbours is found in English words, and a provider's prefix still counts. That refuses most random letters,
+  not all: of 1000 random labels cut into 4 and 3 letters 106 pass, 4-4 67, 4-4-4 18, 8-8 2; of 1000 header names cut 2-2-2-2, 119.
 
   In a test file of source code (a file with a code extension such as `.js`, `.ts`, `.py`, `.go` or `.rb`, in a folder
   named `test`, `tests`, `__tests__`, `spec`, `specs`, `fixtures`, `__fixtures__`, `testdata`, `test-data` or `__mocks__`,
@@ -129,7 +135,11 @@ The scan knows only these shapes: it is a net, not a guarantee. It stops a real 
 Google; nothing stops one with no known shape, so what goes out is still the user's own review. Known misses, so a
 review of such a diff is sent: a password in a URL for a placeholder host (`localhost`, `example.com`); any value of a
 generic shape with no provider prefix in a test file of source code; a secret made only of the placeholder words
-(`MyTestPass1`, `api-test-key`: a value of vocabulary words passes by design); a quoted value that reads as a regex source;
+(`MyTestPass1`, `api-test-key`: a value of vocabulary words passes by design); a quoted password made only of
+lowercase words joined by `_` or `-` with no digit in a code or locale file (`"correct-horse-battery"`, #1453), or of
+hyphened words, capitalised too, under a key ending in `header`; in a URL with no user, a password holding a raw double quote
+(a real URL writes it `%22`), one that is a name in `[…]`, or `password`, `passwd`, `pass`, `secret` or `changeme` before a
+host name with no dot; a quoted value that reads as a regex source;
 an all-letter unquoted value (`DB_PASSWORD=changemeplease`); a quoted password typed wholly in letters of a non-Latin
 script, in a code or locale file (it reads as a label); a string joined by a `+` on the line after such a label or
 prefix; in a source code file, an unquoted value that reads a
@@ -142,7 +152,7 @@ Ruby's `=>` and a typed TypeScript field (`apiKey: string = "…"`); a fallback 
 default; an XML element such as `<password>…</password>`; a command-line flag with a space before its value
 (`--password value`); a key word that is not the key (`const conn = "postgres-password-x1"`); a secret split across
 lines or built from parts; an unquoted value inside a quoted whole pair (compose's `"K=V"`,
-`curl -H "X-Api-Key: …"`); a URL with an empty user (`redis://:pass@host`), and one whose user looks like a host
+`curl -H "X-Api-Key: …"`); a URL whose user looks like a host
 (`db.corp.lan`) and whose password is up to 5 digits then `#` or `?` then text holding `=` or `&`, or before an `@` and no
 dotted name (read as a port and a query or fragment); the token shapes of a Slack webhook URL,
 SendGrid `SG.`, the newer npm `npm_`, GitLab `glpat-` and Stripe `whsec_`; `Basic` auth, `curl -u` and `mysql -p`; the

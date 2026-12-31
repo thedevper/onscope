@@ -782,12 +782,13 @@ test('#1232: a PASS/FAIL verdict label is no password key; a regex source is non
     '  // the bare verdict word first, so "PASS: fail-closed works" is a PASS; a label (never PASS or FAIL itself) second',
     '// answer PASS: well-formed output, or FAIL: what is wrong',
     '    const m = /^[\\s*#>`_~-]*(PASS|FAIL)\\b[*_`]*[\\s.:,—–-]*(.*)$/i.exec(first)',
+    'const c = { PASS: "fail-closed" } // or FAIL', // #1453: a quoted value of lowercase words
   ]) assert.equal(at(line), null, line);
   const kind = 'a password or token value';
   for (const [line, file] of [
     ['// PASS: fail-closed works'], // no FAIL beside it: not known to be a verdict
     ['// PASS: xk7-closed or FAIL'], ['// PASS: Blue-Falcon or FAIL'], ['// PASS: red-blue-green-gold or FAIL'], ['// PASS=fail-closed or FAIL'],
-    ['// DB_PASS: fail-closed or FAIL'], ['// pass: fail-closed or FAIL'], ['const c = { PASS: "fail-closed" } // or FAIL'],
+    ['// DB_PASS: fail-closed or FAIL'], ['// pass: fail-closed or FAIL'], ['const c = { PASS: "fail-closed9" } // or FAIL'],
     ['PASS: fail-closed # or FAIL', 'deploy/app.yml'], ['PASS: fail-closed or FAIL', '.env.example'],
     ['// PASS: fail-closed or FAIL; DB_PASS: xk7-9Qz2w'],
     // a digit in any of the words
@@ -807,6 +808,7 @@ test('#1216: ordinary code passes the secret check; a refusal names the line and
     '+export function readPlans(value: unknown) { const answer = value as { enabled?: unknown } | null; return answer }',
     "+  await fetch('/api/items', { credentials: 'same-origin', headers: { Accept: 'application/json' } })",
     '+  await fetch(u, { mode: "cors", credentials: "include" })', "+  const init = { credentials: 'omit' }", "+  credentials: 'same-origin',",
+    "+  token: 'same-origin'", // #1453: quoted lowercase words, under any key
     `+  if (!url.${pw}) return null`, `+  const auth = { ${pw}: url.${pw}!, user: url.username! }`, '+  const token = data?.token!;',
     '+  token: res.data[0].token,', `+  ${pw}: user!.${pw},`, '+  apiToken: this.props.apiToken!',
     '+  secret: cfg?.auth?.[0]?.value!', '+  token: process.env.API_TOKEN!',
@@ -829,7 +831,7 @@ test('#1216: ordinary code passes the secret check; a refusal names the line and
     ['app/db.js', `const q = '"'; const s = "${pw}=${dotted} x"`], ['app/db.js', `${pw}: form.${pw}1`], ['app/db.js', 'apiToken: this.props.apiToken2'],
     // a comment mark after the pair, a key that is no credentials, a value no fetch takes, a provider's prefix
     ['app/db.js', 'conn("host=db password=abc.defg! x")'], ['app/db.js', 'password = url.secret! // was it'], ['app/db.js', 'password = url.secret! # was it'],
-    ['app/db.js', "token: 'same-origin'"], ['app/db.js', "credentials: 'abcdefghij12'"],
+    ['app/db.js', "token: 'same-origin9'"], ['app/db.js', "credentials: 'abcdefghij12'"],
     ['app/db.js', `api_key = ${'SG'}.abcdefgh.ijklmnop!`],
     // a URL query pair in code is read on its own and never as a member read
     ['app/db.js', 'go(https://h.example.com/x?token=abcd.efgh!)'],
@@ -972,7 +974,7 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   // unbounded: 16.4x, 13.4 s at 200 KB). Each slow try is printed as it returns (#894).
   const cpu = (f) => { const t0 = process.cpuUsage(); f(); const d = process.cpuUsage(t0); return (d.user + d.system) / 1000; };
   const scan = (line) => cpu(() => secretIn(`+++ b/c.yml\n+${line}\n`));
-  const shapes = [(s) => 'a='.repeat(25_000 * s), (s) => 'a:'.repeat(25_000 * s) + '(', (s) => `${'sk'}-`.repeat(16_500 * s), (s) => 'x://u:'.repeat(8_250 * s),
+  const shapes = [(s) => 'a='.repeat(25_000 * s), (s) => 'a:'.repeat(25_000 * s) + '(', (s) => `${'sk'}-`.repeat(16_500 * s), (s) => 'x://u:'.repeat(8_250 * s), (s) => 'x://:'.repeat(10_000 * s),
     (s) => 'password="'.repeat(5_000 * s), (s) => `password=${'a'.repeat(50_000 * s)}`, (s) => `DB_PASS=${'9'.repeat(25_000 * s)}.${'9'.repeat(25_000 * s)}e`,
     (s) => `DB_PASS:${'9'.repeat(1000)}x `.repeat(50 * s), (s) => `${'a'.repeat(80)}=${'9'.repeat(1000)}x `.repeat(46 * s),
     (s) => `${'secret'}_sha="${'0123456789abcdef'.repeat(2)}01234567" `.repeat(875 * s), (s) => 'secret'.repeat(8_250 * s),
@@ -1807,6 +1809,9 @@ test('#980: an obvious placeholder set to a key naming a secret passes on any pa
   for (const file of ['src/client.mjs', 'README.md', 'config/app.yml', '.github/workflows/ci.yml']) {
     for (const line of passed) assert.equal(at(line, file), null, `${file}: ${line}`);
   }
+  // no marker, but quoted lowercase words: a label in a code file only (#1453)
+  assert.equal(at(`apiKey: 'api-key-value'`), null);
+  assert.equal(at(`apiKey: 'api-key-value'`, 'README.md'), 'a password or token value');
   // real-looking: a random run beside a placeholder word, a value with no such word, a provider's prefix or shape
   const rnd = 'q8Zr2LmX9vTp4KwB7nYc';
   const refused = [
@@ -1836,7 +1841,7 @@ test('#980: an obvious placeholder set to a key naming a secret passes on any pa
     // the allowlist's own lines: a number of 5 digits, a digit inside, no marker, xx short of xxx
     [`token = 'changeme12345'`, 'a password or token value'],
     [`apiKey: 'test12key'`, 'a password or token value'],
-    [`apiKey: 'api-key-value'`, 'a password or token value'],
+    [`apiKey: 'Api-key-value'`, 'a password or token value'],
     [`apiKey: 'xx-api-key'`, 'a password or token value'],
     [`client_secret = "${'example'}_${rnd}"`, 'a password or token value'],
     [`${'pass'}word = "${'hunter2'.repeat(2)}"`, 'a password or token value'],
@@ -1857,6 +1862,62 @@ test('#980: an obvious placeholder set to a key naming a secret passes on any pa
 // Each case: a line and its file.
 const kindAt = ([line, file], old = file) => secretIn(`diff --git a/${old} b/${file}\n--- a/${old}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`)?.kind ?? null;
 const VALUE = 'a password or token value';
+
+test('#1453: a header name under a _HEADER key passes, on a removed line too; a real token under it is still refused', () => {
+  const file = 'src/gate.ts';
+  for (const line of [`const TOKEN_HEADER = 'X-Example-Token-Assertion';`, `const tokenHeader = "x-csrf-token"`, `TOKEN_HEADER_NAME: "CF-Access-JWT-Assertion",`,
+    `const secretHeaderName = 'X-GitHub-Token' as const;`, `'token-header': 'X-API-KEY',`, `const AUTH_TOKEN_HEADER = 'Authorization';`]) {
+    assert.equal(kindAt([line, file]), null, line);
+    assert.equal(secretIn(`--- a/${file}\n+++ b/${file}\n@@ -1 +0,0 @@\n-${line}\n`), null, `removed: ${line}`);
+  }
+  for (const v of [`${'s3'}cr3t-v4lue`, 'qzrlmxvt-pkwbnych', 'Xioaaogyjcljggs-Token', 'QZRT-KLMN-PWXV-BNCD', 'aBcD-eFgH-iJkL', 'a-b-c-d-e-f-g-h', 'SunshineHouse', 'X-Token-9',
+    `${'hf'}_abcdefghijkl`, `${'pypi'}-example-token`]) assert.equal(kindAt([`const TOKEN_HEADER = '${v}';`, file]), VALUE, v);
+  // the key must end there, and nothing may be joined to the value
+  for (const line of [`const TOKEN_HEADER_VALUE = 'X-Example-Token';`, `const TOKEN = 'X-Example-Token';`, `const TOKEN_HEADER = 'X-Example-Token' + rest;`]) assert.equal(kindAt([line, file]), VALUE, line);
+});
+
+test('#1453: a quoted value of lowercase words joined by _ or - passes, on a removed line too; random letters, a digit or a prefix do not', () => {
+  const file = 'src/guest.ts';
+  for (const line of [`const guestToken = "guest_user_token"`, `token: 'signed-out-visitor',`, `{ "secret": "not_set_here" }`]) {
+    assert.equal(kindAt([line, file]), null, line);
+    assert.equal(secretIn(`--- a/${file}\n+++ b/${file}\n@@ -1 +0,0 @@\n-${line}\n`), null, `removed: ${line}`);
+  }
+  for (const v of ['qzrlmxvtpkwbnychgf', 'guest_qzrlmxvtpkwb', 'usnup_tfyme_eywel_vwxip', 'guest_user_token1', 'Guest_user_token', 'guestusertoken', 'guest__user',
+    `${'hf'}_guest_user`, `guest_user_${'gh'}p_${'A1'.repeat(18)}`]) assert.notEqual(kindAt([`const guestToken = "${v}"`, file]), null, v);
+  // quoted and whole only: an unquoted value (.env, YAML) and one joined to another string still count
+  assert.equal(kindAt(['DB_PASSWORD=correct-horse-battery', 'deploy/app.conf']), VALUE);
+  assert.equal(kindAt([`const guestToken = "guest_user_" + "${'s3'}cr3t"`, file]), VALUE);
+  // only in a code or locale file: a config, deploy or other file may hold a passphrase
+  const phrase = `${'pass'}word: "correct-horse-battery"`;
+  for (const f of ['src/login.ts', 'src/locales/en.json']) assert.equal(kindAt([phrase, f]), null, f);
+  for (const f of ['deploy/app.yml', 'deploy/app.ts', 'config/app.yml', 'src/dbConfig.ts', 'app.conf', 'README.md']) assert.equal(kindAt([phrase, f]), VALUE, f);
+  assert.equal(kindAt([phrase, 'src/login.ts'], 'deploy/app.yml'), VALUE); // renamed out of a deploy folder
+  // a real token later on the line is still read
+  assert.equal(kindAt([`const a = { guestToken: "guest_user_token", apiToken: "${'s3'}cr3t-v4lue" }`, file]), VALUE);
+});
+
+test('#1461: a URL with a password and no user is refused in a diff; its stand-ins and compact JSON pass', () => {
+  const url = (p, host) => ['redis://', `${p}@${host}/0`].join(':');
+  const real = 'Xq7mP2' + 'vL9rT4';
+  for (const [p, host] of [[real, 'cache.corp.lan:6379'], [real, 'cache'], ['password', 'cache.corp.lan']]) {
+    for (const file of ['src/a.ts', 'README.md']) assert.equal(kindAt([`REDIS_URL = "${url(p, host)}"`, file]), 'a password in a URL', `${p} ${host}`);
+  }
+  for (const [p, host] of [['<password>', 'cache.corp.lan'], ['***', 'cache.corp.lan'], ['[password]', 'cache.corp.lan'], ['password', 'cache'], [real, 'localhost']]) {
+    assert.equal(kindAt([`REDIS_URL=${url(p, host)}`, 'README.md']), null, `${p} ${host}`);
+  }
+  assert.equal(kindAt(['{"listen":"tcp://:6379","email":"ann@corp.lan"}', 'a.json']), null);
+});
+
+test('#1453: the word test refuses most random letters, and every label with no part of 4 letters', () => {
+  // a fixed seed, so the count is the same on every run; first the most of 2000 that may pass (measured: 67, 18, 6, 2, 1 in 1000)
+  let s = 1453;
+  const letters = (n) => Array.from({ length: n }, () => String.fromCharCode(97 + ((s = (s * 48271) % 2147483647) % 26))).join('');
+  for (const [most, ...cut] of [[0, 2, 2, 2, 2], [0, 3, 3, 3], [180, 4, 4], [60, 4, 4, 4], [30, 4, 4, 4, 4], [15, 8, 8], [10, 15, 5]]) {
+    let passed = 0;
+    for (let i = 0; i < 2000; i++) if (!secretIn(`+++ b/a.js\n+token = "${cut.map(letters).join('-')}"\n`)) passed++;
+    assert.ok(passed <= most,`${passed} of 2000 random values cut as ${cut} passed`);
+  }
+});
 
 test('#1414: a label in a non-Latin script under a key naming a secret passes in code and locale files; a mixed value still counts', () => {
   const ts = 'src/login-copy.ts';

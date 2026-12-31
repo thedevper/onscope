@@ -10,6 +10,11 @@ const KW = 'string|number|integer|boolean|object|array|bearer|true|false|null|no
 const PROSE_KW = `${KW}|[A-Za-z]+ed|incorrect|invalid|valid|wrong|correct|missing|empty|reset|weak|strong|strongish|blank|unset|forgotten|secure|insecure|visible|hidden|something|long|short|unique|random|private|public|different|same`;
 const PLACEHOLDER = '\\*+|<[^>\\s]*>|\\$\\{[^}]*\\}|\\{\\{.*\\}\\}|x{3,}';
 
+// A stand-in for the password of a URL with no user (#1461: .env.example and doc lines): a name in <…> or […], ***, a
+// variable (${PASS}, $REDIS_PASS, {cfg.pass}, %s), or a word for a password before this machine or a host name with no dot.
+const URL_STAND_IN = '(?:(?:<[A-Za-z_-]+>|\\[[A-Za-z_-]+\\]|\\*{3,}|\\$\\{\\w+\\}|\\$\\w{0,40}(?:pass|pwd?|secret|token|key)\\w{0,40}|\\{{1,2}[\\w.]+\\}{1,2}|%s)@'
+  + '|(?:password|passwd|pass|secret|changeme)@(?:127(?:\\.\\d+){3}|0\\.0\\.0\\.0|\\[::1\\]|[\\w-]+)(?![\\w.-]))';
+
 // Vendor tokens and other self-describing credential shapes, shared with the secret scan
 // (scripts/secret-scan.mjs), so a staged diff and a written note are read by the same list; the
 // two lists had drifted apart once (2026-11-09: the scan's \b edges missed a token beside `_`).
@@ -36,7 +41,10 @@ export const VENDOR_SHAPES = [
   re('<S>eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}'), // JWT
   // URL with user:password@. The scheme is capped at 32 characters: uncapped, each start in a long dotted line read on to
   // its end, quadratic (#713 item 4: 8-11 s on a 100k-character line).
-  re('<S>[a-z][a-z0-9+.-]{0,31}://[^\\s:/@]+:[^\\s@/]{3,}@\\S+', 'i'),
+  // #1461: the user may be empty (redis://:x9…@host) unless the password is a stand-in. Neither part runs across a double
+  // quote, so compact JSON with a port in one field and an e-mail address in a later one is no such URL; a password
+  // holding a raw double quote is missed (a real URL writes it %22).
+  re(`<S>[a-z][a-z0-9+.-]{0,31}://(?:[^\\s:/@"]+:|:(?!${URL_STAND_IN}))[^\\s@/"]{3,}@\\S+`, 'i'),
   // Authorization: Bearer <token>. 16+ characters, the stricter of the two lists (the scan had 20+): a
   // shorter bearer token is still a credential, and here a guard that asks too often beats one that misses.
   re('<S>Bearer\\s+[A-Za-z0-9._~+/-]{16,}=*', 'i'),
@@ -54,6 +62,9 @@ export const STRIPE_PUBLISHABLE = re('<S>pk_(?:live|test)_[A-Za-z0-9]{16,}<E>');
 
 // Key names the key = value shapes read, in an identifier (no escapes: the = shape spells its letters in both cases).
 const KEY_NAME = '(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)';
+// #1461: tokenize, tokenizer or tokenization as the whole name (SQLite FTS5's tokenize='trigram', --tokenizer=x) is no
+// credential name; tokenized_card, tokenizer_key and api-tokenizer still are. Spelled in both cases, as the = shape has no 'i' flag.
+const NOT_TOKENIZE = '(?!(?<![A-Za-z0-9_]-?)[Tt][Oo][Kk][Ee][Nn][Ii][Zz](?:[Ee][Rr]?|[Aa][Tt][Ii][Oo][Nn])(?![A-Za-z0-9_-]))';
 
 // Shapes of common credentials. A match means the line is dropped, not masked.
 export const CREDENTIAL_SHAPES = [
@@ -89,8 +100,8 @@ export const CREDENTIAL_SHAPES = [
   // check keeps GH_TOKEN= before a command"); a value with a capital, digit, symbol or quote, one that ends the
   // line (password= letmein), one after a blank line, or `NAME = word`, is still read as a value.
   // No 'i' flag, so [a-z] stays lower case: the names are spelled in both cases instead.
-  re(`${KEY_NAME.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`)}[A-Za-z0-9_-]*(?!["']?=(?=\\s)[ \\t\\r]*(?:\\n[ \\t]*)?[a-z]+[.,;:!?)]*[ \\t]+[A-Za-z])["']?\\s*=\\s*["']?[^\\s"']{6,}`),
-  re(`${KEY_NAME}[A-Za-z0-9_-]*?([A-Za-z0-9_-]*)["']?\\s*:\\s*(?:["'][^\\s"']{6,}|(?=[^\\s"']*[A-Za-z])(?=[^\\s"']*[0-9])(?![^\\s"'@]*://)[^\\s"'/]{8,}(?![^\\s"'])|(?<!(?:name|ref|url|uri|type|ttl)["']?\\s*:\\s*)(?![^\\s"'@]*://[^\\s"'@]*\\s*$)(?!\\d+\\s*(?:#.*)?$)(?!(?:${KW}|${PLACEHOLDER})\\s*(?:#.*)?$)[^\\s"']{6,}\\s*(?:#.*)?$)`, 'i'),
+  re(`${NOT_TOKENIZE}${KEY_NAME.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`)}[A-Za-z0-9_-]*(?!["']?=(?=\\s)[ \\t\\r]*(?:\\n[ \\t]*)?[a-z]+[.,;:!?)]*[ \\t]+[A-Za-z])["']?\\s*=\\s*["']?[^\\s"']{6,}`),
+  re(`${NOT_TOKENIZE}${KEY_NAME}[A-Za-z0-9_-]*?([A-Za-z0-9_-]*)["']?\\s*:\\s*(?:["'][^\\s"']{6,}|(?=[^\\s"']*[A-Za-z])(?=[^\\s"']*[0-9])(?![^\\s"'@]*://)[^\\s"'/]{8,}(?![^\\s"'])|(?<!(?:name|ref|url|uri|type|ttl)["']?\\s*:\\s*)(?![^\\s"'@]*://[^\\s"'@]*\\s*$)(?!\\d+\\s*(?:#.*)?$)(?!(?:${KW}|${PLACEHOLDER})\\s*(?:#.*)?$)[^\\s"']{6,}\\s*(?:#.*)?$)`, 'i'),
   // Authorization = a token, or a scheme then a token of 12+ characters
   re('authorization["\']?\\s*[:=]\\s*["\']?(?:[A-Za-z]+\\s+)?[A-Za-z0-9._~+/=-]{12,}', 'i'),
 ];

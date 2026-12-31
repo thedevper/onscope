@@ -147,6 +147,18 @@ test('--rebrief refuses a brief whose old destination or registry check holds a 
   assert.match(readFileSync(briefs.clean, 'utf8'), /the latest Destination line in your thread \(at your start: refunds\)/);
 });
 
+test('a destination naming the FTS5 tokenize option starts; a token set to a key beside it is still refused (#1461)', () => {
+  const s = setup();
+  const text = "create virtual table notes using fts5(body, tokenize='trigram')";
+  const ok = start(s, { '--destination': text });
+  assert.equal(ok.code, 0, ok.stderr);
+  const v = 'abc123' + 'def456';
+  const bad = start(s, { '--destination': `${text}; token='${v}'` });
+  assert.equal(bad.code, 1, bad.stdout);
+  assert.match(bad.stderr, /its --destination text holds /);
+  assert.ok(!bad.stderr.includes(v));
+});
+
 test('--rethread does not write a brief again that already holds a token', () => {
   const s = setup();
   const briefs = registered(s, [{ name: 'leaky', destination: `refunds with ${FAKE.pat}` }]);
