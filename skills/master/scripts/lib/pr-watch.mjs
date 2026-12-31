@@ -23,6 +23,9 @@ import { withLock } from '../../../../scripts/lib/lock.mjs';
 import { clean } from '../../../../scripts/lib/redact.mjs';
 import { MASTER_VAR } from '../../../../scripts/lib/wake.mjs';
 import { asksFresh, FROM, HELD, PR_STATE, pushed as pushedTree, UNREAD_MS } from './inbox-watch.mjs';
+import { sameRepo } from './approve.mjs';
+import { RULES_FILE } from './project-rule.mjs';
+import { teammateRows } from './teammate.mjs';
 
 export { FROM, PR_STATE, UNREAD_MS };
 export const PR_LOG = 'pr-care.jsonl';
@@ -162,7 +165,7 @@ const fresh = (branch, now) => ({ branch, since: now, head: null, pushes: 0, rer
 
 // One pass of one PR: the next state, the event's lines for the worker (none: no event), and the log line once it is
 // merged or closed. `prev` is the worker's saved state for this branch (or undefined).
-export function step(prev, snap, { repo, branch, now, owners = [] }) {
+export function step(prev, snap, { repo, branch, now, owners = [], theirs = false }) {
   const same = prev && prev.branch === branch && prev.number === snap.number;
   // Logged once: a PR still merged or closed is no news; one reopened is watched again.
   if (same && prev.done && snap.state !== 'OPEN') return { next: prev, lines: [] };
@@ -229,7 +232,8 @@ export function step(prev, snap, { repo, branch, now, owners = [] }) {
   const fails = red(c.state) ? c.failed.filter((n) => !held(`check:${n}`)) : [];
   if (newRed && fails.length) lines.push(`- Red CI on ${snap.head.slice(0, 8)}: ${fails.map((n) => `${n}${c.urls[n] ? ` (${c.urls[n]})` : ''} [${left(`check:${n}`)}]`).join('; ')}. Read the failed logs (gh run view <run id> -R ${repo} --log-failed), find the cause, fix it and push (a flaky failure goes through the root-cause skill before any change, even when the cause looks clear from reading; so does a failure your first fix did not clear or one you cannot reproduce). A failure that looks flaky (a timeout, a network error, nothing your change touches) gets one rerun first: gh run rerun <run id> -R ${repo} --failed (a gh write: through the gh wrapper or account rule the user's CLAUDE.md names, plain gh only when it names none). Never weaken a check.`);
   if (newRed && red(c.state) && !c.failed.length) lines.push(`- CI is ${c.state.toLowerCase()} on ${snap.head.slice(0, 8)} with no failed check named: read gh pr checks ${snap.number} -R ${repo}.`);
-  const rebase = `fetch, rebase onto origin/${snap.base} (never merge ${snap.base} in) and push your own branch with git push --force-with-lease origin ${branch}`;
+  // #1450: where the method is not the watch's to say (methodIsTheirs), it names the state and no rebase or force push.
+  const rebase = theirs ? `bring your branch up to date the way your brief and the repo's rule say (a newer order from your master wins), then push it` : `fetch, rebase onto origin/${snap.base} (never merge ${snap.base} in) and push your own branch with git push --force-with-lease origin ${branch}`;
   if (newConflict && !held('conflict')) lines.push(`- Conflict with ${snap.base}: ${rebase} [${left('conflict')}].`);
   else if (newBehind && !held('behind')) lines.push(`- Behind ${snap.base}: ${rebase} [${left('behind')}].`);
   for (const t of newThreads.filter((x) => !held(`thread:${x.id}`))) lines.push(`- Review thread ${t.id}${t.path ? ` at ${t.path}${t.line ? `:${t.line}` : ''}` : ''} by ${t.who} (${t.url}): "${t.body}" [${left(`thread:${t.id}`)}]`);
@@ -242,6 +246,20 @@ export function step(prev, snap, { repo, branch, now, owners = [] }) {
     ? `Replies and resolves in ${repo} go out by themselves: reply to each thread you handled, resolve it, then re-request review. End every comment, reply and review body you post on the PR with ${MARK}, or the watch wakes you for your own words.`
     : `${repo} is not one of the owner's repos: replies and resolves go out only after the owner sees the exact text. Put each one in waiting_on_owner as an [อนุมัติ] with the whole text, and send it on the yes. End every comment, reply and review body you post on the PR with ${MARK}, or the watch wakes you for your own words.`;
   return { next: s, lines: [head, ...lines, gate] };
+}
+
+// #1450: whether how PR `pr` takes in its base `base` is left to the worker's brief and the repo's rule: the PR waits on a
+// teammate (teammate.json), or the repo's recorded rule for that base has a teammate merge or names no rebase. A file
+// that cannot be read counts as yes: the watch never orders a force push on a rule it could not read.
+export function methodIsTheirs(D, w, repo, pr, base) {
+  try {
+    const github = repo.toLowerCase();
+    if (teammateRows(D).some((r) => r.github === github && r.pr === pr)) return true;
+    return (readJson(join(D, RULES_FILE))?.rules ?? []).some((r) => r.into === base && sameRepo(r, { repoPath: w.repoPath, github })
+      && (r.by === 'teammate' || !/(?<!\b(?:no|never|not) )\brebas/i.test(r.merge)));
+  } catch {
+    return true;
+  }
 }
 
 // The state file; one that does not parse is moved aside (a line says so) and the watch starts again from nothing.
@@ -337,7 +355,7 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
       // Under the state file's lock: two watches never send one event twice.
       const { redAt } = withLock(file, () => {
         const all = load(file, out, t);
-        const r = step(all[w.name], snap, { repo: p.repo, branch: p.branch, now: t, owners: who });
+        const r = step(all[w.name], snap, { repo: p.repo, branch: p.branch, now: t, owners: who, theirs: methodIsTheirs(D, w, p.repo, snap.number, snap.base) });
         const next = { ...r.next, readAt: t };
         if (next.done) next.local = p.head;
         let m = toldId ? { id: toldId } : null;

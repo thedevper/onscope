@@ -138,9 +138,34 @@ test('a merged PR ends with one metrics line and its watch', () => {
   assert.equal(never.next.done, 'MERGED');
 });
 
+// #1450: the watch's own line for a PR with a conflict or behind, with these files beside the registry.
+async function methodLine(files, over = { mergeable: 'CONFLICTING' }) {
+  const D = tempDir();
+  for (const [name, body] of Object.entries(files)) writeFileSync(join(D, name), typeof body === 'string' ? body : JSON.stringify(body));
+  await watcher(D, [answer(over)], 0, { repoPath: '/repos/app' }).lines();
+  return unread(D, 'refund')[0].text.split('\n').find((l) => /^- (Conflict with|Behind) /.test(l));
+}
+const RULE = { repoPath: '/repos/app', github: 'acme/app', into: 'main', by: 'worker', merge: 'rebase, squash, fast-forward main' };
+const rules = (over) => ({ 'project-rules.json': { version: 1, rules: [{ ...RULE, ...over }] } });
+const mates = (over) => ({ 'teammate.json': { version: 1, rows: [{ github: 'acme/app', pr: 7, ...over }] } });
+
+test('#1450: today\'s rebase order stays where nothing says the method is another\'s', async () => {
+  for (const files of [{}, rules(), mates({ pr: 8 }), mates({ github: 'acme/other' }), rules({ by: 'teammate', into: 'develop' }), rules({ by: 'teammate', repoPath: '/repos/other', github: 'acme/other' })]) {
+    assert.match(await methodLine(files), /^- Conflict with main: fetch, rebase onto origin\/main .*--force-with-lease origin feat\/x \[push 1 of 3 for it\]\.$/, JSON.stringify(files));
+  }
+});
+
+test('#1450: a PR left to a teammate, or a rule that names no rebase, gets the state and no rebase or force order', async () => {
+  const theirs = 'bring your branch up to date the way your brief and the repo\'s rule say (a newer order from your master wins), then push it [push 1 of 3 for it].';
+  for (const files of [mates(), rules({ by: 'teammate' }), rules({ merge: 'merge the base in; a colleague merges on GitHub' }), rules({ merge: 'merge commit, never rebase' }), { 'teammate.json': '{' }, { 'project-rules.json': '{' }]) {
+    assert.equal(await methodLine(files), `- Conflict with main: ${theirs}`, JSON.stringify(files));
+  }
+  assert.equal(await methodLine(mates(), { mss: 'BEHIND' }), `- Behind main: ${theirs}`);
+});
+
 // The watcher with gh, the worktree read and the wake mocked: the event lands in the worker's inbox and wakes it.
 function watcher(D, answers, wakeCode = 0, o = {}) {
-  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'refund', kind: 'bg', session: 's1', worktree: '/wt/refund' }, { name: 'mine', kind: 'adopted', session: 's2', worktree: '/wt/mine' }] }));
+  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'refund', kind: 'bg', session: 's1', worktree: '/wt/refund', repoPath: o.repoPath }, { name: 'mine', kind: 'adopted', session: 's2', worktree: '/wt/mine' }] }));
   const calls = { gh: [], wake: [] };
   let t = o.t0 ?? 0;
   const lines = prWatch({
@@ -855,8 +880,9 @@ test('#1454 round 3: the withdrawal is told by --withdraw itself, also when the 
   assert.equal(r.status, 0, r.stderr);
   // The child goes on alone: wait for its record, the real end of its work, never for a fixed time.
   for (let i = 0; i < 300 && !a.records().length; i++) await new Promise((res) => setTimeout(res, 100));
-  assert.deepEqual(a.records().map((x) => x.decision), ['withdrawn']);
+  // #1464: it failed once and the message was lost, so each check names what is missing.
+  assert.deepEqual(a.records().map((x) => x.decision), ['withdrawn'], `no withdrawal record in approvals.jsonl after 30 s: the --withdraw child did not get that far (watch stderr: ${r.stderr || 'none'})`);
   for (let i = 0; i < 50 && !unread(s.data, 'refund').length; i++) await new Promise((res) => setTimeout(res, 100));
-  assert.match(unread(s.data, 'refund').map((m) => m.text).join('\n'), /pull\/7 is merged.*withdrawn.*not approved/s, 'the worker is told');
-  assert.match(unread(s.data, MASTER_BOX).map((m) => m.text).join('\n'), /refund's merge question left the pane, withdrawn/, 'the master is told');
+  assert.match(unread(s.data, 'refund').map((m) => m.text).join('\n'), /pull\/7 is merged.*withdrawn.*not approved/s, 'withdrawal recorded, but no message to the worker in its inbox 5 s later');
+  assert.match(unread(s.data, MASTER_BOX).map((m) => m.text).join('\n'), /refund's merge question left the pane, withdrawn/, 'withdrawal recorded, but no message in the master inbox');
 });
