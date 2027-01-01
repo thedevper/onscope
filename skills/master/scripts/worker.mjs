@@ -247,9 +247,8 @@ const RESISTS = 'a flaky failure (a test or bug that fails now and then, a race,
 const rootCauseLine = (branch) => (/^(fix|hotfix)\//.test(branch ?? '') ? `**On a \`fix/\` or \`hotfix/\` branch (${branch}), show the cause with something that ran before the fix, and a test that fails before it**; ${RESISTS}.` : `${RESISTS[0].toUpperCase()}${RESISTS.slice(1)}.`);
 const CHECKS_LINE = `node ${WORKER_SH} --checks`; // brief.md's {{checks}} (#821)
 const CONTEXT_LINE = `node ${WORKER_SH} --context "\${CLAUDE_CODE_SESSION_ID}"`; // brief.md's {{context}} (#964)
-// brief.md's {{drafts}} and {{draftsDoc}} (#1036 item 5): the plugin's skill-drafts script and its usage, by full path.
-const DRAFTS_LINE = `node ${join(ROOT, 'scripts', 'skill-drafts.mjs')} write …`;
-const DRAFTS_DOC = join(ROOT, 'docs', 'skill-drafts.md');
+// brief.md's {{workerRules}} (#1147): the whole worker rules, by full path.
+const WORKER_RULES = join(ROOT, 'skills', 'master', 'references', 'worker-rules.md');
 // brief.md's {{heavySlot}} (#1133): the queue a worker wraps each heavy command in, by full path.
 const HEAVY_LINE = `node ${join(ROOT, 'scripts', 'lib', 'heavy-slot.mjs')} run --label "<what>" -- <command> <args…>`;
 // What Claude Code's worktree guard refuses a worktree-isolated worker, probed in one (#544, #547; Claude Code 2.1.330):
@@ -3790,7 +3789,7 @@ try {
       const branch = field(/Work on branch (?!your )(\S+?)[,.]?(?=\s|$)/); // a dot inside it is the branch's own (#1201)
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, ...briefMaster(w.master), inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, newer: newerOrders(w.name), skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, ...briefMaster(w.master), inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, workerRules: WORKER_RULES, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, newer: newerOrders(w.name), skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         ship: shipLine(wordsOf(ready(), seenAt(w)).map((s) => s.x)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
@@ -4434,7 +4433,7 @@ function briefFor(where, kind, refuse = fail) {
   } catch (err) {
     refuse(err.message);
   }
-  const fill = { name: o.name, ...briefMaster(o.master), inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
+  const fill = { name: o.name, ...briefMaster(o.master), inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, workerRules: WORKER_RULES, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
   fill.rootCause = rootCauseLine(fill.branch);
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
   fill.asks = kind === 'adopted' ? '' : askLine(startForms());

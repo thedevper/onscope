@@ -97,14 +97,6 @@ test('the brief tells a started and an adopted worker to paste the block worker.
   }
 });
 
-// #657: a worker may write one skill draft after the merge, and says so in its last report.
-test('the brief lets a worker write one skill draft after the merge and before --end', () => {
-  const s = setup();
-  for (const args of [['--repo', s.repo, '--name', 'refund', '--thread', 'shop-demo/refund-flow'], ['--adopt', 'mbp-own', '--name', 'refund']]) {
-    assert.match(briefOf(s, args), /\*\*Skill draft \(#657\), optional:\*\* after the merge and before `--end`.*not a one-off fix.*skill-drafts\.mjs write.*says so in its last report/, args[0]);
-  }
-});
-
 test('worker.mjs --checks takes nothing else, and outside a git worktree says why', () => {
   const s = setup();
   for (const extra of [['--name', 'x'], ['word']]) {
@@ -143,17 +135,17 @@ test('a fitted role brings its done-check into the brief; only a release worker 
   assert.match(brief('feat-one'), /^\*\*Role done-check \(dev\):\*\*/m, 'a rebrief keeps the fitted done-check');
 });
 
-// #1033 (#1036 item 5): the skill-draft line names the plugin's own skill-drafts.mjs and its usage doc by full path,
-// at a start and a rebrief, so the worker can run it from its own repo.
-test('the skill-draft line names skill-drafts.mjs and docs/skill-drafts.md by their full paths at a start and a rebrief', () => {
+// #1147: the brief names the whole worker rules by full path, at a start and a rebrief, so the worker can read them
+// from its own repo.
+test('the brief names worker-rules.md by a full path that exists at a start and a rebrief', () => {
   const s = fx.setup();
-  const line = /^- \*\*Skill draft \(#657\), optional:\*\* .*with `node (\/\S+\/scripts\/skill-drafts\.mjs) write …` \(usage: (\/\S+\/docs\/skill-drafts\.md)\)/m;
-  const started = line.exec(fx.briefOf(s, 'drafts-a'));
-  assert.ok(started, 'the line names both paths');
-  assert.ok(existsSync(started[1]) && existsSync(started[2]), `${started[1]} and ${started[2]} exist`);
-  assert.equal(fx.start(s, 'drafts-b', ['--thread', 'shop-demo/drafts-b']).code, 0);
-  assert.equal(fx.run(s, ['--rebrief', 'drafts-b']).code, 0);
-  assert.deepEqual(line.exec(readFileSync(join(s.data, 'briefs', 'drafts-b.md'), 'utf8'))?.slice(1), started.slice(1));
+  const line = /^RULES: .* is in `(\/[^`]+\/skills\/master\/references\/worker-rules\.md)` of the onscope plugin:/m;
+  const started = line.exec(fx.briefOf(s, 'rules-a'));
+  assert.ok(started, 'the line names the file');
+  assert.ok(existsSync(started[1]), `${started[1]} exists`);
+  assert.equal(fx.start(s, 'rules-b', ['--thread', 'shop-demo/rules-b']).code, 0);
+  assert.equal(fx.run(s, ['--rebrief', 'rules-b']).code, 0);
+  assert.equal(line.exec(readFileSync(join(s.data, 'briefs', 'rules-b.md'), 'utf8'))?.[1], started[1]);
 });
 
 // #978 (#964): the brief's {{context}} is filled at a start and a rebrief (a dropped fill ships an empty
