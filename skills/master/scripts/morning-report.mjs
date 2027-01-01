@@ -6,13 +6,14 @@
 // never changes a repo's files or branches; the worktree judge it shares with worker.mjs --sweep runs `git fetch origin`
 // per repo, which updates only the remote-tracking refs. The one write besides the report is its own mark
 // (<data>/morning-report.json, the time of this report), so the next report starts there; a failed read of a section
-// that lists the window (merged PRs, denied requests, learn) keeps the mark where it was. A read that fails prints FAIL
+// that lists the window (merged PRs, denied requests, quiet requests) keeps the mark where it was. A read that fails prints FAIL
 // and why, never "none".
-// The launchd job scripts/morning-report.plist runs it at 07:30, after the 07:00 learn run; the owner installs it.
+// The launchd job scripts/morning-report.plist runs it at 07:30; the owner installs it.
 //   node morning-report.mjs [--since <ISO time>] [--out <file>]
 // --since reports from that time, --out writes elsewhere; either one is a preview and leaves the mark alone.
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -20,7 +21,7 @@ import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { boxOf, MASTER_BOX, messages } from '../../../scripts/lib/inbox.mjs';
 import { liveAgents } from '../../../scripts/lib/live.mjs';
 import { linesOf, MISSED_FILE } from '../../../scripts/lib/missed-rows.mjs';
-import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
+import { dataDir, real } from '../../../scripts/lib/paths.mjs';
 import { QUIET_FILE, quietSince } from '../../../scripts/lib/quiet-hours.mjs';
 import { pendingRuns, settleIfDue } from '../../../scripts/lib/skill-usage.mjs';
 import { githubRepo } from './lib/inbox-watch.mjs';
@@ -166,13 +167,13 @@ export function workerRows(D, { reg, agents, now, prOf = branchPr }) {
         const pr = prOf(w);
         if (pr) says.push(`ลงทะเบียนเกิน 3 วัน PR ${pr} แล้ว: ปิดด้วย worker.mjs --end ${w.name} (หรือ --sweep)`);
       } catch (err) {
-        prFail.push(`${w.name}: PR อ่านไม่ได้ (${first(err)})`);
+        prFail.push(err.once ?? `${w.name}: PR อ่านไม่ได้ (${first(err)})`);
       }
     }
     if (!fm.status) says.push('FAIL: อ่าน thread ไม่ได้');
     if (says.length) rows.push(`${w.name}: ${says.join(', ')}`);
   }
-  const notes = [stallFail, ...prFail, torn ? `pane-events.jsonl: ${torn} line${torn === 1 ? '' : 's'} could not be read and ${torn === 1 ? 'was' : 'were'} skipped, so a stall may be missing` : '', listed ? '' : `idle not judged (${agents?.error ?? 'live sessions not read'})`].filter(Boolean);
+  const notes = [stallFail, ...new Set(prFail), torn ? `pane-events.jsonl: ${torn} line${torn === 1 ? '' : 's'} could not be read and ${torn === 1 ? 'was' : 'were'} skipped, so a stall may be missing` : '', listed ? '' : `idle not judged (${agents?.error ?? 'live sessions not read'})`].filter(Boolean);
   return { rows, notes };
 }
 
@@ -259,8 +260,12 @@ export function github(repos, since, { gh = ghCall, slug = slugOf, base = defaul
   return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.fails.length ? { rows: v.rows, fail: v.fails.join('; ') } : { rows: v.rows }]));
 }
 
-// The mounted volume a repo is on (/Volumes/<name>), or undefined for the startup disk.
-const volumeOf = (dir) => /^\/Volumes\/[^/]+/.exec(realOr(dir))?.[0];
+// The mounted volume (/Volumes/<name>) a repo is on when the home folder is not on it, else undefined.
+const mountOf = (dir) => /^\/Volumes\/[^/]+/.exec(realOr(dir))?.[0];
+const volumeOf = (dir) => {
+  const vol = mountOf(dir);
+  return vol === mountOf(homedir()) ? undefined : vol;
+};
 
 // The repos git can read, and one line for each it cannot (#1013): a read that fails or times out leaves that repo out
 // of the GitHub and worktree reads instead of holding up the report. Every later git call has the same limit.
@@ -288,25 +293,8 @@ export function readable(repos, limit = GIT_MS) {
       else unread.push(`${dir}: could not read (${first(err.reason || err)})`);
     }
   }
-  for (const [vol, dirs] of held) unread.push(`${vol}: ${hung} จึงข้ามทั้ง volume (${dirs.join(', ')}). น่าจะยังไม่ได้สิทธิ์ของโปรแกรม ${process.execPath}: กด Allow ถ้า macOS ถามค้างอยู่ หรือเปิด System Settings > Privacy & Security > Files & Folders > node > Removable Volumes (ดิสก์ในเครือข่าย: Network Volumes) หรือให้ Full Disk Access; อัปเกรด node แล้วอาจต้องให้ใหม่ ถ้าให้สิทธิ์แล้ว ให้ตรวจว่าดิสก์ยังตอบ`);
+  for (const [vol, dirs] of held) unread.push(`${vol}: job นี้อ่านดิสก์ไม่ได้ (${hung}) จึงข้ามทั้ง volume (${dirs.join(', ')}). รันรายงานจาก Claude session แทนได้; ถ้าจะให้ job นี้อ่านได้ น่าจะยังไม่ได้สิทธิ์ของโปรแกรม ${process.execPath}: กด Allow ถ้า macOS ถามค้างอยู่ หรือเปิด System Settings > Privacy & Security > Files & Folders > node > Removable Volumes (ดิสก์ในเครือข่าย: Network Volumes) หรือให้ Full Disk Access; อัปเกรด node แล้วอาจต้องให้ใหม่ ถ้าให้สิทธิ์แล้ว ให้ตรวจว่าดิสก์ยังตอบ`);
   return { ok, unread, held: new Set(held.keys()) };
-}
-
-// New learn proposals: the items of learn.md's sections whose window ends after `since`. No rows when there is no file.
-export function learnCount(file, since) {
-  let text;
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch (err) {
-    if (err.code === 'ENOENT') return { rows: [] };
-    return { fail: `learn.md: ${first(err)}` };
-  }
-  let n = 0;
-  for (const sec of text.split(/^## /m).slice(1)) {
-    const m = /<!-- learn \S+ since=\S+ until=(\S+?)(?: failed=\S+)? -->/.exec(sec);
-    if (m && Date.parse(m[1]) > since) n += (sec.match(/^\d+\. \*\*L-/gm) ?? []).length;
-  }
-  return { rows: [`${n} ข้อเสนอใหม่ (บอก master ว่า "yes L-…" ต่อข้อ)`] };
 }
 
 // Skill-usage signals (#1167): the report settles them itself first (settleIfDue, no model call: the Skill hook runs
@@ -348,7 +336,6 @@ export function render(s, { since, now }) {
     // Owner 2026-12-11: one block, so the master asks them together when the owner is back.
     section('คำขอที่รอช่วงเวลาเงียบ (master ถามเจ้าของรวมกันทีเดียว worker ขอใหม่หลังเวลาเงียบ)', s.quiet),
     section('worktree ที่ค้างไว้', s.worktrees),
-    section('learn', s.learn, 'ไม่มี learn.md บนเครื่องนี้', false),
     ...(s.settled?.fail ? [section('skill-usage settle', s.settled, 'ok', false)] : []),
     '',
   ].join('\n');
@@ -356,7 +343,7 @@ export function render(s, { since, now }) {
 
 // The sections that list what happened in the window: one that failed keeps the mark where it was, so the next report
 // covers that window again instead of losing its rows.
-const WINDOWED = ['merged', 'denied', 'quiet', 'learn'];
+const WINDOWED = ['merged', 'denied', 'quiet'];
 
 // `deps` stand in for the outside reads in tests: repos, live (readLive), gh, slug, now. Only the scheduled form (no
 // --since, no --out) writes the default file's mark; a preview never moves it.
@@ -398,7 +385,8 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     // A worker's repo on a held volume would spend the limit again.
     const prOf = (w) => {
       const vol = volumeOf(w.repoPath ?? '');
-      if (held.has(vol)) throw new Error(`ข้าม ${vol}: ดูบรรทัด FAIL ด้านบน`);
+      // One note per skipped volume, not one per worker on it (#1458).
+      if (held.has(vol)) throw Object.assign(new Error(`${vol} skipped`), { once: `PR ของ worker บน ${vol} ไม่ได้อ่าน (บรรทัด FAIL ด้านบน)` });
       return branchPr(w);
     };
     let workers;
@@ -418,7 +406,6 @@ export function main(argv = process.argv.slice(2), deps = {}) {
       denied: deniedOnTimeout(D, since),
       quiet: queuedQuiet(D, since),
       worktrees: regFail || repoFail ? { fail: regFail || repoFail } : leftBehind({ repos, live, workers }),
-      learn: learnCount(join(configDir(), 'skills', 'onscope-audit', 'runs', 'learn.md'), since),
       settled: settledRows(now, deps.settled),
       markFail,
       unread,

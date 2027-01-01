@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { deniedOnTimeout, github, learnCount, leftBehind, main, prState, queuedQuiet, redRuns, render, settledRows, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
+import { deniedOnTimeout, github, leftBehind, main, prState, queuedQuiet, readable, redRuns, render, settledRows, stalls, workerRows } from '../skills/master/scripts/morning-report.mjs';
 import { git, gitDeadline, judge, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -193,16 +193,6 @@ test('worktrees: a registered worktree named through a link is still the worker\
   assert.deepEqual(leftBehind({ repos: [top], live: [], workers: [{ name: 'w', worktree: join(top, 'link', 'wt') }], run }), { rows: [] });
 });
 
-test('learn: no file is said apart; items count only in sections whose window ends after the mark', () => {
-  const dir = tempDir();
-  assert.deepEqual(learnCount(join(dir, 'learn.md'), SINCE), { rows: [] });
-  const sec = (day, until, n) => `## ${day}\n\n<!-- learn ${day} since=x until=${until} -->\n${Array.from({ length: n }, (_, i) => `${i + 1}. **L-${day.replaceAll('-', '')}-${i + 1}** · thing\n   - change: y`).join('\n')}\n`;
-  writeFileSync(join(dir, 'learn.md'), `# onscope learn\n\n${sec('2026-12-06', '2026-12-06T00:00:00+07:00', 2)}${sec('2026-12-05', '2026-12-05T00:00:00+07:00', 3)}`);
-  assert.deepEqual(learnCount(join(dir, 'learn.md'), SINCE), { rows: ['2 ข้อเสนอใหม่ (บอก master ว่า "yes L-…" ต่อข้อ)'] });
-  assert.match(render({ ...empty(), learn: { rows: [] } }, { since: SINCE, now: NOW }), /## learn\n- ไม่มี learn\.md บนเครื่องนี้/);
-  assert.match(render({ ...empty(), learn: learnCount(join(dir, 'learn.md'), NOW) }, { since: SINCE, now: NOW }), /## learn\n- 0 ข้อเสนอใหม่/, 'no count on the heading');
-});
-
 test('main: writes the report and moves the mark; a failed merged read keeps it; --since and --out leave it; a damaged mark is the last day; an unreadable workers.json fails workers and worktrees', (t) => {
   const config = tempDir();
   const D = join(config, 'onscope');
@@ -342,7 +332,7 @@ test('main: a volume whose first read hangs is one line naming the permission, a
   const [fine, slow, after] = ['fine', 'held-slow', 'fine-after'].map((n) => `/Volumes/Data/${n}`);
   const [broken, next] = ['broken', 'fine-next'].map((n) => `/Volumes/x/${n}`);
   const started = new Date(NOW - 5 * 24 * 3600_000).toISOString();
-  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'w1', repoPath: worker, branch: 'fix/x', started }] }));
+  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: ['w1', 'w2'].map((name) => ({ name, repoPath: worker, branch: 'fix/x', started })) }));
   const bin = tempDir();
   const calls = join(bin, 'calls.log');
   writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$*" >> '${calls}'\ncase "$*" in *held*) exec sleep 60;; *fine*) echo .git; exit 0;; esac\nexec ${which('git')} "$@"\n`);
@@ -355,7 +345,7 @@ main([], { now: ${NOW}, repos: ${JSON.stringify([held1, held2, fine, slow, after
   const lines = text.split('\n').filter((l) => l.startsWith('- FAIL: /Volumes/'));
   assert.equal(lines.length, 3, text);
   const [volume] = lines.filter((l) => l.startsWith('- FAIL: /Volumes/disk:'));
-  for (const part of ['git timed out after 1 s', 'Privacy & Security', 'Removable Volumes', process.execPath, held1, held2]) assert.ok(volume?.includes(part), `${part} in: ${volume}`);
+  for (const part of ['job นี้อ่านดิสก์ไม่ได้', 'git timed out after 1 s', 'Claude session', 'Privacy & Security', 'Removable Volumes', process.execPath, held1, held2]) assert.ok(volume?.includes(part), `${part} in: ${volume}`);
   // A volume that has answered once is not held back for a later slow repo: that one keeps its own line.
   assert.ok(lines.includes(`- FAIL: ${slow}: could not read (git timed out after 1 s)`), text);
   // A first read that fails at once (the stand-in passes it to real git: no such folder) holds nothing back.
@@ -363,7 +353,22 @@ main([], { now: ${NOW}, repos: ${JSON.stringify([held1, held2, fine, slow, after
   assert.ok(ran.includes(held1) && ran.includes(after) && ran.includes(next), ran);
   assert.ok(!ran.includes(held2) && !ran.includes(worker), `no git call on the held volume after the first:\n${ran}`);
   assert.match(text, /## PR ที่ merge แล้ว\n- FAIL: 4 repo อ่านไม่ได้/, 'the count is of repos, not lines');
-  assert.match(text, /w1: PR อ่านไม่ได้ \(ข้าม \/Volumes\/disk/);
+  assert.equal(text.split('PR ของ worker บน /Volumes/disk ไม่ได้อ่าน').length - 1, 1, `one note for the volume, not one per worker:\n${text}`);
+});
+
+// #1458: the disk the home folder is on is not another volume, so a slow repo there holds nothing else back.
+test('readable: a slow repo on the home folder\'s own volume does not skip that volume', () => {
+  const bin = tempDir();
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\ncase "$*" in *held*) exec sleep 60;; *) echo .git;; esac\n');
+  chmodSync(join(bin, 'git'), 0o755);
+  const script = `import { readable } from ${JSON.stringify(join(ROOT, 'skills/master/scripts/morning-report.mjs'))};
+import { gitTimeout } from ${JSON.stringify(join(ROOT, 'skills/master/scripts/lib/worktrees.mjs'))};
+gitTimeout(1000);
+const r = readable(['/Volumes/Data/me/held', '/Volumes/Data/me/fine'], 1000);
+console.log(JSON.stringify([r.ok, [...r.held], r.unread]));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', env: { ...process.env, HOME: '/Volumes/Data/me', PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [['/Volumes/Data/me/fine'], [], ['/Volumes/Data/me/held: could not read (git timed out after 1 s)']]);
 });
 
 // gemini review of #1014: the launchd job names the script through the install record's path, which may run through a
@@ -378,7 +383,7 @@ test('morning-report.mjs run through a linked folder still runs', () => {
 
 function empty() {
   const none = { rows: [] };
-  return { merged: none, open: none, red: none, workers: none, denied: none, quiet: none, worktrees: none, learn: none };
+  return { merged: none, open: none, red: none, workers: none, denied: none, quiet: none, worktrees: none };
 }
 
 test('render: an empty section says none, a failed one says FAIL and never none', () => {
@@ -389,10 +394,7 @@ test('render: an empty section says none, a failed one says FAIL and never none'
 });
 
 // #1000 items 1 and 2: the FAIL paths of the two reads, and a torn line is never dropped without a word.
-test('learn and stall reads that fail say FAIL; a torn pane-events line is counted, never dropped silently', () => {
-  const dir = tempDir();
-  mkdirSync(join(dir, 'learn.md')); // a folder where the file should be: EISDIR, not ENOENT
-  assert.match(learnCount(join(dir, 'learn.md'), SINCE).fail, /^learn\.md: EISDIR/);
+test('stall reads that fail say FAIL; a torn pane-events line is counted, never dropped silently', () => {
   const D = data();
   rmSync(join(D, 'pane-events.jsonl'));
   mkdirSync(join(D, 'pane-events.jsonl'));
