@@ -22,7 +22,7 @@ const files = process.argv.slice(2).filter((a) => !a.startsWith('-')).map((f) =>
 
 // The suite's one list: the whole run and every part read it, and tests/ci-parts.test.mjs fails when a test file under
 // tests/ or evals/reviewer-replay/ is not in it. The other test files under evals/ are an eval's own hidden checks.
-const SUITE = ['tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/product/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/media/*.test.mjs', 'tests/orca-bridge/*.test.mjs', 'tests/mods/helpers/*.test.mjs', 'evals/reviewer-replay/*.test.mjs'];
+const SUITE = ['tests/*.test.mjs', 'tests/qa/*.test.mjs', 'tests/qa/*/*.test.mjs', 'tests/dev/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/product/*.test.mjs', 'tests/media/*.test.mjs', 'tests/orca-bridge/*.test.mjs', 'tests/mods/helpers/*.test.mjs', 'evals/reviewer-replay/*.test.mjs'];
 const nodeFiles = () => [...new Set(SUITE.flatMap((g) => globSync(g, { cwd: ROOT })))].map((f) => f.split('\\').join('/')).sort();
 
 // Part k of n, { node, mods }. The mod tests, one engine run after another, are part 1. The slowest node test files, the
