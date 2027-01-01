@@ -152,7 +152,7 @@ export function ruleForGo({ D, w, github, said, target, command }) {
     }
   }
   if (said === 'no') return rule.deploys === 'yes' && !outside ? { why: `the project's rule of ${rule.at} says a merge into ${into} deploys ("${rule.read}"), ${inside}and its trigger files are unchanged: go by the owner's yes, or, where that read is wrong, read them again and set the rule with ${set}` } : {};
-  if (rule.by === 'teammate') return { why: `by the project's rule a teammate merges here: ${command} --teammate ${w.name}` };
+  if (rule.by === 'teammate') return { why: `by the project's rule a teammate merges here, so no go: report its PR to the owner, then ${command} --reported ${w.name} and ${command} --end ${w.name}` };
   if (rule.done === 'hold') return { why: `by the project's rule a finished PR here is held: ${command} --hold ${w.name} ${head.slice(0, 12)}. For this one PR a go still takes --deploys` };
   if (rule.done === JUDGED && !outside) return { why: `the project's rule of ${rule.at} leaves the go to the approvals judge, which is taken out: give --deploys <id> or --deploys ${SHIP} for this PR, and set the rule again with done: ask, by ${set}` };
   return { deploys: outside ? 'no' : DEPLOYS[rule.done], outside, send: rule.merge, at: rule.at };

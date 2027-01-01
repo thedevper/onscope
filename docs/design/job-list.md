@@ -11,7 +11,6 @@ The owner gives several orders a day, for several projects. What becomes of an o
 | `workers.json` | what runs | a start, `--end` |
 | `start-queue.json` | starts that wait for memory or CPU | the start gate |
 | `ready.json` | finished PRs held for the owner's word | `--hold`, `--ship-ask` |
-| `teammate.json` | finished PRs that wait on a colleague's merge | `--teammate` |
 
 An order that has no worker yet is in none of them. It lives in the chat, and a compaction or a restart can lose it. And
 nothing shows the four together, so "what is open, and what does each wait for" is answered from memory.
@@ -45,7 +44,7 @@ nothing shows the four together, so "what is open, and what does each wait for" 
 | runs | its session is alive; the next step is its thread's Next. A listing that could not be read is said |
 | waits for memory | the worker's name and project are in `start-queue.json` (its reason is shown) |
 | starts now | the start command that took it still runs |
-| ready | the worker has ended and its PR is in `ready.json` or `teammate.json` |
+| ready | the worker has ended and its PR is in `ready.json` |
 | waits for another job | no worker, and a job in `after` is open |
 | not started | anything else, with `why`, or with the worker that is gone |
 
@@ -61,29 +60,29 @@ A job closes by itself only on a merge that onscope saw. In doubt it stays open 
 these write `closed`:
 
 - `--land <worker>`, once the merge is proven to hold the reviewed change, for the jobs the worker had when the go was given;
-- `--ready` and `--teammates`, for a PR they find merged on GitHub into the base it was listed for, for the jobs its worker
+- `--ready`, for a PR it finds merged on GitHub into the base it was listed for, for the jobs its worker
   had when it was listed. While a worker of that name runs, the merge is kept on the job (`merged`, `mergeSeen`) and shown
   instead.
 - `--end <worker>`, for a job with such a merge kept on it since this worker started and got the job, when its done report
-  was taken (`--reported`), no PR of it is held or waits on a colleague, and its worktree holds nothing the default branch
+  was taken (`--reported`), no PR of it is held, and its worktree holds nothing the default branch
   lacks;
 - `--job-done <id> '<how>'` and `--job-drop <id> '<why>'`, by hand.
 
 Any other `--end` leaves the job open with one line: no merge of its own was seen, close it with `--job-done` once the owner
-has the result. That holds for research, which has no merge, and for a PR merged with no go, hold or teammate row. Whether
+has the result. That holds for research, which has no merge, and for a PR merged with no go or hold row. Whether
 a worker did work is not guessed from its commits or git's reflogs: a commit that was reset or reverted, or made by an
 earlier worker of the same name, looks the same there. "Every ended worker closes its job" would be simpler, but
 a stuck or abandoned worker is ended the same way, and that is how unfinished work would get lost.
 
 ## The link
 
-A worker is linked by its name, as `ready.json` and `teammate.json` do. The name is the identity of a task here: its branch,
+A worker is linked by its name, as `ready.json` does. The name is the identity of a task here: its branch,
 worktree and thread carry it, and `--fresh` and a start after `--ship` come back under it, so the link holds through
 them. A start checks and writes the link in one step under the list's lock, before it makes anything, so two sessions never
 start one job. It is taken back when the start fails, and a start killed outright leaves a pid that no longer runs.
 
 - A start with `--job` under a name takes over that name: another open job of that project still linked to it loses the link and reads as
-  not started, never as done with someone else's work. While any PR of that name is held or waits on a teammate, the start
+  not started, never as done with someone else's work. While any PR of that name is held, the start
   is refused, since the PR's merge would read as this job's.
 - A start with no `--job` under a name an open job is linked to says which job it takes up.
 - The job and the worker are in the same project, or the link is refused.

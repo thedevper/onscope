@@ -270,7 +270,7 @@ const OPTIONS = /\[('[a-z-]+'(?:, '[a-z-]+')*)\]\.map\(\(k\) => \[k, \{ type: 's
 const NAMES_A_WORKER = {
   name: ['--repo', '/r', '--domain', 'demo'], adopt: ['--name', 'zz', '--domain', 'demo'], bind: ['--adopt', 'feed0009-0000-4000-8000-000000000009'], end: [], reported: [], scope: ['--owns', 'src/**'], rebrief: [], rethread: ['--thread', 'other'],
   wake: ['hi'], ask: ['[อนุมัติ] run it? [run | wait]'], approve: ['a-12345678', 'allow'], approved: ['a-12345678'], go: ['abc1234', '--deploys', 'no'], inbox: [], report: ['a report'], nudge: [], pr: [], land: [], fresh: [], 'missed-done': ['1763300000000-4242'], withdraw: ['7', 'merged', 'acme/app'],
-  'ship-ask': ['adds a button'], hold: [], teammate: [], unqueue: [], worker: ['--job', 'j1'], 'qa-for': ['--repo', '/r', '--domain', 'demo', '--name', 'zz'],
+  'ship-ask': ['adds a button'], hold: [], unqueue: [], worker: ['--job', 'j1'], 'qa-for': ['--repo', '/r', '--domain', 'demo', '--name', 'zz'],
 };
 test('every worker.mjs option is classed: a read, other words, or a worker name', () => {
   assert.ok(OPTIONS.length > 40 && OPTIONS.includes('ship-ask'), 'the option table was read');
@@ -286,7 +286,7 @@ const said = (r) => `${r.stdout}${r.stderr}`;
 // session's record or settings, this folder's node_modules and checks; --jobs only reads the one list all sessions share; --sweep goes by a
 // worktree's state and keeps every registered worker's, lib/worktrees.mjs judge), `with` only goes with a command that names its worker.
 const NO_NAME = {
-  own: ['pending', 'respawn-all', 'ready', 'ship', 'teammates', 'starts'],
+  own: ['pending', 'respawn-all', 'ready', 'ship', 'starts'],
   none: ['session-master', 'master-settings', 'deps', 'checks', 'sweep', 'jobs'],
   with: ['dry-run', 'open', 'tmux', 'stopped', 'remove-worktree', 'keep-worktree', 'replace', 'now', 'no-qa'],
 };
@@ -316,15 +316,14 @@ test("--respawn-all in a recorded session respawns its own workers only, never t
   assert.equal(readFileSync(log, 'utf8'), 'job-wa\n', 'one respawn, its own');
 });
 
-// The ready list and the teammate list name no worker when read (--ready, --ship, --teammates): a row carries the id
-// of the recorded session that put it there, and each session takes its own rows only.
-test("--ready, --ship and --teammates in a recorded session take its own rows only: the owner's ship order there ships none of the master's", () => {
+// The ready list names no worker when read (--ready, --ship): a row carries the id of the recorded session that put
+// it there, and each session takes its own rows only.
+test("--ready and --ship in a recorded session take its own rows only: the owner's ship order there ships none of the master's", () => {
   const s = setup();
   assert.equal(asSession(s, A, ['--session-master']).status, 0);
   const at = new Date(Date.now() - 600e3).toISOString();
   const held = (worker, pr, master) => ({ id: `s-${worker}`, at, heldAt: at, repoPath: '/r', github: 'acme/r', names: [worker], branches: [`feat/${worker}`], prs: [pr], ready: { worker, at, repo: 'r', github: 'acme/r', pr, branch: `feat/${worker}`, base: 'main', head: 'a'.repeat(40), line: 'a change', ...(master ? { master } : {}) } });
   writeFileSync(join(s.data, 'ready.json'), JSON.stringify({ version: 1, written: at, tasks: [held('wm', 12)] }));
-  writeFileSync(join(s.data, 'teammate.json'), JSON.stringify({ version: 1, rows: [{ worker: 'wm', at, repo: 'r', repoPath: '/r', github: 'acme/r', pr: 14, branch: 'feat/wm', base: 'main', title: 'the master row', opened: at }] }));
   mkdirSync(join(s.cfg, 'projects', 'desk'), { recursive: true });
   writeFileSync(join(s.cfg, 'projects', 'desk', `${A}.jsonl`), `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'ship wm' }, origin: { kind: 'human' }, promptSource: 'typed', timestamp: new Date().toISOString() })}\n`);
   const rows = () => (existsSync(join(s.data, 'approvals.jsonl')) ? readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
@@ -337,9 +336,6 @@ test("--ready, --ship and --teammates in a recorded session take its own rows on
   assert.match(ship.stderr, /nothing ships/);
   assert.doesNotMatch(said(ship), /READ FAILED|recorded for/, 'the row was never looked up on GitHub');
   assert.deepEqual(rows().filter((r) => r.kind === 'ship' && r.decision === 'allow'), [], 'no yes is recorded');
-  const mates = asSession(s, A, ['--teammates']);
-  assert.equal(mates.status, 0, said(mates));
-  assert.match(mates.stdout, /^nothing waits on a teammate$/m);
   // The one master still sees its own row, and none a running session put there.
   // (GitHub is not read here: each listed row says so after its name.)
   const m = fixture();
@@ -1330,9 +1326,9 @@ test('#1400: the row of a held worker keeps its QA record, and its start again t
   writeFileSync(join(s.bin, 'gh-one.json'), JSON.stringify(pr));
   writeFileSync(join(s.bin, 'gh'), `#!/bin/sh\ncase "$*" in *"/pulls?state=open"*) cat "${join(s.bin, 'gh-pulls.json')}";; *"/pulls/12") cat "${join(s.bin, 'gh-one.json')}";; *) echo "unexpected: $*" >&2; exit 1;; esac\n`);
   chmodSync(join(s.bin, 'gh'), 0o755);
-  const parked = masterRun(s, ['--teammate', 'refund']);
+  const parked = masterRun(s, ['--hold', 'refund', sha]);
   assert.equal(parked.code, 0, said(parked));
-  const [row] = JSON.parse(readFileSync(join(s.data, 'teammate.json'), 'utf8')).rows;
+  const row = JSON.parse(readFileSync(join(s.data, 'ready.json'), 'utf8')).tasks.find((x) => x.ready).ready;
   assert.deepEqual([row.start.noQa, row.start.qa], ['by hand', ['refund-qa']]);
   begin(s, 'refund', ['--no-qa', 'by hand']);
   assert.deepEqual(entryOf(s, 'refund').qa, ['refund-qa']);
@@ -1351,15 +1347,11 @@ test('#1400: --fresh of an implementer whose QA worker ended asks for none, and 
   withQaRole(s);
   handedOff(s, 'refund');
   workers(s, registered(s).map((w) => ({ ...w, qa: ['refund-qa'] })));
-  // A held row that cannot be read costs its own names only, never the ones --fresh hands over.
-  writeFileSync(join(s.data, 'teammate.json'), '{');
   const again = masterRun(s, ['--fresh', 'refund']);
   assert.equal(again.code, 0, again.stderr);
   assert.match(again.stdout, /started refund/);
-  assert.match(again.stdout, /The QA record kept for refund could not be read/);
   assert.doesNotMatch(again.stdout, /a user can exercise/);
   assert.deepEqual(entryOf(s, 'refund').qa, ['refund-qa']);
-  rmSync(join(s.data, 'teammate.json'));
   writeFileSync(join(s.bin, 'mode'), 'untrusted');
   const failed = masterRun(s, ['--fresh', 'refund']);
   assert.equal(failed.code, 1, failed.stdout);

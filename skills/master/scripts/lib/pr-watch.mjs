@@ -25,7 +25,6 @@ import { MASTER_VAR } from '../../../../scripts/lib/wake.mjs';
 import { asksFresh, FROM, HELD, PR_STATE, pushed as pushedTree, UNREAD_MS } from './inbox-watch.mjs';
 import { sameRepo } from './approve.mjs';
 import { RULES_FILE } from './project-rule.mjs';
-import { teammateRows } from './teammate.mjs';
 
 export { FROM, PR_STATE, UNREAD_MS };
 export const PR_LOG = 'pr-care.jsonl';
@@ -248,8 +247,8 @@ export function step(prev, snap, { repo, branch, now, owners = [], theirs = fals
   return { next: s, lines: [head, ...lines, gate] };
 }
 
-// #1450: whether how PR `pr` takes in its base `base` is left to the worker's brief and the repo's rule: the PR waits on a
-// teammate (teammate.json), or the repo's recorded rule for that base has a teammate merge or names no rebase. A file
+// #1450: whether how a PR takes in its base `base` is left to the worker's brief and the repo's rule: the repo's
+// recorded rule for that base has a teammate merge or names no rebase. A file
 // that cannot be read counts as yes: the watch never orders a force push on a rule it could not read.
 // #1485: a rule names a rebase only as a step: its one mention opens the text or follows a colon, goes on to , ; on, onto
 // or the end, and no word of refusal stands before it or in its clause. In doubt, no force push is ordered.
@@ -258,10 +257,9 @@ const namesRebase = (merge) => {
   const [before, after = '', again] = merge.split(/\brebas/i);
   return again === undefined && /(?:^|:)\s*$/.test(before) && /^e(?:\s*(?:[,;]|$)|\s+on(?:to)?\b)/i.test(after) && !REFUSAL.test(before + after.split(/[;,.\n]/)[0]);
 };
-export function methodIsTheirs(D, w, repo, pr, base) {
+export function methodIsTheirs(D, w, repo, base) {
   try {
     const github = repo.toLowerCase();
-    if (teammateRows(D).some((r) => r.github === github && r.pr === pr)) return true;
     return (readJson(join(D, RULES_FILE))?.rules ?? []).some((r) => r.into === base && sameRepo(r, { repoPath: w.repoPath, github })
       && (r.by === 'teammate' || !namesRebase(r.merge)));
   } catch {
@@ -362,7 +360,7 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
       // Under the state file's lock: two watches never send one event twice.
       const { redAt } = withLock(file, () => {
         const all = load(file, out, t);
-        const r = step(all[w.name], snap, { repo: p.repo, branch: p.branch, now: t, owners: who, theirs: methodIsTheirs(D, w, p.repo, snap.number, snap.base) });
+        const r = step(all[w.name], snap, { repo: p.repo, branch: p.branch, now: t, owners: who, theirs: methodIsTheirs(D, w, p.repo, snap.base) });
         const next = { ...r.next, readAt: t };
         if (next.done) next.local = p.head;
         let m = toldId ? { id: toldId } : null;

@@ -147,20 +147,21 @@ async function methodLine(files, over = { mergeable: 'CONFLICTING' }) {
 }
 const RULE = { repoPath: '/repos/app', github: 'acme/app', into: 'main', by: 'worker', merge: 'rebase, squash, fast-forward main' };
 const rules = (over) => ({ 'project-rules.json': { version: 1, rules: [{ ...RULE, ...over }] } });
-const mates = (over) => ({ 'teammate.json': { version: 1, rows: [{ github: 'acme/app', pr: 7, ...over }] } });
+// The file of the teammate list, which an older onscope wrote: nothing reads it.
+const OLD_LIST = { 'teammate.json': { version: 1, rows: [{ github: 'acme/app', pr: 7 }] } };
 
 test('#1450: today\'s rebase order stays where nothing says the method is another\'s', async () => {
-  for (const files of [{}, rules(), mates({ pr: 8 }), mates({ github: 'acme/other' }), rules({ by: 'teammate', into: 'develop' }), rules({ by: 'teammate', repoPath: '/repos/other', github: 'acme/other' }), rules({ merge: 'rebase, squash, fast-forward main; never the GitHub merge button' }), rules({ merge: '/bin/merge with the branch name: rebase, squash, fast-forward main' }), rules({ merge: 'local squash and fast-forward: rebase on origin/main, one commit' })]) {
+  for (const files of [{}, rules(), OLD_LIST, { 'teammate.json': '{' }, rules({ by: 'teammate', into: 'develop' }), rules({ by: 'teammate', repoPath: '/repos/other', github: 'acme/other' }), rules({ merge: 'rebase, squash, fast-forward main; never the GitHub merge button' }), rules({ merge: '/bin/merge with the branch name: rebase, squash, fast-forward main' }), rules({ merge: 'local squash and fast-forward: rebase on origin/main, one commit' })]) {
     assert.match(await methodLine(files), /^- Conflict with main: fetch, rebase onto origin\/main .*--force-with-lease origin feat\/x \[push 1 of 3 for it\]\.$/, JSON.stringify(files));
   }
 });
 
-test('#1450: a PR left to a teammate, or a rule that names no rebase, gets the state and no rebase or force order', async () => {
+test('#1450: a repo where a teammate merges, or a rule that names no rebase, gets the state and no rebase or force order', async () => {
   const theirs = 'bring your branch up to date the way your brief and the repo\'s rule say (a newer order from your master wins), then push it [push 1 of 3 for it].';
-  for (const files of [mates(), rules({ by: 'teammate' }), rules({ merge: 'merge the base in; a colleague merges on GitHub' }), rules({ merge: 'merge commit, never rebase' }), { 'teammate.json': '{' }, { 'project-rules.json': '{' }]) {
+  for (const files of [rules({ by: 'teammate' }), rules({ merge: 'merge the base in; a colleague merges on GitHub' }), rules({ merge: 'merge commit, never rebase' }), { 'project-rules.json': '{' }]) {
     assert.equal(await methodLine(files), `- Conflict with main: ${theirs}`, JSON.stringify(files));
   }
-  assert.equal(await methodLine(mates(), { mss: 'BEHIND' }), `- Behind main: ${theirs}`);
+  assert.equal(await methodLine(rules({ by: 'teammate' }), { mss: 'BEHIND' }), `- Behind main: ${theirs}`);
 });
 
 test('#1482: a rule that refuses a rebase in other words gets no rebase or force order', async () => {

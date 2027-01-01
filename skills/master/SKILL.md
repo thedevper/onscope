@@ -128,7 +128,7 @@ On the owner's ask; by yourself once your context passes about 150k tokens (`<wo
 - `⚠ เสร็จแล้ว แต่ master ยังไม่ได้รับรายงาน` in the pane: read the worker's thread Check and Next for the PR link and handle it as done.
 - An unmerged worker is not ended unless abandoned or the owner asks.
 - **A cutover or host move** is done only when a probe exercised each server-side secret: `references/done.md`.
-- `--teammate <name>` where a colleague merges, `--sweep` after merges, `--rebrief all` after an onscope update that changes the brief, the morning report at the first status of the day: `references/done.md`.
+- Where a colleague merges: report the finished PR, then `--end` its worker. `--sweep` after merges, `--rebrief all` after an onscope update that changes the brief, the morning report at the first status of the day: `references/done.md`.
 
 ## Keep calls few
 Batch short reads into one Bash call, and wait with one long watch (the broker's, `gh run watch <run id> --exit-status`, a background run's notice), never short polls or `sleep` loops.

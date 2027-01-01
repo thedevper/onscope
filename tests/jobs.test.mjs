@@ -195,7 +195,7 @@ test('--end after a done report closes no job by the commits in git: reset, reve
   }
 });
 
-// As --ready and --teammates keep a merge they found, on the jobs worker `name` had by now.
+// As --ready keeps a merge it found, on the jobs worker `name` had by now.
 const sawMerge = (s, name) => closeJobsOf(s.data, { name, repoPath: s.repo }, '', { before: new Date().toISOString(), merged: 12 });
 test('--end closes a job on a merge of its own seen while its worker ran, and on no earlier one', () => {
   const s = setup();
@@ -273,7 +273,7 @@ test('--land closes the job by the merge it proved', () => {
   assert.equal(job(s, 'j1').closed.how, `merged as ${head.slice(0, 12)}`);
 });
 
-test('a job whose PR is held or waits on a teammate is ready, and closes once GitHub has it merged', () => {
+test('a job whose PR is held is ready, and closes once GitHub has it merged', () => {
   const s = setup();
   const pr = { github: 'acme/demo-api', pr: 12, branch: 'feat/refund', base: 'main', head: 'a'.repeat(40), repo: 'demo-api' };
   const now = () => new Date().toISOString();
@@ -283,7 +283,6 @@ test('a job whose PR is held or waits on a teammate is ready, and closes once Gi
     chmodSync(join(s.bin, 'gh'), 0o755);
   };
   const hold = (worker, id) => writeFileSync(join(s.data, 'ready.json'), JSON.stringify({ version: 1, tasks: [{ id, at: now(), line: 'x', repoPath: s.repo, github: pr.github, names: [worker], branches: [pr.branch], prs: [12], sessions: [], own: [pr.branch], heldAt: now(), ready: { ...pr, worker, at: now() } }] }));
-  const park = (worker) => writeFileSync(join(s.data, 'teammate.json'), JSON.stringify({ version: 1, rows: [{ ...pr, worker, repoPath: s.repo, title: 't', at: now(), opened: now() }] }));
   const merged = { state: 'closed', merged: true, merged_at: '2027-12-02T00:00:00Z' };
 
   add(s, 'refunds');
@@ -323,12 +322,12 @@ test('a job whose PR is held or waits on a teammate is ready, and closes once Gi
   for (const [id, pull, state] of [['j4', { state: 'closed', merged: false }, 'not started'], ['j5', { ...merged, base: { ref: 'next' } }, 'not started'], ['j6', merged, 'done']]) {
     add(s, `order ${id}`);
     begin(s, `w-${id}`, ['--job', id]);
-    park(`w-${id}`);
+    hold(`w-${id}`, `s-${id}`);
     ok(s, ['--reported', `w-${id}`]);
     ok(s, ['--end', `w-${id}`, '--keep-worktree']);
     assert.equal(states(s)[id], 'ready');
     gh(pull);
-    ok(s, ['--teammates']);
+    ok(s, ['--ready']);
     assert.equal(states(s)[id], state);
   }
 });
@@ -367,7 +366,7 @@ test('an adopted worker closes its job on a merge that was seen, never on its do
 test('a PR that waits with no job of its own keeps its name from a new order', () => {
   const s = setup();
   add(s, 'refunds');
-  writeFileSync(join(s.data, 'teammate.json'), JSON.stringify({ version: 1, rows: [{ worker: 'refund', at: new Date().toISOString(), repoPath: s.repo, github: 'acme/demo-api', pr: 12, base: 'main', opened: '2026-12-01T00:00:00Z' }] }));
+  writeFileSync(join(s.data, 'ready.json'), JSON.stringify({ version: 1, tasks: [{ repoPath: s.repo, ready: { worker: 'refund', at: new Date().toISOString(), github: 'acme/demo-api', pr: 12, base: 'main' } }] }));
   no(s, startArgs(s, 'refund', ['--job', 'j1']), /a PR of refund still waits to be merged/);
   assert.deepEqual(workers(s), []);
 });
@@ -565,7 +564,7 @@ test('--fresh keeps the job with the worker, also when its done report had been 
 });
 
 test('a file that cannot be read stops the list with its name; it is never read as no worker', () => {
-  for (const name of ['jobs.json', 'workers.json', 'start-queue.json', 'ready.json', 'teammate.json']) {
+  for (const name of ['jobs.json', 'workers.json', 'start-queue.json', 'ready.json']) {
     const D = tempDir();
     addJob(D, { text: 'x', repoPath: '/r' });
     writeFileSync(join(D, name), '{');

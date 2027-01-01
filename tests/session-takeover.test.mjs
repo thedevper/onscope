@@ -101,7 +101,6 @@ function fill(s, sid) {
   put(s, 'workers.json', { workers: rows('wa', 'wc').map(([n, m]) => entry(n, m)) });
   put(s, 'start-queue.json', { version: 1, runner: null, recent: [], entries: rows('sa', 'sc').map(([n, m]) => start(n, m)), mail: [] });
   put(s, 'ready.json', { version: 1, written: ago(9000), tasks: rows('ra', 'rc').map(([n, m]) => ({ id: `s-${n}`, at: ago(9000), heldAt: ago(9000), repoPath: '/r', github: 'acme/r', names: [n], branches: [`feat/${n}`], prs: [1], ready: { worker: n, at: ago(9000), repo: 'r', github: 'acme/r', pr: 1, branch: `feat/${n}`, base: 'main', head: 'a'.repeat(40), line: 'x', master: m } })) });
-  put(s, 'teammate.json', { version: 1, rows: rows('ta', 'tc').map(([n, m]) => ({ worker: n, github: 'acme/r', pr: 2, repoPath: '/r', at: ago(9000), master: m })) });
   writeFileSync(join(s.data, 'asks.jsonl'), rows('', '').map(([, m]) => `${JSON.stringify({ at: ago(8000), worker: MASTER_BOX, id: questionId(`${SHIP_Q}${m}`), what: `${SHIP_Q}${m}`, ship: true, master: m })}\n`).join(''));
   for (const [n, m] of rows('wa', 'wc')) {
     send(s.data, sessionBox(m), { from: n, text: `read report of ${n}` });
@@ -115,13 +114,12 @@ const state = (s, from) => ({
   workers: Object.fromEntries(json(s, 'workers.json').workers.map((w) => [w.name, w.master])),
   starts: Object.fromEntries(json(s, 'start-queue.json').entries.map((e) => [e.name, [e.owner, e.session === true]])),
   held: Object.fromEntries(json(s, 'ready.json').tasks.map((x) => [x.ready.worker, x.ready.master])),
-  teammate: Object.fromEntries(json(s, 'teammate.json').rows.map((r) => [r.worker, r.master])),
   asks: [lastAsk(s, from), lastAsk(s, C)],
   boxes: Object.fromEntries([A, B, C].map((x) => [x, unread(s.data, sessionBox(x)).map((m) => m.text)]).concat([[MASTER_BOX, unread(s.data, MASTER_BOX).map((m) => m.text)]])),
   records: [A, B, C].filter((x) => existsSync(sessionRecordFile(s.data, x))),
 });
 const movedTo = (to, master = false) => ({
-  workers: { wa: to, wc: C }, starts: { sa: [to, !master], sc: [C, true] }, held: { ra: master ? undefined : to, rc: C }, teammate: { ta: master ? undefined : to, tc: C }, asks: [to, C],
+  workers: { wa: to, wc: C }, starts: { sa: [to, !master], sc: [C, true] }, held: { ra: master ? undefined : to, rc: C }, asks: [to, C],
   boxes: { [A]: [], [B]: master ? [] : ['report 1 of wa', 'report 2 of wa'], [C]: ['report 1 of wc', 'report 2 of wc'], [MASTER_BOX]: master ? ['report 1 of wa', 'report 2 of wa'] : [] },
   records: [B, C],
 });
@@ -139,7 +137,7 @@ test("a session that ended is taken over whole on the owner's typed order: every
   const before = unread(s.data, sessionBox(A));
   const list = as(s, B, ['--takeover']);
   assert.equal(list.status, 0, said(list));
-  assert.match(list.stdout, new RegExp(`^${A} \\| ${s.desk} \\| since .* \\| workers wa, waiting starts sa, 2 unread reports, 1 held PR, 1 PR at a teammate, 1 open ask\\n`));
+  assert.match(list.stdout, new RegExp(`^${A} \\| ${s.desk} \\| since .* \\| workers wa, waiting starts sa, 2 unread reports, 1 held PR, 1 open ask\\n`));
   assert.doesNotMatch(list.stdout, new RegExp(C), 'a running session is not listed');
   chat(s, B, 'take over 7a1b2c3d');
   const r = as(s, B, ['--takeover', A]);
@@ -265,7 +263,7 @@ async function library(s) {
 }
 
 test('cut off before any step, the takeover loses nothing and leaves one owner: before the commit the old one, after it the new', async () => {
-  const steps = ['commit', 'workers', 'starts', 'held', 'teammate', 'asks', 'box', 'record', 'late'];
+  const steps = ['commit', 'workers', 'starts', 'held', 'asks', 'box', 'record', 'late'];
   const { settle, takeOver } = await library(setup());
   const none = () => false;
   for (const cut of steps) {

@@ -1,5 +1,5 @@
-// Takeover (docs/design/any-session.md "Takeover"): what session `from` had (its workers, waiting starts, held and
-// teammate PRs, open asks, unread reports) becomes session `to`'s. By the owner's typed order when `from` no longer runs
+// Takeover (docs/design/any-session.md "Takeover"): what session `from` had (its workers, waiting starts, held PRs,
+// open asks, unread reports) becomes session `to`'s. By the owner's typed order when `from` no longer runs
 // (worker.mjs --takeover), and by itself when one claude process goes from one id to another (/clear, or /resume in
 // place), which the record's pid and start time prove.
 // - One row in D/takeovers.json, written under that file's lock after every check, is the takeover: inbox.mjs ownerNow
@@ -21,7 +21,6 @@ import { readRegistry, updateRegistry } from '../registry.mjs';
 import { approves, entries } from './approve.mjs';
 import { READY_FILE } from './ship.mjs';
 import { moveStarts, queueOwners, releaseStarts, startsOf } from './start-gate.mjs';
-import { setTeammateRows, teammateRows } from './teammate.mjs';
 
 const LATE_MS = 24 * 3_600_000; // how long an old box is looked at for a late report, and a finished takeover is kept
 const SPENT_MS = 2 * 3_600_000; // longer than an order counts (approve.mjs ownersLast: an hour)
@@ -56,12 +55,11 @@ export function newestAsks(rows) {
 const openAsks = (D) => newestAsks(entries(join(D, ASKS_FILE)).filter((r) => r?.worker === MASTER_BOX && typeof r.id === 'string')).filter((r) => typeof r.master === 'string' && Date.now() - Date.parse(r.at) < LATE_MS);
 const asksBy = (D, sid) => openAsks(D).filter((r) => r.master === sid);
 
-// What session `sid` has, for the list and the answer: { workers, starts, held, teammate, asks, reports }.
+// What session `sid` has, for the list and the answer: { workers, starts, held, asks, reports }.
 export const holdings = (D, sid) => ({
   workers: (readRegistry().workers ?? []).filter((w) => w?.master === sid).map((w) => w.name),
   starts: startsOf(sid).map((e) => e.name),
   held: readyRows(D).filter((x) => x?.ready?.master === sid).length,
-  teammate: teammateRows(D).filter((r) => r?.master === sid).length,
   asks: asksBy(D, sid).length,
   reports: unread(D, sessionBox(sid)).length,
 });
@@ -85,8 +83,6 @@ function sweep(D, from, taker, at = () => {}) {
     const file = readJsonStrict(ready);
     writeJsonAtomic(ready, { ...file, tasks: file.tasks.map((x) => (x?.ready?.master === from ? { ...x, ready: own(x.ready) } : x)) });
   });
-  at('teammate');
-  if (teammateRows(D).some((r) => r?.master === from)) setTeammateRows(D, (rows) => rows.map((r) => (r?.master === from ? own(r) : r)));
   at('asks');
   // Appended, never rewritten: the file has no lock, and a copy replaces the line of the asker it names (newestAsks).
   const asks = asksBy(D, from);
@@ -106,7 +102,7 @@ function sweep(D, from, taker, at = () => {}) {
 export function settle(D, { waitMs } = {}) {
   if (!takeovers(D).length) return;
   const look = () => {
-    const named = new Set([...(readRegistry().workers ?? []).map((w) => w?.master), ...queueOwners(), ...readyRows(D).map((x) => x?.ready?.master), ...teammateRows(D).map((r) => r?.master), ...openAsks(D).map((r) => r.master)]);
+    const named = new Set([...(readRegistry().workers ?? []).map((w) => w?.master), ...queueOwners(), ...readyRows(D).map((x) => x?.ready?.master), ...openAsks(D).map((r) => r.master)]);
     const old = (m) => Date.now() - Date.parse(m.at) > LATE_MS;
     const left = (m) => named.has(m.from) || Boolean(lstatSync(sessionRecordFile(D, m.from), { throwIfNoEntry: false })) || unread(D, sessionBox(m.from)).length > 0;
     const moves = takeovers(D).map((m) => ({ m, left: left(m) }));
@@ -237,9 +233,9 @@ export const gone = (D, me, runs) => recordIds(D).filter((id) => id !== me && ro
 // Every session id a message to the owner may have shown: recorded now, or taken over.
 export const knownIds = (D) => [...new Set([...recordIds(D), ...takeovers(D).map((m) => m.from)])];
 
-export const hadText = ({ workers, starts, held, teammate, asks, reports }) => [
+export const hadText = ({ workers, starts, held, asks, reports }) => [
   workers.length ? `workers ${workers.join(', ')}` : 'no worker', starts.length && `waiting starts ${starts.join(', ')}`, reports && `${reports} unread report${reports > 1 ? 's' : ''}`,
-  held && `${held} held PR${held > 1 ? 's' : ''}`, teammate && `${teammate} PR${teammate > 1 ? 's' : ''} at a teammate`, asks && `${asks} open ask${asks > 1 ? 's' : ''}`].filter(Boolean).join(', ');
+  held && `${held} held PR${held > 1 ? 's' : ''}`, asks && `${asks} open ask${asks > 1 ? 's' : ''}`].filter(Boolean).join(', ');
 
 // Whether the owner's newest typed message (`text`, approve.mjs ownersLast) orders the takeover of `x`: a takeover verb,
 // what it names, politeness, and nothing more, so a condition, a delay, a no or a question is no order. It names the

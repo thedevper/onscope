@@ -1,6 +1,6 @@
 // The job list (docs/design/job-list.md): D/jobs.json holds one row per order of the owner, and only what no other file
-// knows. Its state is worked out at each read from the files that hold it (workers.json, start-queue.json, ready.json,
-// teammate.json), never stored, so a worker that vanished leaves its job "not started", never "done".
+// knows. Its state is worked out at each read from the files that hold it (workers.json, start-queue.json,
+// ready.json), never stored, so a worker that vanished leaves its job "not started", never "done".
 // The session start hook loads this file: it runs no process and reads those small files only.
 import { basename, join } from 'node:path';
 import { readJsonStrict, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
@@ -8,7 +8,6 @@ import { withLock } from '../../../../scripts/lib/lock.mjs';
 import { alive } from '../../../../scripts/lib/sessions.mjs';
 import { READY_FILE } from './ship.mjs';
 import { PRIORITIES } from './start-gate.mjs';
-import { TEAMMATE_FILE } from './teammate.mjs';
 
 export const JOBS_FILE = 'jobs.json';
 const VERSION = 1;
@@ -153,13 +152,11 @@ export function readWorld(D) {
     workers: rowsOf(D, 'workers.json', 'workers'),
     queue: rowsOf(D, 'start-queue.json', 'entries'),
     ready: rowsOf(D, READY_FILE, 'tasks').filter((x) => x.ready),
-    teammate: rowsOf(D, TEAMMATE_FILE, 'rows'),
   };
 }
 const readyRow = (world, { name, repoPath }) => world.ready.find((x) => x.ready.worker === name && x.repoPath === repoPath)?.ready;
-const teammateRow = (world, { name, repoPath }) => world.teammate.find((x) => x.worker === name && x.repoPath === repoPath);
-// Whether an ended worker's PR still waits for someone's word or merge.
-export const prWaits = (world, w) => Boolean(readyRow(world, w) ?? teammateRow(world, w));
+// Whether an ended worker's PR still waits for the owner's word.
+export const prWaits = (world, w) => Boolean(readyRow(world, w));
 
 // { state, note, next } of an open job. `asks(w)`: a worker's open questions; `next(w)`: its thread's next step; `runs(w)`:
 // whether its session or run is alive, undefined when that could not be read. Without `runs` (a session's start, where no
@@ -187,8 +184,6 @@ export function jobState(j, world, { asks = () => [], next = () => '', runs } = 
     if (startHolds(j)) return { state: 'starts now', note: by, next: '' };
     const r = readyRow(world, at);
     if (r && linkedBy(j, r.at)) return { state: 'ready', note: `PR #${r.pr} of ${j.worker} waits for the owner's word`, next: 'the owner says ship, then --ship' };
-    const t = teammateRow(world, at);
-    if (t && linkedBy(j, t.at)) return { state: 'ready', note: `PR #${t.pr} of ${j.worker} waits for a teammate's merge`, next: '--teammates' };
   }
   const needs = (j.after ?? []).filter((id) => world.jobs.some((x) => x.id === id && !x.closed));
   if (needs.length) return { state: 'waits for another job', note: needs.join(', '), next: `${startIt(j)} once ${needs.length > 1 ? 'they are' : 'it is'} done` };

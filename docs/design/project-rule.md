@@ -31,7 +31,7 @@ It is its own file: `broker.json` is the owner's to edit, and its `repos` is a p
 | `yes` | `ask` | `--deploys ship`: only on the owner's yes to `--ship-ask` |
 | any | `hold` | refused, naming `--hold` |
 
-A repo where a teammate merges is always `hold`, and its go names `--teammate`.
+A repo where a teammate merges is always `hold`: no go, and the master reports the PR, then `--end`s the worker.
 
 ## When a record counts
 
