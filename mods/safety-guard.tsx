@@ -139,6 +139,7 @@ async function switchWaits($: EngineInterface, data: string): Promise<boolean | 
   return all(p?.sessions).some(e => (e?.request ? live(e.at, 15 * 60_000) : live(e?.armed, 60_000))) || all(p?.sets).some(t => live(t?.at, 60_000))
 }
 
+const homeDir = async ($: EngineInterface) => (await $.env.get('HOME')) || (await $.env.get('USERPROFILE')) // what ~ is to the shell
 const SAFETY_DENY = (why: string) => ({ deny: `onscope: ${why}. Nothing was changed.` })
 export const register: Register = on => {
   // Both path fields, whichever tool: a NotebookEdit carrying a stray file_path beside its notebook_path is checked on
@@ -167,11 +168,9 @@ export const register: Register = on => {
     if (waits) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
     const script = plainSafety(e.command, isWin($.plugin.root))
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
-    const deny = switchDeny(e.command)
-    if (deny) return deny
-    return next(e)
-  }).catch(($, e, next) =>
-    next.called || (!plainSafety(e.command, isWin($.plugin.root)) && !nestedClaude(e.command) && !switchDeny(e.command))
+    return switchDeny(e.command, data, await homeDir($)) ?? next(e)
+  }).catch(async ($, e, next) =>
+    next.called || (!plainSafety(e.command, isWin($.plugin.root)) && !nestedClaude(e.command) && !switchDeny(e.command, ...(await Promise.all([dataDir($), homeDir($)]).catch((): [] => []))))
       ? next(e)
       : { deny: `${$.plugin.name}: the safety check failed, so this command did not run and nothing was changed. Retry it.` },
   )

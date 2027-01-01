@@ -278,11 +278,13 @@ test('if the check fails, a line it names is denied and nothing runs; other comm
     ran.push(e.command)
     return { result: {} }
   })
-  const denied = await $.tool.call({ tool: 'Bash', command: `cp /dev/null ${DATA}/safety.json` })
+  // The data folder is not known here: .claude, CLAUDE_CONFIG_DIR and a bare onscope still are.
+  for (const command of ['cp /dev/null ~/.claude/onscope/safety.json', 'cd ~/.claude/onscope && echo x > safety.json', 'cp /tmp/safety.json ~/.claude//onscope/', 'echo x > "$CLAUDE_CONFIG_DIR/onscope/workers.json"', 'echo x > onscope/safety.json'])
+    expect([command, text(await $.tool.call({ tool: 'Bash', command }))]).toEqual([command, expect.stringContaining('the safety check failed')])
   expect(ran).toEqual([])
-  expect(text(denied)).toContain('the safety check failed')
-  await $.tool.call({ tool: 'Bash', command: 'ls' })
-  expect(ran).toEqual(['ls'])
+  const others = ['ls', 'echo x > /tmp/x/onscope/safety.json', 'cat ~/.claude/onscope/safety.json']
+  for (const command of others) await $.tool.call({ tool: 'Bash', command })
+  expect(ran).toEqual(others)
 })
 
 test('every spelling of a nested claude is denied while a switch change waits; bypass flags always', async ($, on) => {
@@ -477,6 +479,19 @@ test("on Windows only the plugin's own safety.mjs runs, by any spelling of its p
   const bash = (command: string) => call({ tool: 'Bash', command })
   for (const p of ['"D:\\plugins\\onscope\\scripts\\safety.mjs"', 'D:/plugins/onscope/scripts/safety.mjs', '/d/plugins/onscope/scripts/safety.mjs', 'd:/PLUGINS/onscope/scripts/safety.mjs']) expect([p, await bash(`node ${p} show`)]).toEqual([p, 'ran'])
   for (const p of ['scripts/safety.mjs', 'C:/repo/scripts/safety.mjs', '"C:\\repo\\scripts\\safety.mjs"', '/c/repo/scripts/safety.mjs', 'D:/plugins/onscope./scripts/safety.mjs']) expect(`${p} -> ${await bash(`node ${p} show`)}`).toContain("only the plugin's own")
+})
+
+test('a Bash write to a switch file is denied in this session\'s own data folder, not in another folder named onscope', async () => {
+  const own = standIn({ root: '/plugins/onscope', env: { HOME: '/home/x', CLAUDE_CONFIG_DIR: '/srv/cfg' } })
+  const home = standIn({ root: '/plugins/onscope', env: { HOME: '/home/x' } })
+  const to = (dir: string) => ({ tool: 'Bash', command: `cp x ${dir}/onscope/safety.json` })
+  expect(await own(to('/srv/cfg'))).toContain('writes an onscope switch file')
+  expect(await home(to('/srv/cfg'))).toBe('ran')
+  const relocated = standIn({ root: '/plugins/onscope', env: { HOME: '/home/x', CLAUDE_CONFIG_DIR: '/home/x/.claude-work' } })
+  const windows = standIn({ env: { USERPROFILE: 'C:\\Users\\x', CLAUDE_CONFIG_DIR: 'C:\\Users\\x\\.claude-work' } })
+  for (const call of [relocated, windows]) expect(await call(to('~/.claude-work'))).toContain('writes an onscope switch file')
+  expect(await home(to('~/.claude-work'))).toBe('ran')
+  for (const call of [own, home]) expect([await call(to('/tmp/x')), await call(to('~/.claude'))]).toEqual(['ran', expect.stringContaining('writes an onscope switch file')])
 })
 
 test('on Windows a guard that fails denies the calls it names and lets the others run', async () => {

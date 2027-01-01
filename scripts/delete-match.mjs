@@ -170,16 +170,13 @@ export function segments(command, depth = 0, n = 0, up = undefined) {
   return out
 }
 
-// A command that writes an onscope switch file (safety*.json, workers.json, setup-state.json in an onscope data folder),
-// as an Edit or Write of one is refused (#394: mv /dev/null, cp /dev/null and : > on safety.json ran; no other hook
-// reads a Bash write). Read by its text, as no path is looked up here: a redirect target, the destination of cp, mv,
-// install or ln (or a switch file moved into the folder), any operand of mv (moving one away resets it), tee's files,
-// dd's of=, truncate's files, a file sed, perl or ruby edits in place, and a write in an interpreter's inline code
-// (#1422); a relative path counts from the folder the line's own cd went to.
+// A command that writes an onscope switch file (safety*.json, workers.json, setup-state.json in the real data folder,
+// dataPaths; #394). Read by its text, no path is looked up: a redirect target, the destination of cp, mv, install or ln (or
+// a switch file moved into the folder), any operand of mv (moving one away resets it), the files of tee, truncate, dd, sed -i,
+// perl -i and ruby -i, and a write in inline code (#1422); a relative path counts from where the line's own cd went.
 // Threat model: a careless write typed in the command itself. Not read: a script file, a path in a shell variable or
 // built at run time, a command the inline code starts, a cd of an earlier call.
 const SWITCHES = String.raw`(?:safety\.[\w.]*json|workers\.json|setup-state\.json)`
-const SWITCH_PATH = new RegExp(String.raw`(?:^|\/)onscope\/+${SWITCHES}$`, 'i')
 const SWITCH_FILE = new RegExp(String.raw`(?:^|\/)${SWITCHES}$`, 'i')
 // A path's text as read from the folder text `at`, its . and .. parts taken out; one from /, ~, $ or a drive stands alone.
 const placed = (at, p) => {
@@ -240,16 +237,23 @@ export function inPlace(w) {
 }
 
 // A write to a switch file in an interpreter's inline code (#1422): a call that writes, deletes or moves, whose target is
-// the file: its path in one literal ('/x/config/onscope/safety.json'), joined from .claude or the process's own
-// CLAUDE_CONFIG_DIR (join(home, '.claude', 'onscope', 'safety.json')), given to a name first, or relative to the folder
-// the line went to. A read, and a copy or write elsewhere, is none; nor is a file under a folder the text does not tell
-// (join(cfg, 'onscope', 'safety.json')): in a week of the guard replay every such write was a test's fixture.
+// the file: its path in one literal, joined (join(home, '.claude', 'onscope', 'safety.json')), given to a name first, or
+// relative to the folder the line went to. A read, and a copy or write elsewhere, is none.
 const GLUE = String.raw`['"\x60)\]}\s,+/\\]*` // what stands between two parts of a joined path
-const CONFIG = String.raw`(?:\.claude|(?:process\.env|environ|getenv|(?<!\.)ENV(?=\[))[\w.(\['"]*CLAUDE_CONFIG_DIR)${GLUE}`
-const DATA = String.raw`(?:${CONFIG}|[\w.~-][/\\]+)onscope${GLUE}`
 const FILE = `${SWITCHES}(?![\\w.-])`
-const FILE_NAME = new RegExp(String.raw`(?<![\w.-])${FILE}`, 'i')
-const [IS_FILE, IN_CONFIG, IS_DATA, ENDS_DATA, IS_CONFIG] = [DATA + FILE, String.raw`(?<![\w.-])onscope${GLUE}${FILE}`, `${DATA}$`, String.raw`(?<![\w.-])onscope${GLUE}$`, `${CONFIG}$`].map(x => new RegExp(x, 'i'))
+const [FILE_NAME, IN_CONFIG, ENDS_DATA] = [FILE, `onscope${GLUE}${FILE}`, `onscope${GLUE}$`].map(x => new RegExp(String.raw`(?<![\w.-])${x}`, 'i'))
+// The real data folder, never another one named onscope (a test's): .claude/onscope, $CLAUDE_CONFIG_DIR/onscope, `data`
+// (this session's own: its path, from ~ or $HOME too when under `home`; C:/ is /c/ too) and a bare onscope.
+const ENV = String.raw`\$(?:CLAUDE_CONFIG_DIR|\{CLAUDE_CONFIG_DIR[^}]*\})`
+const dataPaths = (data, home) => {
+  const [dir, top] = [data?.replace(/[/\\]onscope$/, ''), home].map((p = '') => p.replace(/\\/g, '/').replace(/^\/([a-z])\//i, '$1:/').replace(/\/+$/, ''))
+  const text = (p) => p.replace(/[.*+?^${}()|[\]]/g, '\\$&').replace(/\/+/g, '[/\\\\]+').replace(/["']/g, '["\']?').replace(/^([a-z]):/i, '/?$1:?')
+  const under = top && `${dir}/`.toLowerCase().startsWith(`${top}/`.toLowerCase())
+  const own = dir ? `(?:${text(dir)}${under ? String.raw`|(?:~|\$HOME|\$\{HOME\})` + text(dir.slice(top.length)) : ''})` : '(?!)'
+  const folder = String.raw`(?:(?:^|\/)\.claude\}?\/|^${ENV}\/|^${own}\/|^(?:-\/)?)onscope`
+  const config = String.raw`(?:\.claude|${ENV}|(?<![\w.~}-])${own}|(?:process\.env|environ|getenv|(?<!\.)ENV(?=\[))[\w.(\['"]*CLAUDE_CONFIG_DIR)${GLUE}`
+  return [`${folder}/${SWITCHES}$`, `${folder}$`, `${config}onscope${GLUE}${FILE}`, `${config}onscope${GLUE}$`, `${config}$`].map(x => new RegExp(x, 'i'))
+}
 // More joined after the name makes it another file: p + '.bak', `${p}.bak`, Path(p).with_suffix('.bak').
 const JOINED = String.raw`['"\x60)\s]*(?:\+|\}[\w.-]|\.(?:with_suffix|with_name|concat|parent)\b)`
 const WRITE_CALL = /\b(?:(?:writeFile|appendFile|writeTextFile|writeJson|outputFile|outputJson|truncate|unlink|rm)(?:Sync)?|createWriteStream|os\.remove|(?:File|IO|Bun)\.write|file_put_contents)\s*\(/g
@@ -310,14 +314,14 @@ const withoutReads = (e) => {
 const LOADED = /\b(?:require|import)\s*\(\s*(['"`])[^'"`]*\1\s*\)/g
 // Read twice: without the assignments that hold a read, then with them. One that may not have run (if …: p = d if
 // exists(d) else None) so never hides the path the name had before it.
-const writesInline = (t, at) => [false, true].some(reads => writesNamed(t, at, reads))
-function writesNamed(t, at, reads) {
+const writesInline = (t, at, paths) => [false, true].some(reads => writesNamed(t, at, reads, paths))
+function writesNamed(t, at, reads, [SWITCH_PATH, , IS_FILE, IS_DATA, IS_CONFIG]) {
   if (!FILE_NAME.test(t) || !/onscope/i.test(at + t)) return false
   const known = new Map() // a name the code gave a path to: 'file' a switch file, 'data' its folder, 'config' the one above
   const kind = (e = '') => {
     const has = new Set(known.size ? namesIn(e).map(n => known.get(n)) : [])
     if (IS_FILE.test(e) || has.has('file') || (has.has('data') && FILE_NAME.test(e)) || (has.has('config') && IN_CONFIG.test(e)) ||
-      (at && [...e.matchAll(LITERAL)].some(m => SWITCH_PATH.test(placed(at, m[2]))))) {
+      [...e.matchAll(LITERAL)].some(m => SWITCH_PATH.test(placed(at, m[2])))) {
       const names = [...known.keys()].filter(n => known.get(n) === 'file').map(n => String.raw`|\b${n}\b`).join('')
       return new RegExp(`(?:${FILE}${names})${JOINED}`, 'i').test(e) ? undefined : 'file'
     }
@@ -339,7 +343,7 @@ function writesNamed(t, at, reads) {
     some(OPEN_CALL, (a, m) => a.some(x => WRITE_MODE.test(x)) && (a.some(x => target(x)) || (t[m.index - 1] === '.' && target(receiver(t, m.index - 1))))) ||
     some(METHOD_CALL, (_, m) => target(receiver(t, m.index)))
 }
-const switchWrite = (c, at, code) => {
+const switchWrite = (c, at, code, paths, [SWITCH_PATH, FOLDER] = paths) => {
   // A \ is taken out as the shell does; on Windows a quoted path keeps it, as its / ("C:\Users\x\.claude\onscope\…").
   const is = (re, x, cut = 0) => [x.src.replace(/["'\\]/g, ''), ...(MAYBE_WIN ? [x.src.replace(/["']/g, '').replace(/\\/g, '/')] : [])].some(p => re.test(placed(at, p.slice(cut))))
   if (c.out.some(x => is(SWITCH_PATH, x))) return true
@@ -349,23 +353,20 @@ const switchWrite = (c, at, code) => {
   if (/^(cp|mv|install|ln|gcp|gmv|ginstall)$/.test(name)) {
     const t = w.findIndex(x => /^(-t|--target-directory)(=|$)/.test(x.t))
     const dest = t >= 0 ? (w[t].t.includes('=') ? { src: w[t].src.split('=').slice(1).join('=') } : w[t + 1]) : ops.at(-1)
-    const into = dest && is(/(?:^|\/)onscope\/*$/, dest) && ops.some(x => is(SWITCH_FILE, x))
+    const into = dest && is(FOLDER, dest) && ops.some(x => is(SWITCH_FILE, x))
     return !!dest && (is(SWITCH_PATH, dest) || into || (name.endsWith('mv') && ops.some(x => is(SWITCH_PATH, x))))
   }
-  if (inPlace(w).some(x => is(SWITCH_PATH, x)) || (INTERP.test(name) && writesInline(code(), at))) return true
+  if (inPlace(w).some(x => is(SWITCH_PATH, x)) || (INTERP.test(name) && writesInline(code(), at, paths))) return true
   if (name === 'tee' || name === 'truncate') return ops.some(x => is(SWITCH_PATH, x))
-  if (name === 'dd') return w.some(x => /^of=/.test(x.t) && is(SWITCH_PATH, x, 3))
-  return false
+  return name === 'dd' && w.some(x => /^of=/.test(x.t) && is(SWITCH_PATH, x, 3))
 }
 const SWITCH_DENY = { deny: 'onscope: this command writes an onscope switch file (safety*.json, workers.json or setup-state.json in the onscope data folder), so it did not run and nothing was changed. A switch changes only through `safety.mjs set`, which asks the owner.' }
-// The deny for a Bash write to a switch file, read inside sh -c, eval and shell here-documents too (security review: sh -c
-// 'cp /dev/null …/onscope/safety.json' ran once those were no longer opened), or undefined.
-export function switchDeny(command) {
-  // Every path refused here names onscope, so a line without it is not read further.
-  if (!/onscope/i.test(command)) return undefined
+export function switchDeny(command, data, home) { // data, home: this session's own data folder and home folder
+  if (!/onscope/i.test(command)) return undefined // every path refused here names it
+  const paths = dataPaths(data, home)
   return readings(command).some(all => {
     const at = folders(all)
-    return all.some((c, i) => at.get(c).some(from => switchWrite(c, from, () => codeTexts(all, i, command).join('\n'))))
+    return all.some((c, i) => at.get(c).some(from => switchWrite(c, from, () => codeTexts(all, i, command).join('\n'), paths)))
   }) ? SWITCH_DENY : undefined
 }
 
@@ -437,7 +438,7 @@ function codeTexts(all, i, command) {
   const w = bare(c.w).w
   const name = progName(w[0]?.t ?? '')
   if (!INTERP.test(name)) return []
-  const texts = codeWords(name, w.slice(1)).map(x => x.t)
+  const texts = codeWords(name, w.slice(1)).map(x => x.t.replace(/^-[a-zA-Z]*?[ce]/, '')) // -Bc"open(…)" is open(…)
   if (runsFile(name, w.slice(1)) && !outputRuns(all, i, command)) return texts
   if (c.here && c.body) texts.push(c.body)
   return [...texts, ...pipedIn(all, i)]

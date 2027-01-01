@@ -303,7 +303,7 @@ export function modCheck(call) {
     if (mod.nestedClaude(call.command) === 'bypass') return [{ guard: 'safety', kind: 'block', reason: 'a nested claude may not skip permissions' }];
     const script = mod.plainSafety(call.command);
     if (script && !ownSafety(script, call.cwd)) return [{ guard: 'safety', kind: 'block', reason: "only the plugin's own scripts/safety.mjs may run" }];
-    const deny = switchDeny(call.command);
+    const deny = switchDeny(call.command, join(configDir(), 'onscope'), homedir());
     return deny ? [{ guard: 'safety-guard', kind: 'block', reason: deny.deny }] : [];
   } catch (err) {
     return [{ guard: 'safety-guard', kind: 'error', reason: `the mod's check threw: ${err.message}` }];

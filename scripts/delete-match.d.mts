@@ -35,4 +35,4 @@ export declare function bare(words: Word[], whole?: string, wrapped?: boolean): 
 export declare function segments(command: string, depth?: number, n?: number, up?: Segment): Segment[]
 export declare function readings(command: string): Segment[][]
 export declare function inPlace(w: Word[]): Word[]
-export declare function switchDeny(command: string): { deny: string } | undefined
+export declare function switchDeny(command: string, data?: string, home?: string): { deny: string } | undefined

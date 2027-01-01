@@ -14,7 +14,7 @@ test('a case pattern is no segment; the command in its arm is', () => {
 
 test('a Bash write to a switch file is refused; reading one, or a file of that name elsewhere, runs', () => {
   const SW = 'safety' + '.json';
-  for (const cmd of [`mv /dev/null ~/.config/x/onscope/${SW}`, `cp /dev/null ~/.config/x/onscope/${SW}`, `: > ~/.config/x/onscope/${SW}`,
+  for (const cmd of [`mv /dev/null ~/x/.claude/onscope/${SW}`, `cp /dev/null ~/x/.claude/onscope/${SW}`, `: > ~/x/.claude/onscope/${SW}`,
     `echo '{}' >> "$HOME/.claude/onscope/${SW}"`, 'cp a.json ~/.claude/onscope/workers.json', 'mv -f x ~/.claude/onscope/setup-state.json',
     `cat x | tee ~/.claude/onscope/${SW}`, `install -m 644 x ~/.claude/onscope/${SW}`, `ln -sf /tmp/x ~/.claude/onscope/${SW}`,
     `dd if=/dev/null of=~/.claude/onscope/${SW}`, `truncate -s 0 ~/.claude/onscope/${SW}`, `cp x ~/.claude/onscope/safety.pending.json && ls`,
@@ -51,7 +51,7 @@ test('an in-line write to a switch file by sed -i, after a cd, or in inline code
     `node -e "fs.writeFileSync(path.join(os.homedir(), '.claude', 'onscope', '${SW}'), '{}')"`, `node -e "fs.unlinkSync('${P}')"`, `node -e "fs.renameSync('/tmp/x', '${P}')"`, `node --input-type=module -e "await fs.promises.appendFile('${P}', 'x')"`,
     `echo "require('fs').writeFileSync('${P}','{}')" | node`, `ls && timeout 5 node -e "fs.writeFileSync('${P}','')"`, `sh -c 'node -e "fs.writeFileSync(\\"${P}\\", 1)"'`,
     `node -e "const c = path.join(os.homedir(), '.claude'); const d = path.join(c, 'onscope'); fs.writeFileSync(path.join(d, '${SW}'), '{}')"`, `node -e "fs.writeFileSync(process.env.CLAUDE_CONFIG_DIR + '/onscope/${SW}', '{}')"`,
-    `python3 -c "import os; open(os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'onscope', '${SW}'), 'w')"`, `python3 -c "open('/x/config/onscope/workers.json','w')"`, `cd ~/.claude && python3 -c "open('onscope/${SW}','w')"`,
+    `python3 -c "import os; open(os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'onscope', '${SW}'), 'w')"`, `python3 -c "open('/x/.claude/onscope/workers.json','w')"`, `cd ~/.claude && python3 -c "open('onscope/${SW}','w')"`,
     `perl -e 'open(my $f, ">", "${P}"); print $f "x"'`, `ruby -e 'File.write("${P}", "{}")'`,
   ]) assert.match(switchDeny(cmd)?.deny ?? '', /onscope switch file/, cmd);
   for (const cmd of [
@@ -72,6 +72,43 @@ test('an in-line write to a switch file by sed -i, after a cd, or in inline code
   switchDeny(`${'cd x; '.repeat(20_000)}echo onscope > safety.json`);
   const ms = process.cpuUsage(t0).user / 1000;
   assert.ok(ms < 5000, `${ms} ms`);
+});
+
+test('only the real data folder is held: another folder named onscope takes a switch file name', () => {
+  const SW = 'safety' + '.json';
+  const OWN = '/srv/my.cfg/onscope';
+  const V = '$CLAUDE_CONFIG_DIR/onscope';
+  for (const cmd of [
+    `cp x "${V}/${SW}"`, 'echo x > "$' + `{CLAUDE_CONFIG_DIR}/onscope/${SW}"`, 'echo x > "$' + `{CLAUDE_CONFIG_DIR:-$HOME/.claude}/onscope/${SW}"`, 'echo x > "$' + `{CLAUDE_CONFIG_DIR:-/x/y}"/onscope/${SW}`,
+    `cd "$CLAUDE_CONFIG_DIR" && cp x onscope/${SW}`, `mv /tmp/${SW} ${V}/`, `python3 -c "open('${V}/${SW}','w')"`, `echo x > onscope/${SW}`, `cd - && echo x > ./onscope/${SW}`, `cd onscope && echo x > ${SW}`,
+    // Glued to a short flag, alone or after others.
+    ...['python3 -c', 'python3 -Bc'].map((p) => `${p}"open('~/.claude/onscope/${SW}','w')"`), `perl -we"unlink('~/.claude/onscope/${SW}')"`,
+  ]) assert.ok(switchDeny(cmd), cmd);
+  // This session's own folder elsewhere: by its literal path, and only when it is given.
+  for (const cmd of [
+    `echo x > ${OWN}/${SW}`, `mv ${OWN}/workers.json /tmp/`, `cp /tmp/${SW} ${OWN}`, `cd /srv/my.cfg && echo x > onscope/${SW}`, `cd ${OWN}/domains && echo x > ../${SW}`, `python3 -c "open('${OWN}/${SW}','w')"`,
+    `node -e "const d = path.join('/srv/my.cfg', 'onscope'); fs.writeFileSync(path.join(d, '${SW}'), '')"`, `cd /srv/my.cfg && python3 -c "open('onscope/${SW}','w')"`,
+  ]) assert.deepEqual([!!switchDeny(cmd, OWN), switchDeny(cmd), switchDeny(cmd, '/srv/other/onscope')], [true, undefined, undefined], cmd);
+  for (const p of ['C:/cfg/onscope', '/c/cfg/onscope']) for (const data of ['C:/cfg/onscope', 'C:\\cfg\\onscope']) assert.ok(switchDeny(`echo x > ${p}/${SW}`, data), `${p} ${data}`);
+  // Under the home folder it is typed from ~ or $HOME too; under another home it is not that folder.
+  for (const cmd of [
+    `echo x > ~/.claude-work/onscope/${SW}`, `echo x > "$HOME/.claude-work/onscope/${SW}"`, 'echo x > "$' + `{HOME}/.claude-work/onscope/${SW}"`, `cd ~/.claude-work && echo x > onscope/${SW}`, `cd ~ && echo x > .claude-work/onscope/${SW}`,
+    `cd && cp /tmp/${SW} .claude-work/onscope/`, `python3 -c "open(os.path.expanduser('~/.claude-work/onscope/${SW}'),'w')"`, `cd ~ && python3 -c "open('.claude-work/onscope/${SW}','w')"`,
+  ]) {
+    for (const [data, home] of [['/home/ex/.claude-work/onscope', '/home/ex'], ['/home/ex/.claude-work/onscope', '/home/ex/'], ['C:/Users/x/.claude-work/onscope', 'C:\\Users\\x'], ['C:/Users/x/.claude-work/onscope', '/c/users/x']]) assert.ok(switchDeny(cmd, data, home), `${cmd} ${home}`);
+    for (const home of ['/home/e', '/srv', undefined]) assert.equal(switchDeny(cmd, '/home/ex/.claude-work/onscope', home), undefined, `${cmd} ${home}`);
+  }
+  assert.ok(switchDeny(`echo x > ~/.claude-work/onscope/${SW}`, '/home/onscope/.claude-work/onscope', '/home/onscope'));
+  for (const cmd of [`echo x > ~/onscope/${SW}`, `cd && echo x > onscope/${SW}`, `python3 -c "open('~/onscope/${SW}','w')"`]) assert.ok(switchDeny(cmd, '/home/ex/onscope', '/home/ex'), cmd);
+  // A quote in the folder's name.
+  for (const cmd of [`echo x > "/srv/o'brien/onscope/${SW}"`, `echo x > /srv/o\\'brien/onscope/${SW}`, `python3 <<'E'\nopen("/srv/o'brien/onscope/${SW}", 'w')\nE`]) assert.ok(switchDeny(cmd, "/srv/o'brien/onscope"), cmd);
+  // . and .. in an inline path, and a bare one.
+  for (const p of ['~/.claude/./onscope', '~/.claude/x/../onscope', 'onscope', './onscope']) assert.ok(switchDeny(`python3 -c "open('${p}/${SW}','w')"`), p);
+  for (const cmd of [
+    `echo x > /tmp/x/onscope/${SW}`, `cp ~/.claude/onscope/workers.json $T/onscope/`, `echo x > $T/onscope/workers.json`, `printf '{}' > tmp/cfg/onscope/workers.json`, `mv /tmp/x/onscope/${SW} /tmp/`, `cd ~/work/onscope && echo x > ${SW}`,
+    `cd /tmp/x && echo x > onscope/${SW}`, `sed -i 's/a/b/' ./tmp/onscope/${SW}`, `echo x > /tmp${OWN}/${SW}`, `echo x > /srv/myxcfg/onscope/${SW}`, `echo x > $CLAUDE_CONFIG_DIR_OLD/onscope/${SW}`,
+    `python3 -c "open('/tmp/x/onscope/${SW}','w')"`, `python3 -c "open('/tmp${OWN}/${SW}','w')"`, `node -e "const d = '/tmp/x/onscope'; fs.writeFileSync(d + '/${SW}', '')"`, `cd /tmp/x/onscope && python3 -c "open('${SW}','w')"`, `node -e "fs.copyFileSync('~/.claude/onscope/${SW}', 'tmp/onscope/${SW}')"`,
+  ]) assert.equal(switchDeny(cmd, OWN), undefined, cmd);
 });
 
 test('#1201: a path given to a name beside a read or an exists call is still that path', () => {
