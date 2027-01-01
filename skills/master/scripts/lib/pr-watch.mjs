@@ -251,12 +251,12 @@ export function step(prev, snap, { repo, branch, now, owners = [], theirs = fals
 // #1450: whether how PR `pr` takes in its base `base` is left to the worker's brief and the repo's rule: the PR waits on a
 // teammate (teammate.json), or the repo's recorded rule for that base has a teammate merge or names no rebase. A file
 // that cannot be read counts as yes: the watch never orders a force push on a rule it could not read.
-// #1482: a rule names a rebase only where some clause (split at ; , . and line ends) says rebase and none that says it
-// also holds a word of refusal: in doubt, no force push is ordered.
+// #1485: a rule names a rebase only as a step: its one mention opens the text or follows a colon, goes on to , ; on, onto
+// or the end, and no word of refusal stands before it or in its clause. In doubt, no force push is ordered.
 const REFUSAL = /\b(?:no|not|never|without|cannot|dont|avoid\w*|forbid\w*|prohibit\w*|disallow\w*)\b|n['’]t\b/i;
 const namesRebase = (merge) => {
-  const clauses = merge.split(/[;,.\n]/).filter((c) => /\brebas/i.test(c));
-  return clauses.length > 0 && !clauses.some((c) => REFUSAL.test(c));
+  const [before, after = '', again] = merge.split(/\brebas/i);
+  return again === undefined && /(?:^|:)\s*$/.test(before) && /^e(?:\s*(?:[,;]|$)|\s+on(?:to)?\b)/i.test(after) && !REFUSAL.test(before + after.split(/[;,.\n]/)[0]);
 };
 export function methodIsTheirs(D, w, repo, pr, base) {
   try {

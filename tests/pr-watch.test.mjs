@@ -150,7 +150,7 @@ const rules = (over) => ({ 'project-rules.json': { version: 1, rules: [{ ...RULE
 const mates = (over) => ({ 'teammate.json': { version: 1, rows: [{ github: 'acme/app', pr: 7, ...over }] } });
 
 test('#1450: today\'s rebase order stays where nothing says the method is another\'s', async () => {
-  for (const files of [{}, rules(), mates({ pr: 8 }), mates({ github: 'acme/other' }), rules({ by: 'teammate', into: 'develop' }), rules({ by: 'teammate', repoPath: '/repos/other', github: 'acme/other' }), rules({ merge: 'rebase, squash, fast-forward main; never the GitHub merge button' })]) {
+  for (const files of [{}, rules(), mates({ pr: 8 }), mates({ github: 'acme/other' }), rules({ by: 'teammate', into: 'develop' }), rules({ by: 'teammate', repoPath: '/repos/other', github: 'acme/other' }), rules({ merge: 'rebase, squash, fast-forward main; never the GitHub merge button' }), rules({ merge: '/bin/merge with the branch name: rebase, squash, fast-forward main' }), rules({ merge: 'local squash and fast-forward: rebase on origin/main, one commit' })]) {
     assert.match(await methodLine(files), /^- Conflict with main: fetch, rebase onto origin\/main .*--force-with-lease origin feat\/x \[push 1 of 3 for it\]\.$/, JSON.stringify(files));
   }
 });
@@ -164,7 +164,8 @@ test('#1450: a PR left to a teammate, or a rule that names no rebase, gets the s
 });
 
 test('#1482: a rule that refuses a rebase in other words gets no rebase or force order', async () => {
-  for (const merge of ['squash; don\'t rebase', 'squash; don’t rebase', 'do not ever rebase, merge main in', 'merge main in, rebase is not allowed', 'merge the base in without rebasing', 'merge main in. Avoid rebasing', 'a rebase is forbidden here', 'rebase, squash\nyou cannot rebase a shared branch']) {
+  for (const merge of ['squash; don\'t rebase', 'squash; don’t rebase', 'do not ever rebase, merge main in', 'merge main in, rebase is not allowed', 'merge the base in without rebasing', 'merge main in. Avoid rebasing', 'a rebase is forbidden here', 'rebase, squash\nyou cannot rebase a shared branch',
+    /* #1485: its texts, and refusals in words no list holds */ 'merge main in instead of rebasing', 'merge main in rather than rebase', 'squash merge; rebase is banned', 'stop rebasing, merge main in', 'never squash, rebase, or force-push', 'do not squash, rebase or force push', 'rebase is banned, merge main in', 'rebase, squash; rebasing is banned', 'do not, under any case: rebase, squash', 'rebase on no account']) {
     assert.match(await methodLine(rules({ merge })), /^- Conflict with main: bring your branch up to date /, merge);
   }
 });
@@ -874,6 +875,7 @@ test('#1454 round 3: a merge question of an ended PR that asks for more stays, a
 
 test('#1454 round 3: the withdrawal is told by --withdraw itself, also when the watch that started it is gone before it ends', async () => {
   const { s, a } = asking([Q7]);
+  writeFileSync(join(s.data, 'approvals.jsonl'), ''); // #1464: the log as a reader finds it between its creation and the child's first write
   // The watch reads the merged PR, starts worker.mjs --withdraw and exits at once, as a --once watch does a second after another wake line.
   const parent = [
     `import { prWatch } from ${JSON.stringify(new URL('../skills/master/scripts/lib/pr-watch.mjs', import.meta.url).href)};`,
@@ -884,11 +886,9 @@ test('#1454 round 3: the withdrawal is told by --withdraw itself, also when the 
   ].join('\n');
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', parent], { env: { ...process.env, ...s.env }, encoding: 'utf8', timeout: 30_000 });
   assert.equal(r.status, 0, r.stderr);
-  // The child goes on alone: wait for its record, the real end of its work, never for a fixed time.
-  for (let i = 0; i < 300 && !a.records().length; i++) await new Promise((res) => setTimeout(res, 100));
-  // #1464: it failed once and the message was lost, so each check names what is missing.
-  assert.deepEqual(a.records().map((x) => x.decision), ['withdrawn'], `no withdrawal record in approvals.jsonl after 30 s: the --withdraw child did not get that far (watch stderr: ${r.stderr || 'none'})`);
-  for (let i = 0; i < 50 && !unread(s.data, 'refund').length; i++) await new Promise((res) => setTimeout(res, 100));
-  assert.match(unread(s.data, 'refund').map((m) => m.text).join('\n'), /pull\/7 is merged.*withdrawn.*not approved/s, 'withdrawal recorded, but no message to the worker in its inbox 5 s later');
-  assert.match(unread(s.data, MASTER_BOX).map((m) => m.text).join('\n'), /refund's merge question left the pane, withdrawn/, 'withdrawal recorded, but no message in the master inbox');
+  // The child goes on alone: wait for the worker's message, its last write (the inbox reader skips a half-written line).
+  for (let i = 0; i < 300 && !unread(s.data, 'refund').length; i++) await new Promise((res) => setTimeout(res, 100));
+  assert.match(unread(s.data, 'refund').map((m) => m.text).join('\n'), /pull\/7 is merged.*withdrawn.*not approved/s, `no message to the worker in its inbox after 30 s (watch stderr: ${r.stderr || 'none'})`);
+  assert.deepEqual(a.records().map((x) => x.decision), ['withdrawn'], 'the worker was told, but approvals.jsonl has no withdrawal record');
+  assert.match(unread(s.data, MASTER_BOX).map((m) => m.text).join('\n'), /refund's merge question left the pane, withdrawn/, 'the worker was told, but no message is in the master inbox');
 });
