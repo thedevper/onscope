@@ -1038,7 +1038,7 @@ const listed = (o) => {
 test('--ready prints each held PR as GitHub has it, and a merged or closed one leaves the list', () => {
   const t = listed();
   const list = () => t.sh(['--ready']).stdout;
-  assert.match(list(), /^refund PR #12 https:\/\/github\.com\/acme\/demo-api\/pull\/12 \| \S+ \| a customer can ask for a refund \| waits since \d\d:\d\d \| merges cleanly into main \| checks green\n/);
+  assert.match(list(), /^read at .*\nrefund PR #12 https:\/\/github\.com\/acme\/demo-api\/pull\/12 \| \S+ \| a customer can ask for a refund \| waits since \d\d:\d\d \| merges cleanly into main \| checks green\n/);
   assert.deepEqual(t.records().at(-1).rows, [{ id: t.id, pr: 12, head: t.head }], 'what was shown is kept');
   t.gh('f'.repeat(40), { check: 'failure', pull: { state: 'open', merged: false, mergeable: false } });
   assert.match(list(), /CONFLICTS with main \| checks NOT green: .*test is failure.* \| has commits newer than the reviewed head/);
@@ -1060,7 +1060,7 @@ test('--ready prints each held PR as GitHub has it, and a merged or closed one l
   assert.match(list(), /\| merges cleanly into main \| checks: READ FAILED|\| merges cleanly into main \| checks NOT green/);
   t.gh(t.head, { pull: { state: 'closed', merged: true } });
   assert.match(list(), /refund PR #12 .*merged on GitHub: off the list now/);
-  assert.equal(list(), 'nothing is held for production\n');
+  assert.match(list(), /^read at .*\nnothing is held for production\n$/);
   assert.ok(t.rows()[0].heldAt, 'its hold stays');
   writeFileSync(join(t.s.data, 'ready.json'), '{"tasks": 1}');
   for (const how of ['--ready', '--ship']) {
@@ -1409,7 +1409,8 @@ test('#1201: a ready.json put back from a backup gets the holds recorded since a
   l.gh(l.head, { pull: { state: 'closed', merged: true, merged_at: ago(-1000) } });
   l.sh(['--ready']);
   const again = l.run(['--ready']);
-  assert.deepEqual([again.stdout, again.stderr], ['nothing is held for production\n', '']);
+  assert.match(again.stdout, /^read at .*\nnothing is held for production\n$/);
+  assert.equal(again.stderr, '');
 });
 
 test('#1201: a ready.json put back from before the question was asked again ships nothing on the old yes', () => {

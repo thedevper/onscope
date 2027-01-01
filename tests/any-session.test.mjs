@@ -983,9 +983,9 @@ test("a recorded session's queued start is its own: only it sees or takes it out
   assert.match(qm.stdout, /ledger is not started yet.*the master's inbox says so/, qm.stderr);
   assert.deepEqual(queued(s).entries.map((e) => [e.name, e.session, e.session ? e.owner : '']), [['refund', true, A], ['ledger', false, '']]);
   // Each sees its own; no other takes the session's out, by --unqueue, --end or a --now start of that name.
-  assert.match(asSession(s, A, ['--starts']).stdout, /^starts waiting for free memory and CPU: 1\n1\. refund /);
-  assert.match(masterRun(s, ['--starts']).stdout, /^starts waiting for free memory and CPU: 1\n2\. ledger /);
-  assert.equal(asSession(s, B, ['--starts']).stdout, 'no start waits\n');
+  assert.match(asSession(s, A, ['--starts']).stdout, /^read at .*\nstarts waiting for free memory and CPU: 1\n1\. refund /);
+  assert.match(masterRun(s, ['--starts']).stdout, /^read at .*\nstarts waiting for free memory and CPU: 1\n2\. ledger /);
+  assert.match(asSession(s, B, ['--starts']).stdout, /^read at .*\nno start waits\n$/);
   const theirs = new RegExp(`refund waits in the start queue as the start of session ${A}, which still runs: only that session takes it out or starts it now\\. Nothing was done`);
   for (const args of [['--unqueue', 'refund'], ['--end', 'refund'], [...startOf(s, 'refund'), '--now']]) {
     assert.match(masterRun(s, args).stderr, theirs, `the master: ${args[0]}`);
@@ -1019,7 +1019,7 @@ for (const [what, lose, why] of [['no longer runs', (s, close) => close(), 'no l
     assert.equal(asSession(s, A, ['--session-master']).status, 0);
     const close = open(s, A);
     assert.match(asSession(s, A, startOf(s, 'refund')).stdout, /waits in the start queue/);
-    assert.equal(masterRun(s, ['--starts']).stdout, 'no start waits\n');
+    assert.match(masterRun(s, ['--starts']).stdout, /^read at .*\nno start waits\n$/);
     lose(s, close);
     // The master sees the entry now, as it sees such a session's workers.
     assert.match(masterRun(s, ['--starts']).stdout, /1\. refund /);

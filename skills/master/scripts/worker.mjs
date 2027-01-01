@@ -1758,12 +1758,23 @@ const questionsOf = (w) => openQuestions(w).map((x) => x.what);
 // session or worktree, so only D/asks.jsonl holds its questions. --ask, --approve and --pending see it.
 const withMaster = (reg) => (reg.some((x) => x.name === MASTER_BOX) ? reg : [...reg, { name: MASTER_BOX }]);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
-// HH:MM, with its local date before it when that is not today (#1122: a days-old press read as today's).
-const dayTime = (t) => {
+const two = (n) => String(n).padStart(2, '0');
+const dated = (t) => {
   const d = new Date(t);
-  return d.toDateString() === new Date().toDateString() ? hhmm(t) : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hhmm(t)}`;
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${hhmm(t)}`;
+};
+// HH:MM, with its local date before it when that is not today (#1122: a days-old press read as today's).
+const dayTime = (t) => (new Date(t).toDateString() === new Date().toDateString() ? hhmm(t) : dated(t));
+// The first line of --pr, --pending, --starts, --jobs and --ready, an empty answer too: a session that holds an older
+// handoff note must see which of the two is newer. Taken before the read starts, so nothing under it is older than it says.
+const readLine = () => {
+  const now = new Date();
+  const off = -now.getTimezoneOffset();
+  const by = Math.abs(off);
+  return `read at ${dated(now)} ${off < 0 ? '-' : '+'}${two(Math.floor(by / 60))}:${two(by % 60)}, later than any handoff or note written before that time\n`;
 };
 function pendingList() {
+  const top = readLine();
   const all = queued(D);
   // Any session: a recorded session lists its own workers' and its own asks under the name master (asksOf) only; the
   // one master (a desktop one too) none of a recorded session's that still runs, and those of one that is gone, which
@@ -1772,7 +1783,7 @@ function pendingList() {
   const mine = sessionMine();
   const shown = withMaster(mine ? reg.filter((w) => boxOf(w) === sessionBox(mine)) : oneMaster() ? reg.filter((w) => boxOf(w) === MASTER_BOX || sessionGone(w.master)) : reg);
   const lines = shown.flatMap((w) => pendingOf(w, all));
-  process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
+  process.stdout.write(`${top}${lines.length ? lines.join('\n') : "nothing waits on the owner's approval"}\n`);
   process.exit(0);
 }
 // #1111: --missed-done <worker> <id>: the worker did the work of its missed call <id> another way. Appends
@@ -2111,6 +2122,7 @@ async function prBlock(name) {
   const w = workers.find((x) => x.name === name);
   if (!w) fail(`no worker named ${name}`);
   if (!w.worktree || !existsSync(w.worktree)) fail(`${name} has no worktree to read its branch in`);
+  process.stdout.write(readLine());
   const say = (what, read) => {
     let text;
     try {
@@ -2415,6 +2427,7 @@ async function jobList() {
   const sid = process.env.CLAUDE_CODE_SESSION_ID;
   const workers = readRegistry().workers ?? [];
   if (o.jobs) {
+    const top = readLine();
     const next = (w) => /^## Next[ \t]*\n+(?!#)(.+)$/m.exec(threadText(w.thread).replace(/\r\n?/g, '\n'))?.[1].replace(/^- /, '') ?? '';
     const world = readWorld(D);
     const live = world.workers.length ? await liveOf(world.workers) : undefined;
@@ -2423,7 +2436,7 @@ async function jobList() {
       const s = live.of(w);
       return s && !ended(s) ? true : live.read ? false : undefined;
     };
-    process.stdout.write(listText(world, { asks: questionsOf, next, runs }));
+    process.stdout.write(`${top}${listText(world, { asks: questionsOf, next, runs })}`);
     process.exit(0);
   }
   const marker = markerPath(sid);
@@ -2625,6 +2638,7 @@ function pullNow({ github, pr }, settled = false) {
 // along (landTask); one that could not be read
 // stays, and says so. What was printed goes to approvals.jsonl (kind `ready`), so --ship can tell what the owner had been shown.
 function readyList() {
+  const top = readLine();
   const [gone, shown] = [[], []];
   const lines = ready().filter((x) => x.ready && askShown(x.ready)).map((x) => {
     const r = x.ready;
@@ -2656,6 +2670,7 @@ function readyList() {
   });
   if (gone.length) setReady((tasks) => gone.filter((g) => g.over).reduce((list, g) => landTask(list, g.over), tasks).map((x) => (gone.some((g) => g.id === x.id && g.ready.pr === x.ready?.pr && g.ready.at === x.ready.at) ? { ...x, ready: undefined } : x)));
   recordApproval(D, { at: new Date().toISOString(), kind: 'ready', by: 'master', via: 'master', rows: shown, ...heldBy() });
+  process.stdout.write(top);
   for (const g of gone.filter((x) => x.over)) process.stdout.write(jobsMerged({ name: g.ready.worker, repoPath: g.repoPath }, g.ready.pr, g.ready.at));
   process.stdout.write(lines.length ? `${lines.join('\n')}\nShow the owner each one by its name and PR number. Once they type "ship all", "ship these" or "ship <name>", run --ship\n` : 'nothing is held for production\n');
   process.exit(0);
@@ -3742,7 +3757,7 @@ try {
   if (o.nudge !== undefined) await wakeWorker(o.nudge, [], { record: false });
   if (o['respawn-all']) await respawnAll();
   if (o.starts) {
-    process.stdout.write(describeQueue(startShown()));
+    process.stdout.write(`${readLine()}${describeQueue(startShown())}`);
     process.exit(0);
   }
   if (o.takeover !== undefined) takeover(o.takeover.trim());

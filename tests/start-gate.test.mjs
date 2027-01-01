@@ -47,7 +47,7 @@ test('a start with too little free memory waits in the queue with the reason, ch
   assert.deepEqual(workers(s), []);
   assert.deepEqual(bgStarts(s), []);
   assert.equal(existsSync(join(s.repo, '.claude', 'worktrees', 'refund')), false);
-  assert.match(run(s, ['--starts']).stdout, /^starts waiting for free memory and CPU: 1\n1\. refund \(normal, since .*\): free memory is \d+%/);
+  assert.match(run(s, ['--starts']).stdout, /^read at .*\nstarts waiting for free memory and CPU: 1\n1\. refund \(normal, since .*\): free memory is \d+%/);
   assert.match(start(s, 'refund').stderr, /refund already waits in the start queue/);
   const { pid } = queue(s).runner;
   floor(s, 0);

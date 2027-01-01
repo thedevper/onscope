@@ -64,7 +64,7 @@ test('AC7.16 #1157 after --fresh, the owner\'s new pane press on a carried quest
   assert.equal(a.code, 0, a.stdout);
   const r = JSON.parse(/^APPROVED (\{.*\})$/m.exec(a.stdout)[1]);
   assert.deepEqual([r.decision, r.choice, r.via, r.session], ['allow', 'build', 'pane', f.w.session]);
-  assert.equal(run(f.s, ['--pending']).stdout, 'nothing waits on the owner\'s approval\n');
+  assert.match(run(f.s, ['--pending']).stdout, /^read at .*\nnothing waits on the owner's approval\n$/);
 });
 
 test('AC7.16 #1157 a press the pane holds for the busy new session (pane-presses.jsonl) counts the same way; a deny pressed counts as DENIED', () => {

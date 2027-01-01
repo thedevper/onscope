@@ -60,7 +60,7 @@ test('five orders of three projects are all listed, by project and priority, and
   ok(s, ['--job-add', 'sort the notes', '--repo', notes]);
   assert.match(begin(s, 'refund', ['--job', 'j1']), /^refund has job j1$/m);
   const out = list(s);
-  assert.match(out, /^5 open jobs in 3 projects\n/);
+  assert.match(out, /^read at .*\n5 open jobs in 3 projects\n/);
   assert.match(out, /\ndemo-api \(.*\)\n {2}j2 \(high\) not started\n {4}"fix the login"\n {4}next: start it with --job j2\n {2}j1 \(normal\) runs: worker refund\n {4}"refunds for a customer in one press"\n/);
   assert.match(out, /j3 \(normal\) waits for another job: j1\n.*\n {4}next: start it with --job j3 once it is done/);
   assert.match(out, /j4 \(normal\) not started: the owner sends the prices first/);
