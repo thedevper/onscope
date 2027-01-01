@@ -199,7 +199,7 @@
       "scope": "user",
       "install": { "skills": ["skills/productivity/teach"] },
       "triggers": { "topics": ["teach me", "learn a topic", "tutor", "quiz me", "สอนหน่อย"] },
-      "why": "Goes past the persona skill's teacher preset when you want to learn a subject over many sessions."
+      "why": "Goes past onscope's teacher output style when you want to learn a subject over many sessions."
     },
     {
       "name": "exa",

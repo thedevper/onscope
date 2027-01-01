@@ -8,7 +8,7 @@ Design note for card D2 (2026-11-06). Design only: nothing in the plugin changes
 
 onscope is two products in one plugin today:
 
-- **The core**: working rules, review, map (memory), safety, git, setup, recommend, research, persona,
+- **The core**: working rules, review, map (memory), safety, git, setup, recommend, research, output styles,
   secret-scan, the safety-guard mod and the destination band. It runs in any Claude Code session, interactive or not,
   and needs only `node` and `sh`.
 - **The master**: one session that hands repo work to background worker sessions, the master pane, the
@@ -29,7 +29,6 @@ Sizes are non-blank lines, counted the way `scripts/budget-check.mjs` (B7) count
 | Skill | `git` | ✓ | | |
 | Skill | `map` (+ `map.mjs`, `store.mjs`) | ✓ | | The `waiting_on_owner` set and `[อนุมัติ]` rules in `map.mjs` were built for the pane, but they are plain thread data and work without it. |
 | Skill | `master` (+ `brief.md`, `worker.mjs`, `registry.mjs`, `restart.mjs`, `terminal.mjs`, `cmux.mjs`, `cmux-ids.mjs`) | | ✓ | |
-| Skill | `persona` (+ `scripts/compose.mjs`) | ✓ | | |
 | Catalog | `skills/recommend/catalog.json` | ✓ | | |
 | Skill | `research` | ✓ | | |
 | Skill | `review` (+ `scripts/log.mjs`) | ✓ | | Text names "the master's checklist" and workers; the steps work without a master. |
