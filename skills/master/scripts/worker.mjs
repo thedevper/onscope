@@ -1764,14 +1764,20 @@ const readLine = () => {
 };
 function pendingList() {
   const top = readLine();
-  const all = queued(D);
+  let all = [];
+  const unread = []; // #1488: said first, with what could be read under it
+  try {
+    all = queued(D, Date.now(), unread);
+  } catch (err) {
+    unread.push(['', err.message]);
+  }
   // Any session: a recorded session lists its own workers' and its own asks under the name master (asksOf) only; the
   // one master (a desktop one too) none of a recorded session's that still runs, and those of one that is gone, which
   // it alone may act on. A worker looking up its own id (any other caller) reads all, as before.
   const reg = readRegistry().workers ?? [];
   const mine = sessionMine();
   const shown = withMaster(mine ? reg.filter((w) => boxOf(w) === sessionBox(mine)) : oneMaster() ? reg.filter((w) => boxOf(w) === MASTER_BOX || sessionGone(w.master)) : reg);
-  const lines = shown.flatMap((w) => pendingOf(w, all));
+  const lines = [...unread.map(([, line]) => line), ...shown.flatMap((w) => pendingOf(w, all))];
   process.stdout.write(`${top}${lines.length ? lines.join('\n') : "nothing waits on the owner's approval"}\n`);
   process.exit(0);
 }
@@ -1894,11 +1900,15 @@ function pressedLines(w, q, last) {
     ? `${said}, not read by the worker yet; ${typed ? '' : `nothing to press in the pane: the pane sends it once ${w.name} is idle; if its session ended, `}run --approved ${w.name} ${id} to record it, then --wake ${w.name}: ${q}`
     : `${said}, over an hour ago and never read by the worker; ${typed ? 'that answer no longer approves' : 'the press no longer approves and the pane has nothing to press'}: ask it in chat (AskUserQuestion), then --approve and --wake: ${q}`];
 }
-// One worker's --pending lines (`all`: the broker queue, read once for every worker).
+// One worker's --pending lines (`all`: the broker queue, read once for every worker; not given (--fresh), it is read here
+// and a request file that cannot be read is a line too, since it may be this worker's).
 // Whether the recorded decision `d` answers a question's current ask: made at or after its own stamp, else within the hour.
 const answersAsk = (d, stamp) => (stamp ? Date.parse(d?.at) >= Date.parse(stamp) : Date.now() - Date.parse(d?.at) < RELAY_MS);
-function pendingOf(w, all = queued(D)) {
+function pendingOf(w, all) {
+  const unread = [];
+  all ??= queued(D, Date.now(), unread);
   return [
+    ...unread.map(([, line]) => line),
     ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied)`),
     ...openQuestions(w).flatMap(({ what: q, stamp }) => {
       // #605: a question the owner already answered is closed as the pane closes it (master-pane.tsx chatDecisionOf): a
@@ -2683,10 +2693,11 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const reg = withMaster(readRegistry().workers ?? []);
   const w = reg.find((x) => x.name === name);
   if (!w) throw new Error(`no worker named ${name}`);
-  const all = queued(D);
+  const unread = [];
+  const all = queued(D, Date.now(), unread);
   const req = requestsOf(w, all).find((r) => r.id === id);
   const q = req ? undefined : questionsOf(w).find((x) => questionId(x) === id);
-  if (!req && !q) throw new Error(goneWhy(name, id));
+  if (!req && !q) throw new Error(unread.find(([key]) => key === `queue-unread:${id}`)?.[1] ?? goneWhy(name, id));
   if (req && choice !== undefined) throw new Error('a choice goes only with an [อนุมัติ] question; a request is allow or deny');
   const choices = q ? choicesOf(q) : [];
   // The label as the question shows it, its (แนะนำ) mark and all, is the same choice (#295).

@@ -32,20 +32,29 @@ export const approvalsOf = (waiting) => String(waiting ?? '').split(' ;; ').map(
 // the broker writes (the pane's parseRequest checks the same, mods/lib/requests.ts).
 export const STEM = /^[0-9]{1,16}-[0-9]{1,10}$/;
 export const NONCE = /^[0-9a-f]{32}$/;
-export function queued(D, now = Date.now()) {
+// #1488: a missing folder is empty; any other failed read of it throws, its message saying READ FAILED, so no reader takes
+// it for "nothing waits". A request file that cannot be read goes to `unread` as [key, line]; the others are still given.
+export function queued(D, now = Date.now(), unread = []) {
   const dir = join(D, 'queue');
   let names = [];
   try {
     names = readdirSync(dir);
-  } catch {
-    return [];
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw Object.assign(new Error(`READ FAILED: the request queue ${dir} could not be read (${err.code ?? err.message}): requests may wait there unseen`), { code: err.code });
   }
   const all = new Set(names);
   return names.filter((n) => n.endsWith('.json')).flatMap((n) => {
     const id = n.slice(0, -5);
     if (!STEM.test(id) || all.has(`${id}.decision`)) return [];
+    let text = '';
     try {
-      const r = JSON.parse(readFileSync(join(dir, n), 'utf8'));
+      text = readFileSync(join(dir, n), 'utf8');
+    } catch (err) {
+      if (err.code !== 'ENOENT') unread.push([`queue-unread:${id}`, `READ FAILED: the request file ${join(dir, n)} could not be read (${err.code ?? err.message}): a request may wait in it unseen`]);
+      return []; // ENOENT: answered and removed meanwhile
+    }
+    try {
+      const r = JSON.parse(text);
       if (!r || r.id !== id || !NONCE.test(r.nonce) || !(Date.parse(r.expires) > now)) return [];
       return [r];
     } catch {

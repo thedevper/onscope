@@ -11,7 +11,7 @@ import { freshQaEnv, needsQa, takeFreshQa } from '../skills/master/scripts/lib/q
 import { questionId } from '../skills/master/scripts/lib/approve.mjs';
 import { contextOf, ROOT, run, tempDir } from './helpers.mjs';
 import { endQueue } from './lib/start-queue.mjs';
-import { adopt, BASE, gitIn, listAgents, ownSession, PUSH_Q, realTree, run as masterRun, setup as fixture, start, threadFile, withOrigin, workers as registered } from './lib/worker-fixture.mjs';
+import { adopt, approvals, BASE, gitIn, listAgents, ownSession, PUSH_Q, realTree, run as masterRun, setup as fixture, start, threadFile, withOrigin, workers as registered } from './lib/worker-fixture.mjs';
 
 // docs/design/any-session.md, PR 1: an interactive session hands work to workers through its own record,
 // D/masters/<session id>.json, written by worker.mjs --session-master.
@@ -1420,4 +1420,42 @@ test('#1400: a QA worker registered already is not read from the queue as waitin
   begin(s, 'refund-qa', ['--role', 'qa', '--qa-for', 'refund', '--owns', 'tests/qa/**']);
   writeFileSync(join(s.data, 'start-queue.json'), JSON.stringify({ entries: [{ id: 'q', name: 'refund-qa', repoPath: s.repo, priority: 'normal', argv: ['--role', 'qa', '--qa-for', 'refund'], cwd: s.cwd, script: WORKER, at: new Date().toISOString(), why: 'memory', state: 'starting' }], runner: { pid: process.pid, start: null, at: Date.now() }, recent: [], mail: [] }));
   assert.equal(prOf(s, 'refund'), 'QA: worker refund-qa (registered)');
+});
+
+test('#1488: --pending says READ FAILED when the request queue cannot be read, never that nothing waits; a missing one is empty', () => {
+  const s = setup();
+  const q = '[อนุมัติ] ship wa in r? [ship | hold]';
+  const id = questionId(q);
+  workers(s, [entry('wa', null)]);
+  const queue = join(s.data, 'queue');
+  const pending = () => asSession(s, 'feed000b-0000-4000-8000-00000000000b', ['--pending'], { kind: 'bg' }).stdout.replace(/^read at .*\n/, '');
+  assert.equal(pending(), "nothing waits on the owner's approval\n", 'no queue folder yet');
+  writeFileSync(queue, '');
+  assert.match(pending(), /^READ FAILED: the request queue .* could not be read \(ENOTDIR\)[^\n]*\n$/);
+  appendFileSync(join(s.data, 'asks.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'wa', id, what: q, master: null })}\n`);
+  assert.match(pending(), new RegExp(`^READ FAILED: .*\\nwa ${id} question`), 'what could be read is still listed');
+  // --approve decides nothing on a queue it cannot read.
+  const m = fixture();
+  writeFileSync(join(m.data, 'queue'), '');
+  const r = masterRun(m, ['--approve', 'master', id, 'allow', 'ship']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /READ FAILED: the request queue/);
+  assert.equal(existsSync(join(m.data, 'approvals.jsonl')), false);
+});
+test('#1488: a request file that cannot be read is named, and the good requests beside it are listed and decided', () => {
+  const s = fixture();
+  const a = approvals(s);
+  const queue = join(s.data, 'queue');
+  const two = { ...a.req, id: '1763300000001-4242', input: { command: 'npm publish' } };
+  writeFileSync(join(queue, `${two.id}.json`), JSON.stringify(two));
+  const bad = '1763300000002-4242';
+  mkdirSync(join(queue, `${bad}.json`)); // EISDIR
+  const out = masterRun(s, ['--pending']).stdout;
+  for (const re of [new RegExp(`^refund ${a.req.id} request`, 'm'), new RegExp(`^refund ${two.id} request`, 'm'), new RegExp(`^READ FAILED: the request file .*${bad}\\.json could not be read \\(EISDIR\\)`, 'm')]) assert.match(out, re);
+  const no = masterRun(s, ['--approve', 'refund', bad, 'deny']);
+  assert.equal(no.code, 1);
+  assert.match(no.stderr, /READ FAILED: the request file/, 'never said to be gone');
+  const r = masterRun(s, ['--approve', 'refund', a.req.id, 'deny']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(a.decision(), /^deny/);
 });

@@ -649,6 +649,80 @@ test('#1011: an own push chained with other steps waits, the push alone runs, an
   assert.doesNotMatch(d.message, /joins your own push/);
 });
 
+// The answer to `command` with the owner's allow pressed on it: a merge call is denied all the same (#1132).
+async function pressedOutcome(s, command, cwd = s.wt) {
+  const b = start(s.env, chainInput(s, command, cwd));
+  let ended;
+  b.done.then((o) => (ended = o));
+  const file = await waitFor(() => ended || (existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith(`-${b.child.pid}.json`))), 120_000);
+  if (typeof file === 'string') writeFileSync(join(s.queue, file.replace(/json$/, 'decision')), `allow ${JSON.parse(readFileSync(join(s.queue, file), 'utf8')).nonce}`);
+  return decisionOf(await b.done);
+}
+test('#1491: a push with no branch written out is held as a merge once the line moved to another folder', async () => {
+  const s = chainSetup();
+  mkdirSync(join(s.wt, 'sub'));
+  mkdirSync(join(s.wt, 'nested')); // a repo of its own inside the worktree
+  gitT(join(s.wt, 'nested'), 'init', '-q', '-b', 'fix/other');
+  for (const c of [
+    'cd ../example-app && git push', 'cd ../example-app && git push origin HEAD', 'chdir ../example-app; git push', 'pushd ../example-app && git push -q', 'popd; git push',
+    'GIT_DIR=../example-app/.git git push origin HEAD', 'GIT_WORK_TREE=../example-app git push', 'env GIT_DIR=../example-app/.git git push', 'export GIT_DIR=../example-app/.git; git push',
+    'eval "cd ../example-app"; git push', 'source ./go.sh && git push', '. ./go.sh && git push', 'env -C ../example-app git push', 'env --chdir=../example-app git push', 'sudo -D ../example-app git push',
+    'cd sub && cd ../.. && git push', 'cd .. && git push', 'cd "$APP" && git push', 'cd $(cat where) && git push', 'cd - && git push', 'cd && git push', 'cd nested && git push', 'cd sub; eval "x"; git push',
+    // A ( ) that closed between two steps, or that the gap does not tell, never brings the line back (review of #1504).
+    `cd ../example-app && (cd ${s.wt} && (true)) && (git push)`, 'cd ../example-app # (see a)\ngit push', '(cd ../example-app; echo ":) :(" $(true); git push)', '(cd ../example-app; cat <<E\n:) (\nE\ngit push)',
+    // Nor is a branch the shell fills in, or @, written out.
+    'cd ../example-app && git push origin "$(git branch --show-current)"', 'cd ../example-app && git push origin "$B"', 'cd ../example-app && git push origin "HEAD:$B"', 'cd ../example-app && git push origin @',
+    'env -C ../example-app git push cd', 'sudo -D ../example-app git push -o cd origin HEAD', 'GIT_DIR=../example-app/.git cd ../example-app; git push', // a word cd hides no other move
+    '(cd sub && ls) && (cd .. && git push)', '(cd ../example-app && git push)', '{ cd ../example-app; git push; }', 'if cd ../example-app; then git push; fi',
+  ]) {
+    const d = await pressedOutcome(s, c);
+    assert.equal(d.behavior, 'deny', c);
+    assert.match(d.message, /no branch written out.*git push origin <branch>.* a merge runs only on the master's recorded go/, c);
+  }
+});
+test('#1491: a push with its branch written out, or with no move out of its own worktree, is answered as before', async () => {
+  const s = chainSetup();
+  mkdirSync(join(s.wt, 'sub'));
+  for (const c of [
+    'git push', 'git push origin HEAD', 'git status && git push', `cd ${s.wt} && git push`, 'GIT_TRACE=0 git push', 'git push; cd sub',
+    '(export A=1); (git push)', '(cd ../example-app && (true)) && (git push)', 'git commit -m cd && git push', 'echo cd && git push',
+    'git push origin @', 'git push origin "$B"', 'cd ../example-app && git push origin "$B:fix/demo"',
+    'cd sub && git push origin fix/demo', 'GIT_DIR=.git git push origin fix/demo', 'env -C sub git push origin HEAD:fix/demo',
+    'cd sub && git push', 'cd ./sub && git push origin HEAD', `cd ${s.wt}/sub && npm test && git push`, 'pushd sub && git push', 'cd sub && npm test && cd .. && git push', `cd ../example-app && ls; cd ${s.wt} && git push`, `cd ../example-app; git -C ${s.wt} push`,
+    '(cd ../example-app && npm test) && git push', '(cd sub && npm test) && git push', 'X=$(cd sub && pwd); git push', // the move ends with its subshell
+  ]) assert.equal((await pressedOutcome(s, c)).behavior, 'allow', c);
+  assert.equal((await pressedOutcome(s, `cd ${s.wt} && git push`, join(s.wt, 'sub'))).behavior, 'allow', 'back to the top of its own worktree');
+  assert.match((await pressedOutcome(s, 'cd sub && git push origin main')).message, /^a push to main is a merge/);
+  gitT(s.wt, 'switch', '-q', 'main');
+  for (const c of ['git push origin HEAD', 'git push origin @']) assert.match((await pressedOutcome(s, c)).message, /^a push to main is a merge/, c);
+});
+
+test('#1488: the watch says a request queue it cannot read, once, and still says its other lines', async () => {
+  const s = setup({ config: { ...FAST, inboxPollMs: 50, inboxGraceSeconds: 0, prWatch: false } });
+  writeFileSync(s.queue, ''); // a file: ENOTDIR
+  mkdirSync(join(s.data, 'inbox'));
+  writeFileSync(join(s.data, 'inbox', '.master.jsonl'), `${JSON.stringify({ id: 'm-2', at: '2026-01-01T00:00:00.000Z', from: 'other', text: 'done' })}\n`);
+  const child = spawn(process.execPath, [BROKER, '--watch', '--for', '5'], { env: { ONSCOPE_MASTER: s.data, ...s.env } });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  const code = await new Promise((r) => child.on('close', r));
+  assert.equal(code, 0);
+  assert.equal(out.match(/^READ FAILED: the request queue .*queue could not be read \(ENOTDIR\).*$/gm)?.length, 1, out);
+  assert.match(out, /report m-2 from other/);
+});
+test('#1488: the watch shows the requests beside a request file it cannot read, and names that file', async () => {
+  const s = setup({ config: { ...FAST, prWatch: false } });
+  const row = (id) => writeFileSync(join(s.queue, `${id}.json`), JSON.stringify({ id, worker: 'worker-1', nonce: 'a'.repeat(32), tool: 'Bash', input: { command: 'npm publish' }, expires: new Date(Date.now() + 600_000).toISOString() }));
+  mkdirSync(join(s.queue, '2-2.json'), { recursive: true }); // EISDIR
+  row('1-1');
+  row('3-3');
+  const child = spawn(process.execPath, [BROKER, '--watch', '--for', '3'], { env: { ONSCOPE_MASTER: s.data, ...s.env } });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  await new Promise((r) => child.on('close', r));
+  for (const re of [/^worker-1 1-1 request/gm, /^worker-1 3-3 request/gm, /^READ FAILED: the request file .*2-2\.json could not be read \(EISDIR\)/gm]) assert.equal(out.match(re)?.length, 1, `${re}: ${out}`);
+});
+
 // A worker "refund" on a pushed branch, for the PR watch; returns an empty folder for a fake gh.
 function prWorker(s) {
   const wt = join(s.home, 'wt');

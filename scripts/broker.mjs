@@ -400,6 +400,31 @@ function ownRepos(worktree) {
   }
   return own;
 }
+// How step `s`, run in folder `from`, moves to another folder or repo (#1491), or undefined. { to }: a cd or pushd of the line,
+// to that path, null when the text does not tell it (a variable, cd -, popd, the word behind another one). { line }: eval,
+// source or export, which may move every step after it. { step }: GIT_DIR, env -C or sudo -D, for what it runs itself.
+// `front`: the assignments and wrappers cut from before the program; not given, env -C is looked for in all the words.
+function folderMoves(s, from, front) {
+  const words = s.w.map((x) => x.t);
+  const step = front ? front.some((x) => /^(?:-\w*[CD]|--c|GIT_(?:DIR|WORK_TREE)\+?=)/.test(x)) : words.includes('env') && words.some((x) => /^(?:-C|--chdir)/.test(x));
+  if (!/^(?:git|echo|grep)$/.test(words[0]) && words.some((x) => /^(?:cd|chdir|pushd|popd)$/.test(x))) {
+    const told = /^(?:cd|chdir|pushd)$/.test(words[0]) && words.length === 2 && !/^[-+]/.test(words[1]) && !(s.w[1].dyn || s.w[1].sub || s.w[1].glob || s.w[1].br);
+    const to = told ? words[1].replace(/^~(?=\/|$)/, homedir()) : '';
+    return { to: to && (from || isAbsolute(to)) ? resolve(from ?? '/', to) : null, step };
+  }
+  if (/^(?:eval|source|\.|export)$/.test(words[0] ?? '')) return { line: true };
+  return step ? { step: true } : undefined;
+}
+// The least ( ) depth the line came back to between step `prev` and the next one, `s`; undefined when the text between them
+// does not tell it (a quote or here-document left open in it, brackets that do not add up to s.depth).
+function closedTo(prev, s, command) {
+  const gap = command.slice(prev.end, s.start).replace(/\\[^]|'[^']*'|"(?:\\[^]|[^"\\])*"|(?<![^\s;&|()])#.*/g, ' ');
+  if (!gap.includes(')')) return Math.min(prev.depth, s.depth);
+  let depth = prev.depth;
+  let least = depth;
+  for (const c of gap) least = Math.min(least, (depth += c === '(' ? 1 : c === ')' ? -1 : 0));
+  return depth === s.depth && !prev.here && !/["']/.test(gap) ? Math.max(0, least) : undefined;
+}
 async function localPushes(command, cwd, worktree) {
   const [{ shellWords }, { realPath }] = await Promise.all([import('./shell-words.mjs'), import('./gate.mjs')]);
   const roots = [worktree, tmpdir()].map((d) => (typeof d === 'string' && isAbsolute(d) ? real(d) : undefined)).filter((d) => d && d !== sep && !inside(homedir(), d)); // the home folder, or one above it, bounds nothing
@@ -448,9 +473,8 @@ async function localPushes(command, cwd, worktree) {
     // Each step but a push, in order: what it does to the pushes after it.
     pass(s) {
       const words = s.w.map((x) => x.t);
-      // The word anywhere: behind {, builtin or command it moves the pushes after it too.
-      const moves = words.some((x) => /^(?:cd|chdir|pushd|popd)$/.test(x)) || /^(?:eval|source|\.|export)$/.test(words[0] ?? '') || (words.includes('env') && words.some((x) => /^(?:-C|--chdir)/.test(x)));
-      if (moves && !(words[0] === 'cd' && words.length === 2 && isAbsolute(words[1]) && real(words[1]) === real(cwd))) moved = true;
+      const move = folderMoves(s, cwd);
+      if (move && !(move.to && words[0] === 'cd' && isAbsolute(words[1]) && real(move.to) === real(cwd))) moved = true;
       if (words[0] !== 'git' || words[1] !== 'init' || !literal(s) || s.out.length) return false;
       const rest = words.slice(2);
       while (/^(?:-q|--quiet|--bare|-b|--initial-branch=[\w./-]+)$/.test(rest[0] ?? '')) if (rest.shift() === '-b' && !/^\w[\w./-]*$/.test(rest.shift() ?? '')) return false;
@@ -1014,6 +1038,9 @@ async function goMerge(input, worker, D, why = {}) {
 // raise them) or a git push that writes main, master or the clone's default branch (a refspec's destination, HEAD or a
 // bare push while that branch is checked out, --all, --mirror). A line the parser fails on holds nothing (it waits as
 // before). Gives a short reason, or ''.
+// #1491: in a folder the line moved to (folderMoves) the branch is not read, so a push that does not write it out is held as
+// one of main. A cd that stays in the worker's own worktree, or in the call's folder, is no such move; a repo nested there is one.
+const AWAY = 'a push with no branch written out, in another folder than the call\'s, is read as a push of main (if it is another branch, write it out: git push origin <branch>): it';
 // #1253: a step that runs the owner's pinned gh wrapper is read as gh (`ghOf`, asGh), wherever it stands on the line.
 async function mergeCall(input, worker, ghOf) {
   if (input.tool_name !== 'Bash') return '';
@@ -1031,11 +1058,27 @@ async function mergeCall(input, worker, ghOf) {
     // #1445: a push that surely stays on this disk is no merge, whatever branch it names.
     const command = String(input.tool_input?.command ?? '');
     const near = /\bpush\b/.test(command) && worker.worktree ? await localPushes(command, resolve(cwd), worker.worktree) : undefined;
+    const own = (d) => real(d) === real(cwd) || (inside(d, worker.worktree) && gitDirOf(d) === gitDirOf(worker.worktree));
+    // A move ends with its ( ): by depth, the folder a cd left each one in (null: not told), and the least depth of an eval, source or export.
+    const at = [];
+    let lineAt = Infinity;
+    let prev;
     for (const s of near?.steps ?? shellWords(command)) {
       // #1474: read without the keywords, assignments and wrappers before it (then, env -C <dir>, timeout 60).
       const step = { ...s, w: bare(s.w.filter((x, i) => !(x.assign && s.w.slice(0, i).every((y) => y.assign)))).w };
       const front = s.w.slice(0, s.w.length - step.w.length).map((x) => x.t);
-      const moved = front.some((x) => /^(?:-\w*[CD]|--c)/.test(x)); // env -C or --chdir, sudo -D: it runs in another folder
+      const back = prev ? closedTo(prev, s, command) : 0;
+      if (back === undefined) at.forEach((d, k) => k && (at[k] = null)); // not told: as after a move
+      else {
+        at.length = Math.min(at.length, back + 1);
+        if (lineAt > back) lineAt = Infinity;
+      }
+      prev = s;
+      const here = at.findLast((d) => d !== undefined);
+      const move = folderMoves(step, here === undefined ? cwd : here, front);
+      if (move?.to !== undefined) at[s.depth] = move.to;
+      if (move?.line) lineAt = Math.min(lineAt, s.depth);
+      const moved = Boolean(move?.step) || s.depth >= lineAt;
       if (near && isPushStep(step) && !moved && !front.some((x) => /^\w+\+?=/.test(x)) ? near.local(step) : near?.pass(s)) continue;
       const words = ghOf(step.w.map((x) => x.t));
       const prog = String(words[0] ?? '').split('/').at(-1);
@@ -1050,10 +1093,13 @@ async function mergeCall(input, worker, ghOf) {
       // git's own options before the subcommand: -C <dir>, -c <k=v>, --git-dir <p> and the others that take a value
       // as the next word (master review of #1142), or written --name=value.
       let i = 1;
-      let dir = cwd;
+      let dir = here ?? cwd;
+      let away = here === null || (here !== undefined && !own(here));
       while (i < words.length && words[i].startsWith('-')) {
-        if (words[i] === '-C') dir = resolve(dir, words[++i] ?? '');
-        else if (/^(?:-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--list-cmds)$/.test(words[i])) i++;
+        if (words[i] === '-C') {
+          dir = resolve(dir, words[++i] ?? '');
+          if (isAbsolute(words[i] ?? '')) away = false; // wherever the line stands
+        } else if (/^(?:-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--list-cmds)$/.test(words[i])) i++;
         i++;
       }
       const shortName = (spec) => {
@@ -1073,11 +1119,14 @@ async function mergeCall(input, worker, ghOf) {
       const pos = rest.filter((x, k) => !x.startsWith('-') && !VALUED.test(rest[k - 1] ?? ''));
       // With --repo <remote> (or --repo=<remote>) the remote is that option's, so every positional is a refspec.
       const specs = rest.some((x) => x === '--repo' || x.startsWith('--repo=')) ? pos : pos.slice(1);
-      const head = () => (moved ? 'main' : headBranch(dir) ?? ''); // the branch there is not read: held as main
+      const head = () => headBranch(dir) ?? '';
+      // Words the shell fills in are no branch written out, but for a plain destination ("$B:fix/x").
+      const filled = new Set(step.w.filter((x) => x.sub || (x.dyn && !/:[^$`]+$/.test(x.t))).map((x) => x.t));
+      if ((moved || away) && (!specs.length || specs.some((x) => filled.has(x) || /(?:^|:)\+?(?:HEAD|@)$/.test(x)))) return AWAY;
       if (!specs.length && isDefault(head())) return `a push of ${head()}`;
       for (const spec of specs) {
         const dst = spec.includes(':') ? spec.slice(spec.indexOf(':') + 1) : spec;
-        const name = dst.replace(/^\+/, '') === 'HEAD' ? head() : dst;
+        const name = /^\+?(?:HEAD|@)$/.test(dst) ? head() : dst;
         if (name && isDefault(name)) return `a push to ${name.replace(/^\+/, '').replace(/^(?:refs\/)?heads\//, '')}`;
       }
     }
@@ -1673,7 +1722,15 @@ async function watch(args) {
     return all.filter((r) => mine(reg.find((w) => w?.name === r.worker) ?? {}));
   };
   // [key, line]
-  const lines = () => forMaster(queued(D)).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`]);
+  const lines = () => {
+    const unread = []; // #1488
+    try {
+      const all = queued(D, Date.now(), unread);
+      return [...unread, ...forMaster(all).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`])];
+    } catch (err) {
+      return [[`queue-unread:${err.code ?? 'error'}`, err.message]];
+    }
+  };
   // #572: the inboxes' lines (skills/master/scripts/lib/inbox-watch.mjs), read every inboxPollMs (broker.json, default 30 s), not every pass.
   let cfg = {};
   try {

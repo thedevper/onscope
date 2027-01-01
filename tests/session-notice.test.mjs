@@ -409,6 +409,25 @@ test('an inbox that cannot be read is said once, and hides no request, question 
   assert.match(hook(s, PROMPT, A).additionalContext, /^- this session's inbox could not be read[^\n]*$/m, 'the same trouble back later is news');
 });
 
+test('#1488: a request queue that cannot be read is said once, and hides no other news', () => {
+  const s = setup();
+  const mine = send(s.D, sessionBox(A), { from: 'wa', text: 'done' });
+  rmSync(join(s.D, 'queue'), { recursive: true });
+  assert.deepEqual(keys(notices(s.D, A)), [`inbox:${mine.id}`], 'a missing folder is empty');
+  writeFileSync(join(s.D, 'queue'), '');
+  assert.deepEqual(keys(notices(s.D, A)), [`inbox:${mine.id}`, 'queue-unread:ENOTDIR']);
+  assert.match(hook(s, PROMPT, A).additionalContext, /^- READ FAILED: the request queue [^\n]* could not be read \(ENOTDIR\)/m);
+  assert.equal(hook(s, PROMPT, A), null);
+  rmSync(join(s.D, 'queue'));
+  assert.equal(hook(s, PROMPT, A), null);
+  writeFileSync(join(s.D, 'queue'), '');
+  assert.match(hook(s, PROMPT, A).additionalContext, /READ FAILED/, 'the same trouble back later is news');
+  rmSync(join(s.D, 'queue'));
+  mkdirSync(join(s.D, 'queue', '2-2.json'), { recursive: true });
+  request(s, '1-1', 'wa');
+  assert.deepEqual(keys(notices(s.D, A)), [`inbox:${mine.id}`, 'queue-unread:2-2', '1-1'], 'a bad file hides no good request');
+});
+
 test('a resumed session\'s first watch, started with --fresh, says again what is still open and nothing closed', async () => {
   const s = setup();
   const at = new Date().toISOString();
