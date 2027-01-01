@@ -2,7 +2,7 @@
 // role plugin names in its role file's `recommend` point (docs/formats.md, "Role file"). A role catalog is never
 // fatal: one that cannot be read, has a shape this onscope does not take, or a newer version is skipped and named.
 // A name found twice keeps the first (onscope's, then role plugins in installed_plugins.json order), named once.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { readJson, readJsonStrict } from './io.mjs';
 import { real, under } from './paths.mjs';
@@ -61,7 +61,7 @@ function readCatalog(file, where) {
   return c.items;
 }
 
-// A role file's recommend point `p`, never fatal (the one parser for worker --role and the recommend skill):
+// A role file's recommend point `p`, never fatal (the one parser for worker --role and the fitting skills):
 // { plugin, catalog, items }, or { note } saying why none were read.
 export function readRecommend(p, dir, id) {
   const plugin = id.split('@')[0];
@@ -116,7 +116,7 @@ export function catalogItems(root, plugins, on) {
   return { items, notes };
 }
 
-// The one rule for which plugin loads in a project (the recommend skill and the worker brief's fitting skills):
+// The one rule for which plugin loads in a project (the worker brief's fitting skills):
 // installed for the user (or managed), or for this project, and not turned off (enabledPlugins id: false) in the
 // user's or the project's settings.json. `project` may be null: user and managed installs only. Returns on(id): the
 // entry that loads, or undefined. Settings that cannot be read turn nothing off.
@@ -128,12 +128,4 @@ export function pluginOn(plugins, config, project) {
     const entries = Array.isArray(plugins?.[id]) ? plugins[id] : [];
     return entries.find((e) => ['user', 'managed'].includes(e?.scope) || (here && typeof e?.projectPath === 'string' && real(e.projectPath) === here));
   };
-}
-
-// The role plugins this marketplace ships beside onscope (<root>/plugins/*), as an installed_plugins.json map with
-// each one installed for the user, by name: a list that does not depend on what this machine has installed.
-export function shippedRoles(root) {
-  const dir = join(root, 'plugins');
-  const dirs = existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort() : [];
-  return Object.fromEntries(dirs.map((n) => [`${n}@onscope`, [{ scope: 'user', installPath: join(dir, n) }]]));
 }

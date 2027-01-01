@@ -84,12 +84,12 @@ At the end of a code change the `review` skill runs the bundled reviewers and on
 
 ## Other authors' skills
 
-onscope ships only its own skills. Others are offered by `/setup` and the recommend skill, installed from their own source and only after your yes. The full list is in [docs/recommended.md](docs/recommended.md).
+onscope ships only its own skills. Others are installed from their own source, and only after your yes. The full list is in [docs/recommended.md](docs/recommended.md).
 
 How long your yes to a merge counts, and when you are asked again: [docs/approvals.md](docs/approvals.md). Where a merge deploys, the master asks before the work whether the finished PR ships when done or waits for your word.
 
 ## Development
 
-`npm test` (Node 22 or newer) runs the tests under a throwaway HOME and config dir, and fails if a test writes the onscope data folder or leaves a process running. For one file: `node --import ./tests/lib/preload.mjs --test tests/<name>.test.mjs`. `claude plugin validate .` checks the manifests; `node scripts/budget-check.mjs` prints the budget table (`npm run budgets` also measures B1, about $0.01-0.02 per run). File formats are in [docs/formats.md](docs/formats.md). `docs/recommended.md` is generated: `node scripts/recommend.mjs readme --write`.
+`npm test` (Node 22 or newer) runs the tests under a throwaway HOME and config dir, and fails if a test writes the onscope data folder or leaves a process running. For one file: `node --import ./tests/lib/preload.mjs --test tests/<name>.test.mjs`. `claude plugin validate .` checks the manifests; `node scripts/budget-check.mjs` prints the budget table (`npm run budgets` also measures B1, about $0.01-0.02 per run). File formats are in [docs/formats.md](docs/formats.md). `docs/recommended.md` is kept by hand; a test pins it to the catalogs.
 
 MIT licensed. Borrowed ideas are credited in [CREDITS.md](CREDITS.md).

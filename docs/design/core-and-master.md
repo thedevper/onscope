@@ -30,7 +30,7 @@ Sizes are non-blank lines, counted the way `scripts/budget-check.mjs` (B7) count
 | Skill | `map` (+ `map.mjs`, `store.mjs`) | ✓ | | The `waiting_on_owner` set and `[อนุมัติ]` rules in `map.mjs` were built for the pane, but they are plain thread data and work without it. |
 | Skill | `master` (+ `brief.md`, `worker.mjs`, `registry.mjs`, `restart.mjs`, `terminal.mjs`, `cmux.mjs`, `cmux-ids.mjs`) | | ✓ | |
 | Skill | `persona` (+ `scripts/compose.mjs`) | ✓ | | |
-| Skill | `recommend` (+ `catalog.json`, `scripts/recommend.mjs`, `scripts/install-command.mjs`) | ✓ | | |
+| Catalog | `skills/recommend/catalog.json` | ✓ | | |
 | Skill | `research` | ✓ | | |
 | Skill | `review` (+ `scripts/log.mjs`) | ✓ | | Text names "the master's checklist" and workers; the steps work without a master. |
 | Skill | `safety` (+ `scripts/safety.mjs`, `safety-confirm.mjs`, `safety-lines.mjs`) | ✓ | | Knows about workers: see 1.3. |

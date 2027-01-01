@@ -1,7 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
 import { namesSwitch, plainSafety, register } from '../../mods/safety-guard'
-import { skillInstall } from '../../scripts/install-command.mjs'
 
 // The plugin folder the engine loads the mod from: two levels above this test file. The kit runs a test file as an ES
 // module, so import.meta has its url, though the plugin API's declared globals (a hooks module's) leave it out (#786).
@@ -351,16 +350,15 @@ test('a nested claude inside sh -c, bash -c, eval, a here-string or xargs counts
   expect([...ran]).toEqual([])
 })
 
-test('issue #1: the skill install line recommend.mjs prints passes the guard as printed, from the config folder too', async ($, on) => {
+test('issue #1: a skill install line passes the guard as written, from the config folder too', async ($, on) => {
   const w: World = { cwd: CWD }
   const ran = world(on, w)
-  const items = [
-    { source: 'https://github.com/samber/cc-skills-golang', ref: 'a'.repeat(40), skills: ['skills/golang-testing', 'skills/golang-concurrency'], names: ['golang-testing', 'golang-concurrency'] },
-    { source: 'https://github.com/eduardo-sl/go-agent-skills', ref: 'b'.repeat(40), skills: ['skills/(code-quality)/go-error-handling'], names: ['go-error-handling'] },
-    { source: 'https://github.com/x/whole-repo', ref: 'c'.repeat(40), skills: ['.'], names: ['whole-repo'] },
-  ]
+  // A skill install from a git clone, as onscope once printed it: a trap with rm -rf, a clone, copies into a skills folder.
   // A TMPDIR under Claude Code's own temp folder holds "claude"; the project scope installs into the repo.
-  const lines = items.flatMap(it => [skillInstall(it, `${CONFIG}/skills`, '/private/tmp/claude-501/s/skill-install-0a1b2c3d4e5f'), skillInstall(it, `${CWD}/.claude/skills`, '/tmp/skill-install-0a1b2c3d4e5f')])
+  const lines = [
+    String.raw`(mkdir -m 700 '/private/tmp/claude-501/s/skill-install-0a1b2c3d4e5f' && trap 'rm -rf '\''/private/tmp/claude-501/s/skill-install-0a1b2c3d4e5f'\''' EXIT && git clone -q -- 'https://github.com/eduardo-sl/go-agent-skills' '/private/tmp/claude-501/s/skill-install-0a1b2c3d4e5f' && git -C '/private/tmp/claude-501/s/skill-install-0a1b2c3d4e5f' checkout -q --detach 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' && mkdir -p '${CONFIG}/skills' && if [ -e '${CONFIG}/skills'/'go-error-handling'/.onscope-source ]; then echo skipped '${CONFIG}/skills'/'go-error-handling': already installed by onscope; elif [ -e '${CONFIG}/skills'/'go-error-handling' ] || [ -L '${CONFIG}/skills'/'go-error-handling' ]; then echo skipped '${CONFIG}/skills'/'go-error-handling': exists, not from onscope; else cp -R '/private/tmp/claude-501/s/skill-install-0a1b2c3d4e5f'/'skills/(code-quality)/go-error-handling' '${CONFIG}/skills'/'go-error-handling' && { ls '${CONFIG}/skills'/'go-error-handling'/LICENSE* >/dev/null 2>&1 || { git -C '/private/tmp/claude-501/s/skill-install-0a1b2c3d4e5f' archive HEAD -- 'LICENSE*' 2>/dev/null | tar -x -C '${CONFIG}/skills'/'go-error-handling' && ls '${CONFIG}/skills'/'go-error-handling'/LICENSE* >/dev/null 2>&1; }; } && printf '%s %s\n' 'https://github.com/eduardo-sl/go-agent-skills' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' > '${CONFIG}/skills'/'go-error-handling'/.onscope-source; fi)`,
+    String.raw`(mkdir -m 700 '/tmp/skill-install-0a1b2c3d4e5f' && trap 'rm -rf '\''/tmp/skill-install-0a1b2c3d4e5f'\''' EXIT && git clone -q -- 'https://github.com/x/whole-repo' '/tmp/skill-install-0a1b2c3d4e5f' && git -C '/tmp/skill-install-0a1b2c3d4e5f' checkout -q --detach 'cccccccccccccccccccccccccccccccccccccccc' && mkdir -p '${CWD}/.claude/skills' && if [ -e '${CWD}/.claude/skills'/'whole-repo'/.onscope-source ]; then echo skipped '${CWD}/.claude/skills'/'whole-repo': already installed by onscope; elif [ -e '${CWD}/.claude/skills'/'whole-repo' ] || [ -L '${CWD}/.claude/skills'/'whole-repo' ]; then echo skipped '${CWD}/.claude/skills'/'whole-repo': exists, not from onscope; else mkdir '${CWD}/.claude/skills'/'whole-repo' && git -C '/tmp/skill-install-0a1b2c3d4e5f' archive HEAD | tar -x -C '${CWD}/.claude/skills'/'whole-repo' && printf '%s %s\n' 'https://github.com/x/whole-repo' 'cccccccccccccccccccccccccccccccccccccccc' > '${CWD}/.claude/skills'/'whole-repo'/.onscope-source; fi)`,
+  ]
   for (const cwd of [CWD, CONFIG]) {
     w.cwd = cwd
     for (const command of lines) expect(`${cwd}: ${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).not.toContain('Nothing was changed')

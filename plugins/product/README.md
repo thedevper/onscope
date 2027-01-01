@@ -70,7 +70,7 @@ Node's standard library only; each prints JSON.
 
 ## With onscope
 
-product works alone. With onscope installed too, an onscope master can start a worker with `--role product`: [onscope-role.json](onscope-role.json) gives that worker the skill and the rules in [onscope-role.md](onscope-role.md), `check.mjs` as a done-check that blocks, and review questions on the problem, testable criteria, scope, who may do what, prioritisation, metrics, experiments, direction and the design contract. Its [recommend.json](recommend.json) holds the product skills and the browser and critique tools onscope's recommend skill can offer while this role is installed. Without onscope these files are never read.
+product works alone. With onscope installed too, an onscope master can start a worker with `--role product`: [onscope-role.json](onscope-role.json) gives that worker the skill and the rules in [onscope-role.md](onscope-role.md), `check.mjs` as a done-check that blocks, and review questions on the problem, testable criteria, scope, who may do what, prioritisation, metrics, experiments, direction and the design contract. Its [recommend.json](recommend.json) holds the product skills and the browser and critique tools that fit this role, listed in onscope's `docs/recommended.md`. Without onscope these files are never read.
 
 ## Files
 

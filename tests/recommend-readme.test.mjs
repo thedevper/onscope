@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ROOT, run, tempDir } from './helpers.mjs';
+import { catalogItems } from '../scripts/lib/recommend-catalog.mjs';
+import { ROOT } from './helpers.mjs';
 
-test('docs/recommended.md matches the catalog and the README links to it', () => {
-  const doc = readFileSync(join(ROOT, 'docs', 'recommended.md'), 'utf8');
-  const section = /<!-- recommend:start -->[\s\S]*?<!-- recommend:end -->/.exec(doc)?.[0];
-  assert.ok(section, 'docs/recommended.md has the recommend section');
+// The role plugins this repo ships, each as installed for the user.
+const shippedRoles = () => Object.fromEntries(readdirSync(join(ROOT, 'plugins')).sort().map((n) => [`${n}@onscope`, [{ installPath: join(ROOT, 'plugins', n) }]]));
+
+test('docs/recommended.md lists every catalog item and the README links to it', () => {
+  const lines = readFileSync(join(ROOT, 'docs', 'recommended.md'), 'utf8').split('\n');
   assert.match(readFileSync(join(ROOT, 'README.md'), 'utf8'), /\(docs\/recommended\.md\)/);
-  const res = run('scripts/recommend.mjs', { args: ['readme'], env: { HOME: tempDir() } });
-  assert.equal(res.code, 0, res.stderr);
-  assert.equal(section, res.stdout.trim(), 'regenerate it with: node scripts/recommend.mjs readme --write');
+  for (const it of catalogItems(ROOT, shippedRoles(), (id) => shippedRoles()[id][0]).items) {
+    assert.ok(lines.some((l) => l.startsWith(`- [${it.name}](${it.source}) (${it.licence}, `) && l.includes(`: ${it.for}`)), it.name);
+  }
 });
 
 test('the README /setup paragraph says installs go through the permission dialog', () => {

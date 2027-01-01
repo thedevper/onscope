@@ -1,7 +1,6 @@
-<!-- recommend:start -->
 ## Recommended, not carried
 
-onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. An item marked with a role is offered only while that role plugin is installed and enabled. This list is generated from skills/recommend/catalog.json and each role plugin's recommend.json by `node scripts/recommend.mjs readme --write`.
+onscope ships only its own skills. These skills and plugins by other authors are worth adding. Each is installed from its own source, under its own licence: a plugin with `claude plugin install`, a skill by copying its folder from the source repo (or ask Claude to do either; after `/setup`, Claude Code asks you before a plugin install). An item marked with a role is for projects where that role plugin is installed and enabled. A worker start names the installed ones that fit its repo, from `skills/recommend/catalog.json` and each role plugin's `recommend.json`; a change there belongs in this list too.
 
 - [context7](https://github.com/upstash/context7) (MIT, everywhere): Current, version-specific library docs looked up before code uses an API.
 - [rodu](https://github.com/thedevper/rodu) (Apache-2.0, everywhere): Backlog cards for the ideas parked outside the current task.
@@ -69,4 +68,3 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [playwright-best-practices](https://github.com/currents-dev/playwright-best-practices-skill) (MIT, per project, with the qa role): A large Playwright reference: flaky-test triage, visual thresholds, Docker baselines, axe options, auth, mocking and CI.
 - [agent-device](https://github.com/callstack/agent-device) (MIT, everywhere, with the qa role): Callstack's agent-device skill: drive an iOS Simulator or Android emulator from the shell by accessibility-tree refs, with screenshots, video and a replay you can export as a Maestro flow.
 - [maestro-testing](https://github.com/eagleisbatman/maestro-skill) (MIT, per project, with the qa role): A Maestro reference skill: writing flows for each framework, with a selector table (React Native testID, Flutter Semantics identifier, iOS accessibilityIdentifier, Compose testTag).
-<!-- recommend:end -->

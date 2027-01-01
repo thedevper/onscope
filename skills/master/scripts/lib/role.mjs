@@ -1,7 +1,7 @@
 // A role plugin's connection points with onscope (docs/formats.md, "Role file"): worker.mjs --role <role> reads
 // the onscope-role.json of the installed, enabled plugin that declares that role, and puts what it declares into the
 // worker's brief: (1) its skills and rules, (2) its own done-check, (3) its own review questions. The fourth point,
-// (4) recommend, names the role's own recommend catalog; scripts/recommend.mjs reads it (scripts/lib/recommend-catalog.mjs).
+// (4) recommend, names the role's own recommend catalog; a worker start reads it (scripts/lib/recommend-catalog.mjs).
 // Each point carries its own version (v). This onscope reads each point up to the version in POINTS; a newer one, or a
 // point it does not know, is skipped with a note, so a newer role works with an older onscope and the other way round.
 // Nothing in a role plugin reads this file: without onscope the role file is inert and the plugin works alone.
@@ -89,7 +89,7 @@ export function readRole({ id, dir, version, file, also = [] }, repo) {
     }
     const p = file[key];
     if (key === 'recommend') {
-      // Never fatal: a catalog the recommend skill cannot take only leaves the role's items out of it.
+      // Never fatal: a catalog this onscope cannot take only leaves the role's items out of it.
       const got = readRecommend(p, dir, id);
       if (got.note) notes.push(got.note);
       else out.recommend = { catalog: got.catalog, items: got.items.length };

@@ -884,7 +884,7 @@ function modsLine(owns, shares, repoDir) {
 // Workers reached only for the skills the brief made them think of, so the brief names the installed skills
 // that fit the repo's stack, matched as the recommend catalog's triggers are (root files, package.json
 // dependencies), plus the stack names the catalog does not list. Only skills installed for this user or this
-// repo, and not turned off, are named; nothing is installed or offered here (that is the recommend skill's).
+// repo, and not turned off, are named; nothing is installed or offered here.
 // ALIAS and MIGRATIONS stand in for catalog triggers the catalog does not list yet; they belong there.
 const ALIAS = { nuxt: 'vue', expo: 'react', 'react-native': 'react', '@prisma/client': 'prisma', 'drizzle-kit': 'drizzle-orm' };
 const APP_DEPS = ['next', 'react', 'vue', 'svelte', 'astro', 'electron', 'express', 'fastify'];
@@ -1048,10 +1048,10 @@ function fitSkills(repoDir, roleId) {
   const own = new Set([...skillDirs(join(CFG, 'skills')), ...skillDirs(join(repoDir, '.claude', 'skills'))]);
   const { plugins: all } = pluginsFor(repoDir);
   const plugins = roleId === undefined ? all : Object.hasOwn(all, roleId) ? { [roleId]: all[roleId] } : {};
-  const pluginOn = loadsIn(all, CFG, repoDir); // the one rule recommend.mjs uses too
+  const pluginOn = loadsIn(all, CFG, repoDir); // the one rule for which plugin loads
   const names = new Set();
   let docs = false;
-  // onscope's catalog plus the catalogs of role plugins that load here, as the recommend skill reads them.
+  // onscope's catalog plus the catalogs of role plugins that load here.
   const items = quiet(() => catalogItems(ROOT, plugins, pluginOn).items, []);
   for (const it of items) {
     if (!fitsRepo(it, { files, deps })) continue;

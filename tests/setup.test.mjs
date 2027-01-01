@@ -685,7 +685,7 @@ test('setup and recommend refuse when their state folder cannot be searched, ins
   chmodSync(data, 0o000);
   try {
     if (process.getuid?.() === 0) return t.skip('root ignores modes');
-    for (const res of [setup('--yes'), setup(), run('scripts/recommend.mjs', { args: ['answer', 'context7', 'yes', '--global'], env: { HOME: home, CLAUDE_CONFIG_DIR: config } })]) {
+    for (const res of [setup('--yes'), setup()]) {
       assert.notEqual(res.code, 0, res.stdout);
       assert.match(res.stdout + res.stderr, /could not be read \(EACCES\)/);
     }
