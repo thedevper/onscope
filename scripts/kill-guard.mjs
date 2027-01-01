@@ -22,7 +22,8 @@
 // refused, but for one with a word the shell expands ("$X"), which passes as unread; kill <pid> and taskkill /PID are read by the Windows process list; no kill grant.
 // Not covered: a kill hidden in code (python3 -c, node -e, awk, a script file, PowerShell or cmd text), in a variable or a
 // substitution's output (kill $(pgrep …), kill $PID), behind a pipe or in xargs' input, in a here-document's $(…),
-// or handed to a runner that is not in runText (ssh localhost, git rebase -x, npx -c, make CMD=…, env -S '…'), and a deliberate bypass.
+// or handed to a runner that is not in runText (ssh localhost, git rebase -x, npx -c, make CMD=…, env -S '…'),
+// on Windows wmic process … delete|terminate and start taskkill from the Bash tool, and a deliberate bypass.
 // Refused though harmless: a runner named by its path whose program's words quote a kill (/usr/bin/nohup git commit -m 'pkill -f x').
 // A job started with & in an earlier Bash call is reparented to init once that call's shell exits, so a pkill of it by
 // pattern is refused: kill its PID.

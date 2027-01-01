@@ -96,8 +96,19 @@ test('only the real data folder is held: another folder named onscope takes a sw
     `cd && cp /tmp/${SW} .claude-work/onscope/`, `python3 -c "open(os.path.expanduser('~/.claude-work/onscope/${SW}'),'w')"`, `cd ~ && python3 -c "open('.claude-work/onscope/${SW}','w')"`,
   ]) {
     for (const [data, home] of [['/home/ex/.claude-work/onscope', '/home/ex'], ['/home/ex/.claude-work/onscope', '/home/ex/'], ['C:/Users/x/.claude-work/onscope', 'C:\\Users\\x'], ['C:/Users/x/.claude-work/onscope', '/c/users/x']]) assert.ok(switchDeny(cmd, data, home), `${cmd} ${home}`);
-    for (const home of ['/home/e', '/srv', undefined]) assert.equal(switchDeny(cmd, '/home/ex/.claude-work/onscope', home), undefined, `${cmd} ${home}`);
+    // Another session's own folder: a .claude-<name> directly in the home folder is a real one too, when the home is told.
+    for (const home of ['/home/e', '/srv']) assert.ok(switchDeny(cmd, '/home/ex/.claude/onscope', home), `${cmd} ${home}`);
+    assert.equal(switchDeny(cmd, '/home/ex/.claude-work/onscope'), undefined, cmd);
   }
+  const other = (p) => [
+    `echo x > ${p}/onscope/${SW}`, `cd ${p} && echo x > onscope/${SW}`, `python3 -c "open(os.path.expanduser('${p}/onscope/${SW}'),'w')"`,
+    `python3 -c "d='${p}/onscope'; open(d+'/${SW}','w')"`, `python3 -c "c=Path('${p}'); (c/'onscope'/'${SW}').write_text('')"`,
+  ];
+  for (const h of ['~', '$HOME', '$' + '{HOME}', '/home/ex']) for (const cmd of other(`${h}/.claude-work`)) assert.ok(switchDeny(cmd, '/home/ex/.claude/onscope', '/home/ex'), cmd);
+  for (const p of ['/tmp/t/.claude-work', '$T/.claude-work', 'tmp/.claude-work', '~/x/.claude-work', '/home/ex2/.claude-work', '/tmp/home/ex/.claude-work']) {
+    for (const cmd of other(p)) assert.equal(switchDeny(cmd, '/home/ex/.claude/onscope', '/home/ex'), undefined, cmd);
+  }
+  for (const cmd of [`echo x > ~/.claude-myonscope/${SW}`, `python3 -c "open('~/.claude-myonscope/${SW}','w')"`]) assert.equal(switchDeny(cmd, '/home/ex/.claude/onscope', '/home/ex'), undefined, cmd);
   assert.ok(switchDeny(`echo x > ~/.claude-work/onscope/${SW}`, '/home/onscope/.claude-work/onscope', '/home/onscope'));
   for (const cmd of [`echo x > ~/onscope/${SW}`, `cd && echo x > onscope/${SW}`, `python3 -c "open('~/onscope/${SW}','w')"`]) assert.ok(switchDeny(cmd, '/home/ex/onscope', '/home/ex'), cmd);
   // A quote in the folder's name.
@@ -116,7 +127,7 @@ test('only the real data folder is held: another folder named onscope takes a sw
   // A relocated config folder by its own last name, from beside it.
   const WORK = '/home/ex/.claude-work/onscope';
   for (const p of ['../.claude-work', '.claude-work', '../../.claude-work']) for (const cmd of [`echo x > ${p}/onscope/${SW}`, `python3 -c "open('${p}/onscope/${SW}','w')"`]) {
-    assert.deepEqual([!!switchDeny(cmd, WORK, '/home/ex'), switchDeny(cmd), switchDeny(cmd, OWN)], [true, undefined, undefined], cmd);
+    assert.deepEqual([!!switchDeny(cmd, WORK, '/home/ex'), !!switchDeny(cmd), !!switchDeny(cmd, OWN)], [true, true, true], cmd);
   }
   for (const p of ['tmp/.claude-work', '/tmp/.claude-work', '$T/.claude-work', '../x.claude-work']) assert.equal(switchDeny(`echo x > ${p}/onscope/${SW}`, WORK, '/home/ex'), undefined, p);
   // Inline code that names the folder first, or joins the file to it.

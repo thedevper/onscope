@@ -490,7 +490,7 @@ test('a Bash write to a switch file is denied in this session\'s own data folder
   const relocated = standIn({ root: '/plugins/onscope', env: { HOME: '/home/x', CLAUDE_CONFIG_DIR: '/home/x/.claude-work' } })
   const windows = standIn({ env: { USERPROFILE: 'C:\\Users\\x', CLAUDE_CONFIG_DIR: 'C:\\Users\\x\\.claude-work' } })
   for (const call of [relocated, windows]) expect(await call(to('~/.claude-work'))).toContain('writes an onscope switch file')
-  expect(await home(to('~/.claude-work'))).toBe('ran')
+  expect(await home(to('~/.claude-work'))).toContain('writes an onscope switch file')
   for (const call of [own, home]) expect([await call(to('/tmp/x')), await call(to('~/.claude'))]).toEqual(['ran', expect.stringContaining('writes an onscope switch file')])
 })
 

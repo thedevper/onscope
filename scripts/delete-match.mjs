@@ -243,15 +243,20 @@ const GLUE = String.raw`['"\x60)\]}\s,+/\\]*` // what stands between two parts o
 const FILE = `${SWITCHES}(?![\\w.-])`
 const [FILE_NAME, IN_CONFIG, ENDS_DATA] = [FILE, `onscope${GLUE}${FILE}`, `onscope${GLUE}$`].map(x => new RegExp(String.raw`(?<![\w.-])${x}`, 'i'))
 // The real data folder, never another one named onscope (a test's): .claude/onscope, $CLAUDE_CONFIG_DIR/onscope, `data`
-// (this session's own: its path, from ~ or $HOME too when under `home`; C:/ is /c/ too) and a bare onscope,
-// after leading ../ and the config folder's own name too (../.claude-work/onscope).
+// (this session's own: its path, from ~ or $HOME too when under `home`; C:/ is /c/ too), another session's .claude-<name>
+// directly in `home` (one anywhere else is a test's made-up config), and a bare onscope,
+// after leading ../ and the config folder's own name or any .claude-<name> too (../.claude-work/onscope).
 const ENV = String.raw`\$(?:CLAUDE_CONFIG_DIR|\{CLAUDE_CONFIG_DIR[^}]*\})`
 const dataPaths = (data, home) => {
   const [dir, top] = [data?.replace(/[/\\]onscope$/, ''), home].map((p = '') => p.replace(/\\/g, '/').replace(/^\/([a-z])\//i, '$1:/').replace(/\/+$/, ''))
   const text = (p) => p.replace(/[.*+?^${}()|[\]]/g, '\\$&').replace(/\/+/g, '[/\\\\]+').replace(/["']/g, '["\']?').replace(/^([a-z]):/i, '/?$1:?')
   const under = top && `${dir}/`.toLowerCase().startsWith(`${top}/`.toLowerCase())
-  const own = dir ? `(?:${text(dir)}${under ? String.raw`|(?:~|\$HOME|\$\{HOME\})` + text(dir.slice(top.length)) : ''})` : '(?!)'
-  const folder = String.raw`(?:(?:^|\/)\.claude\}?\/|^${ENV}\/|^${own}\/|^(?:-\/|\.\.\/)*${dir ? `(?:${text(dir.split('/').pop())}\\/)?` : ''})onscope`
+  const tilde = String.raw`~|\$HOME|\$\{HOME\}`
+  const own = `(?:${[
+    dir && text(dir), under && `(?:${tilde})${text(dir.slice(top.length))}`,
+    top && String.raw`(?:${tilde}|${text(top)})[/\\]+\.claude-[\w.-]+(?![\w.-])`,
+  ].filter(Boolean).join('|') || '(?!)'})`
+  const folder = String.raw`(?:(?:^|\/)\.claude\}?\/|^${ENV}\/|^${own}\/|^(?:-\/|\.\.\/)*(?:(?:${dir ? `${text(dir.split('/').pop())}|` : ''}\.claude-[\w.-]+)\/)?)onscope`
   const config = String.raw`(?:\.claude|${ENV}|(?<![\w.~}-])${own}|(?:process\.env|environ|getenv|(?<!\.)ENV(?=\[))[\w.(\['"]*CLAUDE_CONFIG_DIR)${GLUE}`
   return [`${folder}/${SWITCHES}$`, `${folder}$`, `${config}onscope${GLUE}${FILE}`, `${config}onscope${GLUE}$`, `${config}$`].map(x => new RegExp(x, 'i'))
 }
