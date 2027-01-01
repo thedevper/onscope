@@ -222,7 +222,7 @@ test('a worker runs only the review self-check and the master review is the one 
   const review = readFileSync(join(ROOT, 'skills', 'review', 'SKILL.md'), 'utf8');
   const rules = readFileSync(join(ROOT, 'rules', 'rules.md'), 'utf8');
   const line = brief.split('\n').find((l) => l.startsWith('- When the destination is met:')) ?? '';
-  assert.match(line, /the review skill's worker self-check .*`security-review` at depth 2; no lens, `simplify`, `code-review` or Gemini/);
+  assert.match(line, /the review skill's worker self-check .*`security-review` only when the diff touches its security list; no lens, `simplify`, `code-review` or Gemini/);
   assert.match(review, /\*\*A worker's own review\*\* .*no lens, `simplify`, `code-review` or Gemini, .* A session with no master runs the rows in full\./);
   assert.match(review, /read its `Runs:` and `Samples:` lines instead of running them again\. Re-run one yourself only when a merge decision rests on it or the line is missing/);
   assert.match(review, /\(1\) `simplify` \(depth 2 only\)/);

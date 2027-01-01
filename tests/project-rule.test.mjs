@@ -247,7 +247,7 @@ test('ask, hold and a teammate\'s repo give no go by themselves', () => {
   for (const [rule, why] of [
     [YES, /the owner was never asked whether it ships when done \(--ship-ask\)/],
     [{ ...YES, done: 'hold' }, /is held: .*--hold refund/],
-    [{ ...NO, by: 'teammate' }, /a teammate merges here, so no go: .*--reported refund and .*--end refund/],
+    [{ ...NO, by: 'teammate' }, /a teammate merges here, so no go: once its review has a real run that was done \(the review skill's Hand-over\), report its PR to the owner, then .*--reported refund and .*--end refund/],
   ]) {
     t.ok(rule);
     const r = t.go();
