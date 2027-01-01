@@ -5,14 +5,13 @@ import { readRegistry } from '../registry.mjs';
 import { changedLines, firstDifference, mergeTree, defaultBase, git, mainTree, uncommitted } from './worktrees.mjs';
 import { TAIL_BYTES } from '../../../../scripts/lib/wake.mjs';
 import { withLock } from '../../../../scripts/lib/lock.mjs';
-import { APPROVALS_FILE, entries as transcriptEntries, record as recordApproval, sameTask } from './approve.mjs';
+import { APPROVALS_FILE, JUDGED, record as recordApproval, sameTask } from './approve.mjs';
 import { landTask } from './ship.mjs';
-import { JUDGED, WATCH } from '../../../../scripts/lib/judge-merges.mjs';
 
 // What worker.mjs holds and these use, set by the call below: this file never imports worker.mjs back.
-let afterMerge, D, fail, JOBS_SAID, jobsDone, latestGo, originOf, plain, seenAt, SELF, setReady;
+let D, fail, JOBS_SAID, jobsDone, latestGo, originOf, plain, seenAt, SELF, setReady;
 export const landWith = (worker) => {
-  ({ afterMerge, D, fail, JOBS_SAID, jobsDone, latestGo, originOf, plain, seenAt, SELF, setReady } = worker);
+  ({ D, fail, JOBS_SAID, jobsDone, latestGo, originOf, plain, seenAt, SELF, setReady } = worker);
   return land;
 };
 
@@ -28,11 +27,10 @@ function land(name) {
   if (why) no(why);
   // #1305: the guard spends a go on the merge push it sees, never on one inside a merge script. So an unspent go is no
   // refusal by itself: the reads below say whether the reviewed change is on origin's default branch, and only then is
-  // the go spent here. A judged go's deploy watch (--after-merge) starts from the guard's own spend: refused, as before.
-  if (!spent && go.deploys === JUDGED) no(`its go ${go.id} is not spent, so no merge went through on it`);
+  // the go spent here.
+  if (go.deploys === JUDGED) no(`its go ${go.id} is from the approvals judge, which is taken out, and nothing watches its deploy: check the merge and the deploy by hand, then --reported and --end`);
   if (!spent) unspent = ` (its go ${go.id} is not spent either: the guard saw no merge push on it)`;
   if (go.reverts) no(`its merge was rolled back (${go.id} reverts ${go.reverts})`);
-  if (go.deploys === JUDGED && !transcriptEntries(join(D, APPROVALS_FILE)).some((r) => r?.worker === name && r.kind === WATCH && r.carried === go.id && r.result === 'healthy')) no(`the judge gave its go and no watch of the deploy ended healthy: run ${afterMerge(name)} first`);
   let main;
   let ref;
   let merged;

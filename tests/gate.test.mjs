@@ -203,7 +203,7 @@ test('#766: git runs only the listed subcommands and options, in the own repo', 
 });
 
 test('#766: a push always waits here; the broker\'s ownPush alone allows the own branch', () => {
-  // docs/judge.md: its own label, since the owner's gate table has push as routine: it still waits here like a gate.
+  // Its own label: a push waits here like a gate.
   expect('a push', [
     'git push origin feat/x','git push -u origin HEAD', 'git push origin main', 'git push', 'git push origin feat/x:main', 'git push --force origin feat/x',
     // Master round 2 item 1: HEAD is read before the line runs, so a switch first would move it.

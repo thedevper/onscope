@@ -223,9 +223,9 @@ test('ship when done, asked before the start: the go needs no further question',
   assert.deepEqual([go.deploys, go.ship, go.pr, go.head], ['ship', t.id, 12, t.head]);
 });
 
-test('no answer, a hold, a stop, an old yes and a lost transcript give no go; a hold wins over the judge, no and FULL CONTROL', () => {
+test('no answer, a hold, a stop, an old yes and a lost transcript give no go; a hold wins over no and FULL CONTROL', () => {
   const t = world();
-  for (const how of ['ship', 'judged', 'no', 'full-control']) t.refused(/holds for the owner's word/, how);
+  for (const how of ['ship', 'no', 'full-control']) t.refused(/holds for the owner's word/, how);
   t.press(SHIP_HOLD);
   assert.equal(t.run(['--approve', 'master', t.id, 'allow', SHIP_YES]).code, 1, 'a hold pressed is no yes');
   // A worker's or a peer's words are none either.
@@ -292,7 +292,7 @@ test('the ask belongs to the task: ended and started again it still holds, merge
   t.end();
   assert.match(t.start().stdout, new RegExp(`carries the owner's ship question ${t.id}`));
   assert.match(readFileSync(t.w().brief, 'utf8'), new RegExp(`Ship or hold.*${t.id}`));
-  for (const how of ['ship', 'judged', 'no', 'full-control']) t.refused(/holds for the owner's word/, how);
+  for (const how of ['ship', 'no', 'full-control']) t.refused(/holds for the owner's word/, how);
   t.yes();
   assert.equal(t.go().code, 0);
   t.git(t.tree, 'push', '-q', t.bare, 'HEAD:main');
@@ -313,7 +313,7 @@ test('a hold follows the PR: a second branch, another worker name, --adopt and a
   t.sh(['--hold', 'refund', head]);
   assert.deepEqual(t.list().map((x) => [x.pr, x.branch, x.head]), [[12, 'feat/refund-v2', head]]);
   t.start();
-  for (const how of ['ship', 'judged', 'no', 'full-control']) t.refused(/the last word on .* is a hold/, how, head);
+  for (const how of ['ship', 'no', 'full-control']) t.refused(/the last word on .* is a hold/, how, head);
   t.end();
   // The PR's own branch under a worker of another name.
   t.git(t.tree, 'switch', '-q', 'feat/refund');
@@ -522,7 +522,7 @@ test('a held PR: on the ready list, the worker ended, and still held when its wo
   assert.deepEqual([row.worker, row.pr, row.head, row.branch, row.base, row.line], ['refund', 12, t.head, 'feat/refund', 'main', 'a customer can ask for a refund']);
   // Started again with no order: it still holds.
   t.start();
-  t.refused(/the last word on .* is a hold|has not answered/, 'judged');
+  t.refused(/the last word on .* is a hold|has not answered/, 'no');
   writeFileSync(join(t.s.data, 'ready.json'), '{"tasks": 1}');
   for (const args of [['--hold', 'refund', t.head], ['--go', 'refund', t.head, '--deploys', 'no'], ['--repo', t.s.repo, '--name', 'other', ...NO_THREAD]]) {
     const no = t.run(args);
@@ -532,7 +532,7 @@ test('a held PR: on the ready list, the worker ended, and still held when its wo
 });
 
 const LAST = /holds for the owner's word: .*is a hold/;
-const ALL = ['ship', 'judged', 'no', 'full-control'];
+const ALL = ['ship', 'no', 'full-control'];
 const append = (s, row) => appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify(row)}\n`);
 // The ask, moved to an earlier time in every file that dates it.
 const agedAsk = (s, ms) => {
@@ -1093,7 +1093,7 @@ test('the owner types "ship all": the held PR goes out on that yes, under every 
   // For that PR alone.
   const orders = t.orders().map((x) => x.id);
   t.edit((x) => (orders.includes(x.id) ? { ...x, pr: 13 } : x));
-  for (const how of ['ship', 'judged', 'no', 'full-control']) t.refused(/the last word on .* is a hold/, how);
+  for (const how of ['ship', 'no', 'full-control']) t.refused(/the last word on .* is a hold/, how);
   t.edit((x) => (orders.includes(x.id) ? { ...x, pr: 12 } : x));
   // A stop after it, in the worker's session, takes it back.
   t.sayOwn([t.typed('stop', ago(-10))]);
@@ -1308,7 +1308,7 @@ test('#1201: a hold keeps the PR\'s number, so a renamed branch is still held', 
   t.git(t.tree, 'switch', '-q', '--detach');
   t.gh(t.head, { ref: 'feat/renamed' });
   t.start('other');
-  for (const how of ['no', 'judged']) t.refused(/holds for the owner's word: .*hold/, how, t.head, 'other');
+  t.refused(/holds for the owner's word: .*hold/, 'no', t.head, 'other');
   // GitHub down: the hold stands, and says what it does not know.
   t.gh(t.head, { down: true });
   assert.match(t.sh(['--hold', 'other']).stdout, /other is on hold .*PR's number could not be read/);

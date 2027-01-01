@@ -63,7 +63,7 @@ these write `closed`:
 - `--land <worker>`, once the merge is proven to hold the reviewed change, for the jobs the worker had when the go was given;
 - `--ready` and `--teammates`, for a PR they find merged on GitHub into the base it was listed for, for the jobs its worker
   had when it was listed. While a worker of that name runs, the merge is kept on the job (`merged`, `mergeSeen`) and shown
-  instead. `--after-merge` keeps it the same way once the service stayed healthy, for the jobs the worker had at the go;
+  instead.
 - `--end <worker>`, for a job with such a merge kept on it since this worker started and got the job, when its done report
   was taken (`--reported`), no PR of it is held or waits on a colleague, and its worktree holds nothing the default branch
   lacks;

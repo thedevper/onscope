@@ -2,7 +2,7 @@
 // the mod environment loads this file as it is. The rm-trash line went with its mod (#702): an rm-trash value an older
 // safety.json still holds is read by nothing.
 export const LINES = ['commit', 'push', 'production', 'secret-scan', 'approvals'];
-// judge (docs/judge.md) is a value of the approvals line only: on any other line it reads as ask, with the warning below.
+// judge (its default: a routine request runs, the rest wait) is a value of the approvals line only: on any other line it reads as ask, with the warning below.
 // A reader from before it reads "judge" as ask too (not one of its values), so an older broker allows nothing by it.
 export const VALUES = ['ask', 'auto', 'off', 'judge'];
 // The options every git call of the safety checks starts with (the mod, the secret scan and the

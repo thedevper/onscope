@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { allYes, leavesYes, questionId, yesCarries } from '../skills/master/scripts/lib/approve.mjs';
+import { leavesYes, questionId, yesCarries } from '../skills/master/scripts/lib/approve.mjs';
 import { approvals, NO_THREAD, pressRows, run, setup, workers } from './lib/worker-fixture.mjs';
 
 const GH = 'acme/demo-api';
@@ -420,24 +420,3 @@ test('#1323: the rows check: what ends a yes, and what does not', () => {
   for (const now of [at + 24 * HOUR, at - 1]) assert.match(why([], { now }), /last 24 hours/);
 });
 
-test('#1323: ten merge answers in a row that were all yes: the master is told once that the owner may declare the repo', () => {
-  const here = { repoPath: '/r', github: GH };
-  const yes = (over) => ({ kind: 'question', what: Q, decision: 'allow', ...here, ...over });
-  const ten = Array.from({ length: 10 }, () => yes());
-  assert.equal(allYes(ten, here), true);
-  assert.equal(allYes(ten.slice(1), here), false);
-  assert.equal(allYes([...ten.slice(1), yes({ decision: 'deny' })], here), false);
-  assert.equal(allYes([yes({ decision: 'deny' }), ...ten], here), true, 'the last ten');
-  assert.equal(allYes([...ten.slice(1), yes({ repoPath: '/x', github: 'a/b' }), yes({ what: 'push? [push | no]' }), yes({ repoPath: undefined })], here), false, 'only this repo\'s merges');
-  assert.equal(allYes([...ten, { kind: 'go', offer: true, ...here }], here), false, 'told already');
-
-  const t = world();
-  const repo = { repoPath: t.gos()[0].repoPath, github: GH };
-  t.write([...Array.from({ length: 10 }, (_, i) => ({ at: iso(t.pressed - HOUR), worker: 'old', id: `a-${i}`, by: 'owner', via: 'pane', ...yes(repo) })), ...t.records()]);
-  const config = readFileSync(join(t.s.data, 'broker.json'), 'utf8');
-  const told = t.go(t.rebase());
-  assert.equal(told.code, 0, told.stderr);
-  assert.match(told.stdout, /^tell the owner once: their last 10 answers to merge questions in acme\/demo-api were all yes/m);
-  assert.equal(readFileSync(join(t.s.data, 'broker.json'), 'utf8'), config, 'nothing is declared by code');
-  assert.doesNotMatch(t.go(t.rebase('docs/again.md')).stdout, /tell the owner once/);
-});

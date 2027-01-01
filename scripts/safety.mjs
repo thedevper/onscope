@@ -4,8 +4,7 @@
 //   node scripts/safety.mjs show [--json] [--cwd <dir>]
 //   node scripts/safety.mjs preview <line> <ask|auto|off> [--scope global|repo[:<folder>]|domain:<name>] [--cwd <dir>]
 //   node scripts/safety.mjs set <line> <ask|auto|off> [--scope ...] [--cwd <dir>] --yes
-//   approvals takes ask, auto or judge; auto and judge take --until <YYYY-MM-DDTHH:MM>, judge takes --send "<pattern>"
-//   once per send pattern and --money <USD> for its monthly line of new real money (docs/judge.md)
+//   approvals takes ask or auto; auto takes --until <YYYY-MM-DDTHH:MM>. Its default reads judge, which nothing sets any more
 //   (the value unset removes this scope's switch, so the line follows the next scope again)
 //
 // Only the owner changes a switch. Loosening a line (auto, off) needs the owner's own yes, typed
@@ -153,12 +152,8 @@ export const loosening = (line, value) => value === 'off' || value === 'auto' ||
 // #766: approvals auto may carry an end. It is part of the confirmed change itself, `to` "auto until <local time>"
 // in the request, the confirm line and the log entry, so the owner's yes names the end and set cannot drop it.
 export const UNTIL = /^\d{4}-\d\d-\d\dT\d\d:\d\d$/;
-// docs/judge.md: approvals judge carries its end the same way, and the owner's send patterns after it, so `to` reads
-// "judge[ until <local time>][; money: <USD a month>][; send: <pattern>]…" and the owner's yes names all of it. A pattern is one line of
-// printable text, at most 200 characters, with no ; (the separator) and no quote, $, backtick or backslash (it is
-// shown in a shell command the owner's yes is bound to).
-export const SEND_PATTERN = /^(?! )[^\p{C}\u2028\u2029;$`"'\\]{1,200}(?<! )$/u;
-export const SEND_MAX = 20;
+// A judge switch stored before the approvals judge was taken out reads "judge[ until <local time>][; money: <USD a
+// month>][; send: <pattern>]…": read whole, so the yes it was confirmed by still counts; only its end still does anything.
 const TO = new RegExp(`^(auto|judge)(?: until (${UNTIL.source.slice(1, -1)}))?(?:; money: ([\\d.]+))?((?:; send: [^;\\r\\n]+)*)$`);
 // What an approvals log entry's `to` sets: { value, until, money (cents), send }, or undefined for any other text (ask among them).
 function toOf(to) {
@@ -168,11 +163,11 @@ function toOf(to) {
   if (m[3] !== undefined && (!money || usdText(money) !== m[3])) return undefined; // one spelling: 20, 2.50
   return { value: m[1], until: m[2], money, send: m[4] ? m[4].split('; send: ').slice(1) : [] };
 }
-const toText = (value, until, { money = 0, send = [] } = {}) => `${value}${until ? ` until ${until}` : ''}${money ? `; money: ${usdText(money)}` : ''}${send.map((p) => `; send: ${p}`).join('')}`;
+const toText = (value, until) => `${value}${until ? ` until ${until}` : ''}`;
 // Whether `to` is the judge switch `was` with a lower monthly line and nothing else changed.
 const lowers = (to, was) => {
   const [a, b] = [toOf(to), toOf(was)];
-  return Boolean(a && b && a.value === 'judge' && a.money < b.money && toText('judge', a.until, { send: a.send }) === toText(b.value, b.until, { send: b.send }));
+  return Boolean(a?.value === 'judge' && b?.value === 'judge' && a.money < b.money && a.until === b.until && a.send.join('; ') === b.send.join('; '));
 };
 const lastEntry = (state, scope, line) => (state.log ?? []).findLast((e) => e?.scope === scope && e?.line === line);
 export function confirmed(state, scope, line, value, marks) {
@@ -189,13 +184,6 @@ export function endOf(state, scope, line) {
   if (line !== 'approvals') return undefined;
   const until = toOf(lastEntry(state, scope, line)?.to)?.until;
   return until ? Date.parse(until) : undefined;
-}
-// The owner's send patterns and monthly line (cents, 0 for none) of a scope's approvals judge switch, as its confirmed log entry names them (the caller has
-// already read the switch as judge in force there, through effective()). The default judge (scope "default") has neither:
-// nobody confirmed any, so a log entry written by hand under that name counts for nothing.
-export function judgeOf(state, scope) {
-  const to = scope === 'default' ? undefined : toOf(lastEntry(state, scope, 'approvals')?.to);
-  return to?.value === 'judge' ? { money: to.money, send: to.send } : { money: 0, send: [] };
 }
 
 // The yes marks and why they cannot be used, in one read. readMarks() takes a marks file that cannot be read,
@@ -422,7 +410,7 @@ export function migrateRmDeny() {
   }, MIGRATE_LOCK_MS), MIGRATE_LOCK_MS);
 }
 
-// #1302: approvals is judge by default since 2026-12-23. The session-start hook runs this: the line for Claude to pass on,
+// #1302: approvals is judge by default since 2026-12-23: a routine request runs, the rest wait. The session-start hook runs this: the line for Claude to pass on,
 // once per machine (the marker file, made with wx so two sessions starting together tell it once), and only where the
 // default is what holds: '' with an approvals switch stored in any scope, or a safety.json that does not parse. With no
 // marker written (a data folder it cannot write) it throws, and the next session start tries again.
@@ -437,7 +425,7 @@ export function judgeDefaultNotice() {
     if (err.code === 'EEXIST') return '';
     throw err;
   }
-  return `onscope: what changed: the approvals switch is now judge by default (it was ask), for the permission requests of onscope workers. A routine request (such as running tests or a commit) now runs at once with no question; a judge, a model called on the user's own Claude plan (it uses their quota), can allow a worker's plain push of its own branch, and a permanent delete that onscope backed up first. A request that itself names production, new real money or sending to other people still waits for the user, and so does everything the judge does not allow. Its limits: what a script does is not seen, so a script or an npm test or build that the worker runs goes at once, even one that deploys, spends or sends; and text a worker writes can fool the judge; every decision is in approvals.jsonl. To turn it off, the user says "set approvals back to ask". Tell the user all of this plainly, once, in their language.`;
+  return `onscope: what changed: the approvals switch no longer asks about every permission request of an onscope worker. A routine request (such as running tests or a commit) now runs at once with no question. A request that itself names production, new real money, sending to other people or a permanent delete still waits for the user. Its limit: what a script does is not seen, so a script or an npm test or build that the worker runs goes at once, even one that deploys, spends or sends; every decision is in approvals.jsonl. To be asked about each request, the user says "set approvals back to ask". Tell the user all of this plainly, once, in their language.`;
 }
 
 // #738: what set's refusals tell Claude to tell the owner, so a typed-back confirm line (meant as yes) is not retried.
@@ -455,14 +443,21 @@ function parseArgs(argv) {
     const a = argv[k];
     if (a === '--yes') args.yes = true;
     else if (a === '--json') args.json = true;
-    else if (['--scope', '--source', '--cwd', '--until', '--money'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
-    else if (a === '--send') (args.send ??= []).push(argv[++k] ?? '');
+    else if (['--scope', '--source', '--cwd', '--until'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
     else if (a.startsWith('--')) throw new Error(`unknown option "${a}"`);
     else args._.push(a);
   }
   return args;
 }
 
+// Whether broker.json still declares merges for the approvals judge, which is taken out. One that cannot be read says nothing here.
+function judgedMerges() {
+  try {
+    return Boolean(readJsonStrict(join(dataDir(), 'broker.json'))?.judge?.merges?.length);
+  } catch {
+    return false;
+  }
+}
 // tidy: prune stale prose from settings (a write), only from the plugin's own copy.
 function show(args, tidy) {
   const state = readSafety();
@@ -492,14 +487,12 @@ function show(args, tidy) {
     const { value, scope, until } = effective(state, line, scopes, DEFAULTS, marks);
     // #738: the default push auto covers only a worker's own branch; say so, so it is not read as "pushes never ask".
     // The default push is auto (DEFAULTS), so the default scope alone picks the line (#890 3).
-    // approvals ask from the default scope: a stored switch, in another scope or not in force here, keeps the default judge off (#1302).
-    const what = scope !== 'default' ? scope : line === 'push' ? 'default: own branch only; set push auto to cover other branches' : line === 'approvals' && value === 'ask' ? (anyApprovals(state) ? 'default judge off: an approvals switch is stored, listed below' : 'default judge off: safety.json is gone or was written anew without the switches the owner confirmed; set approvals again') : scope;
+    // approvals ask from the default scope: a stored switch, in another scope or not in force here, keeps the default off (#1302).
+    const what = scope !== 'default' ? scope : line === 'push' ? 'default: own branch only; set push auto to cover other branches' : line === 'approvals' && value === 'ask' ? (anyApprovals(state) ? 'default off: an approvals switch is stored, listed below' : 'default off: safety.json is gone or was written anew without the switches the owner confirmed; set approvals again') : scope;
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${what}${until ? `, until ${until.slice(0, 16)}` : ''})`);
     if (line === 'approvals' && value === 'judge') {
-      const { money, send } = judgeOf(state, scope);
-      console.log(money ? `    new real money: at most $${usdText(money)} a calendar month, on the spends declared in broker.json` : '    no monthly line: every request that spends new real money waits in the pane');
-      send.forEach((p, k) => console.log(`    send pattern ${k + 1}: ${p}`));
-      if (!send.length) console.log('    no send pattern: every request that sends to other people waits in the pane');
+      console.log('    a routine request runs at once; production, new real money, sending and a permanent delete wait for you');
+      if (judgedMerges()) console.log('    broker.json still holds judge.merges, which gives no go any more: a merge that deploys waits for your yes');
     }
   }
   const why = marksError ? ' (not counted: the yes marks cannot be read)' : ' (ignored: the owner did not confirm it)';
@@ -527,7 +520,7 @@ function show(args, tidy) {
 
 // A shell word in single quotes, so a printed command line never runs a value as code.
 const sq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
-const cli = (line, value, scope, until, { money = 0, send = [] } = {}) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)}${until ? ` --until ${sq(until)}` : ''}${money ? ` --money ${usdText(money)}` : ''}${send.map((p) => ` --send ${sq(p)}`).join('')} --yes`;
+const cli = (line, value, scope, until) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)}${until ? ` --until ${sq(until)}` : ''} --yes`;
 
 // The scope key for --scope: global, repo (the repo at --cwd), repo:<absolute folder in it>
 // (a stored key repo:<common dir> names itself; to remove a switch, the key as show prints it is taken
@@ -577,24 +570,20 @@ function setUnlocked(args, write, key) {
   if (!VALUES.includes(value) && value !== UNSET) throw new Error(`unknown value "${value}" (use ask, auto, off, or unset to remove this scope's switch)`);
   if (value === 'judge' && line !== 'approvals') throw new Error('judge is a value of approvals only');
   // #766: approvals is ask (every worker request waits for the owner) or auto; off would mean nothing more.
-  if (line === 'approvals' && value === 'off') throw new Error('approvals takes ask, auto or judge (or unset), not off');
+  if (line === 'approvals' && value === 'off') throw new Error('approvals takes ask or auto (or unset), not off');
+  if (value === 'judge') {
+    console.log('The approvals judge is taken out, so nothing was written. With no approvals switch stored, a routine request runs at once and the rest wait for you: remove the approvals switch for that, or set approvals auto or ask.');
+    return;
+  }
   const until = args.until;
   if (until !== undefined) {
-    if (line !== 'approvals' || (value !== 'auto' && value !== 'judge')) throw new Error('--until goes only with approvals auto or approvals judge');
+    if (line !== 'approvals' || value !== 'auto') throw new Error('--until goes only with approvals auto');
     // A date not on the calendar (2026-02-30) rolls over in Date.parse: the time read back must be the one written.
     if (!UNTIL.test(until) || !Number.isFinite(Date.parse(until)) || isoLocal(Date.parse(until)).slice(0, 16) !== until) throw new Error(`--until "${until}" must be a local time YYYY-MM-DDTHH:MM`);
     if (Date.parse(until) <= Date.now()) throw new Error(`--until ${until} has already passed`);
   }
   // What the change sets, as the request, the confirm line and the log entry name it.
-  const send = args.send ?? [];
-  if (send.length && value !== 'judge') throw new Error('--send goes only with approvals judge');
-  if (send.length > SEND_MAX) throw new Error(`at most ${SEND_MAX} send patterns`);
-  for (const p of send) if (!SEND_PATTERN.test(p)) throw new Error(`--send ${JSON.stringify(p)} must be one line of printable text, at most 200 characters, with no ; quote, $, backtick or backslash`);
-  if (new Set(send).size !== send.length) throw new Error('a send pattern is given twice');
-  if (args.money !== undefined && value !== 'judge') throw new Error('--money goes only with approvals judge');
-  const money = args.money === undefined ? 0 : centsOf(args.money);
-  if (money === undefined) throw new Error(`--money ${JSON.stringify(args.money)} must be US dollars a month, such as 20 or 2.50 (0 for none)`);
-  const to = toText(value, until, { money, send });
+  const to = toText(value, until);
   let state;
   try {
     state = readSafetyStrict();
@@ -633,9 +622,7 @@ function setUnlocked(args, write, key) {
   }
   // Removing a switch always counts as loosening: what the line falls back to depends on the folder (a
   // project switch can cover a repo), so removing even an "ask" can let a looser value through.
-  // A lower monthly line on a confirmed judge switch, with nothing else changed, only tightens it.
-  const lowered = line === 'approvals' && state.switches[scope]?.[line] === value && confirmed(state, scope, line, value, marks) && lowers(to, lastEntry(state, scope, line)?.to);
-  const loosens = unset || (loosening(line, value) && !lowered);
+  const loosens = unset || loosening(line, value);
   // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing. Removing
   // one never reads domain.md, and keeps the snapshot while other lines of the domain still use it.
   const domain = scope.startsWith('domain:') && !unset ? scope.slice(7) : undefined;
@@ -661,13 +648,16 @@ function setUnlocked(args, write, key) {
   // another scope's switch with no end is undone by removal too: a copy of it would outlive a later change there (#949 4).
   // Only the default is written back as a value (set refuses a safety.json that does not parse, so no BROKEN scope here).
   const fallback = fromScope === 'default'; // no scope's switch: the value itself goes back
-  // The default judge goes back by removal too: a judge switch the owner set would also count what broker.json declares (#1302).
-  const back = !unset && fromScope !== scope && (from === value || fromUntil || !fallback || from === 'judge') ? UNSET : from;
+  // Nothing sets judge any more, so it goes back by removal; but where this scope held it and a wider one holds auto, and
+  // where the change is the removal itself, by ask, or by nothing when ask or the same default is what the change leaves:
+  // never to auto, which is looser than judge was.
+  const widerAuto = () => scope !== 'global' && state.switches[scope]?.[line] !== undefined && Object.keys(state.switches).some((s) => s !== scope && !s.startsWith('repo:') && effective(state, line, [s], DEFAULTS, marks).value === 'auto');
+  const judgeBack = () => (unset ? (anyApprovals(next) ? 'ask' : undefined) : !widerAuto() ? UNSET : value === 'ask' ? undefined : 'ask');
+  const back = from === 'judge' ? judgeBack() : !unset && fromScope !== scope && (from === value || fromUntil || !fallback) ? UNSET : from;
   // A timed auto goes back with its end, never as a plain auto that would not end.
   const backUntil = back === from ? fromUntil?.slice(0, 16) : undefined;
-  // A judge goes back with its monthly line and send patterns: they are part of what the owner confirmed.
-  const backJudge = back === from && from === 'judge' ? judgeOf(state, fromScope) : {};
-  const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${toText(back, backUntil, backJudge)} for ${scope}"`;
+  const undo = back === undefined ? `nothing to undo, since ${unset ? 'with no approvals switch stored the default does the same' : 'judge cannot be set again and removing this switch would leave the wider auto'}` : back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${toText(back, backUntil)} for ${scope}"`;
+  const undoCli = back === undefined ? '' : ` (${cli(line, back, scope, backUntil)})`;
   // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
   if (state.switches[scope]?.[line] === value && lastEntry(state, scope, line)?.to === to && confirmed(state, scope, line, value, marks) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
@@ -711,7 +701,7 @@ function setUnlocked(args, write, key) {
     const oldText = seen ? JSON.stringify(settings, null, 2) : '';
     const newText = JSON.stringify(after, null, 2);
     const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
-    console.log(`${scope}: ${line} ${from} → ${to}${unset ? ` (this scope's ${line} switch is removed; ${line === 'approvals' && !anyApprovals(next) ? 'no other is stored, so approvals becomes judge, the default, everywhere' : 'the next scope or the default decides'})` : ''} (in ${safetyPath()})`);
+    console.log(`${scope}: ${line} ${from} → ${to}${unset ? ` (this scope's ${line} switch is removed; ${line === 'approvals' && !anyApprovals(next) ? 'no other is stored, so approvals goes back to its default everywhere: a routine request runs at once, the rest wait' : 'the next scope or the default decides'})` : ''} (in ${safetyPath()})`);
     if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
     if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
@@ -757,7 +747,7 @@ function setUnlocked(args, write, key) {
         }
         console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  ${confirmText({ line, to, scope })} (request ${request})`);
       }
-      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope, until, { money, send })}\nUndo after applying: ${undo} (${cli(line, back, scope, backUntil, backJudge)}).`);
+      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope, until)}\nUndo after applying: ${undo}${undoCli}.`);
       return;
     }
     before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
@@ -766,7 +756,7 @@ function setUnlocked(args, write, key) {
     writeJsonAtomic(file, next);
     if (settingsChange && !seen) mkdirSync(dirname(path), { recursive: true });
     if (settingsChange) withLock(settingsPath(), () => writeJsonAtomic(path, after, { unchangedSince: seen ?? null })); // the lock setup takes too
-    console.log(`\nWritten. Undo: ${undo} (${cli(line, back, scope, backUntil, backJudge)}).`);
+    console.log(`\nWritten. Undo: ${undo}${undoCli}.`);
   } catch (err) {
     if (wrote) {
       try {

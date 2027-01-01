@@ -903,6 +903,7 @@ function unspentGo(lib, D, worker, no) {
   if (!Number.isFinite(since)) return no('your started in workers.json is not an ISO time, so no go can be dated after it: ask the master, never edit workers.json'), null;
   const go = recs.findLast((r) => r.kind === lib.GO && Date.parse(r.at) >= since);
   if (!go || typeof go.id !== 'string') return no('no go from the master since you started: ask the master for --go'), null;
+  if (go.deploys === lib.JUDGED) return no(`the go ${go.id} is from the approvals judge, which is taken out, so it is no yes: ask the master for a new --go on the owner's yes`), null;
   // #717: the go is spent when the merge is let through, so a merge the remote refused needs a new --go.
   if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return no(`the go ${go.id} was spent on an earlier merge push: ask the master for a new --go`), null;
   // #1327: a hold since the go, or a ship go past its hour.
@@ -915,17 +916,14 @@ const spend = (lib, D, input, worker, go) => lib.record(D, {
   decision: 'allow', by: 'master', via: 'broker', proof: 'go-merge', carried: go.id, session: input.session_id,
 });
 
-// #1277: what holds a go the judge gave (deploys: judged) when it is spent, beyond what holds every go: the switch is still
-// judge here, and goStop's own checks (its age, the exact files or pull request, the default branch as origin has it now).
-// Read before the approvals lock (it asks the remote); the function returned says why the go read under the lock does not
-// carry the merge, or ''. Any other go is ''.
 // #1201: GitHub's own merge goes into the base the PR has now, and its pin is the head alone, so any go that names the PR's base is
-// held to it: one read, on a merge call alone. A push to main (`sent.rev`) names its base itself and reads nothing.
-async function judgedStop(lib, input, worker, D, sent) {
-  const { JUDGED, configOf, goStop } = await import('./judge.mjs');
+// held to it: one read, on a merge call alone. A push to main names its base itself and reads nothing.
+// Read before the approvals lock (it asks the remote); the function returned says why the go read under the lock does not
+// carry the merge, or ''.
+async function baseStop(lib, D, worker, sent) {
   const go = unspentGo(lib, D, worker, () => {});
   let why = '';
-  if (go && go.deploys !== JUDGED && go.pr !== undefined && sent.pr === go.pr && go.into !== undefined && go.github) {
+  if (go && go.pr !== undefined && sent.pr === go.pr && go.into !== undefined && go.github) {
     try {
       const into = await lib.baseNow(go);
       if (into !== go.into) why = `PR #${go.pr} goes into ${into} now, not ${go.into}, which the go ${go.id} is for: ask the master for a new --go`;
@@ -933,12 +931,7 @@ async function judgedStop(lib, input, worker, D, sent) {
       why = `the base of PR #${go.pr} could not be read (${String(err?.message ?? err).split('\n')[0].slice(0, 200)}): run the merge again`;
     }
   }
-  if (go?.deploys === JUDGED) {
-    const a = await approvalsHere(input, worker);
-    // #1302: the default judge gives no go, so it carries none that an earlier switch gave.
-    why = a?.value === 'judge' && a.scope !== 'default' ? goStop(go, { worktree: worker.worktree, sent, merges: () => configOf(judgeCfg(D)).merges, deadline: Date.now() + 20_000 }) : `the approvals switch is no longer judge, or is judge only by default, so the judged go ${go.id} carries no merge: ask the master for a new --go`;
-  }
-  return (now) => (now.id === go?.id ? why : now.deploys !== JUDGED && sent.pr === undefined ? '' : `the go changed to ${now.id} meanwhile: run the merge again`);
+  return (now) => (now.id === go?.id ? why : `the go changed to ${now.id} meanwhile: run the merge again`);
 }
 
 // #995: a GitHub-side merge by a worker (gh pr merge, gh api …/pulls/<n>/merge, raised by the worker settings' ask
@@ -977,7 +970,7 @@ async function goMerge(input, worker, D, why = {}) {
   }
   if (positional.length !== 1 || (api && !/^\/?repos\/[\w.-]+\/[\w.-]+\/pulls\/\d+\/merge$/.test(positional[0]))) return no(api ? 'a go merge names the endpoint once, as repos/<owner>/<repo>/pulls/<n>/merge: it is no go merge, and no press in the pane runs it' : 'a go merge names one PR: it is no go merge, and no press in the pane runs it');
   const named = (re) => opts.filter(([n]) => re.test(n));
-  // gh takes the last of several, so a judged go checked against the first would merge in another repo.
+  // gh takes the last of several, so a go checked against the first would merge in another repo.
   if (named(/^(?:-R|--repo)$/).length > 1) return no('the merge names more than one repo: it is no go merge, and no press in the pane runs it');
   // The merge endpoint takes PUT alone, named once: gh sends POST without -X, which the endpoint refuses (a 404), and
   // a go spent on that call would be lost.
@@ -996,12 +989,12 @@ async function goMerge(input, worker, D, why = {}) {
     // The PR the call names, by number or by its address; a branch name tells none (NaN), so a go for a PR does not carry it.
     const at = (api ? /^\/?repos\/([\w.-]+\/[\w.-]+)\/pulls\/(\d+)\/merge$/ : /^(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/)?(\d+)$/).exec(positional[0]);
     const sent = { pr: Number(at?.[2]), repo: at?.[1] ?? named(/^(?:-R|--repo)$/)[0]?.[1]?.replace(/^(?:https:\/\/)?github\.com\//, '').replace(/\.git$/, '') }; // as gh reads it: [HOST/]OWNER/REPO or its URL
-    const stop = await judgedStop(lib, input, worker, D, sent);
+    const stop = await baseStop(lib, D, worker, sent);
     return withLock(join(D, lib.APPROVALS_FILE), () => {
       const go = unspentGo(lib, D, worker, no);
       if (!go) return false;
-      const judgedNo = stop(go);
-      if (judgedNo) return no(judgedNo);
+      const moved = stop(go);
+      if (moved) return no(moved);
       // #1201: two PRs can stand at one head, so the pin alone does not say which one the go is for. An older go names no PR.
       if (go.pr !== undefined && (sent.pr !== go.pr || (sent.repo && go.github && sent.repo.toLowerCase() !== go.github.toLowerCase()))) return no(`the go ${go.id} is for PR #${go.pr}${go.github ? ` of ${go.github}` : ''}: name that PR by its number, or ask the master for a go for this one`);
       if (go.head !== pinned[0]) return no(`the go ${go.id} is for ${String(go.head ?? 'no head').slice(0, 12)}, not ${pinned[0].slice(0, 12)}: ask the master for a go at the PR's head`);
@@ -1126,12 +1119,9 @@ async function goPush(input, worker, D, why = {}) {
   }
   try {
     const { withLock } = await import('./lib/lock.mjs');
-    const stop = await judgedStop(lib, input, worker, D, { rev: `refs/heads/${branch}` });
     return withLock(join(D, lib.APPROVALS_FILE), () => {
       const go = unspentGo(lib, D, worker, no);
       if (!go) return false;
-      const judgedNo = stop(go);
-      if (judgedNo) return no(judgedNo);
       if (named(go) && named(go) !== branch) return no(`the go ${go.id} is for branch ${named(go)}, not ${branch}: push that branch, or ask the master for a go naming ${branch}`);
       // #1322: a go says the base it merges into, and `push: false` where main is not GitHub's default branch, so its line
       // names no push; one from before that has no such field. The tip is not compared: a squash or rebase after the go
@@ -1300,12 +1290,13 @@ const allowLine = (lib, input, worker, fields) => ({
 
 // #766: true when the approvals switch is auto (confirmed by the owner, not ended) at the worker's folder, the request
 // hits no gate, and its allow was recorded. Any failure reads as false: the request waits for the owner.
-// docs/judge.md: approvals judge allows the same routine shapes the same way; what it adds is judged() below.
+// The value judge, the default (#1302), allows the same but a call that names a deploy or a spend the owner declared, and
+// nothing while that declaration is not valid (lib/declared.mjs).
 async function approvalsAuto(input, worker, D) {
   try {
     const a = await approvalsHere(input, worker);
     if (!a || a.gate || (a.value !== 'auto' && a.value !== 'judge')) return false;
-    if (a.value === 'judge' && (await ofDeclared(input, D))) return false; // judged() checks it or leaves it waiting
+    if (a.value === 'judge' && (await ofDeclared(input, D))) return false;
     await recordAllow(input, worker, D, { by: 'switch', proof: 'approvals-auto' });
     return true;
   } catch (err) {
@@ -1313,19 +1304,16 @@ async function approvalsAuto(input, worker, D) {
     return false;
   }
 }
-// broker.json for the judge: undefined with no file, a throw when it is there and does not parse to an object, since what it
+// broker.json: undefined with no file, a throw when it is there and does not parse to an object, since what it
 // declares is not known.
-function judgeCfg(D) {
+function brokerCfg(D) {
   const cfg = readJson(join(D, 'broker.json'));
   if (cfg !== undefined && (!cfg || typeof cfg !== 'object' || Array.isArray(cfg))) throw new Error('broker.json must be an object');
   return cfg;
 }
-// Whether the call is a deploy or a spend the owner declared (broker.json judge), or names a script of one (namesDeclared).
-// A judge part that is not valid throws too.
 async function ofDeclared(input, D) {
-  const { configOf, namesDeclared } = await import('./judge.mjs');
-  const { deploys, spends } = configOf(judgeCfg(D));
-  return namesDeclared(input, [...deploys, ...spends]);
+  const { declaredOf, namesDeclared } = await import('./lib/declared.mjs');
+  return namesDeclared(input, declaredOf(brokerCfg(D)));
 }
 // The approvals switch in force at the worker's worktree (#1302: judge, scope "default", with none stored) and the gate
 // the request hits there, or undefined when it is ask or the worker has no worktree.
@@ -1338,105 +1326,6 @@ async function approvalsHere(input, worker) {
   if (value === 'ask') return undefined;
   const { gateOf } = await import('./gate.mjs');
   return { state, gate: gateOf({ ...input, root: worker.worktree }), value, scope };
-}
-
-const WRAPPER = 'the gh wrapper changed while the judge was asked';
-// docs/judge.md: true when the approvals switch is judge at the worker's folder and the judge (a model on another call,
-// and a second one for production, a permanent delete and sending) allowed this request by the owner's gate table,
-// its allow recorded first (by judge, proof approvals-judge). A deny and every failure are recorded as a deny (by
-// judge, fallback pane) and read as false: the request waits in the pane, or for the morning, as it does today.
-// `asks`: why the push checks left a push line to the owner. `deadline`: epoch ms the evidence's reads and both calls
-// must end by (counted from the request's arrival, so the git reads of the evidence come out of the same time).
-// `call`: the request as it came; `input`: the same with the owner's declared gh wrapper read as gh (#1253, unwrapped).
-async function judged(call, worker, D, { held, asks, deadline }) {
-  try {
-    if (held) return false; // a merge call runs only on the master's go: the judge never sees it
-    let input = call;
-    const a = await approvalsHere(call, worker);
-    if (!a || a.value !== 'judge') return false;
-    a.gate ||= (await ofDeclared(input, D)) && 'a deploy or a spend the owner declared';
-    if (!a.gate) return false;
-    const lib = await import('./judge.mjs');
-    // The one push the judge is shown, as a routine request: the plain push of the worker's own branch that passes
-    // every check ownPush makes of one (ownLease), in a session whose permission mode left it waiting. Any other push
-    // (another branch, a delete, a force, a refused config) is a stop.
-    const ownPush = () => Boolean(ownLease({ ...input, permission_mode: 'bypassPermissions' }, worker, PUSH));
-    const config = lib.configOf(judgeCfg(D));
-    input = lib.unwrapped(call, config.ghWrapper);
-    if (input !== call) a.gate = `sending to other people, through the gh wrapper the owner declared and pinned (${config.ghWrapper.path})`;
-    const seen = lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys: config.deploys, spends: config.spends });
-    // #1302: a declaration counts only under a judge switch the owner set, never under the default one.
-    if (a.scope === 'default' && (seen.deploy || seen.spend)) seen.stop = 'a declared deploy or spend needs an approvals judge switch the owner set, and this one is the default';
-    if (seen.stop) {
-      process.stderr.write(`onscope broker: the judge was not asked (${seen.stop})\n`);
-      return false;
-    }
-    const approve = await import('../skills/master/scripts/lib/approve.mjs');
-    const { withLock } = await import('./lib/lock.mjs');
-    const { defaults, effective, judgeOf, readSafety, scopesFor } = await import('./safety.mjs');
-    const { send, money: limit } = judgeOf(a.state, a.scope);
-    // The switch as the owner confirmed it: its value, scope, end, monthly line and send patterns.
-    const switchOf = (state) => {
-      const e = effective(state, 'approvals', scopesFor(worker.worktree, {}, state), defaults());
-      return JSON.stringify([e.value, e.scope, e.until ?? null, judgeOf(state, e.scope)]);
-    };
-    const before = switchOf(a.state);
-    const file = join(D, approve.APPROVALS_FILE);
-    const money = { file, limit };
-    const line = (fields) => approve.record(D, allowLine(approve, call, worker, { by: 'judge', ...fields }));
-    const denied = (fields) => {
-      try {
-        withLock(file, () => line({ decision: 'deny', ...fields, fallback: 'pane' }));
-      } catch (err) {
-        process.stderr.write(`onscope broker: the judge's deny was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
-      }
-      return false;
-    };
-    // What production and a delete need is checked by code: one missing is a deny that names it, and no model is asked.
-    const proof = lib.prove(seen, worker.worktree, deadline, money);
-    if (proof?.missing) return denied({ row: proof.row, reason: proof.missing });
-    const ev = lib.evidence({ input, worker, gate: a.gate, asks, send, history: lib.historyOf(file, worker.name), proof, deadline });
-    // With a proof, a part of the time is kept for secure() after the calls.
-    const left = deadline - Date.now();
-    const { decision, ...said } = lib.judge({ ev, rows: seen.rows, send, verified: proof?.row, config, deadline: proof ? deadline - Math.min(15_000, Math.ceil(left / 4)) : deadline });
-    if (decision === 'allow') {
-      // The deploy's or the spend's facts again, by broker.json as it is now, or the delete's backup.
-      const { deploys, spends } = proof ? lib.configOf(judgeCfg(D)) : {};
-      // #1253: the wrapper by broker.json as it is now, its files hashed again right before the allow.
-      const wrapped = () => input === call || lib.unwrapped(call, lib.configOf(judgeCfg(D)).ghWrapper) !== call;
-      const now = proof && lib.admit(input, { held, worktree: worker.worktree, ownPush, hosts: config.hosts, deploys, spends });
-      if (!wrapped()) return denied({ row: said.row, model: said.model, reason: WRAPPER });
-      const { missing, backup } = proof && now.stop ? { missing: now.stop } : lib.secure({ proof, now, worktree: worker.worktree, deadline, dir: join(D, 'backups'), worker: worker.name, command: input.tool_input?.command, money });
-      if (missing) return denied({ row: said.row, model: said.model, reason: missing });
-      // The calls took time (up to half the pane's wait): the allow counts only when the switch read again now, under
-      // the approvals lock, is still the judge switch the request arrived under (same scope, end, monthly line and send patterns).
-      // A spend is counted in the same step: its line holds its cents, and no other spend is recorded in between.
-      // A throw here leaves the request waiting.
-      const still = withLock(file, () => {
-        const same = switchOf(readSafety()) === before;
-        const at = Date.now();
-        if (!wrapped()) {
-          line({ decision: 'deny', row: said.row, model: said.model, reason: WRAPPER, fallback: 'pane' });
-          return false;
-        }
-        let spend;
-        try {
-          spend = same && now?.spend && lib.recordSpend(now, money, at);
-        } catch (err) {
-          line({ decision: 'deny', row: said.row, model: said.model, reason: String(err.message), fallback: 'pane' });
-          return false;
-        }
-        line(same ? { proof: 'approvals-judge', ...said, ...(backup && { backup }), ...(spend && { at: new Date(at).toISOString(), spend }) } : { decision: 'deny', row: said.row, model: said.model, error: 'the approvals switch changed while the judge was asked', fallback: 'pane' });
-        return same;
-      });
-      if (backup) lib.tidyBackups(join(D, 'backups'), deadline); // a backup whose allow was not recorded stays, as any other
-      return still;
-    }
-    return denied(said);
-  } catch (err) {
-    process.stderr.write(`onscope broker: the approvals judge did not apply (${String(err?.message ?? err).split('\n')[0]})\n`);
-    return false;
-  }
 }
 
 // A worker's start (workers.json started), epoch ms; NaN when missing or malformed, which offers and closes nothing.
@@ -1548,9 +1437,9 @@ async function quietYes(input, worker, D, { key, ref }) {
 // words as they are when none is declared or broker.json cannot be read.
 async function asGh(D) {
   try {
-    if (!judgeCfg(D)?.judge?.ghWrapper) return (words) => words;
-    const { configOf, ghWords } = await import('./judge.mjs');
-    const { ghWrapper } = configOf(judgeCfg(D));
+    if (!brokerCfg(D)?.judge?.ghWrapper) return (words) => words;
+    const { declaredOf, ghWords } = await import('./lib/declared.mjs');
+    const { ghWrapper } = declaredOf(brokerCfg(D));
     return (words) => ghWords(words, ghWrapper);
   } catch {
     return (words) => words;
@@ -1609,7 +1498,7 @@ async function serve(input, worker, D) {
   const call1181 = !why.text && !held ? await heldRef(input) : undefined;
   const ref = call1181?.ref;
   if (call1181 && (await quietYes(input, worker, D, call1181))) answer('allow');
-  // #1201: a line that waits only because it is not split needs no yes: told at once, never judged or queued.
+  // #1201: a line that waits only because it is not split needs no yes: told at once, never queued.
   if (!held && (!why.text || why.by === 'line')) {
     const alone = await splitPush(input, worker);
     if (alone && (await needsNobody(input, worker))) answer('deny', `This call did not run, and the owner was not asked. ${splitText(alone)}`);
@@ -1620,14 +1509,6 @@ async function serve(input, worker, D) {
   const pollMs = Number(cfg.pollMs ?? 200);
   if (!(timeoutSeconds > 0 && timeoutSeconds <= 600)) throw new Error('broker.json timeoutSeconds must be above 0 and at most 600');
   if (!(pollMs >= 10 && pollMs <= 5000)) throw new Error('broker.json pollMs must be 10 to 5000');
-  // docs/judge.md: the owner's approvals judge switch. After every allow path above, before quiet hours and the pane.
-  // Its calls take at most half of the pane's wait, and that time comes out of the wait below: the hook's own limit
-  // (610 s) starts when the request arrives, so the pane's wait ends when it would have ended with no judge.
-  const judgeFrom = Date.now();
-  if (await judged(input, worker, D, { held, asks: why.text, deadline: judgeFrom + Math.floor(timeoutSeconds * 500) })) answer('allow');
-  const judgeMs = Date.now() - judgeFrom;
-  // The pane's wait that is left, as the answers and the missed-call record say it.
-  const waitSeconds = Math.max(0, timeoutSeconds - Math.floor(judgeMs / 1000));
   // Owner 2026-12-11: inside quiet hours a request that would wait for the owner is answered at once and queued for the
   // morning, never a timeout. After every allow path above (re-offer, own push, go, grant, approvals auto), so those
   // behave as today; it allows nothing.
@@ -1673,7 +1554,7 @@ async function serve(input, worker, D) {
   // Killed by the hook timeout or a session end: remove the request and print nothing.
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => (cleanup(), process.exit(1)));
 
-  const expires = now + timeoutSeconds * 1000 - judgeMs;
+  const expires = now + timeoutSeconds * 1000;
   // #1255: the reason the pane and --pending show when no push rule gave one (it changes no answer).
   const outside = refused.joined ? undefined : outsideWhy(input, worker);
   const reason = refused.joined ? { pushAsks: refused.joined, asksBy: 'line' } : outside ? { asks: outside } : {};
@@ -1700,12 +1581,12 @@ async function serve(input, worker, D) {
     if (Date.now() >= expires) {
       // #823: the owner sees it on the next prompt in the master chat; a write that fails never holds up the deny.
       try {
-        recordMissed(D, { at: new Date().toISOString(), worker: worker.name, id, what: requestLine(request), why: `no answer within ${waitSeconds} s`, ...missedCall(request), ...(held && { input: undefined }) }); // #1445: held, no allow could run it, so its row offers none
+        recordMissed(D, { at: new Date().toISOString(), worker: worker.name, id, what: requestLine(request), why: `no answer within ${timeoutSeconds} s`, ...missedCall(request), ...(held && { input: undefined }) }); // #1445: held, no allow could run it, so its row offers none
       } catch (err) {
         process.stderr.write(`onscope broker: the missed call was not recorded (${err.message})\n`);
       }
       const lead = why.text ? '' : reason.asks ? `${reason.asks}. ` : reason.pushAsks ? `${asksLead('line')}: ${reason.pushAsks}. ` : '';
-      answer('deny', split ? unansweredSplit(waitSeconds, split) : `${lead}${unansweredBy(waitSeconds, why.text, why.by, asksLead)}${!why.text && held.startsWith('a push') ? SCRATCH : ''}`);
+      answer('deny', split ? unansweredSplit(timeoutSeconds, split) : `${lead}${unansweredBy(timeoutSeconds, why.text, why.by, asksLead)}${!why.text && held.startsWith('a push') ? SCRATCH : ''}`);
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }

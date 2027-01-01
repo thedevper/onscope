@@ -224,7 +224,7 @@ const cmds = {
     for (const p of waiting) console.log(`An earlier prune took nodes out of the map that did not reach the Trash: ${p}`);
     if (!found.length && !existsSync(state) && !waiting.length) return;
     if (!o.yes) return console.log('Nothing was moved. Run it again with --yes to move them to the Trash.');
-    const { toTrash } = await import('../../../scripts/lib/judge-backup.mjs');
+    const { toTrash } = await import('../../../scripts/lib/trash.mjs');
     // One folder goes to the Trash, laid out as the data folder is, so putting it back is one copy.
     const out = join(dataDir(), `onscope-scan-nodes-${Date.now()}`);
     const failed = [];

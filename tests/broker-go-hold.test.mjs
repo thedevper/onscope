@@ -152,6 +152,17 @@ test('AC8.12 #1132: the master\'s go still lets the merge through, without a pre
   assert.deepEqual(await outcome(t, 'git push origin fix/demo:main'), { allow: true });
 });
 
+const judgedGo = () => setup({ approvals: [goRec({ deploys: 'judged' })] });
+test('a go the approvals judge gave before it was taken out lets no gh merge through, even on a press', async () => {
+  const r = await outcome(judgedGo(), `gh pr merge 7 --squash --match-head-commit ${HEAD}`, { press: 'allow' });
+  assert.equal(r.allow, undefined);
+  assert.match(r.deny, /^gh pr merge is a merge, and a merge runs only on the master's recorded go/);
+});
+test('a go the approvals judge gave before it was taken out lets no merge push through, and says so', async () => {
+  const r = await outcome(judgedGo(), 'git push origin fix/demo:main');
+  assert.match(r.queued?.pushAsks ?? '', /^the go g-1 is from the approvals judge, which is taken out/);
+});
+
 test('AC8.13 #1134: a branch the worker made since it started is its own for plain, lease and go pushes', async () => {
   const s = setup();
   git(s.wt, ['switch', '-q', '-c', 'docs/trial']);

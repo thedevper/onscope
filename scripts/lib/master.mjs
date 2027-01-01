@@ -160,7 +160,7 @@ export const MAP_UNASKED_BARE = ['domains'];
 // The ASKED option that rides behind an unasked first one in `argv` (the words after the script; `o` its values), or ''.
 export const ridesUnasked = (argv, o) => ([...UNASKED, ...UNASKED_BARE].includes(/^--([a-z-]+)/.exec(argv[0] ?? '')?.[1]) && ASKED.find((k) => o[k] !== undefined)) || '';
 // What a worker runs on its own name, so its own session may: the rest are its session's (or the master's) to run.
-export const WORKER_OWN = ['report', 'inbox', 'approved', 'missed-done', 'after-merge'];
+export const WORKER_OWN = ['report', 'inbox', 'approved', 'missed-done'];
 // The worker names command line `o` (parseArgs values) acts on, each with its option.
 export const namedWorkers = (o) => Object.entries(o).filter(([k, v]) => typeof v === 'string' && !WORKER_READS.includes(k) && !WORKER_TEXTS.includes(k)).map(([opt, name]) => ({ opt, name }));
 // Why a push or kill grant is refused here, or '': it is proved in the one master's transcript (D/master-session.json),

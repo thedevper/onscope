@@ -22,7 +22,7 @@ import { OWN_BRANCH } from '../../../../scripts/harness/agy-policy.mjs';
 import { SANDBOX_EXEC } from '../../../../scripts/harness/agy-sandbox.mjs';
 import { configRefusal } from '../../../../scripts/harness/git-config.mjs';
 import { boxOf, send } from '../../../../scripts/lib/inbox.mjs';
-import { ownerFiles } from '../../../../scripts/lib/judge-merges.mjs';
+import { ownerFiles } from '../../../../scripts/lib/merge-facts.mjs';
 import { dataDir, real, under } from '../../../../scripts/lib/paths.mjs';
 import { parseStarts, psStartArgv, sameStart } from '../../../../scripts/lib/proc.mjs';
 import { alive } from '../../../../scripts/lib/sessions.mjs';

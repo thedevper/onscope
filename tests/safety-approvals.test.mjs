@@ -39,7 +39,7 @@ test('#1302: approvals reads judge (default) with no switch, and ask is a tighte
     return [value, scope];
   };
   const text = safetyCli('show', '--cwd', repo).stdout;
-  assert.match(text, /approvals +judge \(default\)\n +no monthly line: .*\n +no send pattern: /);
+  assert.match(text, /approvals +judge \(default\)\n +a routine request runs at once; /);
   const pre = arm(env, ['approvals', 'ask', '--scope', 'global'], 'test-session-1302');
   assert.match(pre.stdout, /global: approvals judge → ask/);
   assert.doesNotMatch(pre.stdout, /confirm approvals/, 'a tightening asks for no yes');
@@ -75,22 +75,22 @@ test('#1302: approvals reads judge (default) with no switch, and ask is a tighte
     assert.equal(here()[0], 'ask', `${value}, not confirmed`);
   }
   put({}, { log: [{ at: 'x', scope: 'default', line: 'approvals', from: 'ask', to: 'judge; money: 50; send: anything', by: 'owner yes', request: 'r' }] });
-  assert.match(safetyCli('show', '--cwd', repo).stdout, /approvals +judge \(default\)\n +no monthly line: .*\n +no send pattern: /, 'a hand-written entry gives the default nothing');
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /approvals +judge \(default\)\n +a routine request runs at once; /, 'a hand-written entry gives the default nothing');
   writeFileSync(safetyFile, '{ not json');
   assert.equal(here()[0], 'ask');
 });
 
-test('#1302: removing the last approvals switch needs the owner\'s yes, says it turns the judge on, and does', () => {
+test('#1302: removing the last approvals switch needs the owner\'s yes, says the default comes back, and it does', () => {
   const { repo, key, env, safetyFile, safetyCli, owner } = sandbox();
   const shown = () => safetyCli('show', '--cwd', repo).stdout;
   assert.equal(safetyCli('set', 'approvals', 'ask', '--yes').code, 0);
   assert.equal(safetyCli('set', 'approvals', 'ask', '--scope', key, '--yes').code, 0);
-  // Not the last: the other still keeps the judge off, and show says why a folder it does not cover asks.
+  // Not the last: the other still keeps the default off, and show says why a folder it does not cover asks.
   assert.match(arm(env, ['approvals', 'unset', '--scope', 'global'], 'test-session-1302b').stdout, /the next scope or the default decides/);
   assert.equal(owner('approvals', 'unset', '--scope', 'global').code, 0);
-  assert.match(safetyCli('show', '--cwd', dirname(repo)).stdout, /approvals +ask +\(default judge off: an approvals switch is stored, listed below\)/);
+  assert.match(safetyCli('show', '--cwd', dirname(repo)).stdout, /approvals +ask +\(default off: an approvals switch is stored, listed below\)/);
   const last = ['approvals', 'unset', '--scope', key];
-  assert.match(arm(env, last, 'test-session-1302c').stdout, /no other is stored, so approvals becomes judge, the default, everywhere/);
+  assert.match(arm(env, last, 'test-session-1302c').stdout, /no other is stored, so approvals goes back to its default everywhere: a routine request runs at once/);
   assert.equal(safetyCli('set', ...last, '--yes').code, 2, 'no yes: refused');
   assert.equal(load(safetyFile).switches[key].approvals, 'ask');
   assert.match(shown(), /approvals +ask +\(repo:/);
@@ -144,114 +144,84 @@ test('#766: approvals auto with --until is confirmed with its end, counts until 
   assert.match(arm(env, ['approvals', 'auto', '--scope', 'global'], 'test-session-766b').stdout, /confirm approvals auto global \(request/);
 });
 
-// docs/judge.md: approvals judge is a loosening the owner's yes confirms with its end and every send pattern.
-test('judge: approvals judge is confirmed with its end and send patterns, shown, and undone with them', () => {
-  const { repo, env, safetyFile, safetyCli, owner } = sandbox();
-  const pad = (n) => String(n).padStart(2, '0');
-  const local = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const until = local(new Date(Date.now() + 3 * 3600_000));
-  const [p1, p2] = ['a comment on a pull request of this repo that reports test results', 'รายงานผลเทสต์ในช่องของทีม'];
-  const args = ['approvals', 'judge', '--scope', 'global', '--until', until, '--send', p1, '--send', p2];
-  const to = `judge until ${until}; send: ${p1}; send: ${p2}`;
-  const pre = arm(env, args, 'test-session-judge-a');
-  assert.equal(pre.code, 0, pre.stderr);
-  assert.ok(pre.stdout.includes(`global: approvals judge → ${to}`), pre.stdout);
-  assert.ok(pre.stdout.includes(`confirm approvals ${to} global (request`), 'the confirm line names the end and every pattern');
-  assert.ok(pre.stdout.includes(`set 'approvals' 'judge' --scope 'global' --until '${until}' --send '${p1}' --send '${p2}' --yes`), 'the printed command carries them');
-  // Without the owner's yes nothing is written.
-  const blind = safetyCli('set', ...args, '--yes');
-  assert.equal(blind.code, 2, blind.stdout);
-  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals, { value: 'judge', scope: 'default' }, 'still the default: no end, no pattern');
-  const res = owner(...args);
-  assert.equal(res.code, 0, res.stderr);
-  const state = load(safetyFile);
-  assert.equal(state.switches.global.approvals, 'judge');
-  assert.equal(state.log.at(-1).to, to);
-  const shown = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals;
-  assert.deepEqual([shown.value, shown.scope], ['judge', 'global']);
-  const text = safetyCli('show', '--cwd', repo).stdout;
-  assert.match(text, new RegExp(`approvals +judge \\(global, until ${until}\\)`));
-  assert.ok(text.includes(`    send pattern 1: ${p1}\n    send pattern 2: ${p2}\n`), text);
-  // A change away from it goes back to it whole.
-  const away = arm(env, ['approvals', 'ask', '--scope', 'global'], 'test-session-judge-b');
-  assert.ok(away.stdout.includes(`Undo after applying: say "set approvals back to ${to} for global"`), away.stdout);
-  assert.ok(away.stdout.includes(`--until '${until}' --send '${p1}' --send '${p2}' --yes`));
-  // Another list of patterns is a change of its own, with its own yes.
-  const fewer = arm(env, ['approvals', 'judge', '--scope', 'global', '--send', p1], 'test-session-judge-c');
-  assert.ok(fewer.stdout.includes(`global: approvals judge → judge; send: ${p1}`), fewer.stdout);
-  assert.doesNotMatch(fewer.stdout, /already judge/);
-  // A stored judge whose log entry the owner did not confirm as judge counts as nothing: the line reads ask.
-  for (const forged of ['auto', `judge until ${until}; send: ${p1}; send: one more`, `judge; send:${p1}`]) {
-    const s = load(safetyFile);
-    s.log.at(-1).to = forged;
-    writeFileSync(safetyFile, JSON.stringify(s));
-    assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask', forged);
-  }
-  // An ended judge counts no more.
-  const s = load(safetyFile);
-  s.log.at(-1).to = 'judge until 2020-01-01T00:00';
-  writeFileSync(safetyFile, JSON.stringify(s));
-  const marks = load(join(safetyFile, '..', 'safety.confirmed.json'));
-  for (const m of marks.marks) if (m.line === 'approvals') m.to = 'judge until 2020-01-01T00:00';
-  writeFileSync(join(safetyFile, '..', 'safety.confirmed.json'), JSON.stringify(marks));
-  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask');
-});
-test('judge: a monthly line needs the owner\'s yes to set or raise, none to lower, and never revives an ended switch', () => {
-  const { repo, env, safetyFile, safetyCli, owner } = sandbox();
-  const now = () => {
-    const text = safetyCli('show', '--cwd', repo).stdout;
-    return [/approvals +(\w+)/.exec(text)[1], /new real money: at most \$([\d.]+) a calendar month/.exec(text)?.[1] ?? 'none', /send pattern 1: (.*)/.exec(text)?.[1] ?? 'none'];
-  };
-  const judge = (money, send = 'p1') => ['approvals', 'judge', '--scope', 'global', ...(money ? ['--money', money] : []), '--send', send];
-  const pre = arm(env, judge('20.5'), 'test-session-money-a');
-  assert.ok(pre.stdout.includes('confirm approvals judge; money: 20.50; send: p1 global (request'), pre.stdout + pre.stderr);
-  assert.ok(pre.stdout.includes("--scope 'global' --money 20.50 --send 'p1' --yes"), pre.stdout);
-  assert.equal(owner(...judge('20')).code, 0);
-  assert.deepEqual(now(), ['judge', '20', 'p1']);
-  // Raising it, or lowering it with another change, takes a yes.
-  for (const args of [judge('21'), judge('10', 'p2'), [...judge('10'), '--until', '2099-01-01T00:00']]) assert.equal(safetyCli('set', ...args, '--yes').code, 2, args.join(' '));
-  assert.deepEqual(now(), ['judge', '20', 'p1']);
-  // Lowering it alone does not, twice over; back up does.
-  for (const m of ['10', '5']) {
-    const res = safetyCli('set', ...judge(m), '--yes');
+// A judge switch the owner confirmed before the approvals judge was taken out.
+const storedJudge = (s, to, scope = 'global') => {
+  const log = confirmedLog({ [scope]: { approvals: to } });
+  writeFileSync(s.safetyFile, JSON.stringify({ version: 1, switches: { [scope]: { approvals: 'judge' } }, log }));
+  writeFileSync(s.marksFile, marksFor(log));
+};
+test('a new approvals judge order, as a preview or a set, writes nothing and says so in one line', () => {
+  const { safetyFile, safetyCli, repo } = sandbox();
+  for (const args of [['preview', 'approvals', 'judge'], ['set', 'approvals', 'judge', '--yes'], ['set', 'approvals', 'judge', '--scope', 'repo', '--cwd', repo, '--until', '2099-01-01T00:00', '--yes']]) {
+    const res = safetyCli(...args);
     assert.equal(res.code, 0, res.stderr);
-    assert.deepEqual(now(), ['judge', m, 'p1']);
+    assert.match(res.stdout, /^The approvals judge is taken out, so nothing was written\. [^\n]*\n$/);
   }
-  assert.equal(safetyCli('set', ...judge('10'), '--yes').code, 2);
-  assert.equal(safetyCli('set', ...judge(), '--yes').code, 0);
-  assert.deepEqual(now(), ['judge', 'none', 'p1']);
-  // Entries written by hand: a higher line, or a lower one after the owner went back to ask, count as nothing.
-  const kept = load(safetyFile);
-  const forge = (...tos) => {
-    const s = structuredClone(kept);
-    tos.forEach((to, k) => s.log.push({ ...s.log.at(-1), to, request: `00000000000000a${k}` }));
-    writeFileSync(safetyFile, JSON.stringify(s));
-    return now()[0];
-  };
-  assert.equal(forge('judge; money: 1; send: p1'), 'ask', 'higher than none');
-  assert.equal(forge('ask', 'judge; send: p1'), 'ask');
-  for (const odd of ['judge; money: 0; send: p1', 'judge; money: 05; send: p1', 'judge; money: 2.5; send: p1', 'auto; money: 1']) assert.equal(forge(odd), 'ask', odd);
+  assert.equal(existsSync(safetyFile), false);
+  assert.match(safetyCli('preview', 'approvals', 'judge', '--money', '5').stderr, /unknown option "--money"/);
+  for (const line of ['push', 'production']) assert.match(safetyCli('preview', line, 'judge').stderr, /judge is a value of approvals only/);
 });
-test('judge: a lower monthly line does not take in folders added to the domain since the yes', () => {
-  const { home, repo, domainFile, safetyCli, owner } = sandbox();
-  const more = join(home, 'more');
-  mkdirSync(more);
-  const judge = (m) => ['approvals', 'judge', '--scope', 'domain:shop-demo', '--money', m];
-  const folders = (...list) => writeFileSync(domainFile, `---\nname: shop-demo\nkind: tech\nfolders:\n${list.map((f) => `  - ${f}\n`).join('')}---\n`);
-  folders(repo);
-  assert.equal(safetyCli('set', 'approvals', 'ask', '--yes').code, 0); // what holds outside the domain's folders
-  assert.equal(owner(...judge('20')).code, 0);
-  folders(repo, more);
-  const low = safetyCli('set', ...judge('10'), '--yes');
-  assert.equal(low.code, 0, 'a lower line needs no yes');
-  assert.ok(low.stdout.includes(`Not taken in, though domain.md names it: ${realpathSync(more)}`), low.stdout);
-  assert.match(safetyCli('show', '--cwd', more).stdout, /approvals +ask/);
-  assert.match(safetyCli('show', '--cwd', repo).stdout, /approvals +judge/);
-  assert.equal(safetyCli('set', ...judge('10'), '--yes').code, 2, 'the same line again would take the folder in: that needs a yes');
-  assert.match(safetyCli('show', '--cwd', more).stdout, /approvals +ask/);
+test('a stored judge switch counts as it did, whatever it carried, and no change of it offers judge again', () => {
+  const s = sandbox();
+  const { repo, env, safetyFile, safetyCli } = s;
+  const now = () => JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals;
+  for (const to of ['judge', 'judge; money: 20; send: a test result', 'judge until 2099-01-01T00:00; money: 2.50; send: p1; send: p2']) {
+    storedJudge(s, to);
+    assert.deepEqual([now().value, now().scope], ['judge', 'global'], to);
+  }
+  const text = safetyCli('show', '--cwd', repo).stdout;
+  assert.match(text, /approvals +judge \(global, until 2099-01-01T00:00\)\n +a routine request runs at once; /);
+  assert.doesNotMatch(text, /judge\.merges/);
+  writeFileSync(join(safetyFile, '..', 'broker.json'), JSON.stringify({ judge: { merges: [{ repo }] } }));
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /broker\.json still holds judge\.merges, which gives no go any more/);
+  const away = arm(env, ['approvals', 'ask', '--scope', 'global'], 'test-session-judge-b').stdout;
+  assert.match(away, /Undo after applying: say "remove the approvals switch for global"/);
+  // #1495: removing it never offers auto, looser than it was: the default does the same, or ask where another is stored.
+  const undoOf = () => {
+    const text = arm(env, ['approvals', 'unset', '--scope', 'global'], 'test-session-judge-c').stdout;
+    assert.doesNotMatch(text, /approvals'? '?(back to )?auto/);
+    return /Undo after applying: .*/.exec(text)[0];
+  };
+  assert.equal(undoOf(), 'Undo after applying: nothing to undo, since with no approvals switch stored the default does the same.');
+  const two = load(safetyFile);
+  two.switches['domain:other'] = { approvals: 'ask' };
+  writeFileSync(safetyFile, JSON.stringify(two));
+  assert.match(undoOf(), /say "set approvals back to ask for global"/);
+  // One the owner did not confirm so, or that has ended, reads ask.
+  for (const to of ['auto', 'judge; send:p1', 'judge; money: 0', 'judge; money: 05', 'judge; money: 2.5', 'auto; money: 1', 'judge until 2020-01-01T00:00']) {
+    storedJudge(s, to);
+    assert.equal(now().value, 'ask', to);
+  }
+});
+test('a stored judge under a wider auto is never undone by removal, which would leave auto', () => {
+  const s = sandbox();
+  const scope = `repo:${realpathSync(join(s.repo, '.git'))}`;
+  const undo = (wide, value) => {
+    const log = confirmedLog({ global: { approvals: wide }, [scope]: { approvals: 'judge' } });
+    writeFileSync(s.safetyFile, JSON.stringify({ version: 1, switches: { global: { approvals: wide }, [scope]: { approvals: 'judge' } }, log }));
+    writeFileSync(s.marksFile, marksFor(log));
+    const res = arm(s.env, ['approvals', value, '--scope', 'repo', '--cwd', s.repo], 'test-session-judge-w');
+    return /Undo after applying: .*/.exec(res.stdout)?.[0] ?? res.stdout + res.stderr;
+  };
+  assert.match(undo('auto', 'ask'), /^Undo after applying: nothing to undo, since .* would leave the wider auto\.$/);
+  assert.match(undo('auto', 'auto'), /say "set approvals back to ask for repo:/);
+  assert.match(undo('ask', 'ask'), /say "remove the approvals switch for repo:/);
+});
+test('a lower monthly line logged with no yes still stands on the yes before it; a higher one, or one after ask, does not', () => {
+  const s = sandbox();
+  const now = () => JSON.parse(s.safetyCli('show', '--json', '--cwd', s.repo).stdout).lines.approvals.value;
+  const after = (...tos) => {
+    storedJudge(s, 'judge; money: 20; send: p1');
+    const state = load(s.safetyFile);
+    tos.forEach((to, k) => state.log.push({ ...state.log.at(-1), to, request: `00000000000000a${k}` }));
+    writeFileSync(s.safetyFile, JSON.stringify(state));
+    return now();
+  };
+  assert.equal(after('judge; money: 10; send: p1', 'judge; money: 5; send: p1'), 'judge');
+  for (const tos of [['judge; money: 21; send: p1'], ['judge; money: 10; send: p2'], ['judge until 2099-01-01T00:00; money: 10; send: p1'], ['ask', 'judge; send: p1']]) assert.equal(after(...tos), 'ask', tos.join());
 });
 test('a domain set with no owner yes never puts a new folder under a loosened switch, nor lets one go (#1256)', () => {
-  for (const [line, value] of [['production', 'auto'], ['push', 'off'], ['secret-scan', 'off'], ['approvals', 'auto'], ['approvals', 'judge']]) {
+  for (const [line, value] of [['production', 'auto'], ['push', 'off'], ['secret-scan', 'off'], ['approvals', 'auto']]) {
     const { home, repo, domainFile, safetyFile, safetyCli, owner } = sandbox();
     const more = join(home, 'more');
     mkdirSync(more);
@@ -279,8 +249,7 @@ test('a domain set with no owner yes never puts a new folder under a loosened sw
 test('a loosened domain switch with no stored folders takes none in with no yes (#1256)', () => {
   for (const [switches, args, says, again] of [
     [{ production: 'auto' }, ['commit', 'ask'], 'production auto', ['production', 'auto']],
-    [{ approvals: 'judge; money: 20' }, ['commit', 'ask'], 'approvals judge; money: 20', ['approvals', 'judge', '--money', '20']],
-    [{ approvals: 'judge; money: 20' }, ['approvals', 'judge', '--money', '10'], 'approvals judge; money: 10', ['approvals', 'judge', '--money', '10']],
+    [{ approvals: 'judge; money: 20' }, ['commit', 'ask'], 'approvals judge; money: 20', ['approvals', 'auto']],
   ]) {
     const { repo, safetyFile, marksFile, safetyCli, owner } = sandbox();
     const at = ['--scope', 'domain:shop-demo'];
@@ -323,37 +292,10 @@ test('a domain whose switches are all ask takes in a new folder with no yes, and
   assert.deepEqual(load(safetyFile).domains['shop-demo'], [was, added]);
   assert.match(safetyCli('show', '--cwd', more).stdout, /production +ask +\(domain:shop-demo\)/);
 });
-test('judge: --money goes only with approvals judge and is a plain amount', () => {
-  const { safetyCli } = sandbox();
-  assert.match(safetyCli('preview', 'approvals', 'auto', '--money', '5').stderr, /--money goes only with approvals judge/);
-  for (const m of ['-5', '5 USD', '1e3', '1.234', '$5', '']) assert.match(safetyCli('preview', 'approvals', 'judge', '--money', m).stderr, /must be US dollars a month/, m);
-});
-test('judge: the value goes only with approvals, --send only with judge, and a pattern is one plain line', () => {
-  const { safetyCli } = sandbox();
-  for (const [args, re] of [
-    [['push', 'judge'], /judge is a value of approvals only/],
-    [['production', 'judge'], /judge is a value of approvals only/],
-    [['approvals', 'auto', '--send', 'x'], /--send goes only with approvals judge/],
-    [['approvals', 'judge', '--send', 'a; send: b'], /must be one line of printable text/],
-    [['approvals', 'judge', '--send', 'a\nb'], /must be one line of printable text/],
-    [['approvals', 'judge', '--send', ''], /must be one line of printable text/],
-    [['approvals', 'judge', '--send', ' padded'], /must be one line of printable text/],
-    [['approvals', 'judge', '--send', 'run $(id)'], /must be one line of printable text/],
-    [['approvals', 'judge', '--send', "it's"], /must be one line of printable text/],
-    [['approvals', 'judge', '--send', 'x'.repeat(201)], /must be one line of printable text/],
-    [['approvals', 'judge', '--send', 'same', '--send', 'same'], /given twice/],
-    [['approvals', 'judge', ...Array.from({ length: 21 }, (_, k) => ['--send', `p${k}`]).flat()], /at most 20 send patterns/],
-    [['approvals', 'judge', '--until', '2020-01-01T00:00'], /has already passed/],
-  ]) {
-    const res = safetyCli('preview', ...args);
-    assert.equal(res.code, 1, args.join(' '));
-    assert.match(res.stderr, re);
-  }
-});
 test('#766: approvals refuses off, and --until goes only with approvals auto and a future local time', () => {
   const { env, safetyCli } = sandbox();
   const bad = [
-    [['approvals', 'off'], /approvals takes ask, auto or judge/],
+    [['approvals', 'off'], /approvals takes ask or auto/],
     [['push', 'auto', '--until', '2099-01-01T00:00'], /--until goes only with approvals auto/],
     [['approvals', 'ask', '--until', '2099-01-01T00:00'], /--until goes only with approvals auto/],
     [['approvals', 'auto', '--until', 'tomorrow'], /must be a local time YYYY-MM-DDTHH:MM/],

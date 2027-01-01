@@ -9,29 +9,27 @@ import { readRegistry } from '../registry.mjs';
 import { quiet } from '../../../../scripts/lib/sessions.mjs';
 import { defaultBase, git } from './worktrees.mjs';
 import { lastLive } from '../../../../scripts/lib/live.mjs';
-import { withLock } from '../../../../scripts/lib/lock.mjs';
-import { answersOf, APPROVALS_FILE, GO, TAG, TAG_GO, entries as transcriptEntries, lastDecision, noSince, mergeYes, mergeUntil, releaseOrder, questionId, record as recordApproval, RELAY_MS, choicesOf, choiceLabel, saidByOwner, SHIP, goVoid, sameRepo, approves, allYes, leavesYes, mergeAsk, saysNo, yesCarries } from './approve.mjs';
+import { answersOf, APPROVALS_FILE, GO, JUDGED, TAG, TAG_GO, entries as transcriptEntries, lastDecision, noSince, mergeYes, mergeUntil, releaseOrder, questionId, record as recordApproval, RELAY_MS, choicesOf, choiceLabel, saidByOwner, SHIP, goVoid, sameRepo, approves, leavesYes, mergeAsk, saysNo, yesCarries } from './approve.mjs';
 import { addedLines, beyondYes, isAbout, joinTask, prsIn, SHIP_DAYS, SHIP_MS, SHIP_YES, takesShipBack } from './ship.mjs';
-import { defaults, effective, judgeOf, loosening, readSafety, scopesFor } from '../../../../scripts/safety.mjs';
-import { configOf, historyOf, judgeMerge } from '../../../../scripts/judge.mjs';
+import { effective, loosening, readSafety, scopesFor } from '../../../../scripts/safety.mjs';
 import { ruleForGo } from './project-rule.mjs';
-import { GO_MS, JUDGED, mergeOf, readChecks, requiredChecks } from '../../../../scripts/lib/judge-merges.mjs';
+import { readChecks, requiredChecks } from '../../../../scripts/lib/merge-facts.mjs';
 import { MASTER_BOX } from '../../../../scripts/lib/inbox.mjs';
 
 // What worker.mjs holds and these use, set by the call below: this file never imports worker.mjs back.
-let afterMerge, asksOf, brokerConfig, CFG, D, droppedOf, eachLine, fail, firstWords, goTarget, headlessLine,
+let asksOf, CFG, D, droppedOf, eachLine, fail, firstWords, goTarget, headlessLine,
   lastLiveIds, masterRecordFile, NUMBERS_FILE, o, openQuestions, originOf, panePressed, plain, pluginsFor, ready,
   recordedMaster, redOf, ROOT, seenAt, sessionMine, setReady, skippedRoles, stillYesOfAsk, transcriptOf, wakeWorker,
   wordsOf, WORKER_CMD;
 export const goWith = (worker) => {
-  ({ afterMerge, asksOf, brokerConfig, CFG, D, droppedOf, eachLine, fail, firstWords, goTarget, headlessLine,
+  ({ asksOf, CFG, D, droppedOf, eachLine, fail, firstWords, goTarget, headlessLine,
   lastLiveIds, masterRecordFile, NUMBERS_FILE, o, openQuestions, originOf, panePressed, plain, pluginsFor, ready,
   recordedMaster, redOf, ROOT, seenAt, sessionMine, setReady, skippedRoles, stillYesOfAsk, transcriptOf, wakeWorker,
   wordsOf, WORKER_CMD } = worker);
   return go;
 };
 
-// #573: --go <worker> <reviewed head> --deploys no|<id>|full-control|judged: the master's merge go, after its review, as the go line is sent. It records a
+// #573: --go <worker> <reviewed head> --deploys no|<id>|ship|full-control: the master's merge go, after its review, as the go line is sent. It records a
 // mark the broker spends on the worker's next `git push origin <its branch>:main` that fast-forwards origin/main, once
 // (owner 2026-11-27: no nonce, no hour, no tree match). The head is only recorded, as the commit the master reviewed.
 // #1278: --send "<merge rule>" then sends the go line with that rule, through --wake's own path; a refused go fails before it.
@@ -46,6 +44,7 @@ async function go(name, [rev, ...more]) {
   const reviewed = r.status === 0 ? r.stdout.trim() : '';
   if (!/^[0-9a-f]{40}$/.test(reviewed)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
   if (o.tag !== undefined) return tagGo(w, reviewed, o.tag);
+  if (o.deploys === JUDGED) fail(`no go: the approvals judge is taken out, so --deploys ${JUDGED} gives none: use --deploys <id> (the owner's yes to ${name}'s [อนุมัติ] merge question, from --pending) or --deploys ${SHIP}`);
   // #1327: the owner was asked before the work, so only their yes ships it: a hold, or no answer, wins over every go that
   // rests on no word of theirs. The PR is told first: its branch or number may be one they hold, under any worker's name.
   let told;
@@ -65,8 +64,8 @@ async function go(name, [rev, ...more]) {
   }
   if (o.seen !== undefined && o.deploys !== undefined && o.deploys !== SHIP) fail(`--seen goes only with a go by the owner's ship yes, and the project's rule makes this one --deploys ${o.deploys}: run it again without --seen. Nothing was changed`);
   const early = asked.length || o.deploys === SHIP ? shipYes(w, asked, target()) : undefined;
-  if (early?.why && [SHIP, JUDGED, FULL_CONTROL, 'no'].includes(o.deploys)) fail(`no go: ${name} holds for the owner's word: ${plain(early.why)}. Put it on the ready list with --hold ${name} ${reviewed.slice(0, 12)}, which asks nothing. Once they type the order to ship it, --ship records their yes (then --deploys ${SHIP}). Else the way out is ${name}'s [อนุมัติ] question to merge PR #${target().pr ?? '<n>'}, naming that PR alone and pressed after the hold (--deploys <id>)${again ? `, or the same ship question asked again and answered "${SHIP_YES}" (--ship-ask ${name} "${plain(again.x.line)}", then --deploys ${SHIP})` : ''}`);
-  const { deploys, yesAt, sameAs, read } = [JUDGED, SHIP].includes(o.deploys) ? { deploys: o.deploys } : deployYes(name, w, o.deploys, held.length ? { held, pr: target().pr } : undefined, target);
+  if (early?.why && [SHIP, FULL_CONTROL, 'no'].includes(o.deploys)) fail(`no go: ${name} holds for the owner's word: ${plain(early.why)}. Put it on the ready list with --hold ${name} ${reviewed.slice(0, 12)}, which asks nothing. Once they type the order to ship it, --ship records their yes (then --deploys ${SHIP}). Else the way out is ${name}'s [อนุมัติ] question to merge PR #${target().pr ?? '<n>'}, naming that PR alone and pressed after the hold (--deploys <id>)${again ? `, or the same ship question asked again and answered "${SHIP_YES}" (--ship-ask ${name} "${plain(again.x.line)}", then --deploys ${SHIP})` : ''}`);
+  const { deploys, yesAt, sameAs, read } = o.deploys === SHIP ? { deploys: o.deploys } : deployYes(name, w, o.deploys, held.length ? { held, pr: target().pr } : undefined, target);
   const unproved = geminiUntried(w.worktree, reviewed);
   if (unproved) fail(unproved);
   // #719, #1322: the go line names the reviewed PR's real branch and base, not ones guessed.
@@ -84,8 +83,6 @@ async function go(name, [rev, ...more]) {
   // #1278: for --land, once the head itself is on the default branch: where the PR's change starts, as last fetched.
   const mergeBase = quiet(() => git(['-C', w.worktree, 'merge-base', head, pr ? `origin/${into}` : 'origin/HEAD']), undefined);
   if (mergeBase && mergeBase !== head) rec.mergeBase = mergeBase;
-  // #1323: said once per repo, by the mark on the go; only the owner declares one.
-  if (yesAt && quiet(() => !mergeOf(w.worktree, configOf(brokerConfig()).merges), false) && allYes(transcriptEntries(join(D, APPROVALS_FILE)), here)) rec.offer = true;
   // One yes, one PR: marked under the lock before the go is recorded, so of two gos read in the same moment the second finds it used (#1201).
   let used = '';
   if (deploys === SHIP) setReady((tasks) => {
@@ -97,57 +94,17 @@ async function go(name, [rev, ...more]) {
     return tasks.map((x) => (early.uses.includes(x.id) ? { ...x, sent: { pr, at: rec.at } } : x));
   });
   if (used) fail(`no go: ${used}`);
-  if (deploys === JUDGED) judgedGo(w, head, rec);
-  else recordApproval(D, rec);
+  recordApproval(D, rec);
   const gone = goVoid(rec, transcriptEntries(join(D, APPROVALS_FILE)));
   if (gone) fail(`no go: ${gone}`);
   if (sameAs) process.stdout.write(`the owner's yes ${deploys} of ${yesAt} still counts: the review stands on the same change as ${sameAs}, and no stop was found in the ${read} messages and answers of the owner's read since. One in words no rule knows is yours to see: --hold ${name} voids this go until its merge is let through\n`);
-  if (rec.offer) process.stdout.write(`tell the owner once: their last 10 answers to merge questions in ${plain(here.github ?? here.repoPath)} were all yes, so they may declare it for judged merges (docs/judge.md, "A merge that deploys"); nothing is declared until they ask for it\n`);
   const pinned = `gh pr merge ${pr ?? '<n>'} --match-head-commit ${head}`;
-  const onWhat = deploys === SHIP ? `the owner's yes to ship it (${early.ship.id})` : deploys === FULL_CONTROL ? 'FULL CONTROL' : deploys === JUDGED ? `the approvals judge's go, within ${GO_MS / 60_000} minutes and with exactly these files` : `the owner's yes ${deploys}`;
+  const onWhat = deploys === SHIP ? `the owner's yes to ship it (${early.ship.id})` : deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`;
   const line = (rule) => `This is your go line: you may ${pushes ? `push to ${into}` : 'merge'} now, and you run it yourself at once. Merge by ${rule}; ${pushes ? `its final push is git push origin ${branch}:${into}, or ${pinned} where the repo merges on GitHub` : `its merge is ${pinned}, into ${into}, and no push to that base`}${deploys === 'no' ? '' : `. It deploys to live on ${onWhat}`}.`;
   const how = o.send !== undefined ? 'The go line goes to its inbox now (--send).' : `Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\nGo line to send (#1128), fill in <RULE> first: "${line("<RULE> (the repo's own merge rule, or onscope's squash-and-fast-forward for onscope itself or a repo with no rule)")}"`;
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next ${pushes ? 'git push origin <its branch>:main that fast-forwards origin/main, or one ' : ''}${pinned}, passes without a prompt, once: the go is spent when that ${pushes ? 'push' : 'merge'} is let through, so ${pushes ? 'a push' : 'one'} the remote refuses needs a new --go. ${pr ? `It is for PR #${pr}, ${branch} into ${into}${current === branch ? '' : ` (the worktree is on ${current || 'no branch'} now)`}${head === reviewed ? '' : `, whose head ${head.slice(0, 12)} holds the same files as ${reviewed.slice(0, 12)}`}. ` : `The base ${into} is assumed, as origin's default branch: origin is not on GitHub, so no PR was read. `}Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line${deploys === 'no' ? '' : `, and say it deploys to live on ${onWhat}`}. ${how}${deploys === JUDGED ? ` Once it is merged run ${afterMerge(name)} in the background: it waits for the deploy, reads the health check and rolls back once when it is red.` : ''}${geminiSaid}${skippedRoles(w)}\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next ${pushes ? 'git push origin <its branch>:main that fast-forwards origin/main, or one ' : ''}${pinned}, passes without a prompt, once: the go is spent when that ${pushes ? 'push' : 'merge'} is let through, so ${pushes ? 'a push' : 'one'} the remote refuses needs a new --go. ${pr ? `It is for PR #${pr}, ${branch} into ${into}${current === branch ? '' : ` (the worktree is on ${current || 'no branch'} now)`}${head === reviewed ? '' : `, whose head ${head.slice(0, 12)} holds the same files as ${reviewed.slice(0, 12)}`}. ` : `The base ${into} is assumed, as origin's default branch: origin is not on GitHub, so no PR was read. `}Its branch is ${branch}${moved ? ` (not ${w.branch}, the one it was started on: the go is recorded for ${branch} alone)` : ''}: name that one in the go line${deploys === 'no' ? '' : `, and say it deploys to live on ${onWhat}`}. ${how}${geminiSaid}${skippedRoles(w)}\n`);
   if (o.send !== undefined) await wakeWorker(name, [line(o.send.trim())]); // exits: 0 woken, 3 with the nudge to send
   process.exit(0);
-}
-// #1277 (docs/judge.md, "A merge that deploys"): fills `rec` with the judge's go for w's merge at `head` and records it, or
-// records the judge's deny and fails with the owner's question as the way on. The switch must be judge at the worktree
-// before the models are asked and, under the lock the go is written in, still the same one.
-function judgedGo(w, head, rec) {
-  const file = join(D, APPROVALS_FILE);
-  const judgeSwitch = () => {
-    const state = readSafety();
-    const e = effective(state, 'approvals', scopesFor(w.worktree, {}, state), defaults());
-    // #1302: the default judge carries no declared merge: only a judge switch the owner set gives a go.
-    return e.value === 'judge' && e.scope !== 'default' ? JSON.stringify([e.scope, e.until ?? null, judgeOf(state, e.scope)]) : null;
-  };
-  const no = (why, pr) => fail(`no go from the judge: ${why}. Way on: ${w.name} raises [อนุมัติ] merge PR #${pr ?? '<n>'} into <default> (deploys to live) [merge | not yet], and the owner's yes is given as --deploys <id>`);
-  let before;
-  let out;
-  try {
-    before = judgeSwitch();
-    if (before) out = judgeMerge({ worker: w, head, readConfig: brokerConfig, history: historyOf(file, w.name), deadline: Date.now() + 240_000 });
-  } catch (err) {
-    no(`it did not run (${String(err?.message ?? err).split('\n')[0].slice(0, 300)})`);
-  }
-  if (!before) no(`the approvals switch in ${w.worktree} is not judge, or is judge only by default, which gives no go`);
-  if (out.stop) no(out.stop);
-  const what = `merge PR ${out.pr ? `#${out.pr}` : `at ${head.slice(0, 12)}`} (deploys to live)`;
-  const denied = (fields) => recordApproval(D, { at: new Date().toISOString(), worker: w.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what, decision: 'deny', via: 'broker', by: 'judge', ...fields, fallback: 'pane' });
-  let why = '';
-  try {
-    withLock(file, () => {
-      const deny = out.deny ?? (judgeSwitch() === before ? undefined : { row: out.said.row, model: out.said.model, error: 'the approvals switch changed while the judge was asked' });
-      if (deny) {
-        why = out.missing?.join('; ') ?? deny.error ?? deny.second?.error ?? deny.second?.reason ?? deny.reason;
-        denied(deny);
-      } else recordApproval(D, Object.assign(rec, { what, decision: 'allow', by: 'judge', proof: 'approvals-judge', ...out.said, ...out.go }));
-    });
-  } catch (err) {
-    no(`its decision could not be recorded (${String(err?.message ?? err).split('\n')[0]})`, out.pr);
-  }
-  if (why) no(why, out.pr);
 }
 // #1264: --go <worker> <commit> --tag <t>: the go for one tag push, on the owner's own typed release order that names the tag
 // (releaseOrder, in this master's transcript). The broker checks the tag, its commit and the default branch at the push
@@ -280,7 +237,7 @@ function shipFits(w, ship, { head, into, pr, github }) {
 const FULL_CONTROL = 'full-control';
 // Returns { deploys }, with the owner's yes also `yesAt`, when they gave it, and past its hour what carriedYes read.
 function deployYes(name, w, said, rows, target) {
-  const how = `--deploys no (read the repo's deploy triggers first: SKILL.md "Does a merge deploy"), --deploys <id> (the owner's yes to ${name}'s [อนุมัติ] merge question, from --pending), --deploys ${SHIP} (the owner's ship when done, asked with --ship-ask), --deploys ${JUDGED} (approvals judge, a repo the owner declared) or --deploys ${FULL_CONTROL}`;
+  const how = `--deploys no (read the repo's deploy triggers first: SKILL.md "Does a merge deploy"), --deploys <id> (the owner's yes to ${name}'s [อนุมัติ] merge question, from --pending), --deploys ${SHIP} (the owner's ship when done, asked with --ship-ask) or --deploys ${FULL_CONTROL}`;
   if (said === undefined || said === '' || said === 'unknown') fail(`no go: say whether merging ${name}'s PR deploys: ${how}. A deploy path nobody can tell is no go until a read settles it (#674)`);
   if (said === 'no') return { deploys: 'no' };
   if (said === FULL_CONTROL) {

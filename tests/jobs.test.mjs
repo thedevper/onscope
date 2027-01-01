@@ -195,7 +195,7 @@ test('--end after a done report closes no job by the commits in git: reset, reve
   }
 });
 
-// As --ready, --teammates and --after-merge keep a merge they found, on the jobs worker `name` had by now.
+// As --ready and --teammates keep a merge they found, on the jobs worker `name` had by now.
 const sawMerge = (s, name) => closeJobsOf(s.data, { name, repoPath: s.repo }, '', { before: new Date().toISOString(), merged: 12 });
 test('--end closes a job on a merge of its own seen while its worker ran, and on no earlier one', () => {
   const s = setup();

@@ -44,7 +44,7 @@
 // worktree (cat, grep, find) are outside this threat model. The review and the master's go are that layer (owner, #766).
 import { homedir } from 'node:os';
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { configDir, dataDir, under } from './lib/paths.mjs';
 import { shellWords } from './shell-words.mjs';
 
@@ -53,7 +53,7 @@ const PROD = 'production';
 const SEND = 'sending to other people';
 const UNSURE = 'cannot tell';
 // A git push: it waits like a gate here (the broker's ownPush alone lets one run), but it is no production change by
-// itself (the owner's gate table, docs/judge.md, has push as routine).
+// itself.
 const PUSHED = 'a push';
 
 // Files whose change loosens onscope or Claude Code itself (the switches and their marks, a pane answer, Claude Code's
@@ -456,7 +456,7 @@ function stepWhy(step, lvl, ctx) {
   if (!prog) return step.out.length || step.here ? UNSURE : '';
   // `>&word` with a word that is not a number or `-` writes to that file; this reader takes it as a copy of a number.
   if ([...step.raw.matchAll(/[<>]&(\S*)/g)].some((m) => !/^(\d+|-)?$/.test(m[1].replace(/[;|&)]+$/, '')))) return UNSURE;
-  if (step.out.some((o) => !PLAIN.test(o.t) || (o.t !== '/dev/null' && !inside(o, ctx)))) return ctx.found ? UNSURE : labelOf(prog);
+  if (step.out.some((o) => !PLAIN.test(o.t) || (o.t !== '/dev/null' && !inside(o, ctx)))) return labelOf(prog);
   if (prog === 'cd') {
     // cd -P, cd -- or cd +1 is an option or a stack entry, never a folder of that name. The shell's cd -L folds
     // `link/..` as text where the kernel walks the link, so a `..` part or a link on the way waits.
@@ -538,13 +538,8 @@ function bashGate(command, lvl, ctx) {
     // cd only as the line's first step, joined by && (cd's folder then holds for every step after it).
     if (prog === 'cd' && (i > 0 || (steps.length > 1 && command.slice(step.end, steps[1].start).trim() !== '&&'))) return UNSURE;
     const why = stepWhy(step, lvl, c);
-    // docs/judge.md (judgeGate): the line is read to its end. A labelled step of the line itself is kept in ctx.found
-    // and counts as a step that writes (so it stands alone, below); a step that cannot be read, or a labelled one in a
-    // package script's body, ends the reading as cannot tell.
-    const kept = Boolean(why) && why !== UNSURE && Boolean(ctx.found) && !lvl;
-    if (why && !kept) return ctx.found ? UNSURE : why;
-    if (kept) ctx.found.push({ why, step, cwd: c.cwd });
-    if (prog !== 'cd') shape.push({ read: !kept && isRead(step), piped: /^\|/.test(sep), out: step.out.some((o) => o.t !== '/dev/null') });
+    if (why) return why;
+    if (prog !== 'cd') shape.push({ read: isRead(step), piped: /^\|/.test(sep), out: step.out.some((o) => o.t !== '/dev/null') });
   }
   // Each step is judged against the files as they are before the line runs, so a step that writes, switches or runs a
   // package script or node stands alone (after the one cd), with only a pipe into head or tail after it: a step
@@ -642,228 +637,3 @@ export function gateOf(input) {
 // and whether a path from folder cwd is inside the worktree and none of its controls.
 export const readsOnly = (command, { cwd, root }) => bashGate(command, 0, { cwd, root, readsOnly: true }) === '';
 export const insideTree = (p, cwd, root) => insidePath(pathOf({ t: p }, cwd), { root });
-
-// docs/judge.md: a path that names one of onscope's, Claude Code's or git's own controls, by its real path (links
-// walked, `..` from the real folder): the config or data folder; a guarded name; any .git or .claude folder, but the ones the
-// path of the worker's worktree (root) itself runs through.
-export function controlAt(p, root) {
-  const r = realPath(p);
-  const base = root ? realPath(root) : '';
-  const tail = base && under(r, base) ? r.slice(base.length) : r;
-  return /(^|\/)\.(git|claude)(\/|$)/i.test(tail) || GUARDED.test(r) || inOwn(r);
-}
-
-// docs/judge.md: a request as the approvals judge may be shown it: only one this reader reads whole. { stop } with the
-// reason when any part is not read (the request waits in the pane and no model is asked); else { rows }, the gate
-// table's rows the request falls under by this file's labels (none for a routine shape), and push: true when it is a
-// git push (the broker alone can clear a push); for a delete by a Bash line, `del`, what it deletes.
-// A Bash or Monitor line is read whole when bashGate reads every step of it and exactly one step carries a label,
-// alone on the line (after at most the one cd, with only a pipe into head or tail after it): a program on LABEL, a
-// git subcommand on GIT_JUDGED or a gh call on GH_JUDGED, never behind a wrapper (sh -c, time, command, env, xargs and
-// eval are unknown programs: cannot tell). In that step: no backslash anywhere on the line; each word plain or one
-// whole quote (ONE_WORD: no quote inside a word); every option word on the program's list (SHOWN; ssh has none: what
-// its words run on the other host is not read, so it always waits); and every other word, read as a path from the
-// step's folder, lands inside the worktree, or is an http or https URL of a listed host (urlStop).
-const ONE_WORD = /^(?:[\w./+,@%:=~^-]+|(?:--?[\w-]+=)?(?:'[^'$`]*'|"[^"$`\\!]*"))$/;
-const GIT_JUDGED = /^(clean|rm|reset|restore|checkout|stash|branch|push)$/;
-const GH_JUDGED = { pr: /^(comment|create|ready|edit|list|status)$/, issue: /^(comment|create|list|view)$/, run: /^(view|watch|list|rerun)$/ };
-const ROW_OF = { [DELETE]: 'delete', [PROD]: 'production', [SEND]: 'send' };
-export function judgeGate(input) {
-  const reason = gateOf(input);
-  if (!reason) return { rows: [] };
-  const stop = (why) => ({ stop: `${UNSURE}: ${why}` });
-  if (reason.startsWith(`${UNSURE}:`)) return { stop: reason };
-  const tool = String(input?.tool_name ?? '');
-  if (tool !== 'Bash' && tool !== 'Monitor') {
-    const row = ROW_OF[reason.slice(0, reason.indexOf(': '))];
-    return row ? { rows: [row] } : stop(reason);
-  }
-  const command = input.tool_input.command;
-  if (command.includes('\\')) return stop('a backslash on the line');
-  const root = input.root || input.cwd;
-  const found = [];
-  if (bashGate(command, 0, { cwd: input.cwd, root, found })) return stop('a step that is not read, or a gated step that does not stand alone');
-  if (found.length !== 1) return stop('no one gated step');
-  const [{ why, step, cwd }] = found;
-  // Only a name=value word before the program sets a variable (stepWhy read those); one after it is the program's word.
-  const words = step.w.slice(step.w.findIndex((x) => !x.assign));
-  if (words.some((x) => !ONE_WORD.test(x.src ?? x.t))) return stop('a quote inside a word');
-  const [prog, ...a] = words.map((x) => x.t);
-  if (prog === 'git' ? !GIT_JUDGED.test(a[0] ?? '') : prog === 'gh' ? !(Object.hasOwn(GH_JUDGED, a[0] ?? '') && GH_JUDGED[a[0]].test(a[1] ?? '')) : false) return stop(`${prog} ${a.slice(0, 2).join(' ')} is not a call the judge is shown`);
-  // A push is read by the broker's own check of an own push, word by word (admit() in judge.mjs).
-  if (why === PUSHED) return { rows: [], push: true };
-  if (prog === 'gh' && a.some((t) => BOT_MERGE.test(t))) return stop('a comment that tells a bot to merge');
-  const list = Object.hasOwn(SHOWN, prog) ? SHOWN[prog] : null;
-  if (!list) return stop(`${prog} has no list of options the judge is shown`);
-  // Every option word is one on the program's list, whole: no word is cut to find a value inside it. `read`: the
-  // words that are no option (a value's word included).
-  // `values`: the words that are a listed option's value.
-  const read = [];
-  const values = [];
-  // `pairs`: the same values with their option.
-  const pairs = [];
-  const took = (name, v) => (values.push(v), pairs.push([name, v]));
-  // After a listed --, and for rm and rmdir after their first path (`first`: on macOS they read no option after
-  // it), every word is an operand, one that looks like an option too (unlink has no option: any such word stops).
-  let operands = false;
-  for (let i = 0; i < a.length; i++) {
-    const t = a[i];
-    const eq = t.startsWith('--') ? t.indexOf('=') : -1;
-    if (t === '--' && !operands && list.flag?.test(t)) operands = true;
-    else if (operands || !t.startsWith('-')) {
-      if (list.urls && !/^https?:\/\//i.test(t)) return stop(`${prog} with a word that is no http or https URL`);
-      read.push(t);
-      if (list.first) operands = true;
-    } else if (eq > 0 && list.value?.test(t.slice(0, eq))) took(t.slice(0, eq), t.slice(eq + 1));
-    else if (list.value?.test(t) && i + 1 < a.length && !a[i + 1].startsWith('-')) took(t, a[++i]);
-    else if (!list.flag?.test(t)) return stop(`${prog} ${t.slice(0, 24)} is not an option the judge is shown${/^-[A-Za-z]{2,}$/.test(t) ? ' (several letters in one word: each option is its own word, as in -s -S)' : ''}`);
-  }
-  const forges = remoteHosts(root);
-  const hosts = Array.isArray(input.hosts) ? input.hosts : [];
-  const isUrl = (x) => /^[a-z][\w+.-]*:\/\//i.test(x);
-  // A value shaped like a URL is a file name or text to its option (curl -o https://host/x writes the file
-  // https:/host/x), which the URL rules below would not read as a path.
-  if (values.some(isUrl)) return stop('an option\'s value that is a URL');
-  // git reads its words as pathspecs: one with magic (:/, :(top), :!x) or a letter git globs itself (a quoted *, ?
-  // or [ ]) names other files than the path read here.
-  if (prog === 'git' && [...read, ...values].some((t) => /^:|[*?[\]]/.test(t))) return stop('a git pathspec with magic or a glob');
-  // #1313: the shell, git and pathOf each read a ~ their own way (quoted, or after a = or a : as bash expands it), so
-  // the backup could be of another folder than the delete's: no such word is shown, whoever would be right.
-  if (why === DELETE && a.some((t) => /(^|[=:])~/.test(t))) return stop('a delete with a ~ the shell may expand: name the path from the step\'s folder');
-  for (const t of [...read, ...values]) {
-    // A URL word is read whole (its query holds = and commas). Of any other word: the word, each part around a = or
-    // a comma, and what follows curl's @, a URL by its host and any other as a path.
-    for (const x of isUrl(t) ? [t] : [t, ...t.split(/[=,]/)].flatMap((p) => [p, p.replace(/^@/, () => '')]).filter(Boolean)) {
-      const bad = isUrl(x) ? urlStop(x, forges, hosts) : insidePath(pathOf({ t: x }, cwd), { root }) ? '' : 'a path outside the worktree, or one of its controls';
-      if (bad) return stop(bad);
-    }
-  }
-  // A delete by rm, rmdir, unlink, git clean or git rm: each target (the step's folder for a git clean that names
-  // none) is neither the worktree itself nor a folder that holds a control beneath it.
-  // A stash of untracked files takes them out of the whole worktree, whatever its folder: an untracked control too.
-  if (prog === 'git' && a[0] === 'stash' && a.some((t) => /^(-u|--include-untracked)$/.test(t))) return stop('a stash of untracked files, which may hold a control');
-  // wget follows a redirect by itself, off the listed host: only with every --max-redirect at 0.
-  if (prog === 'wget') {
-    const max = a.flatMap((t, i) => (t === '--max-redirect' ? [a[i + 1]] : t.startsWith('--max-redirect=') ? [t.slice(15)] : []));
-    if (!max.length || max.some((v) => v !== '0')) return stop('wget without --max-redirect=0 (it follows a redirect off the listed host)');
-  }
-  // A redirect empties its file too, which is no target of the delete.
-  if (why === DELETE && step.out.some((o) => o.t !== '/dev/null')) return stop('a delete with a redirect to a file');
-  if (why === DELETE && (prog !== 'git' || /^(clean|rm)$/.test(a[0]))) {
-    const targets = prog === 'git' ? read.slice(1) : read;
-    if (!targets.length && a[0] === 'clean') targets.push('.');
-    if (targets.some((t) => holdsControl(pathOf({ t }, cwd), root))) return stop('a delete of the worktree itself, or of a folder that holds one of its controls');
-  }
-  // `del`: a delete as judge-backup.mjs backs it up: the paths of rm, rmdir and unlink, or git's words after its
-  // subcommand (values too).
-  if (why === DELETE) return { rows: ['delete'], del: { prog, args: a, words: prog === 'git' ? [...read.slice(1), ...values] : read, paths: prog === 'git' ? [] : read.map((t) => pathOf({ t }, cwd)), cwd } };
-  if (why === SEND) {
-    // gh reads a pull request or an issue out of many spellings, https:/other/repo/pull/7 (a path to the reader above)
-    // too: only the plain number names one of this repo.
-    if (prog === 'gh' && (read.length > 3 || read.slice(2).some((t) => !/^\d+$/.test(t)))) return stop(`gh ${a[0]} ${a[1]} with a word that is no plain number`);
-    const body = sendsOf(prog, a, pairs);
-    if (body.stop) return stop(body.stop);
-    // A ~ the shell leaves (@~/x, "~/x") is a folder of that name to the program, and the home folder to pathOf.
-    if (body.files.some((t) => t.startsWith('~'))) return stop('a file to send whose path starts with ~');
-    // `sends`: a send as judge-sends.mjs reads it: the files whose text it sends (`flat`: with no line break), its URLs
-    // and the step's folder.
-    return { rows: ['send'], sends: { prog, files: body.files.map((t) => pathOf({ t }, cwd)), flat: Boolean(body.flat), urls: read.filter(isUrl), cwd } };
-  }
-  return { rows: [ROW_OF[why]] };
-}
-
-// The files a send publishes, as { files }, or { stop } when its text is in no word and no file the code can read
-// (stdin, a header file, the commits' own text, an editor or a prompt).
-function sendsOf(prog, a, pairs) {
-  const has = (re) => pairs.some(([name]) => re.test(name));
-  if (prog === 'curl') {
-    if (pairs.some(([name, v]) => /^(-H|--header)$/.test(name) && v.startsWith('@'))) return { stop: 'curl with headers from a file' };
-    const files = pairs.filter(([name, v]) => /^(-d|--data|--json)$/.test(name) && v.startsWith('@')).map(([, v]) => v.slice(1));
-    // curl joins a --json to any other body with nothing between them, so a text split over two is read by no check.
-    if (has(/^--json$/) && pairs.filter(([name]) => /^(-d|--data|--data-raw|--json)$/.test(name)).length > 1) return { stop: 'curl --json with a second body' };
-    // `flat`: curl -d takes the line breaks out of a file, --json keeps them.
-    return files.some((f) => !f || f === '-') ? { stop: 'curl with a body from stdin' } : { files, flat: !has(/^--json$/) };
-  }
-  if (prog !== 'gh') return { files: [] };
-  const files = pairs.filter(([name]) => /^(-F|--body-file)$/.test(name)).map(([, v]) => v);
-  if (files.some((f) => !f || f === '-')) return { stop: 'gh with a body from stdin' };
-  if (a.includes('--fill')) return { stop: 'gh --fill (it publishes the commits\' text, which is not on the line)' };
-  if (/^(create|comment)$/.test(a[1]) && !has(/^(-b|--body|-F|--body-file)$/)) return { stop: `gh ${a[0]} ${a[1]} with no body on the line` };
-  if (a[1] === 'create' && !has(/^(-t|--title)$/)) return { stop: `gh ${a[0]} create with no title on the line` };
-  return { files };
-}
-
-// Whether a delete of path p takes a control with it: p is the worktree itself, or a folder with a .git or .claude
-// folder or a guarded name anywhere beneath it (links are not followed: rm removes the link). A folder that cannot be
-// listed, or one with more entries than this reads, counts as holding one.
-function holdsControl(p, root) {
-  const top = realPath(p);
-  if (top === realPath(root)) return true;
-  // A link that is the path's own last part, with no slash after it: rm removes the link, never what it leads to.
-  // The folder before it is taken by its real path (lnk/../pkg is not the link pkg: the kernel walks lnk first).
-  try {
-    if (!p.endsWith('/') && lstatSync(join(realPath(dirname(p)), basename(p))).isSymbolicLink()) return false;
-  } catch {}
-  let left = 5000;
-  const walk = (d) => {
-    let entries;
-    try {
-      if (!lstatSync(d).isDirectory()) return false;
-      entries = readdirSync(d, { withFileTypes: true });
-    } catch (err) {
-      return err?.code !== 'ENOENT';
-    }
-    return entries.some((e) => --left < 0 || /^\.(git|claude)$/i.test(e.name) || GUARDED.test(join(d, e.name).slice(top.length)) || (e.isDirectory() && walk(join(d, e.name))));
-  };
-  return walk(top);
-}
-
-// docs/judge.md step 3: per program, the option words a shown step may hold. `flag`: an option with no value (letters
-// in one word only for rm and git clean, whose letters take none). `value`: an option whose value is the next word, or
-// for a long one what follows its =. `urls`: every other word is an http or https URL. An option on no list, several
-// letters in one word and a value stuck to its letter (-oFILE, -d@file, -T/x) are a stop, as is a program with no list
-// (helm, terraform, a cloud CLI, scp): none of these is read, so none is shown.
-const SHOWN = {
-  rm: { flag: /^(-[rRfdv]+|--recursive|--force|--dir|--verbose|--)$/, first: true },
-  rmdir: { flag: /^(-p|-v)$/, first: true },
-  unlink: {},
-  curl: {
-    flag: /^(-s|-S|-f|-i|-I|-v|--silent|--show-error|--fail|--include|--head|--verbose|--compressed)$/,
-    value: /^(-X|--request|-H|--header|-d|--data|--data-raw|--json|-o|--output|-m|--max-time|--connect-timeout|-A|--user-agent|--retry)$/,
-    urls: true,
-  },
-  wget: { flag: /^(-q|-nv|-S|--quiet|--no-verbose|--server-response|--spider)$/, value: /^(-O|--output-document|-T|--timeout|-t|--tries|--header|--method|--body-data|--post-data|--max-redirect)$/, urls: true },
-  kubectl: { flag: /^(--wait|--recursive|-R|--all-namespaces|-A)$/, value: /^(-f|--filename|-n|--namespace|-l|--selector|-o|--output|--timeout|--dry-run|--replicas|--image|-c|--container)$/ },
-  npm: { value: /^(--tag|--access)$/ },
-  pnpm: { value: /^(--tag|--access)$/ },
-  // No -X: git clean -X on a path inside an ignored folder removes the whole folder, more than the path names (#1313).
-  git: {
-    flag: /^(-[fdxn]+|-q|-r|-u|-D|--force|--dry-run|--quiet|--cached|--hard|--soft|--mixed|--staged|--worktree|--include-untracked|--delete|--)$/,
-    value: /^(-m|--message|-b|-B|-s|--source)$/,
-  },
-  gh: { flag: /^(--draft|-d|--fill|--exit-status|--log|--log-failed|--failed|--comments)$/, value: /^(--body|-b|--body-file|-F|--title|-t|--base|-B|--head|-H|--json|--jq|-q|--state|-s|--limit|-L|--branch)$/ },
-};
-// A comment a merge bot acts on (a merge runs only on the master's go).
-export const BOT_MERGE = /@[\w-]+(\[bot\])?\s+(squash\s+and\s+)?merge\b|@(dependabot|mergify|mergifyio|renovate|bors|kodiakhq)\b|\bbors\s+(r[+=]|merge|try|delegate)|(^|\s)\/(merge|approve|lgtm)\b/i;
-// A code forge's API and web hosts: a call there can merge, push a file or approve, in spellings no text rule reads.
-const FORGE = /(^|\.)(github\.com|githubusercontent\.com|bitbucket\.org|codeberg\.org)$|(^|\.)(gitlab|gitea)\./;
-// The hosts the repo's own remotes name (url and pushurl of the main repo's config), in lower case.
-function remoteHosts(root) {
-  const g = gitDirs(root);
-  const conf = g ? readText(join(g.common, 'config')) : '';
-  return [...conf.matchAll(/^\s*(?:push)?url\s*=\s*(\S+)/gim)].map((m) => (/^[a-z][\w+.-]*:\/\/(?:[^@/]*@)?([^/:]+)/i.exec(m[1]) ?? /^(?:[^@/]*@)?([^/:]+):/.exec(m[1]))?.[1].toLowerCase()).filter(Boolean);
-}
-// Why a URL word is not shown, or '': only http and https, made of plain letters alone (URL_PLAIN: a host of letters,
-// digits, dots and dashes, a port, a path and a query; never { } [ ], which curl expands itself after the shell, nor
-// a %, user@, #, a space, or a path part that is empty, . or .., which curl or the server reads its own way); never a
-// code forge's host or one of the repo's remotes'; and only a host the owner listed (broker.json judge.hosts, as
-// host or host:port, none by default), in lower case with a trailing dot taken off.
-const URL_PLAIN = /^https?:\/\/([a-z0-9.-]+)(:\d{1,5})?((?:\/[\w.~+,:=-]*)*)(?:\?[\w.~+,:=&/-]*)?$/i;
-function urlStop(t, forges, hosts) {
-  if (!/^https?:\/\//i.test(t)) return 'a URL that is not http or https';
-  const m = URL_PLAIN.exec(t);
-  if (!m || /\/\.{0,2}(\/|$)/.test(m[3].replace(/\/$/, () => ''))) return 'a URL that is not made of plain letters';
-  const host = m[1].toLowerCase().replace(/\.$/, () => '');
-  if (FORGE.test(host) || forges.includes(host)) return 'a code forge\'s host';
-  return hosts.includes(host + (m[2] ?? '')) ? '' : `a host that is not on the owner's list (${host})`;
-}

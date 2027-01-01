@@ -3,19 +3,18 @@
 // It is no approval: `done` names one of the ways --go already has, and that way makes all its own checks.
 import { join } from 'node:path';
 import { readJsonStrict, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
-import { gitOut } from '../../../../scripts/lib/judge-deploys.mjs';
-import { JUDGED, matches, ownerFiles } from '../../../../scripts/lib/judge-merges.mjs';
+import { gitOut, matches, ownerFiles } from '../../../../scripts/lib/merge-facts.mjs';
 import { withLock } from '../../../../scripts/lib/lock.mjs';
 import { hasCredential } from '../../../../scripts/lib/redact.mjs';
-import { sameRepo, SHIP } from './approve.mjs';
+import { JUDGED, sameRepo, SHIP } from './approve.mjs';
 import { githubRemote } from './remote-host.mjs';
 import { defaultBase, git, mainTree } from './worktrees.mjs';
 
 export const RULES_FILE = 'project-rules.json';
-const FORM = '{"merge":"<the merge rule>","by":"worker|teammate","deploys":"yes|no|unknown","read":"<what each trigger file does, and where a host with no file was looked up>","files":[],"deployPaths":["<only with deploys yes, and only when merges elsewhere deploy nothing: each folder that deploys, as folder/**>"],"done":"merge|ask|hold|judged"}';
+const FORM = '{"merge":"<the merge rule>","by":"worker|teammate","deploys":"yes|no|unknown","read":"<what each trigger file does, and where a host with no file was looked up>","files":[],"deployPaths":["<only with deploys yes, and only when merges elsewhere deploy nothing: each folder that deploys, as folder/**>"],"done":"merge|ask|hold"}';
 // What a finished PR may do by default, by whether a merge deploys, and the --deploys each stands for (none: no go by itself).
-const DONE = { no: ['merge', 'hold'], yes: ['ask', 'judged', 'hold'], unknown: ['hold'] };
-const DEPLOYS = { merge: 'no', ask: SHIP, judged: JUDGED };
+const DONE = { no: ['merge', 'hold'], yes: ['ask', 'hold'], unknown: ['hold'] };
+const DEPLOYS = { merge: 'no', ask: SHIP };
 const oneLine = (v, max) => typeof v === 'string' && v.trim() !== '' && v.length <= max && !/[\p{C}\p{Zl}\p{Zp}]/u.test(v);
 const names = (list) => `${list.slice(0, 10).join(', ')}${list.length > 10 ? ` and ${list.length - 10} more` : ''}`;
 const first = (err) => String(err.message).split('\n')[0];
@@ -35,7 +34,7 @@ const repoOf = (path) => {
 const lsTree = (dir, ref) => gitOut(dir, ['ls-tree', '-r', '-z', '--full-tree', ref]).split('\0').filter(Boolean).map((l) => /^(\d+) \w+ ([0-9a-f]+)\t([\s\S]+)$/.exec(l));
 // The paths an entry is looked up by: its own, and for a link or a submodule one inside the folder it may stand for.
 const pathsOf = ([, mode, , path]) => (['120000', '160000'].includes(mode) ? [path, `${path}/x`] : [path]);
-// The trigger files of a commit, [{ path, id }]: the built-in deploy and hosting list of judged merges, and `files`. `unread`: a
+// The trigger files of a commit, [{ path, id }]: the built-in deploy and hosting list (ownerFiles), and `files`. `unread`: a
 // link or a submodule, whose content is not in this tree. One that stands for a folder (infra, deploy) is on the list as a file in it is.
 export function triggersOf(dir, ref, files = []) {
   const rows = lsTree(dir, ref);
@@ -50,7 +49,7 @@ function changes(was, now) {
 }
 
 // The fields the master gives, checked; a throw says what is wrong. Run on a stored row too, so one edited by hand holds to the same.
-function check(r) {
+function check(r, stored = false) {
   const bad = (why) => {
     throw new Error(`the rule ${why}`);
   };
@@ -66,7 +65,8 @@ function check(r) {
   // #1443: an empty list would say that no file deploys, which is deploys: no and needs that read.
   if (deployPaths !== undefined && (deploys !== 'yes' || !globs(deployPaths) || !deployPaths.length)) bad('deployPaths goes only with deploys: yes, and must be a list of one or more globs from the root of the repo, with no space or comma');
   const may = by === 'teammate' ? ['hold'] : DONE[deploys];
-  if (!may.includes(done)) bad(`needs done: ${may.join(' or ')}, where ${by === 'teammate' ? 'a teammate merges' : `deploys is ${deploys}`}`);
+  // A stored `judged`, from before the approvals judge was taken out, still says that a merge deploys; ruleForGo gives no go by it.
+  if (!may.includes(done) && !(stored && done === JUDGED && may.includes('ask'))) bad(`needs done: ${may.join(' or ')}, where ${by === 'teammate' ? 'a teammate merges' : `deploys is ${deploys}`}`);
   if (hasCredential(`${merge}\n${read}`)) bad('holds a text shaped like a credential: take it out');
   return { merge: merge.trim(), by, deploys, read: read.trim(), files, ...(deployPaths && { deployPaths }), done };
 }
@@ -85,7 +85,7 @@ function ruleOf(D, here) {
   if (!row) return undefined;
   const { repoPath, github, into, triggers, at, master, ...given } = row;
   if (!oneLine(into, 200) || !Array.isArray(triggers) || !triggers.every((t) => typeof t?.path === 'string' && typeof t.id === 'string')) throw new Error('the rule names no branch or no list of trigger files');
-  const rule = { ...check(given), repoPath, github, into, triggers, at };
+  const rule = { ...check(given, true), repoPath, github, into, triggers, at };
   if (rule.deploys === 'no' && triggers.some((t) => t.unread)) throw new Error('the rule says no deploy over a trigger file that could not be read');
   return rule;
 }
@@ -127,7 +127,7 @@ function deploying(dir, rule, head) {
 // What the repo's rule says of a go. `said`: the --deploys given, `target`: () => goTarget(). { deploys, send, at } to go by, { why }
 // for no go, or { note } where the go is as it was before there were rules, with what to record.
 export function ruleForGo({ D, w, github, said, target, command }) {
-  if (said !== undefined && said !== 'no') return {}; // the owner's yes, the judge or FULL CONTROL: a rule adds nothing to it
+  if (said !== undefined && said !== 'no') return {}; // the owner's yes or FULL CONTROL: a rule adds nothing to it
   const set = `${command} --rule-set ${JSON.stringify(w.repoPath)}`;
   let rule;
   try {
@@ -154,6 +154,7 @@ export function ruleForGo({ D, w, github, said, target, command }) {
   if (said === 'no') return rule.deploys === 'yes' && !outside ? { why: `the project's rule of ${rule.at} says a merge into ${into} deploys ("${rule.read}"), ${inside}and its trigger files are unchanged: go by the owner's yes, or, where that read is wrong, read them again and set the rule with ${set}` } : {};
   if (rule.by === 'teammate') return { why: `by the project's rule a teammate merges here: ${command} --teammate ${w.name}` };
   if (rule.done === 'hold') return { why: `by the project's rule a finished PR here is held: ${command} --hold ${w.name} ${head.slice(0, 12)}. For this one PR a go still takes --deploys` };
+  if (rule.done === JUDGED && !outside) return { why: `the project's rule of ${rule.at} leaves the go to the approvals judge, which is taken out: give --deploys <id> or --deploys ${SHIP} for this PR, and set the rule again with done: ask, by ${set}` };
   return { deploys: outside ? 'no' : DEPLOYS[rule.done], outside, send: rule.merge, at: rule.at };
 }
 
@@ -171,8 +172,8 @@ export function showRule(D, path) {
   return rule ? text(rule, stale(here.repoPath, rule)) : `no merge and deploy rule is recorded for ${here.repoPath}: the master sets one with --rule-set\n`;
 }
 
-// --rule-set: with no JSON, the trigger files to read and the form. `declared`: (repo) => whether the owner declared it for judged merges.
-export function setRule({ D, path, json, declared, master }) {
+// --rule-set: with no JSON, the trigger files to read and the form.
+export function setRule({ D, path, json, master }) {
   const here = repoOf(path);
   const base = defaultBase(here.repoPath);
   if (base.failed) throw new Error(`origin could not be fetched (${base.failed}), so its trigger files are not known: nothing was changed`);
@@ -201,7 +202,6 @@ export function setRule({ D, path, json, declared, master }) {
     const unnamed = triggers.filter((t) => !new RegExp(`(?<![\\w./-])${t.path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w/-]|\\.\\w)`).test(rule.read));
     if (unnamed.length) throw new Error(`deploys: no needs the read of every trigger file, and read does not name ${names(unnamed.map((t) => t.path))}`);
   }
-  if (rule.done === 'judged' && !declared(here.repoPath)) throw new Error('done: judged needs the owner\'s declaration of this repo in broker.json judge.merges (docs/judge.md)');
   return withLock(join(D, RULES_FILE), () => {
     const row = { ...here, into: base.ref.replace(/^origin\//, ''), ...rule, triggers, at: new Date().toISOString(), master };
     writeJsonAtomic(join(D, RULES_FILE), { version: 1, rules: [...rows(D).filter((r) => !(typeof r?.repoPath === 'string' && sameRepo(r, here))), row] });

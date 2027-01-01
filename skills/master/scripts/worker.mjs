@@ -72,8 +72,7 @@
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
 //   node worker.mjs --withdraw <worker> <pr> merged|closed <owner/name>   run by the PR watch (#1454): the worker's open merge question
 //                                       about that PR leaves its thread, recorded withdrawn, never as an answer
-//   node worker.mjs --after-merge <worker>   after a merge on a judged go (#1277): waits for the deploy, reads the health check, rolls back once when red
-//   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|full-control|judged   the master's merge go (#573, #674): the broker passes that worker's next
+//   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|ship|full-control   the master's merge go (#573, #674): the broker passes that worker's next
 //                                       <branch>:main push that fast-forwards origin/main, once
 //   node worker.mjs --rule <repo folder>   the project's merge and deploy rule (#1364), and whether it is fresh; --go with no --deploys goes by it
 //   node worker.mjs --rule-set <repo folder> ['<JSON>']   the master records that rule; with no JSON: the trigger files to read, and the form
@@ -169,15 +168,14 @@ import { switchAsks } from '../../../scripts/harness/agy.mjs';
 import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES, dropPrivateSpans, PRIVATE_TAG, stripPrivate } from '../../../scripts/lib/redact.mjs';
-import { askRules, formsOf, judgeFormsFor, judgeLine } from './lib/judge-asks.mjs';
-import { configOf } from '../../../scripts/judge.mjs';
+import { askFormsFor, askLine, askRules, formsOf } from './lib/gate-asks.mjs';
 import { canMergePush } from '../../../scripts/lib/merge-push.mjs';
 import { githubRemote } from './lib/remote-host.mjs';
 import { setRule, showRule } from './lib/project-rule.mjs';
 import { goWith } from './lib/go.mjs';
 import { landWith } from './lib/land.mjs';
 import { freshWith } from './lib/fresh.mjs';
-import { ghRead, JUDGED, mergeOf, readChecks, recordRun, requiredChecks, watchGo } from '../../../scripts/lib/judge-merges.mjs';
+import { ghRead, readChecks, requiredChecks } from '../../../scripts/lib/merge-facts.mjs';
 import { batchText, boxOf as boxOfIn, dropSession, foldMaster, inboxFile, MASTER_BOX, messages as inboxMessages, roleOf, send as sendInbox, take as takeInbox, takeovers, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 // #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
@@ -516,7 +514,7 @@ try {
     args: process.argv.slice(2).map((a, i, all) => (a === '--takeover' && (all[i + 1] === undefined || all[i + 1].startsWith('-')) ? '--takeover=' : a)),
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'after-merge', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover', 'qa-for', 'withdraw'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover', 'qa-for', 'withdraw'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }], ['jobs', { type: 'boolean' }], ['no-qa', { type: 'boolean' }]]),
     ),
   });
@@ -628,7 +626,6 @@ if (o['respawn-all']) alone('respawn-all', '--respawn-all takes nothing else');
 if (o.sweep) alone('sweep', '--sweep takes only --dry-run', ['dry-run']);
 if (o.deps) alone('deps', '--deps takes nothing else');
 if (o.fresh !== undefined) alone('fresh', '--fresh takes only the worker name and --model <tier> (#1185) with --why "<reason>", or --keep-tools "<why>" (#1278)', ['model', 'why', 'keep-tools']);
-if (o['after-merge'] !== undefined) alone('after-merge', '--after-merge takes only the worker name');
 for (const k of ['ship-ask', 'hold', 'rule-set']) {
   const extra = Object.keys(o).find((x) => o[k] !== undefined && o[x] !== undefined && x !== k && !(k === 'ship-ask' && x === 'repo'));
   if (extra) fail(`--${k} goes on a run of its own: --${extra} is another command. Nothing was changed`);
@@ -693,7 +690,7 @@ if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0] && !(k === 'kind' && boxCmds[0] === 'report'));
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = !shipCmd && !jobCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && o['after-merge'] === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'] && !o['session-master'] && o.takeover === undefined;
+const master = !shipCmd && !jobCmd && o.pr === undefined && o.land === undefined && o.trust === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'] && !o['session-master'] && o.takeover === undefined;
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -2108,7 +2105,7 @@ function ruleSet(path, [json, ...more]) {
   // and the trigger files, and its own --go follows the rule or, with none, takes --deploys as before there were rules.
   if (json !== undefined && sessionMine()) fail(`a project's merge and deploy rule is set from the onscope master, and this session hands work to workers by its own record (worker.mjs --session-master), so it is not the master: nothing was changed. Here it reads the rule (--rule ${JSON.stringify(path)}) and the trigger files (--rule-set ${JSON.stringify(path)} with no JSON), and --go on its own worker follows the rule, or with none takes --deploys. Tell the owner in one line: the rule is set from the onscope master`);
   const sid = recordedMaster();
-  process.stdout.write(setRule({ D, path, json, declared: (repo) => Boolean(mergeOf(repo, configOf(brokerConfig()).merges)), master: sid }));
+  process.stdout.write(setRule({ D, path, json, master: sid }));
   process.exit(0);
 }
 // Text from GitHub or a commit, on one line and with nothing a terminal obeys.
@@ -2197,30 +2194,6 @@ async function prBlock(name) {
   const skipped = skippedRoles(w).trim();
   if (skipped) process.stdout.write(`${skipped}\n`);
   await readInbox(MASTER_BOX);
-}
-const afterMerge = (name) => `node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --after-merge ${name}`;
-// #1277: --after-merge <worker>: the watch of the worker's newest judged go, once its merge was let through. Exit 0 healthy, 2
-// rolled back, 1 a failure for the owner. Each step is a merge-watch line in approvals.jsonl (via broker: no owner's decision).
-function afterMergeOf(name) {
-  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
-  if (!w) fail(`no worker named ${name}: --after-merge runs before --end`);
-  if (!w.worktree || !existsSync(w.worktree)) fail(`${name} has no worktree to watch its merge from`);
-  const file = join(D, APPROVALS_FILE);
-  const mine = () => transcriptEntries(file).filter((r) => r?.worker === name);
-  const recs = mine();
-  const go = recs.findLast((r) => r.kind === GO && r.deploys === JUDGED && Date.parse(r.at) >= Date.parse(w.started ?? ''));
-  if (!go) fail(`the judge gave ${name} no go since it started: nothing to watch`);
-  if (!recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) fail(`the go ${go.id} was not used: no merge ran on it, so there is nothing to watch yet`);
-  let d;
-  try {
-    d = mergeOf(w.worktree, configOf(brokerConfig()).merges);
-  } catch (err) {
-    fail(`the merge of #${go.pr} is NOT watched: ${err.message}`);
-  }
-  if (!d) fail(`the merge of #${go.pr} is NOT watched: the owner's declaration of this repo is gone from broker.json`);
-  const { code, line } = watchGo(d, go, { worktree: w.worktree, worker: name, rows: mine, record: (rec) => recordApproval(D, rec), lock: (fn) => withLock(file, fn) });
-  process.stdout.write(`${line}\n${code === 0 ? jobsMerged(w, go.pr, go.at) : ''}`);
-  process.exit(code);
 }
 // #1327: whether a finished PR ships by itself, asked before the work (lib/ship.mjs has the words, and each step of the rows of
 // D/ready.json, one per question, which hold everything known of it). The question is the master's own: --approve master <id> records
@@ -2738,7 +2711,7 @@ function skippedRoles(w) {
   if (!missed.length) return '';
   return ` Warning (report-only): ${w.name}'s brief named role skill${missed.length > 1 ? 's' : ''} ${missed.join(', ')} that it never invoked (${file}, its session and worktree): ask it why, or check its report names why, before you send the go line.`;
 }
-// #1323: a merge question's answer keeps the repo it was about, so a repo's own answers can be counted (allYes).
+// #1323: a merge question's answer keeps the repo it was about, so a repo's own answers can be counted.
 const repoOf = (w, q) => (w?.repoPath && isMerge(q) ? { repoPath: w.repoPath, github: originOf(w.repoPath) } : {});
 // --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that
 // holds its id (or the owner's typed yes to it) is a decision --approve records and passes to the worker, as for a
@@ -3783,10 +3756,9 @@ try {
   if (o.fresh !== undefined) await freshWith({ CWD, D, fail, firstLine, handoffLine, lastLiveIds, liveOf, logNumbers, o, pendingOf, reopenAt, runningTasks, SELF, splitNotes, startArgs, threadText, turnEnded, WORKER_SH, writeAll })(o.fresh);
   if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);
-  if (o.go !== undefined) await goWith({ afterMerge, asksOf, brokerConfig, CFG, D, droppedOf, eachLine, fail, firstWords, goTarget, headlessLine, lastLiveIds, masterRecordFile, NUMBERS_FILE, o, openQuestions, originOf, panePressed, plain, pluginsFor, ready, recordedMaster, redOf, ROOT, seenAt, sessionMine, setReady, skippedRoles, stillYesOfAsk, transcriptOf, wakeWorker, wordsOf, WORKER_CMD })(o.go, positionals);
+  if (o.go !== undefined) await goWith({ asksOf, CFG, D, droppedOf, eachLine, fail, firstWords, goTarget, headlessLine, lastLiveIds, masterRecordFile, NUMBERS_FILE, o, openQuestions, originOf, panePressed, plain, pluginsFor, ready, recordedMaster, redOf, ROOT, seenAt, sessionMine, setReady, skippedRoles, stillYesOfAsk, transcriptOf, wakeWorker, wordsOf, WORKER_CMD })(o.go, positionals);
   if (o.pr !== undefined) await prBlock(o.pr);
-  if (o.land !== undefined) landWith({ afterMerge, D, fail, JOBS_SAID, jobsDone, latestGo, originOf, plain, seenAt, SELF, setReady })(o.land);
-  if (o['after-merge'] !== undefined) afterMergeOf(o['after-merge']);
+  if (o.land !== undefined) landWith({ D, fail, JOBS_SAID, jobsDone, latestGo, originOf, plain, seenAt, SELF, setReady })(o.land);
   if (o.rebrief) {
     // A brief is read once, at start, so a new rule in brief.md reached only workers started after it
     // (owner 2026-11-03). Rewrite each brief from the current template, keeping what the old one said
@@ -3832,7 +3804,7 @@ try {
       const branch = field(/Work on branch (?!your )(\S+?)[,.]?(?=\s|$)/); // a dot inside it is the branch's own (#1201)
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, ...briefMaster(w.master), inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(w.repoPath), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, newer: newerOrders(w.name), skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, ...briefMaster(w.master), inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, newer: newerOrders(w.name), skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         ship: shipLine(wordsOf(ready(), seenAt(w)).map((s) => s.x)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
@@ -3844,10 +3816,10 @@ try {
       fill.handoff = handoffLine(fill.domain, w.thread);
       fill.restart = restartLine(w.kind);
       if (w.toolsOff) fill.off = toolsLine(w.name);
-      // The list its session started with (its ask rules are read at a start), never a newer one: judge words with no rule
-      // behind them would let a gate call run unseen. Moving into judge takes a start (--fresh).
+      // The list its session started with (its ask rules are read at a start), never a newer one: these words with no rule
+      // behind them would let a gate call run unseen. A newer list takes a start (--fresh).
       const forms = formsOf(w);
-      fill.asks = forms.length && judgeFormsFor(w.repoPath, brokerConfig).length ? judgeLine(forms) : '';
+      fill.asks = forms.length && askFormsFor(w.repoPath).length ? askLine(forms) : '';
       // Refused alone: the other workers' briefs are still rewritten, and the run exits 1 at the end.
       const secret = briefSecret(fill, w.name, rebriefHow(w, file));
       if (secret) {
@@ -4303,7 +4275,7 @@ function startBackground() {
   };
   const notRewritten = (file, why) => process.stderr.write(`onscope worker: ${file} was not rewritten (${String(why?.message ?? why).split('\n')[0].slice(0, 160)}); a worker woken on it keeps its old settings.\n`);
   withLock(SETTINGS_LOCK, () => {
-    // Each worker keeps the judge's ask rules of its own start, whatever this start's repo has: its brief rests on them.
+    // Each worker keeps the gate ask rules of its own start, whatever this start's repo has: its brief rests on them.
     // Read under the lock: a worker is registered before its file is written, so each file found below has its entry here.
     const askOf = Object.fromEntries((readRegistry().workers ?? []).map((w) => [`${w.name}.json`, askRules(formsOf(w))]));
     const ownerOf = Object.fromEntries((readRegistry().workers ?? []).map((w) => [`${w.name}.json`, w.master]));
@@ -4476,24 +4448,9 @@ function rebriefHow(w, file) {
 // first only in the peer names, read again under the reservation: it refuses only when a worker whose name holds a
 // shape (a name such as sk- and 20 more letters) registered in this repo between the two calls. No test reaches that
 // window; the cleanup is kept so such a race leaves no reservation behind.
-// Read once a start, so the brief's words, the settings' ask rules and the registry's judgeForms are one list.
+// Read once a start, so the brief's words, the settings' ask rules and the registry's judgeForms (its old name) are one list.
 function startForms() {
-  return (startForms.read ??= judgeFormsFor(repo, brokerConfig));
-}
-function brokerConfig() {
-  const file = join(D, 'broker.json');
-  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
-}
-// #1288: brief.md's {{record}}, for a repo the owner declared with `tests` (judge.merges): the one command whose record the
-// judge reads there in place of CI, word for word. Most of its refusals were a run made some other way, which leaves none.
-function recordLine(dir) {
-  try {
-    const tests = mergeOf(dir, configOf(brokerConfig()).merges)?.tests;
-    return tests ? `- **The recorded test run (#1288):** a merge here gets its go only with a pass on record for the PR head. On the final head, committed and clean, after a rebase too, run exactly this: \`${HEAVY_LINE.replace('"<what>"', 'tests').replace('<command> <args…>', recordRun(tests))}\`. The tests run any other way leave no record.` : '';
-  } catch (err) {
-    process.stderr.write(`onscope worker: the owner's judged merges could not be read (${String(err?.message ?? err).split('\n')[0].slice(0, 200)}), so the brief names no recorded test run.\n`);
-    return '';
-  }
+  return (startForms.read ??= askFormsFor(repo));
 }
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
@@ -4504,10 +4461,10 @@ function briefFor(where, kind, refuse = fail) {
   } catch (err) {
     refuse(err.message);
   }
-  const fill = { name: o.name, ...briefMaster(o.master), inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, record: recordLine(repo), context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
+  const fill = { name: o.name, ...briefMaster(o.master), inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, drafts: DRAFTS_LINE, draftsDoc: DRAFTS_DOC, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
   fill.rootCause = rootCauseLine(fill.branch);
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
-  fill.asks = kind === 'adopted' ? '' : judgeLine(startForms());
+  fill.asks = kind === 'adopted' ? '' : askLine(startForms());
   // Only a background start has its tools turned off (WORKER_SETTINGS); filled here so every brief written has the line.
   const keepWhy = kind === 'adopted' ? '' : keepToolsWhy(repo, role ? [role, ...helpers] : fitted, Boolean(role));
   if (kind !== 'adopted' && !keepWhy) fill.off = toolsLine(o.name);

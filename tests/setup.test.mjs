@@ -403,7 +403,7 @@ test('the dry run prints what already protects the session, read from the real s
   assert.match(plain, /Bash\(rm \*\) deny rule: not there/);
   assert.match(plain, /onscope hooks \(PreToolUse .*PermissionRequest \*\): only in a session that loads the plugin another way/);
   assert.match(plain, /commit auto \(default\), push auto \(default\), production ask \(default\)/);
-  assert.match(plain, /approval requests: judge \(default\), so the approvals judge/);
+  assert.match(plain, /approval requests: judge \(default\), so a routine one runs at once and the rest wait for you/);
   const set = sandbox({ enabledPlugins: { 'onscope@onscope': true }, permissions: { defaultMode: 'bypassPermissions', deny: ['Bash(rm *)'] } });
   writeSafety(set.config, { version: 1, switches: { global: { push: 'ask', approvals: 'ask' } }, log: [] });
   const out = set.setup().stdout;
@@ -418,7 +418,7 @@ test('the dry run prints what already protects the session, read from the real s
     assert.match(off, why);
     assert.match(off, /switches in this folder: .*; set, but not enforced while the hooks are off$/m);
     assert.match(off, /approval requests: judge \(default\); set, but not enforced while the hooks are off$/m);
-    assert.doesNotMatch(off, /the approvals judge decides/);
+    assert.doesNotMatch(off, /a routine one runs/);
   }
 });
 

@@ -54,7 +54,7 @@ const PUSH_ASK = 'Bash(git push *)';
 const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
 // A safety switch changes only after the owner allows `safety.mjs set` in the permission prompt;
 // an explicit ask rule prompts in every mode, bypassPermissions too (code.claude.com/docs/en/permission-modes,
-// "Actions no mode auto-approves"; skills/master/scripts/lib/judge-asks.mjs measured it). The safety-guard mod
+// "Actions no mode auto-approves"; skills/master/scripts/lib/gate-asks.mjs measured it). The safety-guard mod
 // denies any other spelling of the command, so this rule is the one that matches.
 const SAFETY_ASK = 'Bash(node *safety.mjs* set *)';
 // A plain rm is refused (#702): user files go to the Trash with `trash <path>` (macOS 15 and later ship it; older macOS `mv <path> ~/.Trash/`, Linux `gio trash <path>`), and a
@@ -227,9 +227,9 @@ function protection(settings, safety) {
     const values = LINES.map((line) => [line, safety.effective(state, line, scopes)]);
     lines.push(`switches in this folder: ${values.filter(([line]) => line !== 'approvals').map(([line, { value, scope }]) => `${line} ${value} (${scope})`).join(', ')}${unenforced}`);
     const { value, scope } = values.find(([line]) => line === 'approvals')[1];
-    lines.push(`workers' approval requests: ${value} (${scope})${unenforced || (value === 'judge' ? ', so the approvals judge decides the ones it may and the rest wait for you' : '')}`);
+    lines.push(`workers' approval requests: ${value} (${scope})${unenforced || (value === 'judge' ? ', so a routine one runs at once and the rest wait for you' : '')}`);
   } catch (err) {
-    lines.push(`switches and judge: could not be read (${err.message})`);
+    lines.push(`switches: could not be read (${err.message})`);
   }
   return `What protects a session now, before this diff:\n${lines.map((line) => `  - ${line}`).join('\n')}`;
 }

@@ -202,14 +202,15 @@ test('a PR into another branch than the rule\'s does not go by it', () => {
   assert.match(other.note, /is for merges into main, not release/);
 });
 
-test('done: judged goes to the judge', () => {
+test('a stored done: judged gives no go by itself, and its read that a merge deploys still holds', () => {
   const t = world();
   t.ok(YES);
   t.edit({ done: 'judged' });
   const r = t.go();
   assert.equal(r.code, 1);
-  assert.match(r.stdout, /--deploys judged, merge by/);
-  assert.match(r.stderr, /no go from the judge/);
+  assert.match(r.stderr, /leaves the go to the approvals judge, which is taken out: give --deploys <id> or --deploys ship .* done: ask/);
+  assert.match(t.go('--deploys', 'no').stderr, /says a merge into main deploys/);
+  assert.equal(t.gos().length, 0);
 });
 
 test('--seen goes with a rule that asks, and is refused by name with any other', () => {
@@ -225,7 +226,7 @@ test('--seen goes with a rule that asks, and is refused by name with any other',
 test('a field that does not fit is refused: no merge by default where it deploys, or nobody can tell', () => {
   const t = world();
   for (const [rule, why] of [
-    [{ ...YES, done: 'merge' }, /done: ask or judged or hold/],
+    [{ ...YES, done: 'merge' }, /done: ask or hold/],
     [{ ...NO, deploys: 'unknown', done: 'merge' }, /done: hold/],
     [{ ...NO, done: 'ask' }, /done: merge or hold/],
     [{ ...NO, by: 'teammate', done: 'merge' }, /done: hold, where a teammate merges/],
@@ -235,7 +236,7 @@ test('a field that does not fit is refused: no merge by default where it deploys
     [{ ...NO, read: '' }, /needs read/],
     [{ ...NO, files: ['a b'] }, /files must be/],
     [{ ...NO, approval: 'a-00000000' }, /a key it does not know \(approval\)/],
-    [{ ...YES, done: 'judged' }, /owner's declaration/],
+    [{ ...YES, done: 'judged' }, /done: ask or hold/],
     ['{', /is no JSON/],
     ['[]', /must be an object/],
   ]) t.no(rule, why);

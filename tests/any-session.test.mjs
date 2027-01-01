@@ -270,7 +270,7 @@ const OPTIONS = /\[('[a-z-]+'(?:, '[a-z-]+')*)\]\.map\(\(k\) => \[k, \{ type: 's
 const NAMES_A_WORKER = {
   name: ['--repo', '/r', '--domain', 'demo'], adopt: ['--name', 'zz', '--domain', 'demo'], bind: ['--adopt', 'feed0009-0000-4000-8000-000000000009'], end: [], reported: [], scope: ['--owns', 'src/**'], rebrief: [], rethread: ['--thread', 'other'],
   wake: ['hi'], ask: ['[อนุมัติ] run it? [run | wait]'], approve: ['a-12345678', 'allow'], approved: ['a-12345678'], go: ['abc1234', '--deploys', 'no'], inbox: [], report: ['a report'], nudge: [], pr: [], land: [], fresh: [], 'missed-done': ['1763300000000-4242'], withdraw: ['7', 'merged', 'acme/app'],
-  'after-merge': [], 'ship-ask': ['adds a button'], hold: [], teammate: [], unqueue: [], worker: ['--job', 'j1'], 'qa-for': ['--repo', '/r', '--domain', 'demo', '--name', 'zz'],
+  'ship-ask': ['adds a button'], hold: [], teammate: [], unqueue: [], worker: ['--job', 'j1'], 'qa-for': ['--repo', '/r', '--domain', 'demo', '--name', 'zz'],
 };
 test('every worker.mjs option is classed: a read, other words, or a worker name', () => {
   assert.ok(OPTIONS.length > 40 && OPTIONS.includes('ship-ask'), 'the option table was read');

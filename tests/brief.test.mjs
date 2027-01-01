@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { DEFAULT_LIMIT } from '../scripts/lib/heavy-slot.mjs';
-import { latest, treeOf } from '../scripts/lib/tested-trees.mjs';
 import { answerLine, readLine } from '../mods/lib/pane-delivery.mjs';
 import { messages, send } from '../scripts/lib/inbox.mjs';
 import { FROM as PR_WATCH, tellCarryOn } from '../skills/master/scripts/lib/inbox-watch.mjs';
@@ -184,7 +183,7 @@ test('the brief raises a deploying merge in the pane, pushes as it goes behind a
   assert.match(brief, /where a merge deploys or you cannot tell, say so in your report and, once the PR is open, raise `\[อนุมัติ\] merge PR #<n> into <default> \(deploys to live\) \[merge \| not yet\]`/);
   // #1138, #1135: the brief names what --go reads as the merge yes, and how a later window is named.
   assert.match(brief, /the first choice is `merge`, alone or with only plain words after it .*; any other wording \(`merge and deploy`, `merge when I confirm`, `not yet`\) is no yes and asks the owner again, so offer `merge` first; for a later window, name its end in the question as `until YYYY-MM-DD HH:MM` or a range `HH:MM-HH:MM`/);
-  assert.match(skill, /--go <worker> <reviewed head>`, which goes by the rule, or says none is fresh.* Add `--deploys <approval id>\|full-control\|ship\|judged` only for a yes the rule does not name/);
+  assert.match(skill, /--go <worker> <reviewed head>`, which goes by the rule, or says none is fresh.* Add `--deploys <approval id>\|full-control\|ship` only for a yes the rule does not name/);
   assert.match(skill, /An unknown deploy path gets no go until a read settles it/);
   assert.match(brief, /\*\*Push as you go \(#831\):\*\* commit on <your branch> in steps and push it after each commit; at the first push open the PR as a draft \(`gh pr create --draft`, through the gh rule above\)/);
   assert.match(brief, /In a repo that is not the owner's own .* that first push and the draft are sending to other people: raise them as an `\[อนุมัติ\]`/);
@@ -307,12 +306,12 @@ test('the worker rules say to wait on a worker\'s own check by task notice or pi
   assert.doesNotMatch(readBrief(), /while pgrep -f/);
 });
 
-// #1235 step 8: while approvals is judge, a worker runs what the judge can allow itself instead of raising an [อนุมัติ].
+// #1235 step 8: while approvals is judge, a worker runs the calls its ask rules raise itself, with no [อนุมัติ].
 // It runs in bypassPermissions, where only an ask rule of its settings makes a call a request: words with no rule behind
 // them would let a gate call run with nobody asked. So the words, the rules and the registry come from one list.
 const PUSH_RULES = ['Bash(git push *)', 'Bash(git -C * push *)', 'Bash(gh pr merge)', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)', 'Bash(gh api graphql *mergePullRequest*)', 'Bash(gh api graphql *PullRequestAutoMerge*)'];
 const CLEAN_RULES = ['Bash(git clean *)', 'Bash(git -C * clean *)'];
-const JUDGE = /^- \*\*Approvals are on `judge`.*\n/m;
+const ASKS = /^- \*\*These calls ask the owner by themselves.*\n/m;
 function approvalsTo(s, to, { marked = true } = {}) {
   const at = new Date(Date.now() - 60_000).toISOString();
   const change = { scope: 'global', line: 'approvals', to, request: 'req-judge' };
@@ -331,7 +330,7 @@ const startOne = (s, name) => {
   assert.equal(r.code, 0, r.stderr);
 };
 
-test('approvals judge: the brief names the judge\'s calls, the worker\'s settings ask for exactly those, and nothing else changes', () => {
+test('approvals judge: the brief names the calls that ask, the worker\'s settings ask for exactly those, and nothing else changes', () => {
   const s = fx.setup();
   approvalsTo(s, 'ask');
   const off = fx.briefOf(s, 'refund');
@@ -339,37 +338,27 @@ test('approvals judge: the brief names the judge\'s calls, the worker\'s setting
   approvalsTo(s, 'judge; money: 12; send: a test result comment');
   judgeConfig(s, { hosts: ['hooks.example.com'], deploys: [deployOf(s.repo, 'npm run deploy'), deployOf('/somewhere/else', 'npm run ship')], spends: [{ repo: s.repo, command: 'npm run render', maxUsd: 1, sha256: 'b'.repeat(64) }] });
   const on = fx.briefOf(s, 'refund');
-  const line = JUDGE.exec(on)?.[0];
-  assert.ok(line, 'the judge line is in the brief');
-  assert.equal(on.replace(JUDGE, ''), off, 'the judge line is the only difference');
-  for (const form of ['npm run deploy', 'npm run render', 'curl … hooks.example.com…', 'wget --max-redirect=0 … hooks.example.com…', 'git clean -f -d <path>']) assert.ok(line.includes(`\`${form}\``), form);
-  assert.doesNotMatch(line, /npm run ship/, 'another repo\'s deploy');
-  // Measured: `npm run deploy --silent` raises no request, so a word added to a declared command runs unseen.
+  const line = ASKS.exec(on)?.[0];
+  assert.ok(line, 'the line is in the brief');
+  assert.equal(on.replace(ASKS, ''), off, 'the line is the only difference');
+  assert.ok(line.includes('`git clean -f -d <path>`'));
+  assert.doesNotMatch(line, /npm run|hooks\.example/, 'a declared call stays an [อนุมัติ]: the owner may set approvals auto while it runs');
   assert.match(line, /word for word \(only a `…` or `<path>` takes words of yours; the path is never the whole worktree\)/);
-  assert.match(line, /with a word added, by a script, a wrapper, an env prefix or another tool is not seen by the judge: it stays an `\[อนุมัติ\]`, as does every other gate and any other new spend/);
-  startOne(s, 'refund');
-  assert.deepEqual(asksIn(s, 'refund'), [...PUSH_RULES, 'Bash(npm run deploy)', 'Bash(npm run render)', 'Bash(curl *hooks.example.com*)', 'Bash(wget *hooks.example.com*)', ...CLEAN_RULES]);
-});
-
-test('approvals judge: with nothing declared only git clean moves; a listed host needs a send pattern and a declared spend a monthly line', () => {
-  const s = fx.setup();
-  approvalsTo(s, 'judge');
-  judgeConfig(s, { hosts: ['hooks.example.com'], spends: [{ repo: s.repo, command: 'npm run render', maxUsd: 1, sha256: 'b'.repeat(64) }] });
+  assert.match(line, /with a word added, by a script, a wrapper, an env prefix or another tool may ask nobody: it stays an `\[อนุมัติ\]`, as does every other gate and any new spend/);
   startOne(s, 'refund');
   assert.deepEqual(asksIn(s, 'refund'), [...PUSH_RULES, ...CLEAN_RULES]);
-  assert.doesNotMatch(briefFile(s, 'refund'), /hooks\.example\.com|npm run render/);
 });
 
-test('approvals judge by default: only git clean moves, whatever broker.json declares', () => {
+test('approvals judge by default asks the same as a stored one; what is declared adds nothing', () => {
   const s = fx.setup();
-  judgeConfig(s, { hosts: ['hooks.example.com'], deploys: [deployOf(s.repo, 'npm run deploy')], merges: [{ ...deployOf(s.repo), command: undefined, deploys: 'the host builds main', rollback: 'revert' }], spends: [{ repo: s.repo, command: 'npm run render', maxUsd: 1, sha256: 'b'.repeat(64) }] });
+  judgeConfig(s, { deploys: [deployOf(s.repo, 'npm run deploy')], merges: [{ ...deployOf(s.repo), command: undefined, deploys: 'the host builds main', rollback: 'revert' }].map(({ command, ...d }) => d) });
   startOne(s, 'refund');
   assert.deepEqual(asksIn(s, 'refund'), [...PUSH_RULES, ...CLEAN_RULES]);
-  assert.match(briefFile(s, 'refund'), JUDGE);
-  assert.doesNotMatch(briefFile(s, 'refund'), /npm run deploy|hooks\.example\.com|npm run render|A merge that deploys, while approvals/);
+  assert.match(briefFile(s, 'refund'), ASKS);
+  assert.doesNotMatch(briefFile(s, 'refund'), /approvals judge|`judge`|merge that deploys, while/);
 });
 
-test('approvals ask, auto, an unconfirmed judge or a broken judge config keep today\'s brief and ask rules', () => {
+test('approvals ask, auto or an unconfirmed judge name no such call; a declaration that cannot be read keeps git clean', () => {
   const s = fx.setup();
   approvalsTo(s, 'ask');
   const off = fx.briefOf(s, 'refund');
@@ -380,39 +369,12 @@ test('approvals ask, auto, an unconfirmed judge or a broken judge config keep to
   same('judge with no yes of the owner');
   approvalsTo(s, 'judge');
   judgeConfig(s, { hosts: 'not a list' });
-  same('a config that stops the judge');
   startOne(s, 'refund');
-  assert.deepEqual(asksIn(s, 'refund'), PUSH_RULES);
+  assert.deepEqual(asksIn(s, 'refund'), [...PUSH_RULES, ...CLEAN_RULES]);
+  assert.match(briefFile(s, 'refund'), ASKS);
 });
 
-// #1288: half the refused merges of a repo with no CI only lacked this record. The line is there at a start and a rebrief, and
-// the command in it, run as printed in the worker's worktree, makes the record the judge reads.
-test('a worker of a repo declared with `tests` is given the exact command that records them, and any other repo no line', () => {
-  const s = fx.setup();
-  const line = /^- \*\*The recorded test run \(#1288\):\*\* .*run exactly this: `(.+?)`\./m;
-  const declare = (o) => judgeConfig(s, { merges: [{ repo: s.repo, deploys: 'the host builds main', rollback: 'revert', health: 'https://app.example.com/healthz', sha256: 'a'.repeat(64), ...o }] });
-  const none = fx.briefOf(s, 'refund');
-  assert.doesNotMatch(none, line);
-  declare({ checks: ['build'] });
-  assert.equal(fx.briefOf(s, 'refund'), none, 'declared with CI checks alone');
-  declare({ tests: 'node --version' });
-  const command = line.exec(fx.briefOf(s, 'refund'))?.[1];
-  assert.ok(command);
-  startOne(s, 'late');
-  declare({ tests: 'node -v' });
-  assert.equal(fx.run(s, ['--rebrief', 'late']).code, 0);
-  assert.match(line.exec(briefFile(s, 'late'))[1], / -- node -v$/, 'a rebrief reads the declaration of now');
-  const dir = realpathSync(tempDir());
-  const git = (...a) => spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...a], { encoding: 'utf8' });
-  git('init', '-q');
-  assert.equal(git('commit', '-q', '--allow-empty', '-m', 'one').status, 0);
-  const config = tempDir();
-  const r = spawnSync('/bin/sh', ['-c', command], { cwd: dir, encoding: 'utf8', timeout: 60_000, env: { PATH: process.env.PATH, HOME: config, CLAUDE_CONFIG_DIR: config, ONSCOPE_HEAVY_FLOOR: '0' } });
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(latest(dir, treeOf(dir, 'HEAD'), 'node --version')?.exit, 0, r.stdout);
-});
-
-test('approvals judge: a later start keeps each worker\'s own ask rules, and --rebrief never gives judge words to a session started without them', () => {
+test('approvals judge: a later start keeps each worker\'s own ask rules, and --rebrief never gives these words to a session started without them', () => {
   const s = fx.setup();
   approvalsTo(s, 'ask');
   startOne(s, 'before');
@@ -425,32 +387,32 @@ test('approvals judge: a later start keeps each worker\'s own ask rules, and --r
   approvalsTo(s, 'judge');
   judgeConfig(s, { deploys: [deployOf(s.repo, 'npm run deploy')] });
   assert.equal(fx.run(s, ['--rebrief', 'all']).code, 0);
-  assert.doesNotMatch(briefFile(s, 'before'), JUDGE);
-  assert.match(briefFile(s, 'during'), JUDGE);
-  assert.doesNotMatch(briefFile(s, 'during'), /npm run deploy/, 'declared after its start: no rule asks for it');
+  assert.doesNotMatch(briefFile(s, 'before'), ASKS);
+  assert.match(briefFile(s, 'during'), ASKS);
+  assert.doesNotMatch(briefFile(s, 'during'), /npm run deploy/, 'a declared call is never named');
   approvalsTo(s, 'ask');
   assert.equal(fx.run(s, ['--rebrief', 'all']).code, 0);
-  assert.doesNotMatch(briefFile(s, 'during'), JUDGE);
+  assert.doesNotMatch(briefFile(s, 'during'), ASKS);
 });
 
-test('the worker rules quote the judge line as the brief prints it', () => {
+test('the worker rules quote that line as the brief prints it', () => {
   const s = fx.setup();
   approvalsTo(s, 'judge');
-  const opening = /^- \*\*(.+?)\*\*/.exec(JUDGE.exec(fx.briefOf(s, 'refund'))[0])[1];
+  const opening = /^- \*\*(.+?)\*\*/.exec(ASKS.exec(fx.briefOf(s, 'refund'))[0])[1];
   assert.ok(readFileSync(join(ROOT, 'skills', 'master', 'references', 'worker-rules.md'), 'utf8').includes(opening), opening);
 });
 
-test('approvals judge: an adopted session gets no judge line, since no ask rule of ours is in its settings', () => {
+test('approvals judge: an adopted session gets no such line, since no ask rule of ours is in its settings', () => {
   const s = fx.setup();
   approvalsTo(s, 'judge');
   fx.ownSession(s);
   const res = fx.adopt(s, 'mbp-own');
   assert.equal(res.code, 0, res.stderr);
-  assert.doesNotMatch(briefFile(s, 'refund'), JUDGE);
+  assert.doesNotMatch(briefFile(s, 'refund'), ASKS);
   assert.equal(fx.workers(s)[0].judgeForms, undefined);
 });
 
-test('approvals judge: the shared settings file of a worker from before #580 takes no judge rules', () => {
+test('approvals judge: the shared settings file of a worker from before #580 takes none of these rules', () => {
   const s = fx.setup();
   startOne(s, 'pre');
   rmSync(join(s.data, 'worker-settings', 'pre.json'));
@@ -479,7 +441,7 @@ test('a malformed judgeForms in the registry gives no rules and no line, one wor
     const r = fx.run(s, ['--rebrief', 'odd']);
     assert.equal(r.code, 0, JSON.stringify(shape) + r.stderr);
     assert.equal(r.stderr.match(said)?.length, 1, JSON.stringify(shape));
-    assert.doesNotMatch(briefFile(s, 'odd'), JUDGE, JSON.stringify(shape));
+    assert.doesNotMatch(briefFile(s, 'odd'), ASKS, JSON.stringify(shape));
   }
   const next = fx.start(s, 'next', ['--thread', 'shop-demo/next']); // the settings' reader, on the last shape
   assert.equal(next.code, 0, next.stderr);
@@ -488,10 +450,10 @@ test('a malformed judgeForms in the registry gives no rules and no line, one wor
   setForms([good]);
   const r = fx.run(s, ['--rebrief', 'odd']);
   assert.doesNotMatch(r.stderr, said);
-  assert.match(briefFile(s, 'odd'), JUDGE);
+  assert.match(briefFile(s, 'odd'), ASKS);
 });
 
-test('a start reads the registry under the settings lock, so a worker registered while it waits keeps its judge rules', async () => {
+test('a start reads the registry under the settings lock, so a worker registered while it waits keeps its ask rules', async () => {
   const s = fx.setup();
   const dir = join(realpathSync(s.data), 'worker-settings');
   mkdirSync(dir, { recursive: true });

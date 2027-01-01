@@ -219,7 +219,7 @@ test('the master goes on from its own thread or handoff, an ordinary session wai
 
 test('two starts with the same memory print the same block, facts in a fixed order', () => {
   const { start } = twoDomains();
-  start(); // the first start ever also tells of the judge default, once (#1302)
+  start(); // the first start ever also tells of the approvals default, once (#1302)
   const first = start();
   assert.equal(start(), first);
   const order = ['bound fact first', 'bound fact a', 'bound fact b'].map((t) => first.indexOf(t));
@@ -496,8 +496,8 @@ test('the push ask migration reads the record again under its locks: /setup run 
   assert.ok(w.settings().permissions.ask.includes(PUSH_ASK), 'the rule is /setup\'s now');
 });
 
-// #1302: approvals became judge by default: each machine is told once, and only where that default holds.
-test('#1302: the judge default is told once, never to a worker, a compacted session or a machine with an approvals switch', () => {
+// #1302: routine requests run by default: each machine is told once, and only where that default holds.
+test('#1302: the approvals default is told once, never to a worker, a compacted session or a machine with an approvals switch', () => {
   const machine = (safety) => {
     const home = tempDir();
     const data = join(home, '.claude', 'onscope');
@@ -512,7 +512,7 @@ test('#1302: the judge default is told once, never to a worker, a compacted sess
     };
     return { say, told: () => existsSync(join(data, 'judge-default-told.json')) };
   };
-  const told = /approvals switch is now judge by default/;
+  const told = /approvals switch no longer asks about every permission request/;
   for (const safety of [undefined, { global: { push: 'ask' } }]) {
     const m = machine(safety);
     assert.doesNotMatch(m.say({ ONSCOPE_CLAIM: 'demo-worker' }), told, 'a worker');
@@ -520,7 +520,7 @@ test('#1302: the judge default is told once, never to a worker, a compacted sess
     for (const entry of ['sdk-cli', 'sdk-ts', 'sdk-py']) assert.doesNotMatch(m.say({ CLAUDE_CODE_ENTRYPOINT: entry }), told, entry);
     assert.equal(m.told(), false, 'a headless run does not use up the once-only line');
     const said = m.say({ CLAUDE_CODE_ENTRYPOINT: 'cli' });
-    for (const part of [told, /routine request .* runs at once/, /push of its own branch/, /permanent delete that onscope backed up/, /request that itself names production, new real money or sending/, /what a script does is not seen, .* even one that deploys, spends or sends/, /text a worker writes can fool the judge/, /uses their quota/, /"set approvals back to ask"/]) assert.match(said, part);
+    for (const part of [told, /routine request .* runs at once/, /request that itself names production, new real money, sending to other people or a permanent delete still waits/, /what a script does is not seen, .* even one that deploys, spends or sends/, /"set approvals back to ask"/]) assert.match(said, part);
     assert.doesNotMatch(m.say(), told, 'once');
   }
   for (const safety of [{ global: { approvals: 'ask' } }, { 'repo:/w/demo/.git': { approvals: 'auto' } }, { global: 'ask' }, '{ not json']) {

@@ -40,8 +40,3 @@ worker rewords or drops it.
 ## To change your mind
 
 Say so in the master's chat before the merge runs. Once the go is recorded, the master must put it on hold for your stop to count.
-
-## No question at all for a repo
-
-After ten merge answers in a row that were all yes, the master tells you once that you may declare the repo for judged merges
-([judge.md](judge.md), "A merge that deploys"). Only you declare one.

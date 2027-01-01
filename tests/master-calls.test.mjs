@@ -163,7 +163,7 @@ test('a go refused for any reason sends no line and records no go', () => {
     [['refund', head, '--deploys', 'unknown'], /say whether merging/],
     [['refund', head, '--deploys', 'full-control'], /not FULL CONTROL/],
     [['refund', head, '--deploys', 'q-denied'], /no merge the owner allowed/],
-    [['refund', head, '--deploys', 'judged'], /no go from the judge/],
+    [['refund', head, '--deploys', 'judged'], /the approvals judge is taken out, .*--deploys <id>/],
     [['refund', head, '--tag', 'v1.0.0'], /--send goes only with/],
   ]) {
     const r = run(s, ['--go', ...args, ...send]);
@@ -268,10 +268,10 @@ test('--land on an unspent go ends nothing and spends nothing unless the reviewe
   m = merged({ spent: false });
   gitIn(m.s.repo, 'remote', 'set-url', 'origin', join(m.s.home, 'gone.git'));
   refuses(m.s, /git fetch origin failed/);
-  // The deploy watch of a judged go starts from the guard's own spend, so --land gives it none.
+  // A go the judge gave before it was taken out: no merge is landed on it, spent or not.
   m = merged({ spent: false });
   record(m.s, { id: 'go-2', kind: 'go', head: m.head, deploys: 'judged', by: 'judge' });
-  refuses(m.s, /go-2 is not spent, so no merge went through on it/); // not "run --after-merge first", which would refuse too
+  kept(m.s, run(m.s, ['--land', 'refund']), /go-2 is from the approvals judge, which is taken out/);
 });
 
 // A git of the test's own that writes `line` to approvals.jsonl at the fetch, after --land read the go and before its lock.
@@ -304,11 +304,11 @@ test('--land says the go is spent when the main clone then cannot fast-forward',
   assert.equal(spends(s).length, 1);
 });
 
-test('--land on a judged go waits for a healthy watch, and a rolled-back merge is never landed', () => {
+test('--land takes no go from the judge, spent too, and a rolled-back merge is never landed', () => {
   const { s, head } = merged();
   record(s, { id: 'go-2', kind: 'go', head, deploys: 'judged', by: 'judge' });
   record(s, { id: '1-2', kind: 'request', proof: 'go-merge', carried: 'go-2' });
-  kept(s, run(s, ['--land', 'refund']), /no watch of the deploy ended healthy/);
+  kept(s, run(s, ['--land', 'refund']), /go-2 is from the approvals judge, which is taken out/);
   record(s, { id: 'go-3', kind: 'go', head, deploys: 'revert', reverts: 'go-2' });
   record(s, { id: '1-3', kind: 'request', proof: 'go-merge', carried: 'go-3' });
   kept(s, run(s, ['--land', 'refund']), /rolled back/);

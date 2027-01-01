@@ -1,46 +1,54 @@
-// The calls a judge-mode worker's brief names (skills/master/scripts/lib/judge-asks.mjs), against what decides them: the
-// judge config's own check, the gate that shows the judge a call, and the broker's real hook.
+// The call a worker raises by an ask rule while approvals is judge, which its brief names (skills/master/scripts/lib/
+// gate-asks.mjs), and the broker's real hook, which holds it and every declared command.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { gateOf, judgeGate } from '../scripts/gate.mjs';
-import { configOf } from '../scripts/judge.mjs';
-import { judgeForms } from '../skills/master/scripts/lib/judge-asks.mjs';
+import { gateOf } from '../scripts/gate.mjs';
+import { askFormsFor, askLine, askRules, formsOf } from '../skills/master/scripts/lib/gate-asks.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const deploy = (repo, command, files = []) => ({ repo, command, rollback: 'bash scripts/back.sh', health: 'https://app.example.com/healthz', files, sha256: 'a'.repeat(64) });
 const spend = (repo, command, files = []) => ({ repo, command, maxUsd: 1, files, sha256: 'b'.repeat(64) });
 
-test('each command configOf takes, one with a comma too, is its own ask rule; one that is not plain words stops the list', () => {
-  const repo = '/w/shop';
-  const plain = ['kubectl apply -f a.yaml,b.yaml', 'npm run deploy', './scripts/ship.sh --env=live'];
-  const config = configOf({ judge: { deploys: [...plain.map((c) => deploy(repo, c)), deploy('/w/other', 'npm run ship')], spends: [spend(repo, 'npm run film')] } });
-  assert.deepEqual(judgeForms(config, repo, { money: 500 }).slice(0, -1), [...plain, 'npm run film'].map((c) => ({ form: c, rules: [`Bash(${c})`] })));
-  assert.ok(!judgeForms(config, repo).some((f) => f.form === 'npm run film'), 'no monthly line: every spend waits in the pane');
-  for (const odd of ['npm run render *', 'npm run (render)', 'npm run render; ls', 'npm  run render', 'npm run render\nls', '', 7]) {
-    assert.throws(() => configOf({ judge: { deploys: [deploy(repo, odd)] } }), /plain words/, JSON.stringify(odd));
-    assert.throws(() => configOf({ judge: { spends: [spend(repo, odd)] } }), /plain words/, JSON.stringify(odd));
+// The switch is read from the data folder: none stored is the default, judge.
+function at(approvals, fn) {
+  const home = realpathSync(tempDir());
+  const was = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = home;
+  mkdirSync(join(home, 'onscope'));
+  if (approvals) writeFileSync(join(home, 'onscope', 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals } }, log: [] }));
+  try {
+    return fn();
+  } finally {
+    if (was === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = was;
   }
+}
+const CLEAN = { form: 'git clean -f -d <path>', rules: ['Bash(git clean *)', 'Bash(git -C * clean *)'] };
+
+test('git clean alone is listed, under judge only, whatever broker.json declares: a declared call stays an [อนุมัติ]', () => {
+  const judge = { deploys: [deploy('/w/shop', 'npm run deploy')], spends: [spend('/w/shop', 'npm run film')], hosts: ['hooks.example.com'] };
+  const withConfig = (approvals) => at(approvals, () => {
+    writeFileSync(join(process.env.CLAUDE_CONFIG_DIR, 'onscope', 'broker.json'), JSON.stringify({ judge }));
+    return askFormsFor('/w/shop');
+  });
+  assert.deepEqual(withConfig(undefined), [CLEAN]);
+  assert.deepEqual(withConfig('ask'), []);
+  assert.ok(askLine([CLEAN]).includes('`git clean -f -d <path>`'));
+  assert.equal(askLine([]), '');
 });
 
-// A form the gate stops only waits in the pane, so the brief would send the worker to the owner after all.
-test('the clean, curl and wget forms are calls the gate shows the judge', () => {
-  const root = realpathSync(tempDir());
-  assert.equal(spawnSync('git', ['-C', root, 'init', '-q']).status, 0);
-  mkdirSync(join(root, 'build'));
-  const hosts = ['hooks.example.com'];
-  const forms = judgeForms(configOf({ judge: { hosts } }), root, { send: ['a test result'] });
-  const calls = forms.map((f) => f.form.replace('<path>', 'build').replace(' … hooks.example.com…', ' https://hooks.example.com/x'));
-  assert.deepEqual(calls, ['curl https://hooks.example.com/x', 'wget --max-redirect=0 https://hooks.example.com/x', 'git clean -f -d build']);
-  const rows = (command) => judgeGate({ tool_name: 'Bash', tool_input: { command }, cwd: root, root, hosts });
-  assert.deepEqual(calls.map((c) => rows(c).rows), [['send'], ['send'], ['delete']]);
-  assert.ok(rows('git clean -f -d').stop, 'the whole worktree');
+test('a list recorded by an older start is read still: its rules stay, its merge line goes, a malformed one is none', () => {
+  const old = [{ form: 'a merge that deploys', rules: [] }, { form: 'npm run ship', rules: ['Bash(npm run ship)'] }, CLEAN];
+  assert.deepEqual(formsOf({ name: 'w', judgeForms: old }), old.slice(1));
+  assert.deepEqual(askRules(formsOf({ name: 'w', judgeForms: old })), ['Bash(npm run ship)', ...CLEAN.rules]);
+  assert.deepEqual(formsOf({ name: 'w' }), []);
+  for (const judgeForms of [[{ form: 'npm run x', rules: [] }], 'x', [{ form: '', rules: ['a'] }], [null]]) assert.deepEqual(formsOf({ name: 'w', judgeForms }), []);
 });
 
-// A worker (session s1) under a confirmed judge switch. No claude is on its PATH, so the judge can allow nothing: an
-// allow from the hook is the switch's own.
+// A worker (session s1) under a judge switch confirmed before the judge was taken out.
 function worker(judge) {
   const home = realpathSync(tempDir());
   const wt = realpathSync(tempDir());
@@ -82,11 +90,9 @@ async function hook(s, command) {
 const DECLARED = ['npm run lint', './scripts/ship.sh', 'bash scripts/ship.sh', 'node scripts/ship.mjs', 'kubectl apply -f k8s/app.yaml'];
 const FILES = ['scripts/ship.sh', 'scripts/ship.mjs'];
 for (const [list, entry] of [['deploys', deploy], ['spends', spend]]) {
-  test(`no call the judge line names from ${list} is allowed by the switch, alone or before a pipe`, async () => {
+  test(`neither git clean nor a call declared in ${list} is allowed by the switch, alone or before a pipe`, async () => {
     const s = worker((wt) => ({ hosts: ['hooks.example.com'], [list]: DECLARED.map((c) => entry(wt, c, FILES)) }));
-    const forms = judgeForms(configOf(JSON.parse(readFileSync(join(s.data, 'broker.json'), 'utf8'))), s.wt, { money: 1200, send: ['a test result'] }).map((f) => f.form);
-    assert.deepEqual(forms.slice(0, DECLARED.length), DECLARED);
-    const calls = forms.map((f) => f.replace('<path>', 'k8s').replace(' … hooks.example.com…', ' https://hooks.example.com/x')).flatMap((c) => [c, `${c} | tail -5`]);
+    const calls = [...DECLARED, 'curl https://hooks.example.com/x', CLEAN.form.replace('<path>', 'k8s')].flatMap((c) => [c, `${c} | tail -5`]);
     // What the switch would run by the gate alone: the declared forms this test is about.
     for (const c of ['npm run lint', 'node scripts/ship.mjs']) assert.ok(!gateOf({ tool_name: 'Bash', tool_input: { command: c }, cwd: s.wt, root: s.wt }), `${c} reads as routine`);
     const got = {};

@@ -19,7 +19,7 @@ One row per repo in `project-rules.json` in the onscope data folder (`docs/forma
 | `read`, `triggers` | what was read to say so, and each trigger file with its git blob id |
 | `files` | globs of more files to watch (a script a workflow calls) |
 | `deployPaths` | optional, with `deploys: yes`: the globs whose change deploys, where the triggers are filtered by path (#1443) |
-| `done` | what a finished PR does by default: `merge`, `ask`, `hold` or `judged` |
+| `done` | what a finished PR does by default: `merge`, `ask` or `hold` |
 
 It is its own file: `broker.json` is the owner's to edit, and its `repos` is a plain list of paths.
 
@@ -29,14 +29,13 @@ It is its own file: `broker.json` is the owner's to edit, and its `repos` is a p
 |---|---|---|
 | `no` | `merge` | `--deploys no --send "<merge>"` |
 | `yes` | `ask` | `--deploys ship`: only on the owner's yes to `--ship-ask` |
-| `yes` | `judged` | `--deploys judged`: only in a repo the owner declared in `judge.merges` |
 | any | `hold` | refused, naming `--hold` |
 
 A repo where a teammate merges is always `hold`, and its go names `--teammate`.
 
 ## When a record counts
 
-The trigger files are the built-in deploy and hosting list `judge.merges` uses (`ownerFiles()`), plus `files`, whose
+The trigger files are the built-in deploy and hosting list (`ownerFiles()`), plus `files`, whose
 globs must each match a file when the record is set. A link or a submodule named as a deploy folder (`infra`, `deploy`)
 counts as that folder. A go reads them again on the freshly fetched default branch **and** on the PR's head. A file
 added, changed or removed on either side makes the record stale. So does a read that fails, or a PR into another branch.
@@ -52,7 +51,7 @@ With no record, or a stale one, `--go` behaves as before the record existed, and
 - `done: merge` needs nothing more than that `deploys: no`: it is the go the master gives on its own read today, with the
   read kept. A repo whose finished PRs wait for the owner has `done: hold`. A PR the owner holds, or a ship question they
   have not answered, wins over the record, as over a typed `--deploys no`.
-- `done: judged` needs the owner's declaration in `broker.json`, as today.
+- A stored `done: judged`, from before the approvals judge was taken out, gives no go by itself; what it says of deploys still holds.
 - `deployPaths` lets a PR with no file in them go as `deploys: no`. Each glob must match a file when the rule is set, and a changed
   trigger file ends the rule as always. A list that leaves out a folder that deploys is not caught.
 - An explicit `--deploys no` against a fresh record that says `yes` is refused.

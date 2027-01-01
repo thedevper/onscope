@@ -795,6 +795,8 @@ export const TAG_GO = 'tag-go';
 
 // #1327: a go on the owner's early ship yes, and the kind of that yes's other lines here. A `ship` deny is a hold (worker.mjs --hold).
 export const SHIP = 'ship';
+// A go the approvals judge gave before it was taken out: no yes now. Kept so an old line is never read as a question's id.
+export const JUDGED = 'judged';
 // Whether two of them are the same task: one repo, and a worker name, a branch or a PR number in common. The one test of it, for
 // a ship question's row (ready.json), a hold and a go alike. One repo: the same folder, or the same owner/name of origin on GitHub
 // (`github`), so a second registered clone of it is no way round a hold.
@@ -849,21 +851,16 @@ export function yesCarries(rows, yes, at, to, asks = [], now = Date.now()) {
   const here = (r) => !r.repoPath || sameRepo(r, to);
   const worker = new RegExp(`(?<![\\w-])${escape(to.worker)}(?![\\w-])`, 'i');
   const names = (r) => here(r) && (refsOf(String(r.what ?? '')).prs.includes(String(to.pr)) || (r.worker !== to.worker && worker.test(String(r.what ?? ''))));
-  // A no --approve records is by the master; the broker's own denials (a judge's, a wait that ended) are no word of the owner's.
+  // A no --approve records is by the master; the broker's own denials (an old judge's, a wait that ended) are no word of the owner's.
   if (noSince(rows, yes, at, (r) => r.via !== 'broker' && (r.worker === to.worker || names(r)))) return { why: 'the owner said no since' };
   const asksIt = (r) => names(r) || (r.worker === to.worker && isMerge(askedWords(r.what)));
   const answered = rows.filter((r) => r?.kind === 'question' && r.id !== yes.id && Date.parse(r.promptAt ?? r.at) > at);
   if (answered.some(asksIt) || asks.some((r) => !(Date.parse(r.at) <= at) && asksIt(r))) return { why: 'the owner was asked about the merge again since: that answer counts' };
   return { go: on[0] };
 }
-// #1323: whether the owner's last ten answers to merge questions in a repo (`here`) were all yes and no go said so yet (`offer`).
-export function allYes(rows, here) {
-  const last = rows.filter((r) => r?.kind === 'question' && r.repoPath && sameRepo(r, here) && isMerge(askedWords(r.what))).slice(-10);
-  return last.length === 10 && last.every((r) => r.decision === 'allow') && !rows.some((r) => r?.kind === GO && r.offer && sameRepo(r, here));
-}
 // #1201: the base a go's PR has on GitHub now, or a throw. Loaded when asked for: the pane loads this file too, and reads no GitHub.
 export async function baseNow(go) {
-  const { ghRead } = await import('../../../../scripts/lib/judge-merges.mjs');
+  const { ghRead } = await import('../../../../scripts/lib/merge-facts.mjs');
   return ghRead(`repos/${go.github}/pulls/${go.pr}`, { deadline: Date.now() + 20_000 })?.base?.ref;
 }
 export function record(D, rec) {
