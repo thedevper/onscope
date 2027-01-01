@@ -56,6 +56,13 @@ test('kill-guard: a line with no kill in it is not logged', () => {
   assert.deepEqual(lines(log), []);
 });
 
+test('kill-guard: a kill whose target it cannot read passes without a word, logged as passed-unread', () => {
+  const { env, log } = freshEnv();
+  const out = run('PreToolUse', 'kill-guard.mjs', 'pkill -f "$EXAMPLE"', { env });
+  assert.equal(out.hookSpecificOutput, undefined);
+  oneLine(log, { guard: 'kill-guard', decision: 'allow', rule: 'passed-unread', session: SESSION }, ['EXAMPLE']);
+});
+
 test('heredoc-guard: a deny writes one line with no input text; a checked here-document logs allow', () => {
   const { env, log } = freshEnv();
   const command = "cat > /tmp/example/notes.txt <<'EOF'\ncat <<'EOF'\ninner\nEOF\nrm -rf /tmp/example/x\nEOF";

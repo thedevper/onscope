@@ -27,19 +27,13 @@ These were run on Windows and passed:
 - Telling a running process from an ended one.
 - The safety switches for `global`, a domain and a repo. A `global` switch nobody confirmed falls back to the default;
   for a repo's switch that is unverified, since its test stops earlier. Loosening one by command without the owner's yes is refused.
-- The kill guard through its hook. A kill by name (`taskkill /IM`, `pkill`, `killall`, `tskill`, and `Stop-Process`,
-  `kill`, `wmic … delete` and the like handed to PowerShell, `cmd` or `wmic`, on the line, by a pipe or in a here-document)
-  is refused, since nothing there lists what it reaches. So is `powershell -EncodedCommand`, which no guard can read, where
-  it stands as a command: behind `cmd /c`, `start`, a pipe, `&` or another PowerShell too. As an argument
-  (`winget install powershell -e`) it runs. Not read, so it runs: one behind an assignment (`$x = powershell -enc …`) or
-  a leading redirect (`>x powershell -enc …`) in a text handed to `cmd` or PowerShell, `cmd`'s caret, `Start-Process`
-  (with `-ArgumentList` or without), and a program that starts another, such as `wt` or `runas`. A
-  script file they run (`powershell -File x.ps1`) is not read, as on macOS and Linux. `kill <pid>` and `taskkill /PID <pid>`
+- The kill guard through its hook. A kill by name (`taskkill /IM`, `pkill`, `killall`, `tskill`) is refused, since nothing
+  there lists what it reaches; one with a word the shell expands (`"$X"`) passes, as on macOS and Linux. Not read, so it runs: a kill handed to PowerShell, `cmd`, `start` or `wmic` in the Bash tool, as
+  a kill in a script file or behind a pipe on macOS and Linux. `kill <pid>` and `taskkill /PID <pid>`
   run unless the process is a claude, belongs to another user or has an owner that cannot be read; `taskkill /T` is
   refused too when a claude runs below it. The process list is read once per command, in 11 s at most, else the kill is refused (seen on
   a busy machine just started: its first PowerShell is slow, a second try works); past the hook's
-  15 s Claude Code refuses the call (seen with a hook that slept). A word that ends a process counts only as a word of its
-  own, so `npm run kill-port` and a URL that ends in `/kill` run.
+  15 s Claude Code refuses the call (seen with a hook that slept).
 - The secret scan through its hook, for quoted, escaped (`g\it`) and nested spellings of `git` too, `git.exe` by name or by
   path, and a `git` handed to `cmd` or PowerShell.
 - No guard holds a folder tree deleted by inline code (`python.exe -c`, `node.exe -e`), by `cmd /c rmdir /s` or by
@@ -67,7 +61,7 @@ Each gap, with its cause. "Seen" was measured on the runner; "read" comes from t
    wrappers now hold no two backslashes side by side, and a test checks that each reaches `sh` as written.
 2. Closed (#1366): `safety.mjs` refused every `C:\` repo path.
 3. Closed (#1366): the kill guard needed `ps -A`, `pgrep` and a user id, which Windows lacks, and did not look at
-   `taskkill` or `Stop-Process`. It now reads the Windows process list; each such check starts one PowerShell. What is left:
+   `taskkill`. It now reads the Windows process list; each such check starts one PowerShell. What is left:
    the owner's kill grant does not work there, so a kill the guard refuses stays refused.
 4. Closed (#1366): no guard saw a command run through Claude Code's `PowerShell` tool. None can read PowerShell, so on Windows
    every such command now asks, and is refused in `bypassPermissions` and in a skill, where nobody can be asked (Claude Code

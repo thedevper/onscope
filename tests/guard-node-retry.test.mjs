@@ -37,7 +37,7 @@ function fakeNode(fail, times) {
 
 // Each guard with a call it refuses by itself, so a second run that lost the input would show.
 const HEREDOC = "cat > f <<'EOF'\npython3 - <<'EOF'\nprint(1)\nEOF\necho after\nEOF";
-const GUARDS = { 'kill-guard.mjs': 'pkill -f "$X"', 'heredoc-guard.mjs': HEREDOC, 'secret-scan.mjs': 'git push' };
+const GUARDS = { 'kill-guard.mjs': 'killall -Z node', 'heredoc-guard.mjs': HEREDOC, 'secret-scan.mjs': 'git push' };
 const inputOf = (command, cwd = '/') => JSON.stringify({ session_id: 's1', hook_event_name: 'PreToolUse', cwd, tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command } });
 
 test('a node that cannot start is run once more with the same input, then decides as ever', posix, async (t) => {

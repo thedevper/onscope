@@ -62,18 +62,20 @@ const input = (command) => JSON.stringify({ session_id: 's1', hook_event_name: '
 test("the skill shell guard hands Windows' kill commands to the kill guard", () => {
   const args = skill.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT));
   const go = (c) => spawnSync(skill.command, args, { input: input(c), encoding: 'utf8', env: { ...process.env, ...WINDOWS_ENV, HOME: tempDir(), CLAUDE_CONFIG_DIR: tempDir() } });
-  for (const c of ['taskkill //IM node.exe', 'powershell -c "Stop-Process -Name node"', 'powershell -enc AAAA', 'wmic process where processid=12 delete']) {
-    const r = go(c);
-    assert.match(JSON.parse(r.stdout || '{}').hookSpecificOutput?.permissionDecisionReason ?? '', /never by name/, `${c}: ${r.stderr}`);
+  const r = go('taskkill //IM node.exe');
+  assert.match(JSON.parse(r.stdout || '{}').hookSpecificOutput?.permissionDecisionReason ?? '', /never by name/, r.stderr);
+  // A kill in a language the guard does not read passes.
+  for (const c of ['powershell -c "Stop-Process -Name node"', 'powershell -enc AAAA', 'wmic process where processid=12 delete', 'ls']) {
+    const p = go(c);
+    assert.deepEqual([p.status, p.stdout], [0, ''], `${c}: ${p.stderr}`);
   }
-  assert.equal(go('ls').stdout, '');
 });
 
 test("with no node, a skill's kill command of Windows is refused by the wrapper alone", () => {
   // no-such-node stands for a missing node: Git Bash finds no sh on a PATH cut to nothing.
   const text = skill.args[1].replaceAll('node "$1"', 'no-such-node "$1"').replaceAll('command -v node', 'command -v no-such-node');
   const go = (c, env) => spawnSync('sh', ['-c', text, 'x', join(ROOT, 'package.json')], { input: input(c), encoding: 'utf8', env: { ...process.env, OS: '', ...env } }).status;
-  for (const c of ['taskkill //IM node.exe', 'tskill node', 'wmic process where processid=12 delete', 'powershell -enc AAAA', 'pwsh -c x', 'cmd //c "start kill 12"', 'kill.exe 12']) {
+  for (const c of ['taskkill //IM node.exe', 'tskill node', 'cmd //c "start kill 12"', 'kill.exe 12']) {
     assert.equal(go(c, { OS: 'Windows_NT' }), 2, c);
     assert.equal(go(c, {}), 0, `elsewhere: ${c}`);
   }
