@@ -243,14 +243,15 @@ const GLUE = String.raw`['"\x60)\]}\s,+/\\]*` // what stands between two parts o
 const FILE = `${SWITCHES}(?![\\w.-])`
 const [FILE_NAME, IN_CONFIG, ENDS_DATA] = [FILE, `onscope${GLUE}${FILE}`, `onscope${GLUE}$`].map(x => new RegExp(String.raw`(?<![\w.-])${x}`, 'i'))
 // The real data folder, never another one named onscope (a test's): .claude/onscope, $CLAUDE_CONFIG_DIR/onscope, `data`
-// (this session's own: its path, from ~ or $HOME too when under `home`; C:/ is /c/ too) and a bare onscope.
+// (this session's own: its path, from ~ or $HOME too when under `home`; C:/ is /c/ too) and a bare onscope,
+// after leading ../ and the config folder's own name too (../.claude-work/onscope).
 const ENV = String.raw`\$(?:CLAUDE_CONFIG_DIR|\{CLAUDE_CONFIG_DIR[^}]*\})`
 const dataPaths = (data, home) => {
   const [dir, top] = [data?.replace(/[/\\]onscope$/, ''), home].map((p = '') => p.replace(/\\/g, '/').replace(/^\/([a-z])\//i, '$1:/').replace(/\/+$/, ''))
   const text = (p) => p.replace(/[.*+?^${}()|[\]]/g, '\\$&').replace(/\/+/g, '[/\\\\]+').replace(/["']/g, '["\']?').replace(/^([a-z]):/i, '/?$1:?')
   const under = top && `${dir}/`.toLowerCase().startsWith(`${top}/`.toLowerCase())
   const own = dir ? `(?:${text(dir)}${under ? String.raw`|(?:~|\$HOME|\$\{HOME\})` + text(dir.slice(top.length)) : ''})` : '(?!)'
-  const folder = String.raw`(?:(?:^|\/)\.claude\}?\/|^${ENV}\/|^${own}\/|^(?:-\/)?)onscope`
+  const folder = String.raw`(?:(?:^|\/)\.claude\}?\/|^${ENV}\/|^${own}\/|^(?:-\/|\.\.\/)*${dir ? `(?:${text(dir.split('/').pop())}\\/)?` : ''})onscope`
   const config = String.raw`(?:\.claude|${ENV}|(?<![\w.~}-])${own}|(?:process\.env|environ|getenv|(?<!\.)ENV(?=\[))[\w.(\['"]*CLAUDE_CONFIG_DIR)${GLUE}`
   return [`${folder}/${SWITCHES}$`, `${folder}$`, `${config}onscope${GLUE}${FILE}`, `${config}onscope${GLUE}$`, `${config}$`].map(x => new RegExp(x, 'i'))
 }
@@ -297,6 +298,8 @@ const receiver = (t, dot) => {
 // The names an expression uses: its words outside string literals, and those a literal interpolates.
 const LITERAL = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/gs
 const codeOf = (e) => e.replace(LITERAL, (_, q, s) => ` ${(s.match(/\{[^{}]*\}|\$\w+/g) ?? []).join(' ')} `)
+// The path an expression starts with: '../onscope', Path('../onscope'), join('../onscope', …); never join(cfg, 'onscope').
+const FIRST = /^[\s(]*(?:[\w.]*\b(?:Path|join|resolve|abspath)\(\s*)?(['"`])((?:\\.|(?!\1)[^\\])*)\1/s
 const namesIn = (e) => codeOf(e).match(/[A-Za-z_]\w*/g) ?? []
 // A call whose result is what a file holds or whether it is there, not its path; a module loaded by its path is one too.
 const READ_CALL = /\b(?:(?:readFile|readJson|exists|l?stat)(?:Sync)?|read|read_text|read_bytes|readlines?|loads?|parse|open|isfile)\s*\(/
@@ -315,11 +318,12 @@ const LOADED = /\b(?:require|import)\s*\(\s*(['"`])[^'"`]*\1\s*\)/g
 // Read twice: without the assignments that hold a read, then with them. One that may not have run (if …: p = d if
 // exists(d) else None) so never hides the path the name had before it.
 const writesInline = (t, at, paths) => [false, true].some(reads => writesNamed(t, at, reads, paths))
-function writesNamed(t, at, reads, [SWITCH_PATH, , IS_FILE, IS_DATA, IS_CONFIG]) {
+function writesNamed(t, at, reads, [SWITCH_PATH, FOLDER, IS_FILE, IS_DATA, IS_CONFIG]) {
   if (!FILE_NAME.test(t) || !/onscope/i.test(at + t)) return false
   const known = new Map() // a name the code gave a path to: 'file' a switch file, 'data' its folder, 'config' the one above
   const kind = (e = '') => {
     const has = new Set(known.size ? namesIn(e).map(n => known.get(n)) : [])
+    if (FOLDER.test(placed(at, FIRST.exec(e)?.[2] ?? '/'))) has.add('data')
     if (IS_FILE.test(e) || has.has('file') || (has.has('data') && FILE_NAME.test(e)) || (has.has('config') && IN_CONFIG.test(e)) ||
       [...e.matchAll(LITERAL)].some(m => SWITCH_PATH.test(placed(at, m[2])))) {
       const names = [...known.keys()].filter(n => known.get(n) === 'file').map(n => String.raw`|\b${n}\b`).join('')

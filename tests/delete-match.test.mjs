@@ -104,6 +104,30 @@ test('only the real data folder is held: another folder named onscope takes a sw
   for (const cmd of [`echo x > "/srv/o'brien/onscope/${SW}"`, `echo x > /srv/o\\'brien/onscope/${SW}`, `python3 <<'E'\nopen("/srv/o'brien/onscope/${SW}", 'w')\nE`]) assert.ok(switchDeny(cmd, "/srv/o'brien/onscope"), cmd);
   // . and .. in an inline path, and a bare one.
   for (const p of ['~/.claude/./onscope', '~/.claude/x/../onscope', 'onscope', './onscope']) assert.ok(switchDeny(`python3 -c "open('${p}/${SW}','w')"`), p);
+  // Leading .. parts: the session may stand in a folder under the config folder. After a known other place they are that place's.
+  for (const cmd of [
+    `echo x > ../onscope/${SW}`, `cd .. && echo x > onscope/${SW}`, 'cp /tmp/a ../../onscope/workers.json', `python3 -c "open('../onscope/${SW}','w')"`,
+    `cp /tmp/${SW} ../onscope`, `cd - && echo x > ../../onscope/${SW}`, `cd .. && python3 -c "open('onscope/${SW}','w')"`,
+  ]) assert.ok(switchDeny(cmd, OWN), cmd);
+  for (const cmd of [
+    `echo x > /tmp/x/../onscope/${SW}`, `echo x > $T/../onscope/${SW}`, `cd /tmp/x && echo x > ../onscope/${SW}`, `python3 -c "open('/tmp/x/../onscope/${SW}','w')"`,
+    `echo x > ../x/onscope/${SW}`, `echo x > ../my-onscope/${SW}`, `cp ../onscope/${SW} /tmp/`, `python3 -c "open('../onscope/${SW}').read()"`,
+  ]) assert.equal(switchDeny(cmd, OWN), undefined, cmd);
+  // A relocated config folder by its own last name, from beside it.
+  const WORK = '/home/ex/.claude-work/onscope';
+  for (const p of ['../.claude-work', '.claude-work', '../../.claude-work']) for (const cmd of [`echo x > ${p}/onscope/${SW}`, `python3 -c "open('${p}/onscope/${SW}','w')"`]) {
+    assert.deepEqual([!!switchDeny(cmd, WORK, '/home/ex'), switchDeny(cmd), switchDeny(cmd, OWN)], [true, undefined, undefined], cmd);
+  }
+  for (const p of ['tmp/.claude-work', '/tmp/.claude-work', '$T/.claude-work', '../x.claude-work']) assert.equal(switchDeny(`echo x > ${p}/onscope/${SW}`, WORK, '/home/ex'), undefined, p);
+  // Inline code that names the folder first, or joins the file to it.
+  const named = (d) => [
+    `python3 -c "d='${d}'; open(d+'/${SW}','w')"`, `python3 -c "d=Path('${d}'); (d/'${SW}').write_text('')"`, `node -e "const d = '${d}'; fs.writeFileSync(path.join(d, '${SW}'), '')"`,
+    `node -e "fs.writeFileSync(path.join('${d}', '${SW}'), '')"`, `python3 -c "from pathlib import Path; (Path('${d}')/'${SW}').write_text('x')"`,
+  ];
+  for (const d of ['../onscope', './onscope', 'onscope', '../../onscope']) for (const cmd of named(d)) assert.ok(switchDeny(cmd, OWN), cmd);
+  for (const d of ['/tmp/x/onscope', 'tmp/cfg/onscope', '../x/onscope']) for (const cmd of named(d)) assert.equal(switchDeny(cmd, OWN), undefined, cmd);
+  assert.equal(switchDeny(`cd /tmp/x && python3 -c "d='onscope'; open(d+'/${SW}','w')"`, OWN), undefined);
+  assert.equal(switchDeny(`python3 -c "d='../onscope'; open(d+'/${SW}').read()"`, OWN), undefined);
   for (const cmd of [
     `echo x > /tmp/x/onscope/${SW}`, `cp ~/.claude/onscope/workers.json $T/onscope/`, `echo x > $T/onscope/workers.json`, `printf '{}' > tmp/cfg/onscope/workers.json`, `mv /tmp/x/onscope/${SW} /tmp/`, `cd ~/work/onscope && echo x > ${SW}`,
     `cd /tmp/x && echo x > onscope/${SW}`, `sed -i 's/a/b/' ./tmp/onscope/${SW}`, `echo x > /tmp${OWN}/${SW}`, `echo x > /srv/myxcfg/onscope/${SW}`, `echo x > $CLAUDE_CONFIG_DIR_OLD/onscope/${SW}`,
