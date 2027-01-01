@@ -145,7 +145,7 @@ export function claudeHeadless(argv) {
 // (--who a worker's session, --handoff a thread, --context a session id); WORKER_TEXTS hold other words (a folder, a
 // thread, a session id, free text).
 export const WORKER_READS = ['who', 'handoff', 'context'];
-export const WORKER_TEXTS = ['repo', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'check', 'out-of-scope', 'trust', 'parent', 'role', 'shares', 'model', 'deploys', 'tag', 'kind', 'send', 'keep-tools', 'harness', 'why', 'seen', 'rule', 'rule-set', 'priority', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'takeover'];
+export const WORKER_TEXTS = ['repo', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'check', 'out-of-scope', 'trust', 'parent', 'role', 'shares', 'model', 'deploys', 'tag', 'kind', 'send', 'keep-tools', 'why', 'seen', 'rule', 'rule-set', 'priority', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'takeover'];
 // The master skill's allowed-tools (skills/master/SKILL.md) let these worker.mjs commands run unasked in any permission
 // mode, by their first option: UNASKED takes a value, UNASKED_BARE nothing after it. ASKED are left out, so each asks:
 // a master in bypass mode, a push to the default branch, a repo's merge rule, a removal or respawn of many, a session

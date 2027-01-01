@@ -530,7 +530,6 @@ test('under a session record: a start is the session\'s own worker, its typed ye
 
 // Round 2 on PR #1359 (4): the real commands, so each fails when its line is undone.
 const START_ARGS = BASE.filter((a, i) => a !== '--master' && BASE[i - 1] !== '--master' && a !== '--thread' && BASE[i - 1] !== '--thread');
-const boxLines = (D, box) => (existsSync(inboxFile(D, box)) ? readFileSync(inboxFile(D, box), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((x) => x.text) : []);
 test("a real --ship-ask in a recorded session carries the asker's id, so only that session is shown it", () => {
   const s = fixture({ master: false });
   for (const sid of [A, B]) assert.equal(asSession(s, sid, ['--session-master']).status, 0);
@@ -543,44 +542,6 @@ test("a real --ship-ask in a recorded session carries the asker's id, so only th
   assert.match(asSession(s, A, ['--pending']).stdout, new RegExp(`^master ${asked.id} question`, 'm'));
   assert.doesNotMatch(asSession(s, B, ['--pending']).stdout, new RegExp(asked.id));
   closeA();
-});
-
-const MAC = { skip: !existsSync('/usr/bin/sandbox-exec') && 'sandbox-exec is macOS only' };
-// A stand-in agy that answers at once: the run fails (nothing pushed), and its report is what is looked at.
-const AGY = '#!/bin/sh\necho \'{"status":"SUCCESS","response":"nothing to do","num_turns":1}\'\n';
-test("a headless run's own report (harness-start.mjs) goes to the box of the recorded session that started it", MAC, async () => {
-  const s = fixture({ master: false });
-  writeFileSync(join(s.bin, 'agy'), AGY);
-  chmodSync(join(s.bin, 'agy'), 0o755);
-  mkdirSync(join(s.home, '.gemini', 'antigravity-cli'), { recursive: true });
-  writeFileSync(join(s.home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'made-up');
-  // agy's own helper, naming a binary that is there (#1369).
-  mkdirSync(join(s.home, '.gemini', 'antigravity-cli', 'bin'));
-  writeFileSync(join(s.home, '.gemini', 'antigravity-cli', 'bin', 'agentapi'), `#!/bin/sh\nexec "${join(s.bin, 'agy')}" agentapi "$@"\n`);
-  writeFileSync(join(s.home, '.gitconfig'), '[user]\n\tname = Sample\n\temail = sample@example.com\n');
-  withOrigin(s);
-  assert.equal(asSession(s, A, ['--session-master']).status, 0);
-  const st = asSession(s, A, ['--harness', 'agy', '--repo', s.repo, '--name', 'typo', '--domain', 'shop-demo', '--destination', 'fix a typo', '--owns', 'README.md docs/**']);
-  assert.equal(st.status, 0, said(st));
-  for (const end = Date.now() + 30_000; Date.now() < end && registered(s)[0].state === 'running'; ) await new Promise((r) => setTimeout(r, 100));
-  assert.notEqual(registered(s)[0].state, 'running', 'the run ends');
-  assert.match(boxLines(s.data, sessionBox(A)).map((x) => x.text).join('\n'), /^agy run /m, "in the session's box");
-  assert.deepEqual(boxLines(s.data, MASTER_BOX), [], "none in the master's");
-});
-
-test("agy.mjs run --report sends to the box of the recorded session that started the worker", MAC, () => {
-  const s = fixture({ master: false });
-  writeFileSync(join(s.bin, 'agy'), AGY);
-  chmodSync(join(s.bin, 'agy'), 0o755);
-  assert.equal(asSession(s, A, ['--session-master']).status, 0);
-  writeFileSync(s.registry, JSON.stringify({ workers: [entry('wa', A)] }));
-  const prompt = join(s.cwd, 'p.md');
-  writeFileSync(prompt, 'do nothing\n');
-  const branch = gitIn(s.repo, 'branch', '--show-current').stdout.trim();
-  const r = run('scripts/harness/agy.mjs', { args: ['run', '--worktree', s.repo, '--branch', branch, '--name', 'wa', '--prompt-file', prompt, '--report'], env: { ...s.env, ONSCOPE_MASTER: '', ONSCOPE_CWD: '' } });
-  assert.match(r.stdout, /report m-\S+ is in the inbox of the session that started wa/, said(r));
-  assert.match(boxLines(s.data, sessionBox(A)).map((x) => x.text).join('\n'), /^agy run /m);
-  assert.deepEqual(boxLines(s.data, MASTER_BOX), []);
 });
 
 // Round 3 on PR #1359. (1), (2): who a session is, said at one place (inbox.mjs roleOf) and read at each use.

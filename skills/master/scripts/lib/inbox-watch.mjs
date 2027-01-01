@@ -15,7 +15,6 @@ import { asksFresh, boxOf, heldUntil, HOLD_MS, inboxFile, isQuiet, MASTER_BOX, m
 import { liveAgents } from '../../../../scripts/lib/live.mjs';
 import { ended, listAgents, stalled } from '../../../../scripts/lib/wake.mjs';
 import { sessionBox } from '../../../../scripts/lib/master.mjs';
-import { adapterRuns, supervisorRuns } from './harness-start.mjs';
 import { git } from './worktrees.mjs';
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 
@@ -254,13 +253,6 @@ export function inboxWatch({ D, claude, run, graceMs = 90_000, everyMs = 30_000,
     for (const sid of goneSessions()) out.push(...reportLines(D, read(sessionBox(sid)) ?? [], { t, graceMs, of: sid }));
     // A worker of a session that is gone left its reports in that session's box, not in the one this watch reads.
     const boxFor = (w) => read(boxOf(D, w));
-    // #1240: a headless worker's supervisor reports whatever way its run ends, but not when it is killed outright.
-    for (const w of all) {
-      if (w.kind !== 'headless' || w.state !== 'running' || !w.supervisor || !boxFor(w) || boxFor(w).some((m) => m.session === w.run) || supervisorRuns(w) !== false) continue;
-      boxes.delete(boxOf(D, w));
-      if (boxFor(w)?.some((m) => m.session === w.run) ?? true) continue; // it reported since the first read
-      out.push([`headless:${w.name}:${w.run}`, `${w.name}'s ${w.harness} ${adapterRuns(w) === false ? `run ended with no report (its supervisor is gone): look at its worktree ${w.worktree}, then --end ${w.name} (it names a process that still works there)` : `supervisor is gone, so no report will come, but its run goes on in ${w.worktree}: --end ${w.name} stops it; look at that worktree`} and start it again`]);
-    }
     const workers = all.filter((w) => w.kind === 'bg');
     // #1362: a PR event the PR watch still looks after (no line due) is its to wake for, on its next pass. Bounded, so
     // a PR watch that stopped silences nothing.

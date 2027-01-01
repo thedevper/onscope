@@ -47,7 +47,6 @@ test('every sender puts in a text of the list, or the owner\'s own words', () =>
     'said @answerOne': 'owner', 'said @deliverQueued': 'owner', 'body @forwardReply': 'owner', '{ text: rec.text, asUser: true } @takeAnswer': 'owner', '{ to: { sessionId: session }, text } @peerSend': 'peer',
     // passing on what a sender above gave
     'text @send': 'passed on', 'text @sendAnswer': 'passed on', 'text @answerMissed': 'passed on',
-    'dataDir() @summarize': 'a line in the master\'s inbox, no session',
   };
   const files = ['mods', 'scripts', 'skills'].flatMap((d) => readdirSync(join(ROOT, d), { recursive: true }).map((f) => join(ROOT, d, String(f)))).filter((f) => /\.(?:mjs|tsx?)$/.test(f) && !/\.d\.m?ts$/.test(f));
   const found = new Map();

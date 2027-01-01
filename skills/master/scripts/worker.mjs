@@ -1,7 +1,7 @@
 // Start one onscope worker from a master session, and end it:
 //   node worker.mjs --repo <folder> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type feat|fix|hotfix|release|chore] [--owns <files>] [--shares <files>]
-//                   [--check <command>] [--out-of-scope <text>] [--role <role>] [--model <alias>] [--harness agy] [--master <session id>] [--dry-run]
+//                   [--check <command>] [--out-of-scope <text>] [--role <role>] [--model <alias>] [--master <session id>] [--dry-run]
 //                                       --shares: files other workers add their own entries to as well
 //                                       --role: a role plugin's skills, rules, done-check and review questions
 //                                       (its onscope-role.json, lib/role.mjs) go into the brief
@@ -120,7 +120,7 @@
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { appendFileSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -147,7 +147,7 @@ import { installedRoot, writeShims } from './shim.mjs';
 import { intoMasterFailure, masterProcess } from './restart.mjs';
 import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
-import { bgArgs, claudeCode } from '../../../scripts/harness/claude-code.mjs';
+import { bgArgs, spawnBg } from '../../../scripts/harness/claude-code.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, DENIAL_FROM, messageNudge, relayOf, reportNudge, startWith, wakeWith } from '../../../scripts/lib/own-texts.mjs';
@@ -164,8 +164,6 @@ import { admit, commandOf, describeQueue, PRIORITIES, QUEUE_FROM, QUEUED_VAR, qu
 import { gone as goneSessions, hadText, knownIds, newestAsks, orderRefusal, refusal, settle, takeOver, takeOwnLate, writeRecord } from './lib/takeover.mjs';
 import { familyOf, processes, sortLeftovers, startedBefore, stopLeftovers } from './lib/leftovers.mjs';
 import { proposalLine, proposeTier, tierRefusal } from './lib/model-tier.mjs';
-import { switchAsks } from '../../../scripts/harness/agy.mjs';
-import { agyBrief, agyRefusal, startSupervisor, stopSupervisor, superviseArgs, supervisorRuns, treeRefusal } from './lib/harness-start.mjs';
 import { catalogItems, findRole, fittedRoleBrief, invokeLine, namedRoleSkills, pluginOn as loadsIn, POINTS, reachedStacks, readRole, renamedRole, RENAMED, ROLE_FILE, roleBrief, surfacesOf } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES, dropPrivateSpans, PRIVATE_TAG, stripPrivate } from '../../../scripts/lib/redact.mjs';
 import { askFormsFor, askLine, askRules, formsOf } from './lib/gate-asks.mjs';
@@ -514,7 +512,7 @@ try {
     args: process.argv.slice(2).map((a, i, all) => (a === '--takeover' && (all[i + 1] === undefined || all[i + 1].startsWith('-')) ? '--takeover=' : a)),
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'keep-tools', 'harness', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover', 'qa-for', 'withdraw'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys', 'tag', 'context', 'kind', 'pr', 'send', 'land', 'handoff', 'fresh', 'missed-done', 'keep-tools', 'why', 'ship-ask', 'hold', 'seen', 'teammate', 'rule', 'rule-set', 'priority', 'unqueue', 'job-add', 'job', 'job-done', 'job-drop', 'after', 'worker', 'takeover', 'qa-for', 'withdraw'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['session-master', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['checks', { type: 'boolean' }], ['ready', { type: 'boolean' }], ['teammates', { type: 'boolean' }], ['ship', { type: 'boolean' }], ['replace',{ type: 'boolean' }], ['starts', { type: 'boolean' }], ['now', { type: 'boolean' }], ['jobs', { type: 'boolean' }], ['no-qa', { type: 'boolean' }]]),
     ),
   });
@@ -1410,8 +1408,8 @@ function latestGo(w) {
   if (!go || typeof go.id !== 'string') return { why: 'no go is recorded for it since it started' };
   return { go, spent: recs.some((r) => r.carried === go.id && r.proof === 'go-merge'), gone: goVoid(go, all) };
 }
-// #1240: what a headless worker (lib/harness-start.mjs) is, for the commands that only a session can follow.
-const headlessLine = (w) => `a headless ${w.harness} worker (${w.state === 'running' && supervisorRuns(w) === false ? 'its supervisor ended with no result' : w.state})`;
+// A registry row of kind headless is from 0.5.6 or before (the agy harness, since removed): only --end takes it.
+const headlessLine = (w) => `a headless ${w.harness} worker of an older onscope`;
 async function wakeWorker(name, words, { record = true } = {}) {
   const said = words.join(' ').trim();
   if (record && (!said || words.length > 1)) throw new Error('--wake takes the worker\'s name and one quoted message: --wake <name> "<message>"');
@@ -2405,7 +2403,6 @@ async function jobList() {
     const world = readWorld(D);
     const live = world.workers.length ? await liveOf(world.workers) : undefined;
     const runs = (w) => {
-      if (w.kind === 'headless') return w.state === 'running' && supervisorRuns(w);
       const s = live.of(w);
       return s && !ended(s) ? true : live.read ? false : undefined;
     };
@@ -3458,12 +3455,6 @@ try {
   }
   if (o.replace && (!o.scope || (o.owns === undefined && o.shares === undefined))) fail('--replace goes with --scope <name> --owns "<globs>" or --shares "<globs>": it sets each list given in place of the one the worker has');
   if (o['keep-tools'] !== undefined && o.fresh === undefined && (o.name === undefined || o.adopt !== undefined || o.trust !== undefined || o.rebrief || o.rethread || o.bind || o.end || o.who || o.scope)) fail('--keep-tools is read when a worker starts and by --fresh (#1278)');
-  // --harness (#1240): what the worker runs on; agy takes one docs-only task or small code change (lib/harness-start.mjs).
-  if (o.harness !== undefined) {
-    if (o.repo === undefined || o.name === undefined) fail('--harness is read only when a worker starts (--repo … --name …)');
-    if (!['agy', 'claude-code'].includes(o.harness)) fail('--harness takes agy or claude-code (the default)');
-    if (o.harness === 'claude-code') delete o.harness;
-  }
   if (o['keep-tools'] !== undefined && !o['keep-tools'].trim()) fail('--keep-tools needs the why: --keep-tools "<why>"');
   if (o.shares !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who)) fail('--shares is read when a worker starts or is adopted, and by --scope; --rebrief reads the shares its entry already has');
   if (o.end) {
@@ -3483,13 +3474,8 @@ try {
     // only with --remove-worktree, #288, so finished worktrees filled the disk). Checked before anything stops and again
     // once stopped. One that must stay is named after the end, which still happens; --remove-worktree instead refuses
     // to end anything then, and --keep-worktree leaves it unchecked.
-    // A headless run stops before the first check, not between the two: it could change the tree after it was read (#1240).
-    if (w?.kind === 'headless') {
-      const left = await stopSupervisor(w);
-      if (left) fail(`${left}; ${o.end} stays in the registry`);
-    }
     const first = w && !o['keep-worktree'] && (o['remove-worktree'] || ((w.kind === 'bg' || w.kind === 'headless') && typeof w.worktree === 'string')) ? treeCheck(w) : undefined;
-    if (first?.keep && o['remove-worktree']) fail(`${o.end}'s worktree must stay: ${first.keep}. ${w.kind === 'headless' ? 'Its run is stopped, but' : 'Nothing ended,'} ${o.end} and its worktree stay. Tell the owner in one line; plain --end ${o.end} ends it and keeps the worktree`);
+    if (first?.keep && o['remove-worktree']) fail(`${o.end}'s worktree must stay: ${first.keep}. Nothing ended, ${o.end} and its worktree stay. Tell the owner in one line; plain --end ${o.end} ends it and keeps the worktree`);
     const stays = !first || first.keep ? '; its worktree stays' : '';
     // One whose start was cut off before it bound a session (killed outright, 2026-11-08): its claude --bg outlives it and
     // may still be starting, to start a job once the entry is gone, or has started one. Both are stopped first.
@@ -3948,8 +3934,8 @@ try {
     // #1281: the tier this start's own facts propose.
     if (o.adopt === undefined) {
       o.tier = proposeTier({ owns: o.owns, shares: o.shares, type: o.type ?? 'feat', destination: o.destination, role: renamedRole(o.role?.split(',')[0].trim() ?? '').role });
-      if (!o.model && !o.harness) fail(`--model is required: ${proposalLine(o.tier)}. ${MODEL_TIERS}`);
-      const refused = o.harness ? null : tierRefusal({ model: o.model, proposal: o.tier, why: o.why });
+      if (!o.model) fail(`--model is required: ${proposalLine(o.tier)}. ${MODEL_TIERS}`);
+      const refused = tierRefusal({ model: o.model, proposal: o.tier, why: o.why });
       if (refused) fail(refused);
     }
     // No --thread: the worker's own thread, named after it (owner 2026-11-06: each worker on its own thread).
@@ -4006,12 +3992,6 @@ function claimOrder() {
     fail(`${firstWords(err)}. Nothing was started`);
   }
 }
-// #1240: a task on another harness; agy owns only the files the start names, so no test is added to them.
-if (o.harness !== undefined && o.trust === undefined) {
-  if (o.check !== undefined) o.check = o.check.trim() || undefined; // a blank check is none
-  const why = agyRefusal(o, { repo, asks: switchAsks(repo) });
-  if (why) fail(`${why}. Nothing was started`);
-}
 // --role: the role plugin's connection points (lib/role.mjs), read before anything is written, so a role that cannot
 // be read starts nothing.
 let role = null;
@@ -4027,7 +4007,7 @@ if (o.role !== undefined) {
 function helperBrief(hs) {
   return (hs.length ? `\n**Helper role${hs.length > 1 ? 's' : ''}:** ${hs.map((r) => `${r.role} (from the ${r.plugin} plugin${surfacesOf(r)})`).join(', ')}; the rules, done-check and review questions are the lead role's.${hs.some((r) => r.brief?.skills.length) ? ` ${invokeLine(hs.flatMap((r) => r.brief?.skills ?? []))}` : ''}` : '');
 }
-const addedTests = o.trust === undefined && !o.harness ? widenTests(repo) : [];
+const addedTests = o.trust === undefined ? widenTests(repo) : [];
 if (o.adopted) await adopt(o.adopted);
 
 // A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
@@ -4159,8 +4139,6 @@ const reopened = reopen ? reopenAt(repo, tree) : undefined;
 o.onBranch = reopened?.branch ?? o.branch;
 const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner in the pane (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_SH} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
 let { fill, peers, brief, briefFile, fitted, keepWhy } = briefFor(startIn);
-const agyText = o.harness && agyBrief({ tree, branch: o.branch, destination: o.destination, owns: o.owns, outOfScope: o['out-of-scope'], check: o.check });
-if (agyText && o.onBranch !== o.branch) fail(`${tree} is on ${o.onBranch}, not ${o.branch}: agy works only on its own branch. Nothing was started`);
 const startRoles = role ? [role, ...helpers] : fitted;
 const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
@@ -4210,7 +4188,6 @@ const startOpts = { settings: workerSettings, name: o.name, model: o.model, prom
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs(startOpts), { suggestionsOff: false });
 const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, branch: o.branch, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(role?.surfaces?.length ? { surfaces: role.surfaces } : {}), ...(helpers.length ? { helpers: helpers.flatMap(helperNames) } : {}), ...(o.model ? { model: o.model } : {}), proposed: o.tier.tier, ...(o.why ? { why: o.why } : {}), ...qaKept(), ...(startForms().length ? { judgeForms: startForms() } : {}), ...(keepWhy ? (o['keep-tools']?.trim() ? { keepTools: keepWhy } : {}) : { toolsOff: true }) };
-if (o.harness) Object.assign(entry, { kind: 'headless', harness: o.harness, run: randomUUID(), state: 'running' });
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -4235,10 +4212,6 @@ try {
   fail(`${err.message.split('\n')[0]}: nothing started`);
 }
 
-if (o['dry-run'] && o.harness) {
-  process.stdout.write(JSON.stringify({ dryRun: true, harness: o.harness, open: { cwd: tree, command: [process.execPath, ...superviseArgs(o.name, entry.run)].join(' ') }, worktree: { path: tree, branch: o.branch, base: base.ref }, brief: agyText, entry, peers: peers.map((w) => w.name) }, null, 2) + '\n');
-  process.exit(0);
-}
 if (o['dry-run']) {
   process.stdout.write(JSON.stringify({ dryRun: true, tier: { ...o.tier, chosen: o.model }, open: { cwd: tree, command: line }, worktree: { path: tree, branch: o.onBranch, base: base.ref, ...(reopen ? { reopened: true } : branchThere ? { branchExists: true } : {}) }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), ownedTests: addedTests, unownedTests: unownedTests(repo, scopeGlobs(o), globsOf(o.owns)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
   process.exit(0);
@@ -4309,7 +4282,7 @@ function startBackground() {
       }
     }
   });
-  const { job, timedOut } = claudeCode({ listAgents, stopAndWake }).spawn({ claude: which('claude'), cwd: tree, env: workerEnv(), ...startOpts });
+  const { job, timedOut } = spawnBg({ claude: which('claude'), cwd: tree, env: workerEnv(), ...startOpts });
   if (job && !timedOut) return { where: `a background session (job ${job})`, job };
   // Started, but its job line not read (other words) or the run cut off by the timeout: it may run, so it is looked up
   // by name among background sessions started since, never left unregistered.
@@ -4838,7 +4811,6 @@ try {
   reserved = true;
   // Peers read again under the reservation: of two starts in one repo at once, the later one names the earlier.
   ({ peers, brief, fitted } = briefFor(startIn, undefined, (m) => { drop(); fail(`${m}; nothing started`); }));
-  if (agyText) brief = agyText;
   // Written only once the name is reserved, so a clashing start never overwrites a running worker's brief.
   mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
   writeFileSync(briefFile, brief, { mode: 0o600 });
@@ -4862,8 +4834,7 @@ try {
   // As claude --worktree did: the gitignored files the repo's .worktreeinclude names are copied from the main clone,
   // each one missing from the worktree (a reopen fills what an earlier start did not copy); one that cannot be copied
   // (not a plain file, unreadable) is named, never stops the start.
-  // Never for agy (#1240): what is in its worktree (an .env) can go to its provider.
-  if (!o.harness && existsSync(join(repo, '.worktreeinclude'))) {
+  if (existsSync(join(repo, '.worktreeinclude'))) {
     const named = quiet(() => git(['-C', repo, 'ls-files', '-z', '--others', '--ignored', `--exclude-from=${join(repo, '.worktreeinclude')}`], true).split('\0').filter(Boolean), null);
     const ignored = named?.length ? quiet(() => git(['-C', repo, 'check-ignore', '-z', '--stdin'], true, undefined, undefined, named.join('\0')).split('\0').filter(Boolean), []) : [];
     const missed = named ? [] : ['.worktreeinclude (git could not list its files)'];
@@ -4880,19 +4851,6 @@ try {
       }
     }
     if (missed.length) branchNote += ` Not copied from .worktreeinclude: ${missed.join(', ')}.`;
-  }
-  if (o.harness) {
-    const why = treeRefusal(tree);
-    if (why) throw new Error(`${tree} is not safe for ${o.harness}: ${why}. Nothing was started`);
-    const from = git(['-C', tree, 'merge-base', 'HEAD', base.ref]).trim();
-    const set = (more) => updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.run === entry.run ? { ...w, ...more } : w)));
-    set({ base: from, worktree: real(tree) }); // before the supervisor reads its entry
-    const supervisor = await startSupervisor({ name: o.name, run: entry.run, cwd: tree, env: workerEnv() });
-    bound = true;
-    keepOrder();
-    set({ supervisor });
-    process.stdout.write(`started ${o.name} on ${o.harness} (supervisor pid ${supervisor.pid}), one headless run of at most 20 min${o.check ? ', then its check and, when that fails, one more of each (about 80 min at most),' : ''} in its own worktree ${tree}. It takes no message; its report comes to the master's inbox when it ends, and a clean run's branch ${o.branch} is pushed. --end ${o.name} stops it.${qaTimeLine(entry)}${await tellPeers(peers, o.name)}${branchNote}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
-    process.exit(0);
   }
   const runStart = Date.now();
   const { where, job } = startBackground();

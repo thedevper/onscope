@@ -191,22 +191,20 @@ test("a session's watch says its own news once, and shares what was said with it
   assert.equal(existsSync(join(s.D, 'watch-live.json')), false, 'nor its heartbeat');
 });
 
-test('a dead worker and a request are told to the session that owns them, and to the master once that session is gone', async () => {
+test('a dead worker and a request are told to the session that owns them, and the request to the master once that session is gone', async () => {
   const s = setup();
   const run = { kind: 'headless', harness: 'agy', state: 'running', run: 'r-1', supervisor: { pid: deadPid() } };
   workers(s, [entry('wh', A, run), entry('wm', null, run)]);
   request(s, '1-1', 'wh');
-  const master = () => watch(s, 'master-sid-0001', 10, { ONSCOPE_MASTER: s.D });
-  const open = await master();
-  assert.match(open.out, /^wm's agy run ended with no report/m);
+  const master = (secs) => watch(s, 'master-sid-0001', secs, { ONSCOPE_MASTER: s.D });
+  const open = await master(2);
   assert.doesNotMatch(open.out, /wh/, 'the master would be refused on it');
   const mine = await watch(s, A, 10);
   assert.match(mine.out, /^wh's headless run died with no report: .*worker\.mjs --end wh/m);
   assert.equal(mine.out.match(/--end wh/g).length, 1, 'one line for one death');
   assert.doesNotMatch(mine.out, /wm/);
   self(s, B); // A no longer runs
-  const gone = await master();
-  assert.match(gone.out, /^wh's agy run ended with no report .*--end wh/m);
+  const gone = await master(10);
   assert.match(gone.out, /^wh 1-1 request/m);
 });
 
@@ -241,14 +239,12 @@ test("an ended worker's report counts from the box of the session that started i
   assert.deepEqual(await look(), []);
 });
 
-test("one gone session's box that cannot be read is said once, and stops no other box or worker", async () => {
+test("one gone session's box that cannot be read is said once, and stops no other box", async () => {
   const s = setup();
-  const run = { kind: 'headless', harness: 'agy', state: 'running', run: 'r-1', supervisor: { pid: deadPid() } };
-  workers(s, [entry('wa', A, run), entry('wa2', A, run), entry('wb', B, run), entry('wm', null, run)]);
   mkdirSync(join(s.D, 'inbox', `${sessionBox(A)}.jsonl`), { recursive: true });
   const m = send(s.D, sessionBox(B), { from: 'other', text: 'done' });
   const got = await inboxWatch({ D: s.D, claude: null, run: async () => undefined, graceMs: 0, gone: () => [A, B] })();
-  assert.deepEqual(keys(got), [`inbox-unread:${sessionBox(A)}:EISDIR`, `inbox:${m.id}`, 'headless:wb:r-1', 'headless:wm:r-1']);
+  assert.deepEqual(keys(got), [`inbox-unread:${sessionBox(A)}:EISDIR`, `inbox:${m.id}`]);
   assert.match(got[0][1], new RegExp(`^the inbox of session ${A}, which is gone, could not be read`));
 });
 
