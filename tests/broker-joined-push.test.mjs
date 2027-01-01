@@ -71,6 +71,12 @@ const OWN = 'git push origin fix/demo';
 const SPLIT_NOW = /^This call did not run, and the owner was not asked\. This line joins your own push with other steps/;
 const splits = new Set();
 const split = (c) => (splits.add(c), c);
+// Owner 2027-01-01: a line of a list below that the broker cannot read or split: refused at once with how to write it, where the
+// others wait for the owner (tests/broker-unread.test.mjs).
+const TOLD = /^This call did not run, and the owner was not asked\. The guard cannot read it as written/;
+const told = new Set();
+const now = (c) => (told.add(c), c);
+const asks = (r, c, msg = c) => (told.has(c) ? assert.match(String(r.deny), TOLD, msg) : assert.ok(r.queued, msg));
 const HEAVY = join(ROOT, 'scripts', 'lib', 'heavy-slot.mjs');
 const DONE = join(ROOT, 'scripts', 'done-check.mjs');
 const ROLE = join(ROOT, 'plugins', 'dev', 'scripts', 'check.mjs');
@@ -80,7 +86,7 @@ test('#1255: the incident line and other lines of parts that each pass run unask
   const s = setup();
   const lines = [
     `cd ${s.wt}\ngit add src/index.ts && git commit -qm "fix: example\n\nCo-Authored-By: Example <noreply@example.com>" && git push 2>&1 | tail -2; git log -1 --format='%h %ae %s'\nnode ${HEAVY} run --label "example done-check" -- node ${ROLE} > $CLAUDE_JOB_DIR/tmp/check.txt 2>&1; echo "check exit $?"\ngit status --short`,
-    'git push', // git resolves it to origin fix/demo, its own upstream
+    now('git push'), // git resolves it to origin fix/demo, its own upstream
     'git push -q -u origin fix/demo; echo push=$?', // a worker's timed-out line of 2026-12-22
     `git status --short && ${OWN}`,
     `${OWN}; npm test`,
@@ -112,67 +118,67 @@ test('#1255: one part that does not pass keeps the whole line waiting, and the -
     [`${OWN}; rm -rf tmp`, 'rm -rf tmp'],
     [`${OWN}; npm publish`, 'npm publish'],
     [`${OWN}; npm run deploy`, 'npm run deploy'],
-    [`${OWN}; node tmp/x.mjs`, 'node tmp/x.mjs'],
-    [`${OWN}; node ${foreign}`, `node ${foreign}`.slice(0, 60)], // a real file, but no script of the worktree or a plugin
-    [`${OWN}; node ${DONE} -- node ${DONE} -- npm test`, 'node '], // each wrapper once, the slot outside
-    [`${OWN}; node ${HEAVY} run -- node ${HEAVY} run -- npm test`, 'node '],
-    [`${OWN}; node ${DONE} -- node ${HEAVY} run -- npm test`, 'node '],
+    [now(`${OWN}; node tmp/x.mjs`), 'node tmp/x.mjs'],
+    [now(`${OWN}; node ${foreign}`), `node ${foreign}`.slice(0, 60)], // a real file, but no script of the worktree or a plugin
+    [now(`${OWN}; node ${DONE} -- node ${DONE} -- npm test`), 'node '], // each wrapper once, the slot outside
+    [now(`${OWN}; node ${HEAVY} run -- node ${HEAVY} run -- npm test`), 'node '],
+    [now(`${OWN}; node ${DONE} -- node ${HEAVY} run -- npm test`), 'node '],
     // A word that only ends like a check's script: an option of node (it can run any code), a file that is not there, a folder,
     // another folder's name, a wrapper of each kind.
-    [`node --require=scripts/check.mjs other.js && ${OWN}`, 'node --require=scripts/check.mjs other.js'],
-    [`node '--eval=x() //scripts/check.mjs' && ${OWN}`, "node '--eval=x() //scripts/check.mjs'"],
-    [`node --import=./scripts/check.mjs && ${OWN}`, 'node --import=./scripts/check.mjs'],
-    [`node -r./scripts/done-check.mjs -- npm test && ${OWN}`, 'node -r./scripts/done-check.mjs -- npm test'],
-    [`node --require=scripts/lib/heavy-slot.mjs run -- npm test && ${OWN}`, 'node --require=scripts/lib/heavy-slot.mjs run -- npm test'.slice(0, 60)],
-    [`node gone/scripts/check.mjs && ${OWN}`, 'node gone/scripts/check.mjs'],
-    [`node gone/scripts/done-check.mjs -- npm test && ${OWN}`, 'node gone/scripts/done-check.mjs -- npm test'],
-    [`node gone/scripts/lib/heavy-slot.mjs run -- npm test && ${OWN}`, 'node gone/scripts/lib/heavy-slot.mjs run -- npm test'],
-    [`node dir/scripts/check.mjs && ${OWN}`, 'node dir/scripts/check.mjs'],
-    [`node sub/myscripts/check.mjs && ${OWN}`, 'node sub/myscripts/check.mjs'],
+    [now(`node --require=scripts/check.mjs other.js && ${OWN}`), 'node --require=scripts/check.mjs other.js'],
+    [now(`node '--eval=x() //scripts/check.mjs' && ${OWN}`), "node '--eval=x() //scripts/check.mjs'"],
+    [now(`node --import=./scripts/check.mjs && ${OWN}`), 'node --import=./scripts/check.mjs'],
+    [now(`node -r./scripts/done-check.mjs -- npm test && ${OWN}`), 'node -r./scripts/done-check.mjs -- npm test'],
+    [now(`node --require=scripts/lib/heavy-slot.mjs run -- npm test && ${OWN}`), 'node --require=scripts/lib/heavy-slot.mjs run -- npm test'.slice(0, 60)],
+    [now(`node gone/scripts/check.mjs && ${OWN}`), 'node gone/scripts/check.mjs'],
+    [now(`node gone/scripts/done-check.mjs -- npm test && ${OWN}`), 'node gone/scripts/done-check.mjs -- npm test'],
+    [now(`node gone/scripts/lib/heavy-slot.mjs run -- npm test && ${OWN}`), 'node gone/scripts/lib/heavy-slot.mjs run -- npm test'],
+    [now(`node dir/scripts/check.mjs && ${OWN}`), 'node dir/scripts/check.mjs'],
+    [now(`node sub/myscripts/check.mjs && ${OWN}`), 'node sub/myscripts/check.mjs'],
     // Reads by gate.mjs's rules, that the shell runs otherwise than read there: the call's own stdin, a redirect.
-    [`${OWN}; tail -3`, 'tail -3'],
+    [now(`${OWN}; tail -3`), 'tail -3'],
     [split(`${OWN}; git log -1 > /dev/null`), 'git log -1 > /dev/null'],
     [`${OWN}; node ${HEAVY} run -- git push origin main`, 'node '], // a push behind the slot
     [`${OWN}; node ${HEAVY} run -- rm -rf tmp`, 'node '],
-    [`${OWN}; node ${DONE} -- sh -c x`, 'node '],
+    [now(`${OWN}; node ${DONE} -- sh -c x`), 'node '],
     [split(`${OWN}; node ${DONE} --mutant x -- npm test`), 'node '],
-    [`${OWN}; npm test > /etc/x`, 'npm test > /etc/x'],
+    [now(`${OWN}; npm test > /etc/x`), 'npm test > /etc/x'],
     [`${OWN}; npm test > .git/config`, 'npm test > .git/config'],
-    [`${OWN}; npm test > $CLAUDE_JOB_DIR/tmp/../x`, 'npm test'],
-    [`${OWN}; npm test | sh`, 'npm test | sh'],
+    [now(`${OWN}; npm test > $CLAUDE_JOB_DIR/tmp/../x`), 'npm test'],
+    [now(`${OWN}; npm test | sh`), 'npm test | sh'],
     [`${OWN}; echo $(rm -rf tmp)`, ''],
-    [`${OWN}; echo "\`id\`"`, ''],
-    [`${OWN}; echo $HOME`, 'echo $HOME'],
+    [now(`${OWN}; echo "\`id\`"`), ''],
+    [now(`${OWN}; echo $HOME`), 'echo $HOME'],
     [`${OWN}; echo x > .git/hooks/pre-push`, 'echo x'],
     [split(`${OWN}; cat a > b`), 'cat a > b'],
     [`${OWN}; echo $? & rm x`, '&'],
-    [`${OWN} || npm test`, '||'],
-    [`npm test &\n${OWN}`, '&'],
-    [`(npm test); ${OWN}`, ''],
-    [`npm test <<EOF\nx\nEOF\n${OWN}`, ''],
-    [`${OWN}; git status <<<x`, ''],
-    [`${OWN}; git log -1 "$(id)"`, ''],
+    [now(`${OWN} || npm test`), '||'],
+    [now(`npm test &\n${OWN}`), '&'],
+    [now(`(npm test); ${OWN}`), ''],
+    [now(`npm test <<EOF\nx\nEOF\n${OWN}`), ''],
+    [now(`${OWN}; git status <<<x`), ''],
+    [now(`${OWN}; git log -1 "$(id)"`), ''],
     [split(`git switch main; ${OWN}`), 'git switch main'],
-    [`git config push.default matching; ${OWN}`, 'git config push.default matching'],
+    [now(`git config push.default matching; ${OWN}`), 'git config push.default matching'],
     [split(`${OWN}; ${OWN}`), OWN],
     [split(`npm test; git push`), 'a check before a push that names no branch'],
-    [`npm test && git push --force-with-lease origin fix/demo`, 'a fetch or a check before a bare --force-with-lease'],
-    [`git fetch origin; git status; git push --force-with-lease origin fix/demo`, 'a fetch or a check before a bare --force-with-lease'],
-    [`cd /tmp; npm test; ${OWN}`, 'a folder outside your worktree'],
-    [`cd ../x; ${OWN}; npm test`, 'cd ../x'],
+    [now(`npm test && git push --force-with-lease origin fix/demo`), 'a fetch or a check before a bare --force-with-lease'],
+    [now(`git fetch origin; git status; git push --force-with-lease origin fix/demo`), 'a fetch or a check before a bare --force-with-lease'],
+    [now(`cd /tmp; npm test; ${OWN}`), 'a folder outside your worktree'],
+    [now(`cd ../x; ${OWN}; npm test`), 'cd ../x'],
     [`cd tmp; ${OWN}; npm test`, 'cd tmp'],
     [`git status; cd tmp; ${OWN}`, 'cd tmp'], // a repo nested in the worktree
     [`git status && cd tmp && ${OWN}`, 'cd tmp'],
     // An assignment before the program hides its name: the second cd ran the push in a nested clone.
     [`CI=1 cd tmp && ${OWN}`, 'CI=1 cd tmp'],
     ['CI=1 cd tmp && git push', 'CI=1 cd tmp'],
-    [`CI=1 git status; ${OWN}`, 'CI=1 git status'],
-    [`${OWN}; CI=1 npm test`, 'CI=1 npm test'],
-    [`git log *; ${OWN}`, 'git log *'], // a file named --output=x
-    [`git log {-1,HEAD}; ${OWN}`, 'git log {-1,HEAD}'],
-    [`GIT_DIR=/tmp/x/.git; ${OWN}`, 'GIT_DIR=/tmp/x/.git'],
-    [`export GIT_DIR=/tmp/x/.git; ${OWN}`, 'export GIT_DIR=/tmp/x/.git'],
-    [`alias git=x; ${OWN}`, 'alias git=x'],
+    [now(`CI=1 git status; ${OWN}`), 'CI=1 git status'],
+    [now(`${OWN}; CI=1 npm test`), 'CI=1 npm test'],
+    [now(`git log *; ${OWN}`), 'git log *'], // a file named --output=x
+    [now(`git log {-1,HEAD}; ${OWN}`), 'git log {-1,HEAD}'],
+    [now(`GIT_DIR=/tmp/x/.git; ${OWN}`), 'GIT_DIR=/tmp/x/.git'],
+    [now(`export GIT_DIR=/tmp/x/.git; ${OWN}`), 'export GIT_DIR=/tmp/x/.git'],
+    [now(`alias git=x; ${OWN}`), 'alias git=x'],
     [split(`# note\n${OWN}; npm test # x`), ''],
     [`${OWN}; npm test\nX=1 git push origin main`, 'X=1 git push origin main'],
   ]) {
@@ -181,7 +187,8 @@ test('#1255: one part that does not pass keeps the whole line waiting, and the -
       assert.match(String(deny), SPLIT_NOW, c);
       continue;
     }
-    assert.ok(queued, c);
+    asks({ queued, deny }, c);
+    if (told.has(c)) continue;
     assert.match(pushAsksLine(queued), /^the joined line asks: .+; $/, c);
     assert.ok(queued.pushAsks.startsWith(`"${part}`), `${c}: ${queued.pushAsks}`);
   }
@@ -191,8 +198,8 @@ test('#1255: one part that does not pass keeps the whole line waiting, and the -
 test('#1255: another branch, main, a second ref, force, tags or a substitution in the push part never joins', async () => {
   const s = setup();
   git(s.wt, 'branch', 'feat/a');
-  for (const p of ['git push origin main', 'git push origin fix/demo:main', 'git push origin feat/a', 'git push origin fix/demo main', 'git push --force origin fix/demo', 'git push -f', 'git push origin +fix/demo', 'git push --tags', 'git push --all', 'git push origin', 'git push origin v1.2.3', 'git push origin refs/tags/v1.2.3', 'git push origin :fix/demo', 'git push origin $(echo main)', 'git push origin "$B"', 'git push --no-verify', 'git push other fix/demo']) {
-    for (const c of [p, `git status; ${p}`, `${p}; npm test`, `git add a.mjs && git commit -m "x" && ${p}; echo $?`]) assert.ok((await outcome(s, c)).queued, c);
+  for (const p of ['git push origin main', 'git push origin fix/demo:main', 'git push origin feat/a', 'git push origin fix/demo main', 'git push --force origin fix/demo', 'git push -f', 'git push origin +fix/demo', 'git push --tags', 'git push --all', 'git push origin', 'git push origin v1.2.3', 'git push origin refs/tags/v1.2.3', 'git push origin :fix/demo', now('git push origin $(echo main)'), now('git push origin "$B"'), 'git push --no-verify', 'git push other fix/demo']) {
+    for (const c of [p, `git status; ${p}`, `${p}; npm test`, `git add a.mjs && git commit -m "x" && ${p}; echo $?`]) asks(await outcome(s, p.includes('$') ? now(c) : c), c);
   }
   assert.deepEqual(proofs(s), []);
 });
@@ -201,7 +208,12 @@ test('#1255: a bare push waits where git would send anything but the own branch 
   for (const [key, value] of [['push.default', 'matching'], ['push.default', 'nothing'], ['branch.fix/demo.merge', 'refs/heads/main'], ['branch.fix/demo.remote', 'other'], ['branch.fix/demo.pushRemote', 'other'], ['remote.pushDefault', 'other'], ['remote.origin.push', 'refs/heads/*:refs/heads/x/*'], ['remote.origin.mirror', 'true'], ['push.followTags', 'true']]) {
     const s = setup();
     git(s.wt, 'config', key, value);
-    for (const c of ['git push', 'git push; npm test']) assert.ok((await outcome(s, c)).queued, `${key}=${value}: ${c}`);
+    // Under nothing, and with main as the upstream under the default simple, git refuses a bare push, so there is nothing for the owner to decide: told the push to send instead.
+    for (const c of ['git push', 'git push; npm test']) {
+      const r = await outcome(s, c);
+      if (value === 'nothing' || value === 'refs/heads/main') assert.match(String(r.deny), /word for word: `git push origin fix\/demo 2>&1/, c);
+      else assert.ok(r.queued, `${key}=${value}: ${c}`);
+    }
   }
   const s = setup();
   git(s.wt, 'switch', '-q', 'main');
@@ -223,15 +235,14 @@ test('#1255: a part the owner\'s ask rules or declared deploys name waits', asyn
   assert.ok((await outcome(d, `${OWN}; npm test`)).queued, 'a judge config that cannot be read');
 });
 
-test('#1255: a request no onscope rule raised says so, a zsh flag by name, in its line and its deny', async () => {
+test('#1255: a request no onscope rule raised says so in its line and its deny; a zsh flag is told at once', async () => {
   const s = setup();
-  const zsh = 'I=$(find x | sort); echo $(for i in ${(f)I}; do echo -n "-i $i "; done | tr -d \'\\n\')';
-  const { queued } = await outcome(s, zsh);
+  asks(await outcome(s, now('I=$(find x | sort); echo $(for i in ${(f)I}; do echo -n "-i $i "; done | tr -d \'\\n\')')), 'I=$(find x | sort); echo $(for i in ${(f)I}; do echo -n "-i $i "; done | tr -d \'\\n\')');
+  const { queued } = await outcome(s, 'node tmp/x.mjs');
   assert.equal(queued.pushAsks, undefined);
-  assert.match(pushAsksLine(queued), /^Claude Code itself asks about zsh's \$\{\(…\)…\} flags, no onscope rule: /);
-  assert.match(pushAsksLine((await outcome(s, 'node tmp/x.mjs')).queued), /^no onscope rule asks about this line/);
+  assert.match(pushAsksLine(queued), /^no onscope rule asks about this line/);
   writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ timeoutSeconds: 1, pollMs: 50 }));
-  assert.match((await outcome(s, zsh, { wait: true })).deny, /^Claude Code itself asks about zsh.*No answer from the owner within 1 s/);
+  assert.match((await outcome(s, 'node tmp/x.mjs', { wait: true })).deny, /^no onscope rule asks about this line.*No answer from the owner within 1 s/);
 });
 
 // #1264
@@ -255,7 +266,7 @@ test('#1264: one yes, by question or tag go, carries the tag\'s push until origi
 test('#1264: the near misses of a tag yes wait', async () => {
   const s = setup({ approvals: (c) => [question(c)] });
   git(s.wt, 'tag', 'v1.2.4', 'main');
-  for (const c of ['git push origin refs/tags/v1.2.4', `${TAG} refs/tags/v1.2.4`, `${TAG} main`, 'git push origin main', `git push --force origin refs/tags/v1.2.3`, 'git push -f origin refs/tags/v1.2.3', 'git push origin +refs/tags/v1.2.3', 'git push --tags origin', 'git push --follow-tags origin refs/tags/v1.2.3', 'git push origin :refs/tags/v1.2.3', 'git push --delete origin refs/tags/v1.2.3', 'git push origin refs/tags/v1.2.3:refs/heads/main', 'git push origin refs/tags/v1.2.3:refs/tags/v1.2.4', 'git push origin refs/tags/*', 'git push origin refs/tags/$(echo v1.2.3)', 'git push other refs/tags/v1.2.3', `git push --no-verify origin refs/tags/v1.2.3`, `git tag -f v1.2.3; ${TAG}`, `${TAG}; git push origin main`, `${TAG} | head -3`]) assert.ok((await outcome(s, c)).queued, c);
+  for (const c of ['git push origin refs/tags/v1.2.4', `${TAG} refs/tags/v1.2.4`, `${TAG} main`, 'git push origin main', `git push --force origin refs/tags/v1.2.3`, 'git push -f origin refs/tags/v1.2.3', 'git push origin +refs/tags/v1.2.3', 'git push --tags origin', 'git push --follow-tags origin refs/tags/v1.2.3', 'git push origin :refs/tags/v1.2.3', 'git push --delete origin refs/tags/v1.2.3', 'git push origin refs/tags/v1.2.3:refs/heads/main', 'git push origin refs/tags/v1.2.3:refs/tags/v1.2.4', 'git push origin refs/tags/*', 'git push origin refs/tags/$(echo v1.2.3)', 'git push other refs/tags/v1.2.3', `git push --no-verify origin refs/tags/v1.2.3`, `git tag -f v1.2.3; ${TAG}`, `${TAG}; git push origin main`, `${TAG} | head -3`]) asks(await outcome(s, c), c);
   for (const [k, v] of [['push.followTags', 'true'], ['remote.origin.push', 'refs/tags/*:refs/heads/*']]) {
     git(s.wt, 'config', k, v);
     assert.equal((await outcome(s, TAG)).queued?.asksBy, 'tag', k);
@@ -347,11 +358,12 @@ test('#1201: a push of HEAD after a check, an unbalanced redirect quote and a re
   for (const [c, part] of [
     [split('npm test && git push origin HEAD'), 'a check before a push that names no branch'],
     [split('npm test; git push -u origin HEAD 2>&1 | tail -3'), 'a check before a push that names no branch'],
-    [`${OWN}; npm test > "${T}`, 'npm test'], [`${OWN}; npm test > ${T}"`, 'npm test'],
-    ...['cat', 'cat -', 'grep x', 'grep -e x', 'grep -A 3 x', 'wc', 'wc -l', 'tail -n 3', 'tail -f a.txt', 'tail -5F a.txt', 'tail --follow=name a.txt', 'head -c 9', 'cat | tail -1', 'cat --', 'grep -- x', 'grep -e x --'].map((x) => [`${OWN}; ${x}`, x]),
+    [now(`${OWN}; npm test > "${T}`), 'npm test'], [now(`${OWN}; npm test > ${T}"`), 'npm test'],
+    ...['cat', 'cat -', 'grep x', 'grep -e x', 'grep -A 3 x', 'wc', 'wc -l', 'tail -n 3', 'tail -f a.txt', 'tail -5F a.txt', 'tail --follow=name a.txt', 'head -c 9', 'cat | tail -1', 'cat --', 'grep -- x', 'grep -e x --'].map((x) => [now(`${OWN}; ${x}`), x]),
   ]) {
     const { queued, deny } = await outcome(s, c);
     if (splits.has(c)) assert.match(String(deny), SPLIT_NOW, c);
+    else if (told.has(c)) asks({ deny }, c);
     else assert.ok(queued?.pushAsks?.startsWith(`"${part}`), `${c}: ${queued?.pushAsks}`);
   }
 });
@@ -391,9 +403,9 @@ test('#1201: a line whose other part may need the owner still waits', async () =
   for (const d of ['src', 'scripts']) mkdirSync(join(s.wt, d));
   for (const f of ['a.mjs', join('src', 'a.mjs'), join('scripts', 'check.mjs')]) writeFileSync(join(s.wt, f), '');
   for (const c of [
-    `git fetch origin && git push --force-with-lease origin fix/demo; git switch main`, // a bare lease after a fetch is a plain force
-    `git commit -m push; node push; ${OWN}`,
-    `${mutant} || ${OWN}`,
+    now(`git fetch origin && git push --force-with-lease origin fix/demo; git switch main`), // a bare lease after a fetch is a plain force
+    now(`git commit -m push; node push; ${OWN}`),
+    now(`${mutant} || ${OWN}`),
     `${mutant}; rm -rf tmp; ${OWN}`,
     `${mutant}; ${OWN}; npm publish`,
     `${mutant}; ${OWN}; npm run deploy`,
@@ -401,15 +413,15 @@ test('#1201: a line whose other part may need the owner still waits', async () =
     `${mutant}; ${OWN}; gh pr comment 1 --body x`,
     `${mutant}; ${OWN}; gh pr merge 1`,
     `${mutant}; ${OWN}; npm run lint`, // the owner's ask rule
-    `${mutant}; ${OWN}; node send.mjs`,
-    `${mutant}; ${OWN}; ./x`,
-    `${mutant} | sh; ${OWN}`,
-    `${mutant} > /etc/x; ${OWN}`,
-    `${mutant}; cd /; ${OWN}`,
-    `${mutant}; ${OWN} & npm test`,
+    now(`${mutant}; ${OWN}; node send.mjs`),
+    now(`${mutant}; ${OWN}; ./x`),
+    now(`${mutant} | sh; ${OWN}`),
+    now(`${mutant} > /etc/x; ${OWN}`),
+    now(`${mutant}; cd /; ${OWN}`),
+    now(`${mutant}; ${OWN} & npm test`),
     `${mutant}; ${OWN}; echo $(rm x)`,
-    `${mutant}; (${OWN})`,
-    `${mutant}; X=1 npm test; ${OWN}`,
+    now(`${mutant}; (${OWN})`),
+    now(`${mutant}; X=1 npm test; ${OWN}`),
     `git checkout -q -- a.mjs; npm test | grep x; ${OWN}`, // no mutant before it: it may drop work
     `npm test | grep x; git checkout -q -- a.mjs; ${OWN}`, // nor after a check that is no mutant probe
     `node scripts/check.mjs --mutant; git checkout -q -- a.mjs; ${OWN}`, // another check's own word
@@ -419,15 +431,15 @@ test('#1201: a line whose other part may need the owner still waits', async () =
     `${mutant}; git checkout -q -- gone.mjs; ${OWN}`,
     `${mutant}; git checkout -q -- .; ${OWN}`,
     // Alone they would hang.
-    `${OWN}; grep x a.mjs | tail -f a.mjs`,
-    `npm test | tail -f a.mjs; ${OWN}`,
-    `npm test; git push --force-with-lease origin fix/demo; git switch main`, // as after a fetch
+    now(`${OWN}; grep x a.mjs | tail -f a.mjs`),
+    now(`npm test | tail -f a.mjs; ${OWN}`),
+    now(`npm test; git push --force-with-lease origin fix/demo; git switch main`), // as after a fetch
     `${mutant}; git checkout -q main -- a.mjs; ${OWN}`,
     `${mutant}; git clean -fd; ${OWN}`,
     `${mutant}; git push origin main`,
     `${mutant}; ${OWN}; git push origin main`,
     `${mutant}; ${OWN}; git -c a.b=c push origin main`,
-  ]) assert.ok((await outcome(s, c)).queued, c);
+  ]) asks(await outcome(s, c), c);
   const deploy = { repo: s.wt, command: 'npm run build', rollback: 'npm run undo', health: 'npm run health', sha256: '0'.repeat(64) };
   writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ timeoutSeconds: 30, pollMs: 50, judge: { deploys: [deploy] } }));
   assert.ok((await outcome(s, `${mutant}; npm run build; ${OWN}`)).queued, 'a declared deploy');

@@ -33,6 +33,12 @@ function setup({ config = {}, settings } = {}) {
   return { wt, temp, out, data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: cfg, TMPDIR: temp, CLAUDE_CONFIG_DIR: cfg, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } };
 }
 // { allow }, { deny } or, once it waits for the owner, { queued }; `press` answers the queued request.
+// Owner 2027-01-01: a line of a list below that the broker cannot read or split: refused at once with how to write it, where the
+// others wait for the owner (tests/broker-unread.test.mjs).
+const TOLD = /^This call did not run, and the owner was not asked\. The guard cannot read it as written/;
+const told = new Set();
+const now = (c) => (told.add(c), c);
+const asks = (r, c, msg = c) => (told.has(c) ? assert.match(String(r.deny), TOLD, msg) : assert.ok(r.queued, msg));
 async function outcome(s, command, { cwd = s.wt, mode = 'bypassPermissions', press, wait = false } = {}) {
   const child = spawn(process.execPath, [BROKER], { env: s.env });
   let stdout = '';
@@ -132,7 +138,7 @@ test('#1445: a push that is not surely local, or a line with another kind of ste
     'git init --template=x tmp/new.git; git push tmp/new.git main',
     `git init --bare ${s.out}/new.git; git push tmp/old.git main`,
     'git push tmp/old.git main; git log -1', // the owner's own ask rule
-  ]) assert.ok((await outcome(s, c)).queued, c);
+  ]) asks(await outcome(s, c), c);
   assert.ok((await outcome(s, 'git push tmp/old.git main', { mode: 'default' })).queued, 'outside bypass the prompt may be the secret scan\'s');
 });
 
@@ -228,15 +234,16 @@ test('#1445: a line that moves or changes the config first stays held as a merge
   assert.deepEqual(await outcome(s, `git push ${s.wt}/tmp/old.git main`, { cwd: join(s.wt, 'x') }), { allow: true });
   assert.ok((await outcome(s, `cd ${s.wt} > tmp/out && git push tmp/old.git main`)).queued, 'a cd with a redirect');
   // A repo that is not there yet, and no git init of the line makes: neither the target nor the one pushed from.
-  assert.ok((await outcome(s, `git -C tmp/gone push ${s.wt}/tmp/old.git fix/demo`)).queued);
+  const gone = now(`git -C tmp/gone push ${s.wt}/tmp/old.git fix/demo`);
+  asks(await outcome(s, gone), gone);
 });
 
-test('#1445: a repo the line makes may be named by an includeIf of the config: it asks', async () => {
+test('#1445: a repo the line makes may be named by an includeIf of the config: it does not run', async () => {
   const s = setup();
   const line = `git init -q tmp/new && git -C tmp/new push ${s.wt}/tmp/old.git fix/demo`;
   assert.deepEqual(await outcome(s, line), { allow: true });
   git(s.wt, 'config', 'includeIf.gitdir:tmp/new/.path', '/tmp/example');
-  assert.ok((await outcome(s, line)).queued);
+  asks(await outcome(s, line), now(line));
   assert.deepEqual(await outcome(s, 'git push tmp/old.git fix/demo'), { allow: true }, 'a repo that is there is read whole');
 });
 
@@ -276,8 +283,8 @@ test('#1474: a push of main behind a shell keyword or env -C is held as a merge;
   for (const c of [
     'if cd ../example-app; then git push origin main; fi', 'if true; then true; else git push origin main; fi', 'for x in 1; do git push origin main; done', '{ git push origin main; }',
     'env -C ../example-app git push origin main', 'env -C tmp/seed git push tmp/old.git main',
-    'env -C ../x git push', 'env --chdir=../x git push origin HEAD', 'GIT_DIR=x timeout 60 git push tmp/old.git main', // ../x may have main checked out
-  ]) assert.match((await outcome(s, c, { press: 'allow' })).deny ?? '', /a merge runs only on the master's recorded go/, c);
+    now('env -C ../x git push'), now('env --chdir=../x git push origin HEAD'), 'GIT_DIR=x timeout 60 git push tmp/old.git main', // ../x may have main checked out
+  ]) assert.match((await outcome(s, c, { press: 'allow' })).deny ?? '', told.has(c) ? TOLD : /a merge runs only on the master's recorded go/, c);
   for (const c of ['if true; then git push tmp/old.git main; fi', '{ git push tmp/old.git main; }', 'timeout 60 git push tmp/old.git main', 'env nohup git push tmp/old.git main', 'GIT_TRACE=0 git push']) assert.deepEqual(await outcome(s, c, { press: 'allow' }), { allow: true }, c);
 });
 

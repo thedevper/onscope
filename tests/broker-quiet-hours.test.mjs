@@ -119,7 +119,12 @@ test('inside quiet hours the answer keeps the push switch\'s reason and the spli
   const merge = broker(s, 'git push origin fix/mine:main');
   assert.match(merge.decision.message, /^the merge push waits for a go: .+\. The owner is away until .*Once the master has done what the reason asks, run the same call again\.$/);
   assert.equal(rows(join(s.D, QUIET_FILE)).at(-1).asksBy, 'go');
-  const chained = broker(s, 'git commit -qm x; git push origin fix/mine 2>&1 | tail -1');
+  // A line the broker cannot split is told so at once, at any hour, and nothing is kept for the morning.
+  const kept = rows(join(s.D, QUIET_FILE)).length;
+  assert.match(broker(s, 'git commit -qm x; git push origin fix/mine 2>&1 | tail -1').decision.message, /^This call did not run, and the owner was not asked\./);
+  assert.equal(rows(join(s.D, QUIET_FILE)).length, kept);
+  // One with a gate beside the push waits for the owner.
+  const chained = broker(s, 'rm -rf build; git push origin fix/mine 2>&1 | tail -1');
   assert.match(chained.decision.message, /^The owner is away until .*This line joins your own push with other steps/);
 });
 

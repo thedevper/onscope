@@ -211,7 +211,7 @@ test('#1074: the push step says in one short rule that a push is its own Bash ca
   const brief = readBrief();
   const line = brief.split('\n').find((l) => l.startsWith('- When the destination is met:'));
   assert.ok(line, 'the When the destination is met line');
-  assert.ok(line.includes('**A push is its own Bash call (#1074):** `git push [-u] origin <branch> 2>&1 | tail -N` and nothing else, no `cd`, `sleep`, `trash`, read or check before it and no `;`, `&&` or other command after it; that call runs without asking, and a push joined with anything waits for the owner.'), line);
+  assert.ok(line.includes('**A push is its own Bash call (#1074):** `git push [-u] origin <branch> 2>&1 | tail -N` and nothing else, no `cd`, `sleep`, `trash`, read or check before it and no `;`, `&&` or other command after it; that call runs without asking, and a push joined with anything is denied at once or waits for the owner.'), line);
 });
 
 // One full review per PR (owner, 2026-12-11): the local review log showed the master kept finding what a worker's full
@@ -273,7 +273,7 @@ test('a worker\'s own defect is fixed before ready, its PR says what was tried, 
   const text = (...p) => readFileSync(join(ROOT, ...p), 'utf8');
   const brief = fx.briefOf(fx.setup(), 'refund');
   assert.match(brief, /before the first edit read the repo's own rule files \(CLAUDE\.md, AGENTS\.md [^\n]*CONTRIBUTING, rules folders, the PR template\) and any plan or spec/);
-  assert.match(brief, /fix every true defect of the change[^\n]*review the fixed lines once more, fill the check table of its `self-check\.md` in a code PR's body, push as its own Bash call \(only `2>&1 \| tail -N` after it: no other pipe or redirect, no joined step, else an owner ask\), mark the PR ready/);
+  assert.match(brief, /fix every true defect of the change[^\n]*review the fixed lines once more, fill the check table of its `self-check\.md` in a code PR's body, push as its own Bash call \(only `2>&1 \| tail -N` after it: no other pipe or redirect, no joined step, else it is denied or an owner ask\), mark the PR ready/);
   const rules = text('skills', 'master', 'references', 'worker-rules.md');
   assert.match(rules, /^- When the destination is met:[^\n]*Fix every true defect of the change[^\n]*review the fixed lines once more and fill the check table[^\n]*mark the PR ready/m);
   assert.match(rules, /^- \*\*Know first\.\*\*[^\n]*the repo's rule files and plan or spec read/m);

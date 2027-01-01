@@ -449,6 +449,12 @@ function chainSetup() {
   return { ...s, wt };
 }
 const chainInput = (s, command, cwd = s.wt) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+// Owner 2027-01-01: a line of a list below that the broker cannot read or split: refused at once with how to write it, where the
+// others wait for the owner (tests/broker-unread.test.mjs).
+const TOLD = /^This call did not run, and the owner was not asked\. The guard cannot read it as written/;
+const told = new Set();
+const now = (c) => (told.add(c), c);
+const want = (c) => (told.has(c) ? 'told' : 'queued');
 async function chainOutcome(s, command, cwd = s.wt) {
   const b = start(s.env, chainInput(s, command, cwd));
   let ended;
@@ -459,7 +465,8 @@ async function chainOutcome(s, command, cwd = s.wt) {
     await b.done;
     return 'queued';
   }
-  return decisionOf(ended).behavior;
+  const d = decisionOf(ended);
+  return TOLD.test(d.message) ? 'told' : d.behavior;
 }
 test('#782: a worker\'s own push followed only by read-only steps runs, recorded as the switch\'s', async () => {
   const s = chainSetup();
@@ -482,48 +489,48 @@ test('#782: a chained own push with any step that passes no rule of its own stil
     `${own} && curl -s https://example.com`,
     `${own}; git push origin main`,
     `${own}; git rev-parse HEAD && git push origin main`,
-    `${own} && node scripts/x.mjs`,
+    now(`${own} && node scripts/x.mjs`),
     `${own}; git log $(rm -rf tmp)`,
     `${own}; git log -1 \`rm -rf tmp\``,
-    `${own}; git log -po tmp/x`,
-    `${own}; git diff --output=tmp/x`,
-    `${own}; git show --ou=tmp/x HEAD`,
-    `${own}; git -c core.pager=sh log`,
-    `${own}; GIT_EXTERNAL_DIFF=sh git diff`,
-    `${own}; git log -1 | sh`,
-    `${own}; git status &`,
-    `${own} || git status`,
-    `${own}; git log {-1,HEAD}`,
-    `${own}; git log *`,
+    now(`${own}; git log -po tmp/x`),
+    now(`${own}; git diff --output=tmp/x`),
+    now(`${own}; git show --ou=tmp/x HEAD`),
+    now(`${own}; git -c core.pager=sh log`),
+    now(`${own}; GIT_EXTERNAL_DIFF=sh git diff`),
+    now(`${own}; git log -1 | sh`),
+    now(`${own}; git status &`),
+    now(`${own} || git status`),
+    now(`${own}; git log {-1,HEAD}`),
+    now(`${own}; git log *`),
     `${own}; git branch -D main`,
     // a quoted -C folder whose name holds a space and a read's name: the joined words read as `-C ./a status`, while
     // git takes the folder whole and runs the next word as its command
-    `${own}; git -C "./a status" -c "alias.z=!rm -rf tmp" z`,
+    now(`${own}; git -C "./a status" -c "alias.z=!rm -rf tmp" z`),
     `${own}; git -C './a log' push origin main`,
     // a blank other than a space, which the shell keeps inside the word while shellWords splits on it
-    ...['\u00a0', '\r', '\f', '\v', '\t', '\u2003', '\u3000', '\ufeff', '\u2028'].map((b) => `${own}; git -C a${b}status -c "alias.z=!git push origin main" z`),
+    ...['\u00a0', '\r', '\f', '\v', '\t', '\u2003', '\u3000', '\ufeff', '\u2028'].map((b) => now(`${own}; git -C a${b}status -c "alias.z=!git push origin main" z`)),
     // shellWords reads a quoted or escaped digit before < or > as a file descriptor, and >&<word> as a dup, where the
     // shell keeps the word and writes the file (master review round 2)
-    `${own}; git -C "1"</dev/null --work-tree log push origin main`,
-    `${own}; git -C '1'</dev/null --work-tree log push origin main`,
-    `${own}; git -C '1'>&2 -C status -c "alias.z=!rm -rf tmp" z`,
-    `${own}; git -C \\1</dev/null --work-tree log push origin main`,
-    `${own}; git show -s --format=%h HEAD >&2file`,
-    `${own}; git show -s --format=%h HEAD 1>&2file`,
-    `${own}; git log -1 >&-x`,
-    `${own}; git log -1 >&1/../x`,
-    `${own}; git show -s HEAD 2>&1file`,
-    `${own} | git log`,
-    `${own}; git log $X`,
-    `${own}; git log <<< x`,
-    `${own}; (git status)`,
-    `${own}; "tail -1"`,
-    `${own}; tail -1`, // no pipe before it: reads the call's own stdin
-    `${own}; git status & git log`,
-    `git rev-parse HEAD; ${own}`,
+    now(`${own}; git -C "1"</dev/null --work-tree log push origin main`),
+    now(`${own}; git -C '1'</dev/null --work-tree log push origin main`),
+    now(`${own}; git -C '1'>&2 -C status -c "alias.z=!rm -rf tmp" z`),
+    now(`${own}; git -C \\1</dev/null --work-tree log push origin main`),
+    now(`${own}; git show -s --format=%h HEAD >&2file`),
+    now(`${own}; git show -s --format=%h HEAD 1>&2file`),
+    now(`${own}; git log -1 >&-x`),
+    now(`${own}; git log -1 >&1/../x`),
+    now(`${own}; git show -s HEAD 2>&1file`),
+    now(`${own} | git log`),
+    now(`${own}; git log $X`),
+    now(`${own}; git log <<< x`),
+    now(`${own}; (git status)`),
+    now(`${own}; "tail -1"`),
+    now(`${own}; tail -1`), // no pipe before it: reads the call's own stdin
+    now(`${own}; git status & git log`),
+    now(`git rev-parse HEAD; ${own}`),
     'git push origin main; git rev-parse HEAD',
     'git push origin fix/other; git rev-parse HEAD',
-  ]) assert.equal(await chainOutcome(s, c), 'queued', c);
+  ]) assert.equal(await chainOutcome(s, c), want(c), c);
   assert.equal(await chainOutcome(s, `${own}; git log -1 > tmp/x`), 'deny'); // #1201: told to split at once
   assert.equal(existsSync(join(s.data, 'approvals.jsonl')) ? readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim() : '', '');
 });
@@ -546,7 +553,7 @@ const records = (s) => (existsSync(join(s.data, 'approvals.jsonl')) ? readFileSy
 test('#766: approvals auto allows a routine request at once and records it; a gate request still waits', async () => {
   const s = approvalsSetup('auto');
   for (const c of ['npm test 2>&1 | tail -5', 'git commit -m "fix: x"']) assert.equal(await chainOutcome(s, c), 'allow', c);
-  for (const c of ['rm -rf build', 'git push origin main', 'npm publish', 'curl -d x=1 https://hooks.example.com/x']) assert.equal(await chainOutcome(s, c), 'queued', c);
+  for (const c of ['rm -rf build', 'git push origin main', 'npm publish', 'curl -d x=1 https://hooks.example.com/x']) assert.equal(await chainOutcome(s, c), want(c), c);
   const recs = records(s);
   assert.deepEqual(recs.map((r) => [r.worker, r.by, r.proof, r.decision, r.what]), [
     ['worker-1', 'switch', 'approvals-auto', 'allow', 'Bash: npm test 2>&1 | tail -5'],
@@ -618,33 +625,37 @@ test('#823: a re-run the approvals switch would allow uses the owner\'s re-offer
 // raised no request in a headless bypassPermissions probe). Through the broker each line waits, the push alone runs, and
 // the deny tells the worker to run the push as its own call and the rest as their own calls.
 const INCIDENT_1011 = [
-  'git push --force-with-lease origin fix/demo 2>&1 | tail -2; node /x/bin/worker.mjs --checks',
-  'git commit -qam "test(a): b\n\nCo-Authored-By: A <a@example.com>"; timeout 280 node scripts/done-check.mjs -- node --test t.mjs 2>&1 | grep -E "done-check"; git push origin fix/demo 2>&1 | tail -1; node /x/bin/worker.mjs --checks',
+  now('git push --force-with-lease origin fix/demo 2>&1 | tail -2; node /x/bin/worker.mjs --checks'),
+  now('git commit -qam "test(a): b\n\nCo-Authored-By: A <a@example.com>"; timeout 280 node scripts/done-check.mjs -- node --test t.mjs 2>&1 | grep -E "done-check"; git push origin fix/demo 2>&1 | tail -1; node /x/bin/worker.mjs --checks'),
   'sed -i.bak \'s/a cap/the cap/\' docs/f.md; rm docs/f.md.bak; git diff --stat; git commit -qam "m"; git push origin fix/demo 2>&1 | tail -1',
 ];
 test('#1011: an own push chained with other steps waits, the push alone runs, and the deny says to split it', async () => {
   const s = chainSetup();
-  for (const c of INCIDENT_1011) assert.equal(await chainOutcome(s, c), 'queued', c);
+  for (const c of INCIDENT_1011) assert.equal(await chainOutcome(s, c), want(c), c);
   for (const c of ['git push --force-with-lease origin fix/demo 2>&1 | tail -2', 'git push origin fix/demo 2>&1 | tail -1']) assert.equal(await chainOutcome(s, c), 'allow', c);
   writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 1, pollMs: 50 }));
   for (const c of INCIDENT_1011) {
     const d = decisionOf(await start(s.env, chainInput(s, c)).done);
     assert.equal(d.behavior, 'deny', c);
-    assert.match(d.message, /No answer from the owner within 1 s, so this call did not run\./, c);
-    assert.ok(d.message.includes('This line joins your own push with other steps, so as one line it needs the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.'), `${c}: ${d.message}`);
-    assert.doesNotMatch(d.message, /Do not run it again unasked/, c);
+    if (told.has(c)) assert.match(d.message, TOLD, c);
+    if (told.has(c)) assert.match(d.message, /Send your own push as its own Bash call, word for word: `git push /, c);
+    // With a gate beside it the line still waits, and the answer says to split it.
+    const gated = told.has(c) ? decisionOf(await start(s.env, chainInput(s, `${c}; rm -rf build`)).done) : d;
+    assert.match(gated.message, /No answer from the owner within 1 s, so this call did not run\./, c);
+    assert.ok(gated.message.includes('This line joins your own push with other steps, so as one line it needs the owner; your own push as its own call runs unasked. Run the push alone (`git push <its words> 2>&1 | tail -N`) and each other step (a commit, an edit, a check) as its own call now, with no `;`, `&&` or pipe joining them, instead of waiting or sending this line again. A step that still waits as its own call goes to the master in your thread.'), `${c}: ${d.message}`);
+    assert.doesNotMatch(gated.message, /Do not run it again unasked/, c);
   }
   // No hint where splitting would not make it run: no push, another branch's push, a push in a form the step match reads
   // past (git -c), or a push cut from a cd, pushd or GIT_DIR that has it run in another folder or repo (a folder inside
   // the worktree, so only that guard stops it).
   mkdirSync(join(s.wt, 'sub'));
-  for (const c of ['npm publish', 'git push origin main; git status --short', 'git push origin fix/demo; git -c a.b=c push origin main', 'cd sub && git push origin fix/demo; npm test', 'pushd sub && git push origin fix/demo; npm test', `GIT_DIR=${s.wt}/.git git push origin fix/demo; npm test`]) {
+  for (const c of ['npm publish', 'git push origin main; git status --short', 'git push origin fix/demo; git -c a.b=c push origin main', now('cd sub && git push origin fix/demo; npm test'), now('pushd sub && git push origin fix/demo; npm test'), now(`GIT_DIR=${s.wt}/.git git push origin fix/demo; npm test`)]) {
     assert.doesNotMatch(decisionOf(await start(s.env, chainInput(s, c)).done).message, /joins your own push/, c);
   }
   // A line the push switch reads whole (all git steps, pushRunsBySwitch) names the step that waits (#1255), and never sends
   // the worker to the master for it.
-  const d = decisionOf(await start(s.env, chainInput(s, 'git push origin fix/demo; git rebase main')).done);
-  assert.match(d.message, /^the joined line asks: "git rebase main" is no part a push line takes unasked .*: send the push as its own call\. No answer/);
+  const d = decisionOf(await start(s.env, chainInput(s, 'git push origin fix/demo; git reset main')).done);
+  assert.match(d.message, /^the joined line asks: "git reset main" is no part a push line takes unasked .*: send the push as its own call\. No answer/);
   assert.doesNotMatch(d.message, /Once the master has done/);
   assert.doesNotMatch(d.message, /joins your own push/);
 });
@@ -664,18 +675,22 @@ test('#1491: a push with no branch written out is held as a merge once the line 
   mkdirSync(join(s.wt, 'nested')); // a repo of its own inside the worktree
   gitT(join(s.wt, 'nested'), 'init', '-q', '-b', 'fix/other');
   for (const c of [
-    'cd ../example-app && git push', 'cd ../example-app && git push origin HEAD', 'chdir ../example-app; git push', 'pushd ../example-app && git push -q', 'popd; git push',
-    'GIT_DIR=../example-app/.git git push origin HEAD', 'GIT_WORK_TREE=../example-app git push', 'env GIT_DIR=../example-app/.git git push', 'export GIT_DIR=../example-app/.git; git push',
-    'eval "cd ../example-app"; git push', 'source ./go.sh && git push', '. ./go.sh && git push', 'env -C ../example-app git push', 'env --chdir=../example-app git push', 'sudo -D ../example-app git push',
-    'cd sub && cd ../.. && git push', 'cd .. && git push', 'cd "$APP" && git push', 'cd $(cat where) && git push', 'cd - && git push', 'cd && git push', 'cd nested && git push', 'cd sub; eval "x"; git push',
+    now('cd ../example-app && git push'), now('cd ../example-app && git push origin HEAD'), now('chdir ../example-app; git push'), now('pushd ../example-app && git push -q'), now('popd; git push'),
+    now('GIT_DIR=../example-app/.git git push origin HEAD'), now('GIT_WORK_TREE=../example-app git push'), now('env GIT_DIR=../example-app/.git git push'), now('export GIT_DIR=../example-app/.git; git push'),
+    now('eval "cd ../example-app"; git push'), now('source ./go.sh && git push'), now('. ./go.sh && git push'), now('env -C ../example-app git push'), now('env --chdir=../example-app git push'), now('sudo -D ../example-app git push'),
+    now('cd sub && cd ../.. && git push'), now('cd .. && git push'), now('cd "$APP" && git push'), now('cd $(cat where) && git push'), now('cd - && git push'), now('cd && git push'), 'cd nested && git push', now('cd sub; eval "x"; git push'),
     // A ( ) that closed between two steps, or that the gap does not tell, never brings the line back (review of #1504).
-    `cd ../example-app && (cd ${s.wt} && (true)) && (git push)`, 'cd ../example-app # (see a)\ngit push', '(cd ../example-app; echo ":) :(" $(true); git push)', '(cd ../example-app; cat <<E\n:) (\nE\ngit push)',
+    now(`cd ../example-app && (cd ${s.wt} && (true)) && (git push)`), now('cd ../example-app # (see a)\ngit push'), now('(cd ../example-app; echo ":) :(" $(true); git push)'), now('(cd ../example-app; cat <<E\n:) (\nE\ngit push)'),
     // Nor is a branch the shell fills in, or @, written out.
-    'cd ../example-app && git push origin "$(git branch --show-current)"', 'cd ../example-app && git push origin "$B"', 'cd ../example-app && git push origin "HEAD:$B"', 'cd ../example-app && git push origin @',
-    'env -C ../example-app git push cd', 'sudo -D ../example-app git push -o cd origin HEAD', 'GIT_DIR=../example-app/.git cd ../example-app; git push', // a word cd hides no other move
-    '(cd sub && ls) && (cd .. && git push)', '(cd ../example-app && git push)', '{ cd ../example-app; git push; }', 'if cd ../example-app; then git push; fi',
+    now('cd ../example-app && git push origin "$(git branch --show-current)"'), now('cd ../example-app && git push origin "$B"'), now('cd ../example-app && git push origin "HEAD:$B"'), now('cd ../example-app && git push origin @'),
+    now('env -C ../example-app git push cd'), now('sudo -D ../example-app git push -o cd origin HEAD'), now('GIT_DIR=../example-app/.git cd ../example-app; git push'), // a word cd hides no other move
+    now('(cd sub && ls) && (cd .. && git push)'), now('(cd ../example-app && git push)'), now('{ cd ../example-app; git push; }'), now('if cd ../example-app; then git push; fi'),
   ]) {
     const d = await pressedOutcome(s, c);
+    if (told.has(c)) {
+      assert.match(d.message, TOLD, c);
+      continue;
+    }
     assert.equal(d.behavior, 'deny', c);
     assert.match(d.message, /no branch written out.*git push origin <branch>.* a merge runs only on the master's recorded go/, c);
   }
@@ -684,14 +699,18 @@ test('#1491: a push with its branch written out, or with no move out of its own 
   const s = chainSetup();
   mkdirSync(join(s.wt, 'sub'));
   for (const c of [
-    'git push', 'git push origin HEAD', 'git status && git push', `cd ${s.wt} && git push`, 'GIT_TRACE=0 git push', 'git push; cd sub',
-    '(export A=1); (git push)', '(cd ../example-app && (true)) && (git push)', 'git commit -m cd && git push', 'echo cd && git push',
-    'git push origin @', 'git push origin "$B"', 'cd ../example-app && git push origin "$B:fix/demo"',
-    'cd sub && git push origin fix/demo', 'GIT_DIR=.git git push origin fix/demo', 'env -C sub git push origin HEAD:fix/demo',
-    'cd sub && git push', 'cd ./sub && git push origin HEAD', `cd ${s.wt}/sub && npm test && git push`, 'pushd sub && git push', 'cd sub && npm test && cd .. && git push', `cd ../example-app && ls; cd ${s.wt} && git push`, `cd ../example-app; git -C ${s.wt} push`,
-    '(cd ../example-app && npm test) && git push', '(cd sub && npm test) && git push', 'X=$(cd sub && pwd); git push', // the move ends with its subshell
-  ]) assert.equal((await pressedOutcome(s, c)).behavior, 'allow', c);
-  assert.equal((await pressedOutcome(s, `cd ${s.wt} && git push`, join(s.wt, 'sub'))).behavior, 'allow', 'back to the top of its own worktree');
+    now('git push'), 'git push origin HEAD', now('git status && git push'), now(`cd ${s.wt} && git push`), now('GIT_TRACE=0 git push'), now('git push; cd sub'),
+    now('(export A=1); (git push)'), now('(cd ../example-app && (true)) && (git push)'), now('git commit -m cd && git push'), now('echo cd && git push'),
+    'git push origin @', now('git push origin "$B"'), now('cd ../example-app && git push origin "$B:fix/demo"'),
+    now('cd sub && git push origin fix/demo'), now('GIT_DIR=.git git push origin fix/demo'), now('env -C sub git push origin HEAD:fix/demo'),
+    now('cd sub && git push'), now('cd ./sub && git push origin HEAD'), now(`cd ${s.wt}/sub && npm test && git push`), now('pushd sub && git push'), now('cd sub && npm test && cd .. && git push'), now(`cd ../example-app && ls; cd ${s.wt} && git push`), now(`cd ../example-app; git -C ${s.wt} push`),
+    now('(cd ../example-app && npm test) && git push'), now('(cd sub && npm test) && git push'), now('X=$(cd sub && pwd); git push'), // the move ends with its subshell
+  ]) {
+    const d = await pressedOutcome(s, c);
+    if (told.has(c)) assert.match(d.message, TOLD, c);
+    else assert.equal(d.behavior, 'allow', c);
+  }
+  assert.match((await pressedOutcome(s, `cd ${s.wt} && git push`, join(s.wt, 'sub'))).message, TOLD, 'back to the top of its own worktree: a bare push git would refuse');
   assert.match((await pressedOutcome(s, 'cd sub && git push origin main')).message, /^a push to main is a merge/);
   gitT(s.wt, 'switch', '-q', 'main');
   for (const c of ['git push origin HEAD', 'git push origin @']) assert.match((await pressedOutcome(s, c)).message, /^a push to main is a merge/, c);

@@ -79,10 +79,16 @@ const records = (s) => (existsSync(join(s.data, 'approvals.jsonl')) ? readFileSy
 const SPLIT_NOW = /^This call did not run, and the owner was not asked\. This line joins your own push with other steps/;
 const splits = new Set();
 const split = (c) => (splits.add(c), c);
+// Owner 2027-01-01: a line of a list below that the broker cannot read or split: refused at once with how to write it, where the
+// others wait for the owner (tests/broker-unread.test.mjs).
+const TOLD = /^This call did not run, and the owner was not asked\. The guard cannot read it as written/;
+const told = new Set();
+const now = (c) => (told.add(c), c);
+const asks = (r, c, msg = c) => (told.has(c) ? assert.match(String(r.deny), TOLD, msg) : assert.ok(r.queued, msg));
 async function waitsOrSplits(s, c) {
   const { queued, deny } = await outcome(s, c);
   if (splits.has(c)) assert.match(String(deny), SPLIT_NOW, c);
-  else assert.ok(queued, c);
+  else asks({ queued, deny }, c);
 }
 
 // #738: `safety show` prints the default as `push auto (default: own branch only; set push auto to cover other branches)`, and the worker's own branch, in every form git
@@ -122,8 +128,8 @@ test('#738: HEAD forms that do not name the worker\'s own branch still go to the
     'git push origin +HEAD',
     'git push origin HEAD:',
     'git push origin :fix/demo',
-    'git push',
-  ]) assert.ok((await outcome(s, c)).queued, c);
+    now('git push'),
+  ]) asks(await outcome(s, c), c);
   // A tag named as the branch: symbolic-ref --short reads heads/fix/demo, a ref path, so HEAD is no own branch (Gemini's
   // review of this change asked whether it reached main this way; it does not).
   git(s.wt, 'tag', 'fix/demo');
@@ -141,8 +147,8 @@ test('#738: a push of another branch under the default push auto asks with a rea
   assert.match(other.queued.pushAsks, /feat\/a is not the branch checked out in your worktree, and push auto here is the default, which runs unasked only a plain or --force-with-lease push of your own branch as its own call/);
   assert.equal(other.queued.asksBy, undefined, 'a push switch reason');
   assert.match(pushAsksLine(other.queued), /^push auto asks: /);
-  const bare = await outcome(s, 'git push');
-  assert.match(bare.queued.pushAsks, /^push auto here is the default/);
+  const forced = await outcome(s, 'git push --force');
+  assert.match(forced.queued.pushAsks, /^push auto here is the default/);
   // As displayed: the owner's push auto for the repo lets the same plain push to another branch run.
   const explicit = setup({ switches: { global: { push: 'auto' } } });
   assert.deepEqual(await outcome(explicit, 'git push origin HEAD:refs/heads/feat/a'), { allow: true });
@@ -153,6 +159,7 @@ test('#717: under push ask, an own push the own-branch checks refuse carries the
   const s = setup({ switches: { global: { push: 'ask' } } });
   git(s.wt, 'config', 'branch.fix/demo.remote', 'origin');
   git(s.wt, 'config', 'branch.fix/demo.merge', 'refs/heads/main');
+  git(s.wt, 'config', 'push.default', 'upstream'); // only then does git send it to main
   const r = await outcome(s, 'git push origin fix/demo');
   assert.match(r.queued.pushAsks, /branch fix\/demo tracks origin\/main \(upstream of another name\)/);
   // Followed by plain reads the push switch's own step list does not hold (show, a piped head): the reason still shows.
@@ -289,12 +296,12 @@ test('#808: reads after the own push: each refused shape goes to the owner', asy
   const own = 'git push origin fix/demo';
   for (const c of [
     `${own}; git -C a\\ status push origin main`, // a backslash, nothing else refused
-    `${own}; git -C a\u00a0status push origin main`, // a blank the shell does not split on, nothing else refused
+    now(`${own}; git -C a\u00a0status push origin main`), // a blank the shell does not split on, nothing else refused
     split(`${own}; git log | tail -12345`), // five digits
     split(`${own}; git log | tail -3 x`), // tail with a file after the count
     split(`${own}; git log | head -n 3 x`),
-    `${own} |& tail -3`, // |& is no plain pipe of the push
-    `${own}; git log "x`, // a quote left open queues, never a deny
+    now(`${own} |& tail -3`), // |& is no plain pipe of the push
+    now(`${own}; git log "x`), // a quote left open queues, never a deny
   ]) await waitsOrSplits(s, c);
   assert.deepEqual(records(s), []);
 });
@@ -338,8 +345,8 @@ test('#876: git add of named files and git commit -m before the worker\'s own pu
     `git add a.mjs; git commit -m "x"; ${own}`,
     `git add a.mjs\ngit commit -m "x" && ${own}`,
     `git log --oneline -1; ${own}`,
-    `cd ${s.wt} && git add a.mjs && git commit -m "x" && git status --short; ${own}`,
-    `cd ${s.wt} && git fetch -q origin; ${own}`,
+    now(`cd ${s.wt} && git add a.mjs && git commit -m "x" && git status --short; ${own}`),
+    now(`cd ${s.wt} && git fetch -q origin; ${own}`),
     `cd ${s.wt} && git log -1; git add a.mjs && git commit -m "m" && git push origin HEAD`,
   );
   for (const c of lines) assert.deepEqual(await outcome(s, c), { allow: true }, c);
@@ -353,101 +360,102 @@ test('#876: any other step before the own push, or add and commit before another
     `git add a.mjs && git commit -m "x" && git push origin feat/a`, // another branch
     `git add a.mjs && git commit -m "x" && git push origin +fix/demo`, // a force
     split(`git add a.mjs && git switch feat/a && ${own}`), // a switch changes what HEAD names
-    `git add a.mjs && git commit -m "x" || ${own}`,
+    now(`git add a.mjs && git commit -m "x" || ${own}`),
     split(`git add -A && ${own}`), // more than the named files
     split(`git add . && ${own}`),
     split(`git add ./ && git commit -m "x" && ${own}`), // the folder itself, spelled another way (code-review of 8b3881a)
     split(`git add ./. && git commit -m "x" && ${own}`),
     split(`git add src/ && git commit -m "x" && ${own}`),
-    split(`git add a.mjs && git commit -m "x" && cd ${s.wt} && ${own}`), // the push in another folder than the commit
+    split(now(`git add a.mjs && git commit -m "x" && cd ${s.wt} && ${own}`)), // the push in another folder than the commit
     split(`git add -- a.mjs && ${own}`),
     split(`git add ../other/a.mjs && ${own}`),
     split(`git add ${s.wt}/a.mjs && ${own}`),
     split(`git add .git/config && ${own}`),
     `git commit -am "x" && ${own} && git push origin main`,
     split(`git commit -a && ${own}`), // no message: an editor would open
-    `git commit -qa -F tmp/msg && ${own}`,
-    `git commit -aS -m "x" && ${own}`, // a letter outside a and q
-    `git commit -an -m "x" && ${own}`,
-    `git commit -ac "x" && ${own}`,
+    now(`git commit -qa -F tmp/msg && ${own}`),
+    now(`git commit -aS -m "x" && ${own}`), // a letter outside a and q
+    now(`git commit -an -m "x" && ${own}`),
+    now(`git commit -ac "x" && ${own}`),
     // #989: a flag cluster ending in m must be a and q only (-n skips the hooks, -s signs off): the `-[a-z]*m` mutant passed these.
-    `git commit -anm "x" && ${own}`,
-    `git commit -asm "x" && ${own}`,
-    `git commit -qnm "x" && ${own}`,
+    now(`git commit -anm "x" && ${own}`),
+    now(`git commit -asm "x" && ${own}`),
+    now(`git commit -qnm "x" && ${own}`),
     split(`git commit -am "x" --amend && ${own}`),
-    `git commit -a --no-verify -m "x" && ${own}`,
-    `git commit -am "$(date)" && ${own}`,
-    `git commit -am "x" -a=y && ${own}`,
-    `git -C x commit -am "x" && ${own}`,
-    `cd /tmp && git commit -am "x" && ${own}`,
-    `git fetch --upload-pack=x origin; ${own}`,
-    `git fetch -u origin && ${own}`,
-    `git fetch other && ${own}`,
+    now(`git commit -a --no-verify -m "x" && ${own}`),
+    now(`git commit -am "$(date)" && ${own}`),
+    now(`git commit -am "x" -a=y && ${own}`),
+    now(`git -C x commit -am "x" && ${own}`),
+    now(`cd /tmp && git commit -am "x" && ${own}`),
+    now(`git fetch --upload-pack=x origin; ${own}`),
+    now(`git fetch -u origin && ${own}`),
+    now(`git fetch other && ${own}`),
     // A fetch refreshes the tracking ref a bare lease compares against: the lease could never refuse, a plain force.
-    `git fetch -q origin && git push --force-with-lease origin fix/demo`,
-    `git fetch origin; git push --force-with-lease origin fix/demo`,
-    `git commit -qam "m" && git fetch -q origin && git push origin fix/demo --force-with-lease`,
-    `git fetch -q; ${own}`, // a bare fetch takes the branch's upstream remote
-    `git fetch && ${own}`,
-    `git fetch origin main:main && ${own}`, // a fetch that writes a local branch
-    `git fetch origin +a:b && ${own}`,
-    `git fetch --all && ${own}`,
-    `git fetch -q origin || ${own}`,
+    now(`git fetch -q origin && git push --force-with-lease origin fix/demo`),
+    now(`git fetch origin; git push --force-with-lease origin fix/demo`),
+    now(`git commit -qam "m" && git fetch -q origin && git push origin fix/demo --force-with-lease`),
+    now(`git fetch -q; ${own}`), // a bare fetch takes the branch's upstream remote
+    now(`git fetch && ${own}`),
+    now(`git fetch origin main:main && ${own}`), // a fetch that writes a local branch
+    now(`git fetch origin +a:b && ${own}`),
+    now(`git fetch --all && ${own}`),
+    now(`git fetch -q origin || ${own}`),
     split(`git fetch -q origin | tail -1; ${own}`),
-    `cd ${s.wt} && git fetch -q; ${own}`, // a failed cd would run the fetch elsewhere
+    now(`cd ${s.wt} && git fetch -q; ${own}`), // a failed cd would run the fetch elsewhere
     split(`git fetch -q origin; ${own}; sleep 1`),
     `git fetch -q origin; ${own} && gh run list`,
     split(`git commit -s -m "x" && ${own}`),
-    `git commit --git-dir=x -m "x" && ${own}`,
-    `git --git-dir=x commit -m "x" && ${own}`,
-    `git -C x commit -m "x" && ${own}`,
+    now(`git commit --git-dir=x -m "x" && ${own}`),
+    now(`git --git-dir=x commit -m "x" && ${own}`),
+    now(`git -C x commit -m "x" && ${own}`),
     split(`git add a.mjs | tail -1 && ${own}`),
-    `git add -f .env && ${own}`,
-    `git add $(ls) && ${own}`,
-    `git add *.mjs && ${own}`,
+    now(`git add -f .env && ${own}`),
+    now(`git add $(ls) && ${own}`),
+    now(`git add *.mjs && ${own}`),
     split(`git add a.mjs > tmp/x && ${own}`),
     `git commit -m "$(rm -rf tmp)" && ${own}`,
     `git commit -m "\`rm -rf tmp\`" && ${own}`,
-    `git commit -m "a\\" && rm -rf tmp && echo \\"" && ${own}`,
-    `git commit -m "x" --no-verify && ${own}`,
+    now(`git commit -m "a\\" && rm -rf tmp && echo \\"" && ${own}`),
+    now(`git commit -m "x" --no-verify && ${own}`),
     split(`git commit --amend -m "x" && ${own}`),
-    `git commit -m "x" -c core.hooksPath=tmp && ${own}`,
+    now(`git commit -m "x" -c core.hooksPath=tmp && ${own}`),
     split(`git commit -F tmp/msg && ${own}`),
     split(`git commit -q && ${own}`), // no message: an editor would open
-    `git -c core.hooksPath=tmp commit -m "x" && ${own}`,
-    `GIT_DIR=x git commit -m "x" && ${own}`,
+    now(`git -c core.hooksPath=tmp commit -m "x" && ${own}`),
+    now(`GIT_DIR=x git commit -m "x" && ${own}`),
     `rm -rf tmp && git add a.mjs && ${own}`,
-    `git add a.mjs && git commit -m "x" && git -C ../other push origin fix/demo`, // the push in another folder
-    `cd /tmp && git add a.mjs && git commit -m "x" && ${own}`, // the commit outside the worktree
+    now(`git add a.mjs && git commit -m "x" && git -C ../other push origin fix/demo`), // the push in another folder
+    now(`cd /tmp && git add a.mjs && git commit -m "x" && ${own}`), // the commit outside the worktree
     `git add a.mjs && git commit -m "x" && ${own} && git push origin main`,
-    `git add a.mjs && git commit -m 'x' && ${own} & `,
+    now(`git add a.mjs && git commit -m 'x' && ${own} & `),
     // Master review of #908: only plain reads between the commit and the push, and a cd; only to an absolute folder.
-    `git add a.mjs && git commit -m "x" && git tag v1 && ${own}`,
-    `git add a.mjs && git commit -m "x" && git log --output=tmp/x && ${own}`,
-    `git add a.mjs && git commit -m "x" && git diff -otmp/x && ${own}`,
+    now(`git add a.mjs && git commit -m "x" && git tag v1 && ${own}`),
+    now(`git add a.mjs && git commit -m "x" && git log --output=tmp/x && ${own}`),
+    now(`git add a.mjs && git commit -m "x" && git diff -otmp/x && ${own}`),
     split(`git add a.mjs && git commit -m "x" && git log > tmp/x && ${own}`),
     `git add a.mjs && git commit -m "x" && git log "$(rm -rf tmp)" && ${own}`,
-    `git add a.mjs && git commit -m "x" && git log | sh && ${own}`,
-    `cd tmp; git add a.mjs && git commit -m "x" && ${own}`, // a relative cd (CDPATH)
+    now(`git add a.mjs && git commit -m "x" && git log | sh && ${own}`),
+    now(`cd tmp; git add a.mjs && git commit -m "x" && ${own}`), // a relative cd (CDPATH)
   ]) await waitsOrSplits(s, c);
   // From a folder outside the worktree (the owner's checkout), a commit there and a push named into the worktree.
   const away = tempDir();
   git(away, 'init', '-q', '-b', 'main');
   // A cd; into the worktree: when it fails, the commit runs in the starting folder.
-  for (const c of [`git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`, `git commit -m "x" && cd ${s.wt} && ${own}`, `cd ${s.wt}; git add a.mjs && git commit -m "x" && ${own}`, `cd ${s.wt} && git add a.mjs && git commit -m "x" && git status --short; ${own}`, `cd ${s.wt} && git log -1; git add a.mjs && git commit -m "m" && ${own}`, `cd ${s.wt} && git fetch -q origin; ${own}`]) assert.ok((await outcome(s, c, { cwd: away })).queued, c);
+  for (const c of [now(`git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`), now(`git commit -m "x" && cd ${s.wt} && ${own}`), now(`cd ${s.wt}; git add a.mjs && git commit -m "x" && ${own}`), now(`cd ${s.wt} && git add a.mjs && git commit -m "x" && git status --short; ${own}`), now(`cd ${s.wt} && git log -1; git add a.mjs && git commit -m "m" && ${own}`), now(`cd ${s.wt} && git fetch -q origin; ${own}`)]) asks(await outcome(s, c, { cwd: away }), c, c);
   // A folder outside the worktree whose .git file names the worktree's git dir: the same repo, outside the worktree.
   const alias = tempDir();
   writeFileSync(join(alias, '.git'), `gitdir: ${execFileSync('git', ['-C', s.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trim()}\n`);
   assert.ok((await outcome(s, `git add a.mjs && git commit -m "x" && ${own}`, { cwd: alias })).queued, 'a folder outside with the same git dir');
   // Master review of 517b7b0: the same folder, with the push named into the worktree by -C, from it, by cd && and by cd;.
   const viaC = `git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`;
-  for (const [c, cwd] of [[viaC, alias], [`cd ${alias} && ${viaC}`, s.wt], [`cd ${alias}; ${viaC}`, s.wt]]) assert.ok((await outcome(s, c, { cwd })).queued, `${c} from ${cwd}`);
+  for (const [c, cwd] of [[viaC, alias], [now(`cd ${alias} && ${viaC}`), s.wt], [now(`cd ${alias}; ${viaC}`), s.wt]]) asks(await outcome(s, c, { cwd }), c, `${c} from ${cwd}`);
   // From a clone made inside the worktree: the commit would land in that repo (code-review of 8b3881a).
   const nested = join(s.wt, 'vendor');
   mkdirSync(nested);
   git(nested, 'init', '-q', '-b', 'fix/demo');
-  for (const c of [`git add a.mjs && git commit -m "x" && cd ${s.wt} && ${own}`, `cd ${nested} && git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`, `cd ${s.wt}; git add a.mjs && git commit -m "x" && ${own}`]) assert.ok((await outcome(s, c, { cwd: nested })).queued, c);
-  assert.ok((await outcome(s, `cd ${nested} && git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`)).queued, 'a nested repo by cd &&, run from the worktree');
+  for (const c of [now(`git add a.mjs && git commit -m "x" && cd ${s.wt} && ${own}`), now(`cd ${nested} && git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`), now(`cd ${s.wt}; git add a.mjs && git commit -m "x" && ${own}`)]) asks(await outcome(s, c, { cwd: nested }), c);
+  const line = `cd ${nested} && git add a.mjs && git commit -m "x" && git -C ${s.wt} push origin fix/demo`;
+  asks(await outcome(s, line), now(line)); // a nested repo by cd &&, run from the worktree
   assert.deepEqual(records(s), []);
 });
 
@@ -508,18 +516,19 @@ test('#914: an explicit lease of anything but the own branch, or with no object 
     `git push --force-with-lease=fix/demo:${sha} --force-with-lease=main:${sha} origin fix/demo`, // a second lease
     `git push --force-with-lease=:${sha} origin fix/demo`,
     `git push --force-with-lease=fix/demo:${sha} origin fix/demo; rm -rf x`,
-  ]) assert.ok((await outcome(s, c)).queued, c);
+  ]) asks(await outcome(s, c), c);
   assert.deepEqual(records(s), []);
 });
 // #914 comment: `| head -N` after a push stays with the owner, measured 2026-12-04: against a remote whose pre-receive hook
 // prints, `git push origin <b> 2>&1 | head -3` ended git with SIGPIPE (141) mid-push while the pipeline read 0, the remote
 // ref moved and the local origin/<b> did not, and no result line was shown. Its reason says to cut with | tail -N.
-test('#914: the own push cut by | head -N asks, and its reason says to use | tail -N', async () => {
+test('#914: the own push cut by | head -N is refused at once with | tail -N; another push cut by it asks with that reason', async () => {
   for (const switches of [undefined, { global: { push: 'ask' } }]) {
     const s = setup({ switches });
-    for (const c of ['git push origin fix/demo 2>&1 | head -20', 'git push --force-with-lease origin fix/demo | head -n 3', 'git push -u origin HEAD 2>&1 | head -1']) {
+    for (const c of [now('git push origin fix/demo 2>&1 | head -20'), now('git push --force-with-lease origin fix/demo | head -n 3'), now('git push -u origin HEAD 2>&1 | head -1')]) {
       const r = await outcome(s, c);
-      assert.match(r.queued?.pushAsks ?? '', /^the output is cut by \| head -N, which ends git push with SIGPIPE.*cut the output with \| tail -N instead/, `${JSON.stringify(switches)}: ${c}`);
+      asks(r, c, `${JSON.stringify(switches)}: ${c}`);
+      assert.match(r.deny, /word for word: `git push .* 2>&1 \| tail -3`/, c);
     }
     // The merge push and a granted push cut by head say the same (the go or grant judges them once cut by tail).
     for (const c of ['git push origin fix/demo:main 2>&1 | head -3', 'git push origin HEAD:feat/b | head -2']) assert.match((await outcome(s, c)).queued?.pushAsks ?? '', /^the output is cut by \| head -N/, c);
@@ -576,16 +585,20 @@ test('#1074: the own push alone with -u and | tail runs; chained, it asks and th
   const s = setup({ config: { timeoutSeconds: 1, pollMs: 50 } });
   for (const c of ['git push -u origin fix/demo 2>&1 | tail -2', 'git push --set-upstream origin fix/demo 2>&1 | tail -n 2', 'git push -q -u origin fix/demo']) assert.deepEqual(await outcome(s, c), { allow: true }, c);
   const chained = [
-    ['git push origin fix/demo 2>&1 | tail -3; (timeout 1500 node scripts/done-check.mjs -- npm test > tmp/check.log 2>&1; echo exit $?) | tail -3', 'git push origin fix/demo'],
-    ['git push -u origin fix/demo 2>&1 | tail -3; sed -n 1,40p ~/.claude/gh-accounts.md | head -20', 'git push -u origin fix/demo'],
+    [now('git push origin fix/demo 2>&1 | tail -3; (timeout 1500 node scripts/done-check.mjs -- npm test > tmp/check.log 2>&1; echo exit $?) | tail -3'), 'git push origin fix/demo'],
+    [now('git push -u origin fix/demo 2>&1 | tail -3; sed -n 1,40p ~/.claude/gh-accounts.md | head -20'), 'git push -u origin fix/demo'],
     [split(`cd ${s.wt}; sleep 20; git push origin fix/demo 2>&1 | tail -4; git log -1 --format=%h`), 'git push origin fix/demo'],
-    ['trash bin/__pycache__; git push -u origin fix/demo 2>&1 | tail -2', 'git push -u origin fix/demo'],
+    [now('trash bin/__pycache__; git push -u origin fix/demo 2>&1 | tail -2'), 'git push -u origin fix/demo'],
     ['git push origin fix/demo 2>&1 | tail -2; gh pr list --head fix/demo --json number -q .[0].number', 'git push origin fix/demo'],
     ['git push --set-upstream origin fix/demo; npm publish', 'git push --set-upstream origin fix/demo'],
   ];
   for (const [c] of chained) await waitsOrSplits(s, c);
   for (const [c, push] of chained) {
     const { deny } = await outcome(s, c, { wait: true });
+    if (told.has(c)) {
+      assert.ok(deny.endsWith(` Send your own push as its own Bash call, word for word: \`${push} 2>&1 | tail -3\`.`), `${c}: ${deny}`);
+      continue;
+    }
     assert.ok(deny.includes('This line joins your own push with other steps'), `${c}: ${deny}`);
     assert.ok(deny.endsWith(`Run each step that came before the push first, then send the push as its own Bash call, word for word: \`${push} 2>&1 | tail -3\`.`), `${c}: ${deny}`);
   }

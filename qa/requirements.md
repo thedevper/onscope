@@ -177,7 +177,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC10.10 A force push is refused whatever the push switch reads.
 - AC10.11 After /setup, a plain `rm <file>` is refused by its `Bash(rm *)` deny rule, and `trash <file>` leaves the file in the Trash (#702).
 - AC10.12 A worker's `git push --force-with-lease=<its own branch>:<object id> origin <its own branch>` runs without asking; the same push with a lease naming another ref, an empty value or a ref as the value goes to the owner, and an earlier merge order does not carry it either (#914, #962).
-- AC10.13 A worker's push of its own branch, a merge push or a granted push whose output is cut by `| head -N` goes to the owner, and the reason says to cut it with `| tail -N` instead (#914, #962).
+- AC10.13 A merge push or a granted push whose output is cut by `| head -N` goes to the owner, and the reason says to cut it with `| tail -N` instead; a worker's push of its own branch cut so is denied at once, naming the push with `| tail -3` (#914, #962).
 
 ## R11 Map memory and work threads
 > "map/threads" (the owner, via the master's brief, 2026-11-30)

@@ -7,6 +7,7 @@
 // routine shapes inside the worker's worktree (#766, approvalsAuto; an allowlist, anything else waits; a push is never one),
 // and the worker's re-run of a call denied unanswered that the owner then allowed on the pane's re-offer row, that
 // exact call, once, within 30 minutes (#823, reoffered).
+// A call it cannot read or split, with no step that reads as a gate, is denied at once and never queued (unreadText).
 // - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
 // - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
 //   The nonce is a layer against stale or guessed decisions, not a security boundary.
@@ -23,6 +24,7 @@ import { randomBytes } from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { LEASE_FLAG, leaseNames } from './lib/lease.mjs';
 import { BRANCH, RESERVED } from './lib/merge-push.mjs';
@@ -205,7 +207,7 @@ async function ownPush(input, worker, why = {}) {
   const whole = own(input);
   if (whole || input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return whole;
   const raw = String(input.tool_input?.command ?? '');
-  // #914: `| head -N` stays with the owner. Measured 2026-12-04: against a remote whose pre-receive hook prints, `git push
+  // #914: `| head -N` never runs: an own push cut by it is refused at once (unreadText), a merge or granted one waits. Measured 2026-12-04: against a remote whose pre-receive hook prints, `git push
   // origin <b> 2>&1 | head -3` ended git with SIGPIPE (141) mid-push while the line read 0, the remote ref moved and the
   // local origin/<b> did not. The own push, the merge push and the granted push cut by head say so, so the worker runs
   // it again with tail (which the go or grant then judges); another branch's push cut by head carries the own-branch
@@ -239,7 +241,7 @@ async function ownPush(input, worker, why = {}) {
 // deploy or spend) waits. What waits leaves its part in `why.joined`, for the request's line.
 const CUT_STEP = /^(?:tail|head) -(?:n )?\d{1,4}$/;
 const ECHO = /^echo(?: (?:(?!=)(?:[\w./:=,+%@-]|\$\?)+|"(?:[^"$\x60\\!]|\$\?)*"|'[^']*'))*(?: 2>&1)?$/;
-const BARE = /^git push(?: (?:-q|--quiet))*((?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?)$/;
+const BARE = /^git push(?: (?:-q|--quiet))*( --force-with-lease)?(?: (?:-q|--quiet))*((?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?)$/;
 // A read part in words the shell and the reader split alike: no glob, brace, redirect (2>&1 aside), backslash or expansion,
 // each of which can add an option or a file the reader did not see.
 const plainPart = (text) => !/[<>\\*?{}[\]$\x60!()#&]/.test(text.replace(/ 2>&1(?= |$)/g, '').replace(/'[^']*'|"[^"$\x60\\!]*"/g, '_'));
@@ -337,7 +339,7 @@ async function joinedPush(input, worker, own, why) {
   let proof = false;
   for (const d of folders) {
     const to = bare && bareOwn(worker.worktree);
-    proof = (!bare || to) && own({ ...input, cwd: d, tool_input: { ...input.tool_input, command: bare ? `git push origin ${to}${bare[1]}` : push } });
+    proof = (!bare || to) && own({ ...input, cwd: d, tool_input: { ...input.tool_input, command: bare ? `git push${bare[1] ?? ''} origin ${to}${bare[2]}` : push } });
     if (!proof) {
       why.pushPart = true; // the push itself is what waits: the default's own reason says more than its name (pushRunsBySwitch)
       return no(push);
@@ -817,6 +819,137 @@ async function needsNobody(input, worker) {
     return false;
   }
 }
+// Owner 2027-01-01: a call that waits only because the broker cannot read or split it is denied at once, with how to write
+// it, and never queued. unreadText gives that text for a Bash line of several steps, with a here-document, a zsh ${(…)…} flag or
+// a push in a form not read here, when no step of it reads as a gate; else '' and the call waits as before. It allows nothing: a
+// gate hidden in a variable, a script or a folder the text does not tell is denied too, and each part is judged again when
+// the worker sends it alone. A gate: a label of gate.mjs, a push git can be read to send anywhere but to the own branch, a
+// publish or deploy by name (launchFile too), a file that loosens onscope (GUARDED), an ask rule's or a declared command.
+const LAUNCH = /^(?:.*:)?(?:publish|deploy|release|destroy)(?::.*)?$/i;
+const LAUNCH_FILE = /^(?:.*[/._-])?(?:publish|deploy|release|destroy)(?:[._-][\w.-]*)?$/i;
+// The words that name the script or task a command runs (./deploy.sh, node scripts/release.mjs, make deploy-prod), never its
+// arguments, nor the files of node --test. An interpreter's words count up to its script file, as an option may take a value.
+function launchFile(words, sh) {
+  const [prog, ...rest] = [String(words[0] ?? '').split('/').at(-1), ...words.slice(1)];
+  if (prog === 'npx') return rest.length > 0 && launchFile(rest.slice(Math.max(0, rest.findIndex((x) => !x.startsWith('-')))), sh);
+  if (prog === 'uv' && rest[0] === 'run') return launchFile(rest.slice(1), sh);
+  if (prog === 'make') return rest.some((x) => LAUNCH_FILE.test(x));
+  if (prog === 'npm') return rest[0] === 'run' && LAUNCH_FILE.test(rest.slice(1).find((x) => !x.startsWith('-')) ?? '');
+  if (!/^(?:\.|source|tsx)$/.test(prog) && !sh.SHELLS.test(prog) && !sh.INTERP.test(prog)) return LAUNCH_FILE.test(words[0] ?? '');
+  const file = rest.findIndex((x) => /\.(?:sh|bash|zsh|[cm]?js|tsx?|py|rb|pl|php|lua)$/.test(x));
+  return !rest.includes('--test') && rest.slice(0, file < 0 ? undefined : file + 1).some((x) => LAUNCH_FILE.test(x));
+}
+const WORD = /^[\w./:=@%+,-]+$/;
+const FORCES = /^(?:-[a-zA-Z]*[fd][a-zA-Z]*|--(?:force|delete|tags|mirror|all|branches|prune|follow-tags)|\+.*|v\d[\w.]*|(?:.*:)?\+?(?:refs\/heads\/)?(?:main|master)|(?:.*:)?refs\/tags\/.*|:.+)$/;
+async function unreadText(input, worker) {
+  try {
+    if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions' || !worker?.worktree) return '';
+    const command = String(input.tool_input?.command ?? '');
+    const { bare, readings } = await import('./delete-match.mjs');
+    const { gateOf, GUARDED } = await import('./gate.mjs');
+    const sh = await import('./shell-words.mjs');
+    const ghOf = await asGh(dataDir());
+    const steps = sh.shellWords(command);
+    const cut = (s, i) => command.slice(steps[i].end, s.start).trim() === '|' && CUT_STEP.test(command.slice(s.start, s.end).trim());
+    const joined = steps.some((s) => s.here) || /\$\{\(/.test(command) || !steps.slice(1).every(cut);
+    let unread = joined;
+    let form = ''; // a push in a form or a folder not read here: 'lease' or 'plain'
+    let late = false; // a bare lease push with a step before it
+    const makes = steps.some(({ w }) => w[0]?.t === 'git' && w.some((x) => /^(?:init|clone)$/.test(x.t)));
+    let removes = false;
+    const own = []; // each own push as the call to send
+    for (const all of readings(command)) {
+      let at = resolve(String(input.cwd || '.')); // the folder a step runs in, null once the text does not tell it
+      for (const s of all) {
+        const { w } = bare(s.w);
+        const words = ghOf(w.map((x) => x.t));
+        const prog = String(words[0] ?? '').split('/').at(-1);
+        const move = folderMoves({ ...s, w }, at ?? undefined, s.w.slice(0, s.w.length - w.length).map((x) => x.t));
+        if (move) at = move.to && at !== null && gitDirOf(move.to) ? move.to : null;
+        if (prog === 'git') {
+          const dir = words[1] === '-C' ? words[2] ?? '' : undefined;
+          const args = words.slice(dir === undefined ? 1 : 3);
+          const behind = /^-/.test(args[0] ?? '') ? args.indexOf('push') : -1; // git's other options before the push
+          if (args[0] === 'push' || behind > 0) {
+            const from = at && (dir === undefined || WORD.test(dir)) ? resolve(at, dir ?? '') : null;
+            const told = from && gitDirOf(from) && behind < 0;
+            if (!told || w.some((x) => x.dyn || x.sub || x.glob || x.br)) {
+              // What the words say outright (main, a tag, a force) is a gate all the same, but in a folder the text does not
+              // tell on a line that makes a repo: that is most likely the scratch repo.
+              if (args.slice(Math.max(behind, 0) + 1).some((x) => FORCES.test(x)) && (told || !makes)) return '';
+              unread = true;
+              form = args.some((x) => x.startsWith('--force-with-lease')) ? 'lease' : 'plain';
+              continue;
+            }
+            const call = await ownCall(input, worker, from, args.slice(1));
+            if (!call) return '';
+            own.push(call);
+            late ||= / --force-with-lease /.test(call) && s !== all[0];
+            continue;
+          }
+        }
+        const plain = (prog === 'git' ? ['git', ...words.slice(words[1] === '-C' ? 3 : 1)] : [prog, ...words.slice(1)]).filter((x) => WORD.test(x));
+        const label = plain.length ? gateOf({ tool_name: 'Bash', tool_input: { command: plain.join(' ') }, cwd: worker.worktree, root: worker.worktree }) : '';
+        // A removal whose target the shell fills in ($T/x): Claude Code's own check asks about it, and no one can read what it
+        // would remove.
+        if (/^(?:rm|rmdir|unlink|shred)$/.test(prog) && w.slice(1).some((x) => x.dyn || x.sub)) {
+          unread = removes = true;
+          continue;
+        }
+        if (label && !label.startsWith('cannot tell')) return '';
+        if (launchFile(words, sh) || words.some((x) => LAUNCH.test(x) || /(?:^|\/)safety\.mjs$/.test(x)) || [...words, ...s.out.map((o) => o.t)].some((x) => GUARDED.test(x))) return '';
+        if (prog === 'find' && words.some((x) => /^-delete$|^(?:.*\/)?(?:rm|rmdir|unlink|shred)$/.test(x))) return '';
+        if (askedBySettings(worker.worktree, [s.raw.trim(), words.join(' ')])) return '';
+      }
+    }
+    // One push of the own branch, in a form ownPush does not read, is its own reason.
+    if (!unread && !own.length) return '';
+    if (await ofDeclared(input, dataDir())) return '';
+    const calls = [...new Set(own)];
+    const branch = headBranch(worker.worktree);
+    const leased = `git push --force-with-lease=${branch}:<the commit you last saw on origin> origin ${branch}`;
+    if (form && !joined && !own.length) {
+      const call = branch && (await ownCall(input, worker, worker.worktree, ['origin', branch]));
+      const send = !call ? 'git push origin <your branch>' : form === 'lease' ? leased : call;
+      return `${UNREAD}: a push is read only when it runs from your own worktree, every word written out${form === 'lease' ? ', the commit of the lease too' : ''}, with no \`git -c\`, no \`-C\` or \`env\` to another folder and no variable. If you mean your own branch, send \`${send} 2>&1 | tail -3\`; a push of another branch goes to the owner first. ${NO_YES}`;
+    }
+    // A bare lease compares against origin/<b>, which a step before it may have refreshed: after one it would be a plain force.
+    const push = !calls.length ? '' : late
+      ? ` Your own push here has a bare --force-with-lease, and a step before it may have refreshed what it compares against: send it alone as \`${leased} 2>&1 | tail -3\`.`
+      : ` Send your own push as its own Bash call, word for word: ${calls.map((c) => `\`${c} 2>&1 | tail -3\``).join(', then ')}.`;
+    return `${UNREAD}${REWRITE}${removes ? ' Remove files with `trash <path>`, or name the path itself, never a variable.' : ''} ${NO_YES}${push}`;
+  } catch {
+    return ''; // as before there was this rule: the call waits for the owner
+  }
+}
+const UNREAD = 'This call did not run, and the owner was not asked. The guard cannot read it as written';
+const REWRITE = ', so write it again: one command per Bash call, with no pipe (but `| tail -N` at its end), `;`, `&&`, new line, here-document, `$(…)` or `${(…)…}` joining or hiding steps; a script or a text goes into a file in your worktree with the Write tool, and its run is a call of its own; write a folder and a branch out in full, never in a variable.';
+// Alone, a step that gate.mjs cannot tell may raise no request at all in bypassPermissions.
+const NO_YES = 'This refusal is no yes, and splitting a line is no way past a gate: a step that deletes for good, spends money, touches production or sends something to others is not run, alone either; put it to the owner first, as an [อนุมัติ] question in your thread.';
+// The own push with these words (after `git push`, run in folder `from`) as the plain call ownPush runs, or undefined.
+async function ownCall(input, worker, from, words) {
+  const rest = words.filter((x) => !/^(?:-v|--verbose|--progress|--no-progress|--porcelain)$/.test(x));
+  const flags = rest.filter((x) => x.startsWith('-'));
+  const refs = rest.filter((x) => !x.startsWith('-'));
+  if (!refs.length) {
+    const to = gitDirOf(from) === gitDirOf(worker.worktree) ? bareOwn(worker.worktree) ?? sendsNone(worker.worktree) : undefined;
+    if (!to) return undefined;
+    refs.push('origin', to);
+  }
+  const call = ['git', 'push', ...flags, ...refs].join(' ');
+  return (await ownPush({ ...input, cwd: from, tool_input: { command: call } }, worker)) ? call : undefined;
+}
+// The branch checked out, when git refuses a bare push of it since its config names no one place to send it (measured: exit 128
+// under simple or nothing with no upstream, or one of another name): no gate, as nothing would be sent.
+function sendsNone(worktree) {
+  const run = (...a) => spawnSync('git', ['-C', worktree, ...a], { encoding: 'utf8', timeout: 5000 });
+  const branch = headBranch(worktree);
+  const def = run('config', '--get', 'push.default');
+  if (!branch || !(def.status === 1 || (def.status === 0 && /^(?:simple|nothing)\n$/.test(def.stdout)))) return undefined;
+  if (run('config', '--get-regexp', '^remote\\..*\\.(push|mirror)$').status !== 1) return undefined;
+  const to = run('for-each-ref', '--format=%(push:remotename) %(push)', `refs/heads/${branch}`);
+  return to.status === 0 && /^(?:origin)?$/.test(to.stdout.trim()) ? branch : undefined; // another remote's name: it may send there
+}
 // A worker's `git push --force-with-lease origin <its branch>`: the same shapes as PUSH, no +, no :<other>. #914: also
 // with the lease written out, `--force-with-lease=<its branch>:<object id>` (or refs/heads/<its branch>), the ref named
 // (`lr`) checked by pushOf to be the branch pushed, the value 7 to 64 hex digits (SHA-1 or SHA-256); an empty value (must not exist) or a ref as the value still asks.
@@ -850,7 +983,13 @@ function ownRepoPush(dir, worktree, branch, merge = false, why = {}) {
   // push.default upstream (in any scope) sends `git push origin <b>` to the branch's upstream, so an upstream set to
   // origin/main pushes it to main. Only none, or its own name, keeps the destination <b> whatever push.default says.
   const up = run(worktree, 'config', '--get-all', `branch.${branch}.merge`);
-  if (!(up.status === 1 || (up.status === 0 && up.stdout === `refs/heads/${branch}\n`))) {
+  // Measured with git 2.98: any other push.default sends it to <b>, so an upstream of another name (a branch made from
+  // origin/main) holds the push only under upstream or tracking, or a value not known here. The merge push is as before.
+  const plain = () => {
+    const def = run(dir, 'config', '--get', 'push.default');
+    return !merge && (def.status === 1 || (def.status === 0 && /^(?:simple|current|nothing|matching)\n$/.test(def.stdout)));
+  };
+  if (!(up.status === 1 || (up.status === 0 && (up.stdout === `refs/heads/${branch}\n` || plain())))) {
     // A failed spawn leaves stdout null: the reason then says the upstream cannot be read, and the push still queues.
     if (up.status !== 0) return no(`the upstream of branch ${branch} cannot be read`);
     const remote = String(run(worktree, 'config', '--get', `branch.${branch}.remote`).stdout ?? '').trim();
@@ -1495,6 +1634,43 @@ async function asGh(D) {
   }
 }
 
+// Whether Claude Code has answered this call itself while its request waits here. Measured 2027-01-01: its removal check denied
+// a call after 120 s, sent this hook no signal, and the card stood until the 600 s ran out. The transcript shows it: every
+// same call made since just before the request has its result. What cannot be read, or is not found, still waits.
+function answeredElsewhere(input, since) {
+  let from;
+  let seen;
+  return () => {
+    try {
+      const { size } = statSync(input.transcript_path);
+      if (size === seen) return false;
+      seen = size;
+      from ??= Math.max(0, size - 1_000_000);
+      const text = readFileSync(input.transcript_path).toString('utf8', from);
+      const uses = new Set();
+      const ended = new Map();
+      for (const l of text.split('\n')) {
+        if (!l.includes('"tool_')) continue;
+        let e;
+        try {
+          e = JSON.parse(l);
+        } catch {
+          continue; // cut by the start, or still being written
+        }
+        for (const c of Array.isArray(e?.message?.content) ? e.message.content : []) {
+          if (c?.type === 'tool_use' && c.name === input.tool_name && Date.parse(e.timestamp) > since - 60_000 && isDeepStrictEqual(c.input, input.tool_input)) uses.add(c.id); // the two order the keys differently
+          // A line with no time may repeat an old result (api-request-blob): the first one with a time counts.
+          if (c?.type === 'tool_result' && Date.parse(e.timestamp) && !ended.has(c.tool_use_id)) ended.set(c.tool_use_id, Date.parse(e.timestamp));
+        }
+      }
+      const live = [...uses].filter((id) => !(ended.get(id) <= since)); // one that ended before this request is another call
+      return live.length > 0 && live.every((id) => ended.has(id));
+    } catch {
+      return false;
+    }
+  };
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
   await reasked(input, worker, D);
@@ -1552,6 +1728,8 @@ async function serve(input, worker, D) {
     const alone = await splitPush(input, worker);
     if (alone && (await needsNobody(input, worker))) answer('deny', `This call did not run, and the owner was not asked. ${splitText(alone)}`);
   }
+  const rewrite = await unreadText(input, worker);
+  if (rewrite) answer('deny', rewrite);
   const queue = join(D, 'queue');
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);
@@ -1618,6 +1796,8 @@ async function serve(input, worker, D) {
   // with no push word costs nothing).
   const split = !why.text && (await splitPush(input, worker));
 
+  const gone = answeredElsewhere(input, now);
+  let looked = now;
   for (;;) {
     // An empty file may be a pane write still in progress: wait for the next poll.
     const text = readText(decisionPath);
@@ -1625,6 +1805,10 @@ async function serve(input, worker, D) {
       if ((text === `allow ${nonce}` || text === `allow ${nonce}\n`) && !held) answer('allow');
       if (held && text.startsWith('allow')) answer('deny', HELD(held));
       answer('deny', DENIED);
+    }
+    if (Date.now() - looked >= Math.min(2000, 10 * pollMs)) {
+      looked = Date.now();
+      if (gone()) answer('deny', 'Claude Code answered this call itself, so its request was taken back.');
     }
     // Owner 2026-11-27 (#571 deferral removed): a request no one answered is a plain deny, removed from the queue.
     if (Date.now() >= expires) {
