@@ -1753,9 +1753,9 @@ function openQuestions(w) {
 // held question is recorded too).
 const masterOnly = (w, q) => asksOf(w).some((r) => r.what === q) && !heldTexts(w).some((t) => approvalsOf(rawLine(t, 'waiting_on_owner')).includes(q));
 const questionsOf = (w) => openQuestions(w).map((x) => x.what);
-// #1109: the master's own --ask questions (its own paid media batch, which gen.mjs gates by an approval for
-// --worker master) sit under the name master, which no worker may take (--name refuses it): a worker with no thread,
-// session or worktree, so only D/asks.jsonl holds its questions. --ask, --approve and --pending see it.
+// #1109: the master's own --ask and --ship-ask questions sit under
+// the name master, which no worker may take (--name refuses it): a worker with no thread, session or worktree, so only
+// D/asks.jsonl holds its questions. --ask, --approve and --pending see it.
 const withMaster = (reg) => (reg.some((x) => x.name === MASTER_BOX) ? reg : [...reg, { name: MASTER_BOX }]);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 const two = (n) => String(n).padStart(2, '0');
@@ -2884,7 +2884,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
     process.exit(0);
   }
   recordApproval(D, rec);
-  // #1109: the master's own question (its own paid batch): the master asked it and acts on it, so nobody is woken.
+  // #1109: the master's own question: the master asked it and acts on it, so nobody is woken.
   if (name === MASTER_BOX) {
     process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} the master's own ${id} (${q}); recorded in ${join(D, APPROVALS_FILE)}.${!allow ? '' : asksShip(id) ? (choiceLabel(choice ?? choices[0] ?? '') === SHIP_YES ? ' Once that worker\'s PR is reviewed and green, its go is --deploys ship, with no further question' : ' That worker\'s PR is held: once reviewed, --hold it with its head') : ` Use it within the hour: --worker ${MASTER_BOX} --approval ${id}`}\n`);
     process.exit(0);
