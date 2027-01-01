@@ -722,7 +722,7 @@ function unownedTests(repoDir, owns, from = owns) {
   return files.filter((f) => TEST_FILE.test(f) && !owned(f) && stems.has(stem(f)));
 }
 // #1167: the model tiers a start's --model is picked from (the master skill's Model paragraph says the same).
-const MODEL_TIERS = 'haiku: mechanical, small, low-risk (a version bump, docs only, a rename, a data move); sonnet: a normal code change; opus: the riskiest rows (approvals, guards, auth, money, spawn or kill, locks, migrations, data deletes) or a PR that went back twice; fable: the hardest work (a wide or cross-module design, a subtle race, a rewrite, or opus failed twice)';
+const MODEL_TIERS = 'haiku: mechanical, small, low-risk (docs only, a rename, a data move, a version bump that is no release); sonnet: a normal code change; opus: the riskiest rows (approvals, guards, auth, money, spawn or kill, locks, migrations, data deletes) or a PR that went back twice; fable: the hardest work (a wide or cross-module design, a subtle race, a rewrite, or opus failed twice)';
 // #1167 item 6: a start owns the tests of its owned files itself (before, only warned, so the master widened by
 // --scope about 8 times a day). Returns what was added; o.owns and the brief carry it.
 const widenTests = (repoDir) => {

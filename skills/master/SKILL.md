@@ -80,8 +80,8 @@ On the owner's ask; by yourself once your context passes about 150k tokens (`<wo
    ```
    - The name is a short kebab about the work; the branch is `<type>/<name>`, the thread `thread:<name>`. Single-quote the texts (a `'` as `'\''`) so `$(…)` stays literal.
    - **Model** (#1167): you pick it from the task; a start without `--model` is refused. A start prints its proposed tier (#1281): another needs `--why "<reason>"`; an owned risky file is never lowered. Complex work gets a smart model, simple work a small one:
-     - `haiku`: mechanical, small, low-risk (a version bump, docs only, a rename, a data move).
-     - `sonnet`: a normal code change.
+     - `haiku`: mechanical, small, low-risk (docs only, a rename, a data move, a version bump that is no release).
+     - `sonnet`: a normal code change, or a release (`--type release`).
      - `opus`: a riskiest row (an approval check or code that matches, dedupes or relays the owner's answers or approvals; a guard or hook that allows or blocks a merge, push, deploy or delete; money; auth, login, sessions, passwords, tokens or secrets), SQL or other queries built from input, a migration, deletes of user data, code that spawns, waits on or kills processes, a lock; or a PR that went back twice on review (a worker already running restarts one tier up, `--fresh <name> --model <tier>`: the round limit in `references/review.md`, #1185).
      - `fable`: the hardest work: a wide or cross-module design, a subtle race, a rewrite, or opus failed twice.
    - A guard destination ends with `Threat model: stops <what>; does not stop <what> (<the layer that does>)`.

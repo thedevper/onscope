@@ -81,7 +81,8 @@ test('a near word, an asset, a UI file, a test or a doc is no risk', () => {
 
 test('mechanical low-risk work is haiku, unless a product or QA role reads it', () => {
   assert.equal(tier({ owns: 'docs/**,README.md', destination: 'the readme says how to install' }), 'haiku');
-  assert.equal(tier({ type: 'release', destination: 'release 1.2.0' }), 'haiku');
+  assert.equal(tier({ type: 'release', destination: 'release 1.2.0' }), 'sonnet');
+  assert.deepEqual(proposeTier({ type: 'release', owns: 'docs/**', destination: 'version bump to 1.2.0' }).reasons, ['--type release'], 'above a mechanical word and docs only');
   assert.equal(tier({ destination: 'rename the list folder' }), 'haiku');
   assert.equal(tier({ destination: 'the tiers are: haiku for docs only work' }), 'sonnet');
   assert.equal(tier({ owns: 'skills/list/SKILL.md', destination: 'the skill lists ten rows' }), 'sonnet', 'a skill is behaviour');

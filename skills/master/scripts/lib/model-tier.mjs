@@ -78,7 +78,8 @@ const isDoc = (g) => /(?:\.(?:md|mdx|txt|rst)|(?:^|\/)docs\/\*\*?)$/i.test(g) &&
 const MECHANICAL = /^\s*(?:(?:only )?(?:bump|rename)|version bump|docs?[- ]only)\b/i;
 
 // {tier, risky, reasons}: `opus` when an owned code file (`risky`: never lowered) or the destination's words (only a
-// proposal: --why goes lower) are of a riskiest row, `haiku` for docs only, a version bump or a rename, else `sonnet`.
+// proposal: --why goes lower) are of a riskiest row, `haiku` for docs only, a version bump or a rename, else `sonnet` (a
+// `--type release` start too).
 // `fable` is never proposed, only chosen.
 export function proposeTier({ owns, shares, type, destination, role } = {}) {
   const text = String(destination ?? '');
@@ -97,7 +98,7 @@ export function proposeTier({ owns, shares, type, destination, role } = {}) {
   const all = [...owned, ...list(shares)];
   // A product or QA lead reads and judges, so its docs are no mechanical work.
   if (!['product', 'qa'].includes(role)) {
-    if (type === 'release') return { tier: 'haiku', risky: false, reasons: ['--type release'] };
+    if (type === 'release') return { tier: 'sonnet', risky: false, reasons: ['--type release'] };
     const mechanical = MECHANICAL.exec(text)?.[0];
     if (mechanical) return { tier: 'haiku', risky: false, reasons: [`the destination says "${mechanical.trim()}"`] };
     if (all.length && all.every(isDoc)) return { tier: 'haiku', risky: false, reasons: ['docs only'] };
