@@ -397,6 +397,12 @@ test('a here-document that cat pipes into an interpreter is code; one it writes 
   assert.equal(switchDeny(doc('cat', ' | grep cp', 'cp /dev/null ~/.claude/onscope/safety.json')), undefined);
 });
 
+test('#1471: -norc and -rcfile are bash\'s long options, no -c: what is piped in is read as commands', () => {
+  const ran = (cmd) => segments(cmd).some((c) => c.raw === 'git push');
+  for (const sh of ['bash -norc', 'bash -rcfile /dev/null', 'bash --norc']) assert.ok(ran(`echo 'git push' | ${sh}`), sh);
+  for (const o of ['-c', '-lc', '-ec', '-ce', '-norc -c', '-rcfile /dev/null -c']) assert.ok(ran(`bash ${o} 'git push'`), o);
+});
+
 // #1460, the master's review: the stage before a pipe is found past the commands of a $(…) in the stage behind it, a line
 // that opens with a pipe is no crash, and a shell that runs a script file keeps its stdin as that script's data.
 test('the piped text is found past a substitution, and a line that starts with a pipe never throws', () => {

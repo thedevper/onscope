@@ -156,7 +156,7 @@ export function segments(command, depth = 0, n = 0, up = undefined) {
     const { w, inner } = bare(c.w)
     if (inner && inner !== c.raw) out.push(...segments(inner, depth + 1, n, own)) // env -S 'python3 -c …'
     const name = progName(w[0]?.t ?? '')
-    const k = w.findIndex((x, j) => j > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
+    const k = w.findIndex((x, j) => j > 0 && /^-(?!norc$|rcfile$)[a-zA-Z]*c[a-zA-Z]*$/.test(x.t)) // bash's long options take one dash too (#1471)
     // The -c string comes after any option words (sh -c -- 'x'); with no -c and no script file, a shell reads the text
     // piped into it (echo 'x' | sh, cat <<X | sh). Code review of the 2026-11-26 trim: both wrote a switch file.
     const script = k > 0 ? w.slice(k + 1).find(x => x.dyn || !/^(--?|[-+][a-zA-Z]+)$/.test(x.t)) : undefined

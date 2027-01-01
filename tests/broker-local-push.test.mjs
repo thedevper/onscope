@@ -76,6 +76,7 @@ test('#1445: a push to a literal folder in the worktree or the temp folder runs 
     `cd ${s.wt} && git push tmp/old.git fix/demo`,
     `git init -q -b main tmp/new && git -C tmp/new add a.txt && git -C tmp/new commit -qm "seed" && git init -q --bare tmp/new.git && git -C tmp/new push ${s.wt}/tmp/new.git main`,
     'git push tmp/old.git fix/demo; git push -q tmp/old.git fix/demo:b',
+    'git push tmp/old.git fix/demo:main 2>/dev/null', // #1474
   ];
   for (const c of lines) assert.deepEqual(await outcome(s, c), { allow: true }, c);
   assert.deepEqual(rows(s, 'approvals.jsonl').map((r) => [r.by, r.proof]), lines.map(() => ['switch', 'local-push']));
@@ -123,6 +124,7 @@ test('#1445: a push that is not surely local, or a line with another kind of ste
     '(git push tmp/old.git main)',
     'git push tmp/old.git main &',
     'git push tmp/old.git main > .git/config',
+    'git push tmp/old.git main 2>/dev/null > tmp/out',
     'git push tmp/old.git main && rm -rf tmp/seed',
     'git push tmp/old.git main; npm publish',
     'git push tmp/old.git main; sh -c x',
@@ -264,9 +266,19 @@ test('#1445: a path a branch or the default push remote names is the clone\'s ow
 
 test('#1445: a cd behind another word still moves the push: held as a merge', async () => {
   const s = setup();
-  for (const c of ['{ cd tmp/seed; git push tmp/old.git main; }', 'builtin cd tmp/seed; git push tmp/old.git main', 'command cd tmp/seed && git push tmp/old.git main', '{ pushd tmp/seed; git push tmp/old.git main; }', 'env -C tmp/seed true; git push tmp/old.git main']) {
+  for (const c of ['{ cd tmp/seed; git push tmp/old.git main; }', 'builtin cd tmp/seed; git push tmp/old.git main', 'command cd tmp/seed && git push tmp/old.git main', '{ pushd tmp/seed; git push tmp/old.git main; }', 'env -C tmp/seed true; git push tmp/old.git main', 'chdir tmp/seed; git push tmp/old.git main']) {
     assert.match((await outcome(s, c, { press: 'allow' })).deny ?? '', /a merge runs only on the master's recorded go/, c);
   }
+});
+
+test('#1474: a push of main behind a shell keyword or env -C is held as a merge; a local one there still runs on a press', async () => {
+  const s = setup();
+  for (const c of [
+    'if cd ../example-app; then git push origin main; fi', 'if true; then true; else git push origin main; fi', 'for x in 1; do git push origin main; done', '{ git push origin main; }',
+    'env -C ../example-app git push origin main', 'env -C tmp/seed git push tmp/old.git main',
+    'env -C ../x git push', 'env --chdir=../x git push origin HEAD', 'GIT_DIR=x timeout 60 git push tmp/old.git main', // ../x may have main checked out
+  ]) assert.match((await outcome(s, c, { press: 'allow' })).deny ?? '', /a merge runs only on the master's recorded go/, c);
+  for (const c of ['if true; then git push tmp/old.git main; fi', '{ git push tmp/old.git main; }', 'timeout 60 git push tmp/old.git main', 'env nohup git push tmp/old.git main', 'GIT_TRACE=0 git push']) assert.deepEqual(await outcome(s, c, { press: 'allow' }), { allow: true }, c);
 });
 
 test('#1445: a worktree that is the home folder, or above it, bounds nothing', async () => {

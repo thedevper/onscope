@@ -430,7 +430,7 @@ async function localPushes(command, cwd, worktree) {
       const words = s.w.map((x) => x.t);
       const at = words[1] === '-C' ? words[2] ?? '' : '.';
       const rest = words.slice(words[1] === '-C' ? 3 : 1);
-      if (words[0] !== 'git' || rest.shift() !== 'push' || moved || !literal(s) || s.out.length) return false;
+      if (words[0] !== 'git' || rest.shift() !== 'push' || moved || !literal(s) || s.out.some((x) => x.src !== '/dev/null')) return false;
       while (/^(?:-q|--quiet|--all|--tags)$/.test(rest[0] ?? '')) rest.shift();
       const [target = '', ...refs] = rest;
       const [dir, to] = [place(at), target.includes('/') ? place(target) : undefined];
@@ -449,7 +449,7 @@ async function localPushes(command, cwd, worktree) {
     pass(s) {
       const words = s.w.map((x) => x.t);
       // The word anywhere: behind {, builtin or command it moves the pushes after it too.
-      const moves = words.some((x) => /^(?:cd|pushd|popd)$/.test(x)) || /^(?:eval|source|\.|export)$/.test(words[0] ?? '') || (words.includes('env') && words.some((x) => /^(?:-C|--chdir)/.test(x)));
+      const moves = words.some((x) => /^(?:cd|chdir|pushd|popd)$/.test(x)) || /^(?:eval|source|\.|export)$/.test(words[0] ?? '') || (words.includes('env') && words.some((x) => /^(?:-C|--chdir)/.test(x)));
       if (moves && !(words[0] === 'cd' && words.length === 2 && isAbsolute(words[1]) && real(words[1]) === real(cwd))) moved = true;
       if (words[0] !== 'git' || words[1] !== 'init' || !literal(s) || s.out.length) return false;
       const rest = words.slice(2);
@@ -1025,7 +1025,7 @@ async function goMerge(input, worker, D, why = {}) {
 async function mergeCall(input, worker, ghOf) {
   if (input.tool_name !== 'Bash') return '';
   try {
-    const { shellWords } = await import('./shell-words.mjs');
+    const [{ shellWords }, { bare }] = await Promise.all([import('./shell-words.mjs'), import('./delete-match.mjs')]);
     const cwd = String(input.cwd || worker.worktree || process.cwd());
     const run = (...a) => spawnSync('git', ['-C', worker.worktree, ...a], { encoding: 'utf8', timeout: 5000 });
     let defaults;
@@ -1038,11 +1038,13 @@ async function mergeCall(input, worker, ghOf) {
     // #1445: a push that surely stays on this disk is no merge, whatever branch it names.
     const command = String(input.tool_input?.command ?? '');
     const near = /\bpush\b/.test(command) && worker.worktree ? await localPushes(command, resolve(cwd), worker.worktree) : undefined;
-    for (const step of near?.steps ?? shellWords(command)) {
-      if (near && isPushStep(step) ? near.local(step) : near?.pass(step)) continue;
-      let words = step.w.filter((x, i) => !(x.assign && step.w.slice(0, i).every((y) => y.assign))).map((x) => x.t);
-      if (words[0] === 'env') words.shift();
-      words = ghOf(words);
+    for (const s of near?.steps ?? shellWords(command)) {
+      // #1474: read without the keywords, assignments and wrappers before it (then, env -C <dir>, timeout 60).
+      const step = { ...s, w: bare(s.w.filter((x, i) => !(x.assign && s.w.slice(0, i).every((y) => y.assign)))).w };
+      const front = s.w.slice(0, s.w.length - step.w.length).map((x) => x.t);
+      const moved = front.some((x) => /^(?:-\w*[CD]|--c)/.test(x)); // env -C or --chdir, sudo -D: it runs in another folder
+      if (near && isPushStep(step) && !moved && !front.some((x) => /^\w+\+?=/.test(x)) ? near.local(step) : near?.pass(s)) continue;
+      const words = ghOf(step.w.map((x) => x.t));
       const prog = String(words[0] ?? '').split('/').at(-1);
       if (prog === 'gh') {
         // gh takes -R/--repo <repo> before the subcommand too (gh pr -R acme/app merge 7, measured for #1005).
@@ -1078,7 +1080,7 @@ async function mergeCall(input, worker, ghOf) {
       const pos = rest.filter((x, k) => !x.startsWith('-') && !VALUED.test(rest[k - 1] ?? ''));
       // With --repo <remote> (or --repo=<remote>) the remote is that option's, so every positional is a refspec.
       const specs = rest.some((x) => x === '--repo' || x.startsWith('--repo=')) ? pos : pos.slice(1);
-      const head = () => headBranch(dir) ?? '';
+      const head = () => (moved ? 'main' : headBranch(dir) ?? ''); // the branch there is not read: held as main
       if (!specs.length && isDefault(head())) return `a push of ${head()}`;
       for (const spec of specs) {
         const dst = spec.includes(':') ? spec.slice(spec.indexOf(':') + 1) : spec;
@@ -1841,7 +1843,8 @@ async function watch(args) {
     if (!r || r.exitCode !== 0) throw new Error(r ? String(r.stderr).trim().split('\n')[0] || `gh exited ${r.exitCode}` : 'gh did not run or ran past 30 s');
     return JSON.parse(r.stdout);
   };
-  const workerJs = fileURLToPath(new URL('../skills/master/scripts/worker.mjs', import.meta.url));
+  const launcher = join(D, 'bin', 'worker.mjs'); // runs the installed version: after an update this folder is an old one (#1468)
+  const workerJs = existsSync(launcher) ? launcher : fileURLToPath(new URL('../skills/master/scripts/worker.mjs', import.meta.url));
   const wake = (name) =>
     new Promise((res) =>
       execFile(process.execPath, [workerJs, '--nudge', name], { encoding: 'utf8', timeout: 180_000, maxBuffer: 1_000_000 }, (err, stdout, stderr) =>

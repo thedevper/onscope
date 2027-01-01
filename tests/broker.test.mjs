@@ -333,7 +333,7 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
   // #1167: --watch reads workers' context through the master's cost.mjs contextWatch, inside the watch only.
   // #1375: --watch reads the workers that stopped through worker-stall.mjs, inside the watch only.
   // docs/design/any-session.md, PR 3: --watch reads a recorded session's own news through session-notice.mjs, inside the watch only.
-  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|gate|judge|missed|session-notice)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch|start-gate|worker-stall)\.mjs)$/, s);
+  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|delete-match|gate|judge|missed|session-notice)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch|start-gate|worker-stall)\.mjs)$/, s);
   for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
     const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');
@@ -650,8 +650,8 @@ test('#1011: an own push chained with other steps waits, the push alone runs, an
   assert.doesNotMatch(d.message, /joins your own push/);
 });
 
-test('#1362: a --once that ends before its first PR read lands keeps the PR lines it already said', async () => {
-  const s = setup({ config: FAST });
+// A worker "refund" on a pushed branch, for the PR watch; returns an empty folder for a fake gh.
+function prWorker(s) {
   const wt = join(s.home, 'wt');
   const git = (...a) => execFileSync('git', ['-C', wt, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...a], { env: s.env });
   mkdirSync(wt);
@@ -663,6 +663,12 @@ test('#1362: a --once that ends before its first PR read lands keeps the PR line
   writeFileSync(join(s.data, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'refund', kind: 'bg', session: 's1', worktree: wt }] }));
   const bin = join(s.home, 'bin');
   mkdirSync(bin);
+  return bin;
+}
+
+test('#1362: a --once that ends before its first PR read lands keeps the PR lines it already said', async () => {
+  const s = setup({ config: FAST });
+  const bin = prWorker(s);
   writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexec sleep 12\n', { mode: 0o755 });
   writeFileSync(join(s.data, 'watch-seen.json'), JSON.stringify(['pr-event:m-1', 'pr-red:refund:abc']));
   mkdirSync(join(s.data, 'inbox'));
@@ -674,6 +680,40 @@ test('#1362: a --once that ends before its first PR read lands keeps the PR line
   assert.match(out, /report m-2 from other/);
   const seen = JSON.parse(readFileSync(join(s.data, 'watch-seen.json'), 'utf8'));
   assert.ok(seen.includes('pr-event:m-1') && seen.includes('pr-red:refund:abc'), JSON.stringify(seen));
+});
+
+// prWorker with a fake gh that answers an open PR with a failed check, which the watch wakes the worker for.
+function redPr(s) {
+  const head = 'a'.repeat(40);
+  const checks = [{ __typename: 'CheckRun', name: 'test', conclusion: 'FAILURE', status: 'COMPLETED', detailsUrl: 'https://github.com/acme/app/actions/runs/1/job/1' }];
+  const pr = {
+    number: 7, url: 'https://github.com/acme/app/pull/7', state: 'OPEN', headRefOid: head, baseRefName: 'main', headRepository: { nameWithOwner: 'acme/app' }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'FAILURE', contexts: { nodes: checks } } } }] }, reviewThreads: { nodes: [] }, comments: { nodes: [] }, reviews: { nodes: [] },
+  };
+  writeFileSync(join(s.home, 'pr.json'), JSON.stringify({ data: { repository: { pullRequests: { nodes: [pr] } } } }));
+  const bin = prWorker(s);
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\ncase "$*" in *graphql*) cat "${s.home}/pr.json";; *) echo acme;; esac\n`, { mode: 0o755 });
+  return bin;
+}
+
+test('#1468: the watch wakes a worker through the launcher in the data folder, as its own folder may be an older version', async () => {
+  const s = setup({ config: FAST });
+  const bin = redPr(s);
+  mkdirSync(join(s.data, 'bin'));
+  writeFileSync(join(s.data, 'bin', 'worker.mjs'), `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(join(s.home, 'woke'))}, [process.env.ONSCOPE_MASTER, ...process.argv.slice(2)].join(' '));\n`);
+  const child = spawn(process.execPath, [BROKER, '--watch', '--once', '--for', '60'], { env: { ONSCOPE_MASTER: s.data, ...s.env, PATH: `${bin}:${s.env.PATH}` } });
+  const done = new Promise((r) => child.on('close', r));
+  const woke = () => existsSync(join(s.home, 'woke')) && readFileSync(join(s.home, 'woke'), 'utf8');
+  while (!woke() && child.exitCode === null) await new Promise((r) => setTimeout(r, 50)); // a failed wake ends the watch
+  child.kill();
+  await done;
+  assert.equal(woke(), `${s.data} --nudge refund`);
+});
+
+test('#1468: with no launcher in the data folder the watch wakes a worker with its own worker.mjs', async () => {
+  const s = setup({ config: FAST });
+  const r = spawnSync(process.execPath, [BROKER, '--watch', '--once', '--for', '60'], { env: { ONSCOPE_MASTER: s.data, ...s.env, PATH: `${redPr(s)}:${s.env.PATH}` }, encoding: 'utf8' });
+  assert.match(r.stdout, /\(onscope worker: /); // its own worker.mjs ran, and refused: which refusal depends on the temp folder being a link
 });
 
 test('#1362: a --once whose PR read landed drops the saved key of a PR line that is no more', async () => {
