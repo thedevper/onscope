@@ -1,8 +1,8 @@
 # onscope on Windows
 
 Windows is not supported yet. The guards hold there, or refuse: a commit with a secret, a kill, a safety switch loosened by
-command without the owner's yes, and an edit of the switch file itself, in the spellings named below. Most of the rest of onscope was never run there. A folder tree deleted by inline code, `cmd` or PowerShell is refused too;
-other deletes are held only as far as the list below says. This page says what CI runs on `windows-latest` showed
+command without the owner's yes, and an edit of the switch file itself, in the spellings named below. Most of the rest of onscope was never run there. Deletes
+are held only as far as the list below says. This page says what CI runs on `windows-latest` showed
 (2026-12-25 and 26, Node 26, Git for Windows). The guards were also tried in `claude -p` there, against a stand-in for the
 API ([run 51843398098](https://github.com/thedevper/onscope/actions/runs/51843398098), on the scripts and hooks of commit
 5b0beeb3, and [run 51848428638](https://github.com/thedevper/onscope/actions/runs/51848428638) for the mods, on commit
@@ -42,11 +42,9 @@ These were run on Windows and passed:
   own, so `npm run kill-port` and a URL that ends in `/kill` run.
 - The secret scan through its hook, for quoted, escaped (`g\it`) and nested spellings of `git` too, `git.exe` by name or by
   path, and a `git` handed to `cmd` or PowerShell.
-- The delete matcher, through its mod: a folder tree deleted by the inline code of `python.exe`,
-  `node.exe` and the like, by `cmd /c rmdir /s` or by `powershell -c Remove-Item -Recurse`. A delete of single files or in
-  a script file is not held, and `pwsh` is not read. A plain `rm` in the Bash tool is
-  left to Claude Code and to `/setup`'s deny rule, as on macOS; a delete in the PowerShell tool asks (gap 4). The refusal
-  gives a PowerShell line that moves a folder to the Recycle Bin (run there).
+- No guard holds a folder tree deleted by inline code (`python.exe -c`, `node.exe -e`), by `cmd /c rmdir /s` or by
+  `powershell -c Remove-Item -Recurse` in the Bash tool. A plain `rm` there is left to Claude Code and to `/setup`'s deny
+  rule, as on macOS; a delete in the PowerShell tool asks (gap 4).
 - A write to a switch file from Bash is refused, by `cp.exe`, `mv.exe`, `tee.exe` or `dd.exe` too, and for a quoted
   `C:\…` path.
 - An Edit or Write of a switch file is refused, by the mod: with `\` or `/`, as Git Bash's `/c/…`, in another case, by a

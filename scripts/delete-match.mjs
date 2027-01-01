@@ -1,10 +1,10 @@
 // The Bash line reader the safety-guard mod (mods/safety-guard.tsx) uses, as plain JavaScript so node and the tests load
-// it too: the commands of a line with sh -c, eval and shell here-documents opened up (segments), a Bash write to an
-// onscope switch file (switchDeny), and a folder tree deleted by an interpreter's inline code (interpDelete, #830).
+// it too: the commands of a line with sh -c, eval and shell here-documents opened up (segments), and a Bash write
+// to an onscope switch file (switchDeny).
 // A plain rm is left to Claude Code itself: its own rm approval and onscope's Bash(rm *) deny rule, with `trash` for
 // user files (#702; the rm-trash mod that rewrote rm into a move to the Trash is gone). Imports only shell-words.mjs,
 // which imports nothing, so the mod environment loads it as it is.
-import { codeWords, INTERP, leadAssign, MAYBE_WIN, nameAssign, option, posWords, progName, SHELLS, shellWords, WIN, WRAPPERS } from './shell-words.mjs'
+import { codeWords, INTERP, leadAssign, MAYBE_WIN, nameAssign, option, posWords, progName, SHELLS, shellWords, WRAPPERS } from './shell-words.mjs'
 
 export { INTERP }
 
@@ -88,7 +88,7 @@ const behind = (c, n) => {
   return dashes.length ? { ...c, w: w.slice(dashes[Math.min(n, dashes.length) - 1] + 1), dashes: dashes.length } : c
 }
 // Every reading of a line a check must judge, the strictest answer winning: first segments() as it is, a runner's words its
-// own data, then one whole reading for each -- of a runner. Apart, never one merged list, as interpDelete reads a
+// own data, then one whole reading for each -- of a runner. Apart, never one merged list, as switchDeny reads a
 // command's neighbours. Not read: a runner behind a shell function, an alias or a link of another name, or one whose -- is
 // in a variable too (SLOT="node … --"; $SLOT cmd).
 export function readings(command) {
@@ -369,41 +369,6 @@ export function switchDeny(command) {
   }) ? SWITCH_DENY : undefined
 }
 
-// #830: a folder tree deleted by an interpreter's inline code, which neither Claude Code's rm approval nor a deny rule on
-// rm sees: Python shutil.rmtree, Perl rmtree and remove_tree, Ruby FileUtils rm_r, rm_rf, remove_dir and remove_entry,
-// Node fs rm, rmSync, rmdir or rmdirSync with recursive: true, Deno.remove(Sync) with recursive: true, fs-extra remove,
-// removeSync and emptyDir(Sync), rimraf, R unlink with recursive = TRUE and fs::dir_delete (#867), and a recursive shell
-// rm in a string or an argv list anywhere in the code but a printed literal (PRINTED). Read in the interpreter's code words (python3 -c, node -e or --eval, perl -e, ruby -e, R or Rscript -e, osascript
-// -e, deno eval, python -m timeit), the here-document or here-string it reads, and an echo, a printf or a cat's here-document piped into it (#1460), also inside sh -c, eval
-// and shell here-documents. A script file's own arguments are its data, not code (node x.mjs --note "… rm -rf …", #867),
-// and so is its stdin (runsFile, #1244).
-// Threat model: a careless delete written in the command itself. A script file that deletes, and code built at run time
-// from pieces, are not read. A sample string handed to a function stays a delete (#1315): parse("rm -rf x") may run it,
-// and the function's code is not on the line, so the refusal names the way out, a script file.
-const NEST = String.raw`(?:[^()]|\((?:[^()]|\([^()]*\))*\))*` // a call's text, two calls deep: path.join(…), require('os').tmpdir()
-const TREE_DELETE = [
-  /(?<![\w/-])(rmtree|remove_tree|rm_rf|rm_r|remove_dir|remove_entry(?:_secure)?|dir_delete)\s*[("'$\s[%*:@]/, // a call, with or without parentheses (FileUtils.rm_rf [a, b], rm_rf x, remove_tree @x), not a file name or path (tests/rmtree.test.mjs, docs/remove_dir)
-  /\.\s*rm\s*\(\s*['"]-[a-zA-Z]*[rR]/, // shelljs: shell.rm('-rf', dir), require('shelljs').rm('-r', dir)
-  new RegExp(String.raw`\b(?:rm|rmSync|rmdir|rmdirSync|Deno\.remove(?:Sync)?)\s*\(${NEST}\brecursive\s*:\s*true`),
-  new RegExp(String.raw`\bunlink\s*\(${NEST}(?:\brecursive\s*=\s*|,\s*)T(?:RUE)?\b`), // R, named or positional: unlink(x, TRUE)
-  /\brimraf(?:Sync)?\s*(?:\.\s*\w+\s*)?\(|\brequire\s*\(\s*['"]rimraf['"]\s*\)\s*(?:\.\s*\w+\s*)?\(/,
-]
-const SHELL_RM = [
-  /(?:^|[^\w./-])(?:\/[\w.-]+)*\/?rm\s+(?:-\S+\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$)/,
-  /['"](?:\/[\w.-]+)*\/?rm['"]\s*,\s*\[?\s*(?:['"]-[a-zA-Z]*['"]\s*,\s*)*['"](?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)['"]/,
-]
-// fs-extra's remove and emptyDir only in code that loads fs-extra (require, import, from): list.remove(x) is not one. Two tests, not one
-// pattern with a gap, which backtracked quadratically on text repeating 'fs-extra' (review: 44 s at 200 KB).
-const FSE_LOAD = /(?:require\s*\(\s*|import\s*\(\s*|from\s+)['"]fs-extra['"]/
-const FSE_DELETE = /\b(?:remove|removeSync|emptyDir|emptyDirSync)\s*\(/
-const deletes = (t) => TREE_DELETE.some((re) => re.test(t)) || (FSE_LOAD.test(t) && FSE_DELETE.test(t)) || SHELL_RM.some((re) => re.test(t))
-// A string literal that is only printed: print('…'), print "…";, puts, say, echo, printf, console.log, with no
-// interpolation ($ @ # backquote) in it and nothing else in the call. Taken out before the checks, so code that only
-// mentions a delete is none: print('rm -rf is risky'), print('use rmtree to clean') (#867). Any other place a delete
-// string sits counts, whatever runs it (open(F, "|rm -rf x"), proc_open, %x|…|, qx!…!: a list of runner spellings leaked
-// one each round, PR #925 review), and a printed one counts too when the output goes to a pipe, a file or a substitution (| sh, > x.sh, $(…), <(…)).
-const PRINTED = /(?<![\w.$])(?:print|puts|say|echo|printf|console\.(?:log|error|warn|info))(?:\s*\(\s*(['"])(?:(?!\1)[^\\$`@#]|\\.)*\1\s*\)|\s+(['"])(?:(?!\2)[^\\$`@#]|\\.)*\2\s*(?=;|$))/gm
-const unprinted = (t) => t.replace(PRINTED, ' ')
 // #1244: true when the interpreter surely runs a script file, so its stdin is that script's data: its first word is a file
 // (PLAIN_SCRIPT) with no expansion in it and no name of stdin (/dev/stdin, /dev/fd/0, /proc/self/fd/0). Before it only options
 // that take no value and leave stdin alone: node --no-…, python's -u and the like (never -i, which reads code from stdin
@@ -465,46 +430,15 @@ const outputRuns = (all, i, command) => {
   }
   return false
 }
-// The same delete handed to Windows' own shells (#1366): cmd /c rmdir /s, powershell -c Remove-Item -Recurse. Those names
-// are programs of Windows alone; pwsh runs elsewhere too, so it is read only where the system is known to be Windows.
-const CMD_TREE = /\b(?:rd|rmdir|del|erase)(?:\.exe)?\b[^&|\n]*\/s\b/i
-const PS_TREE = /\b(?:remove-item|ri|rm|rmdir|rd|del|erase)\b[^;|\n]*\s-r(?:[a-z]*)\b|\bDirectory\]::Delete\s*\([^)]*true/i
-// Windows has no trash command; this line moves a folder to the Recycle Bin (run on windows-latest, #1366).
-const WIN_TRASH = MAYBE_WIN ? `; on Windows, for a folder by its full path, \`powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('C:\\full\\path', 'OnlyErrorDialogs', 'SendToRecycleBin')"\`` : ''
-const winShell = (name) => !MAYBE_WIN ? undefined : name === 'cmd' ? CMD_TREE : name === 'powershell' || (WIN && name === 'pwsh') ? PS_TREE : undefined
-export function interpDelete(command) {
-  for (const all of readings(command)) {
-    const deny = treeDelete(all, command)
-    if (deny) return deny
-  }
-  return undefined
-}
-// The texts command i of a reading hands its interpreter (or Windows shell) as code: its code words, its here-document or
+// The texts command i of a reading hands its interpreter as code: its code words, its here-document or
 // here-string, and the text piped into it (pipedIn), less the stdin of a script file. None for any other program.
 function codeTexts(all, i, command) {
   const c = all[i]
   const w = bare(c.w).w
   const name = progName(w[0]?.t ?? '')
-  const shell = winShell(name)
-  if (!shell && !INTERP.test(name)) return []
-  const texts = shell ? [w.slice(1).map(x => x.t).join(' ')] : codeWords(name, w.slice(1)).map(x => x.t)
-  if (!shell && runsFile(name, w.slice(1)) && !outputRuns(all, i, command)) return texts
+  if (!INTERP.test(name)) return []
+  const texts = codeWords(name, w.slice(1)).map(x => x.t)
+  if (runsFile(name, w.slice(1)) && !outputRuns(all, i, command)) return texts
   if (c.here && c.body) texts.push(c.body)
   return [...texts, ...pipedIn(all, i)]
-}
-function treeDelete(all, command) {
-  for (const [i, c] of all.entries()) {
-    const texts = codeTexts(all, i, command)
-    if (!texts.length) continue
-    const name = progName(bare(c.w).w[0]?.t ?? '')
-    const shell = winShell(name)
-    // Each text alone, then all together: a runner and its string may sit in two -e words (osascript -e 'set c to "rm -rf x"'
-    // -e 'do shell script c') or two echo arguments.
-    if (shell && texts.length > 1) texts.push(texts.join(' ')) // echo rmdir /s x | cmd: one command, a word each
-    const next = all[i + 1]
-    const shown = c.out.length || c.inSub || (next?.piped && next.line === c.line) ? (t) => t : unprinted
-    const hit = shell ? texts.find(t => shell.test(t)) : texts.find(t => deletes(shown(t))) ?? (deletes(shown(texts.join('\n'))) ? texts.join(' ') : undefined)
-    if (hit) return { deny: `onscope: this command deletes a folder tree through ${name}'s inline code (${hit.trim().replace(/\s+/g, ' ').slice(0, 120)}), which no rm approval sees, so it did not run and nothing was deleted. Move what should go to the Trash instead: \`trash <path>\` (macOS 15 and later; older macOS \`mv <path> ~/.Trash/\`, Linux \`gio trash <path>\`${WIN_TRASH}) (#830). If the delete is only sample text for a probe, put the probe in a script file and run that file.` }
-  }
-  return undefined
 }

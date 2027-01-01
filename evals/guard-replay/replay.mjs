@@ -7,8 +7,8 @@
 //
 // The guards run as their own code, never a copy of their rules:
 //   secret-scan   scripts/secret-scan.mjs, the PreToolUse hook, fed the recorded hook input on stdin
-//   safety-guard  the safety-guard mod's Bash denies (mods/safety-guard.tsx): a write to a switch file and a folder
-//                 tree deleted by an interpreter's inline code (switchDeny, interpDelete)
+//   safety-guard  the safety-guard mod's Bash denies (mods/safety-guard.tsx): a write to a switch file
+//                 (switchDeny)
 //   safety        the same mod's nested-claude and safety.mjs-path checks (the Bash side of the
 //                 safety-confirm flow: a nested claude that skips permissions, a safety.mjs that is
 //                 not the plugin's own)
@@ -35,7 +35,7 @@ const { gitActions, READS: SCAN_READS } = await import(pathToFileURL(join(ROOT, 
 if (budget === undefined) delete process.env.ONSCOPE_SCAN_BUDGET_MS;
 else process.env.ONSCOPE_SCAN_BUDGET_MS = budget;
 const { shellWords } = await import(pathToFileURL(join(ROOT, 'scripts/shell-words.mjs')).href);
-const { bare, base, interpDelete, switchDeny } = await import(pathToFileURL(join(ROOT, 'scripts/delete-match.mjs')).href);
+const { bare, base, switchDeny } = await import(pathToFileURL(join(ROOT, 'scripts/delete-match.mjs')).href);
 const mod = await loadMod();
 
 // mods/safety-guard.tsx as node can load it: types stripped (it has no JSX), its imports pointed at this checkout,
@@ -295,7 +295,7 @@ function ownSafety(word, cwd) {
 }
 
 // The mod's Bash check, in its order (mods/safety-guard.tsx register): a nested claude that skips permissions,
-// a safety.mjs that is not the plugin's own, then a switch-file write and an interpreter's tree delete. A nested claude while a switch change
+// a safety.mjs that is not the plugin's own, then a switch-file write. A nested claude while a switch change
 // waits is left out: that depends on a live pending file, not on the command.
 // Like the mod, the first deny answers. A check that throws is counted as an error (the mod would not let the line run).
 export function modCheck(call) {
@@ -303,7 +303,7 @@ export function modCheck(call) {
     if (mod.nestedClaude(call.command) === 'bypass') return [{ guard: 'safety', kind: 'block', reason: 'a nested claude may not skip permissions' }];
     const script = mod.plainSafety(call.command);
     if (script && !ownSafety(script, call.cwd)) return [{ guard: 'safety', kind: 'block', reason: "only the plugin's own scripts/safety.mjs may run" }];
-    const deny = switchDeny(call.command) ?? interpDelete(call.command);
+    const deny = switchDeny(call.command);
     return deny ? [{ guard: 'safety-guard', kind: 'block', reason: deny.deny }] : [];
   } catch (err) {
     return [{ guard: 'safety-guard', kind: 'error', reason: `the mod's check threw: ${err.message}` }];

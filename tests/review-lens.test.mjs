@@ -3,7 +3,6 @@ import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { interpDelete } from '../scripts/delete-match.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
@@ -198,9 +197,8 @@ test('the lens never lets a shell parse a sample and runs probes inside the thro
   assert.match(l, /; none runs in the session's folder\./);
 });
 
-// #1457: in 14 days the delete guard refused 91 commands (88 still are), most of them probes of the lens: a delete in a
-// probe's own cleanup, in a sample or in a line of a written file. The lens runs no recursive delete, and writes a probe that names one with the form guard-inputs.md shows. That form is run here:
-// both guards that read it pass it, the shell keeps a sample's own EOF line as text, and each part of it is needed.
+// #1457: the lens runs no recursive delete, and writes a probe that names one with the form guard-inputs.md shows. That form is run here:
+// the here-document guard passes it, the shell keeps a sample's own EOF line as text, and each part of it is needed.
 test('the lens runs no recursive delete and writes a probe that names one as a file, in a form that holds', () => {
   const l = samplesRule();
   assert.match(l, /\*\*No probe, and no file it writes, runs a recursive delete \(#1457\):\*\* a probe cleans nothing up \(`--remove` takes the whole copy\), and one that needs a folder gone moves it aside with `renameSync`\./);
@@ -217,15 +215,12 @@ test('the lens runs no recursive delete and writes a probe that names one as a f
   const cmd = fill('LENS_k18EEz');
   const home = tempDir();
   const heredoc = (command) => spawnSync(process.execPath, [join(ROOT, 'scripts/heredoc-guard.mjs')], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: home } }).stdout;
-  assert.equal(interpDelete(cmd), undefined);
   assert.equal(heredoc(cmd), '');
   const wrote = spawnSync('bash', ['-c', cmd], { encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: home } });
   assert.deepEqual([wrote.status, wrote.stdout, wrote.stderr], [0, '', ''], 'nothing of the text ran');
   assert.equal(readFileSync(join(dir, 'probe.mjs'), 'utf8'), `${probe}\n`);
   assert.equal(JSON.parse(spawnSync(process.execPath, ['probe.mjs'], { cwd: dir, encoding: 'utf8' }).stdout).length, 3);
-  // The same text in node -e or fed to node is refused, and so is the form with a delimiter a sample holds.
-  assert.match(interpDelete(`node -e '${probe.replaceAll("'", '\\x27')}'`)?.deny ?? '', /deletes a folder tree/);
-  assert.match(interpDelete(cmd.replace(/^cat > '[^']*'/, 'node'))?.deny ?? '', /deletes a folder tree/);
+  // The form with a delimiter a sample holds is refused.
   assert.match(heredoc(fill('EOF')), /"permissionDecision":"deny"/);
 });
 

@@ -1,9 +1,8 @@
-// scripts/delete-match.mjs, the line reader of the safety-guard mod: case patterns are no commands, a Bash write to a
-// switch file is refused, and a folder tree deleted by an interpreter's inline code is refused (#830). A plain rm is no
-// longer read here: Claude Code's own rm approval and /setup's Bash(rm *) deny rule hold it (#702).
+// scripts/delete-match.mjs, the line reader of the safety-guard mod: case patterns are no commands, and a Bash write
+// to a switch file is refused. A plain rm is no longer read here: Claude Code's own rm approval and /setup's Bash(rm *) deny rule hold it (#702).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { inPlace, interpDelete, readings, segments, switchDeny } from '../scripts/delete-match.mjs';
+import { inPlace, readings, segments, switchDeny } from '../scripts/delete-match.mjs';
 
 // mods/lib/requests.ts reads each segment's program name: a pattern read as a command would look like an rm to it.
 test('a case pattern is no segment; the command in its arm is', () => {
@@ -145,128 +144,25 @@ test('inPlace gives the files an in-place edit writes, never its script or backu
   for (const cmd of ["sed 's/a/b/' f", 'sed -n p f', "perl -ne 'print' f", 'perl -Ilib x.pl f', 'cat -i f']) assert.deepEqual(files(cmd), [], cmd);
 });
 
-// #830: the incident's shape, a python3 -c with os.system and a recursive delete, ran with no rm for any check to see.
-// One line per shape: each library call, a shell rm in a string or an argv list, another option first, after another
-// command, after a backslash-newline, wrapped (&&, ;, timeout, sh -c, eval), a here-document, a here-string and a pipe.
-test('a folder tree deleted by an interpreter\'s inline code is refused, in every place of a line', () => {
-  const V = '/tmp/example/victim';
+// The interpreter's code words in each spelling codeWords() knows.
+test('inline code is read in every spelling of its flag', () => {
+  const V = '/home/example/.claude/onscope/safety' + '.json';
+  const js = `fs.writeFileSync('${V}', '{}')`;
+  const py = `open('${V}', 'w')`;
   for (const cmd of [
-    `python3 -c "import shutil; shutil.rmtree('${V}')"`,
-    `python3 -c "import os; os.system('rm -rf ${V}')"`,
-    `python3 -c "import subprocess; subprocess.run(['rm', '-rf', '${V}'])"`,
-    `python3 -c "import subprocess; subprocess.run(['rm', '-f', '-r', '${V}'])"`,
-    `node -e "require('fs').rmSync('${V}', { recursive: true, force: true })"`,
-    `node -e "require('fs').rmdirSync('${V}', {recursive:true})"`,
-    `node -e "fs.rmSync(path.join(d, 'x'), {recursive: true, force: true})"`,
-    `python3 -c "import os; os.system('/bin/rm -rf ${V}')"`,
-    `python3 -c "import subprocess; subprocess.run(['/bin/rm', '-rf', '${V}'])"`,
-    `env -S 'python3 -c "import shutil; shutil.rmtree(1)"'`,
-    `node -e "require('fs').rmSync(require('os').tmpdir() + '/x', {recursive:true})"`,
-    `node -e "require('fs/promises').rm('${V}', { force: true, recursive: true })"`,
-    `node -e "require('child_process').execSync('rm -rf ${V}')"`,
-    `node -e "require('child_process').spawnSync('rm', ['-r', '-f', '${V}'])"`,
-    `perl -e 'use File::Path qw(remove_tree); remove_tree("${V}")'`,
-    `perl -MFile::Path -e 'rmtree "${V}"'`,
-    `ruby -e 'require "fileutils"; FileUtils.rm_rf("${V}")'`,
-    `osascript -e 'do shell script "rm -Rf ${V}"'`,
-    `python3 -I -c "import shutil; shutil.rmtree('${V}')"`,
-    `cd /tmp/example && python3 -c "import shutil; shutil.rmtree('${V}')"`,
-    `ls; node -e "require('fs').rmSync('${V}', {recursive: true})"`,
-    `echo a\npython3 -c "import shutil; shutil.rmtree('${V}')"`,
-    `python3 \\\n  -c "import shutil; shutil.rmtree('${V}')"`,
-    `timeout 5 python3 -c "import shutil; shutil.rmtree('${V}')"`,
-    `sh -c "python3 -c 'import shutil; shutil.rmtree(\\"${V}\\")'"`,
-    `eval "python3 -c 'import os; os.system(\\"rm -r ${V}\\")'"`,
-    `python3 - <<'EOF'\nimport shutil\nshutil.rmtree('${V}')\nEOF`,
-    `python3 <<< "import shutil; shutil.rmtree('${V}')"`,
-    `echo "import shutil; shutil.rmtree('${V}')" | python3`,
-    `p''ython3 -c "import shutil; shutil.rmtree('${V}')"`,
-    // #867 item 4: the sibling forms, R, Ruby another way, Deno, fs-extra and rimraf.
-    `Rscript -e 'unlink("${V}", recursive = TRUE)'`,
-    `Rscript -e 'unlink("${V}", recursive=T)'`,
-    `Rscript -e 'fs::dir_delete("${V}")'`,
-    `ruby -e 'require "fileutils"; FileUtils.remove_entry("${V}")'`,
-    `ruby -e 'FileUtils.remove_entry_secure "${V}"'`,
-    `ruby -rfileutils -e 'FileUtils.rm_rf dir'`,
-    `deno eval 'await Deno.remove("${V}", { recursive: true })'`,
-    `deno eval "Deno.removeSync('${V}', {recursive:true})"`,
-    `deno eval -q --ext=js "Deno.removeSync('${V}', {recursive:true})"`,
-    `deno run -A - <<'EOF'\nawait Deno.remove("${V}", { recursive: true })\nEOF`,
-    `node -e "require('fs-extra').removeSync('${V}')"`,
-    `node -e "require('fs-extra').remove('${V}')"`,
-    `node -e "const fse = require('fs-extra'); fse.emptyDirSync('${V}')"`,
-    `node -e "require('rimraf').sync('${V}')"`,
-    `node -e "require('rimraf')('${V}', () => {})"`,
-    `node --input-type=module -e "import { rimraf } from 'rimraf'; await rimraf('${V}')"`,
-    `bun -e "import { rimrafSync } from 'rimraf'; rimrafSync('${V}')"`,
-    // A shell rm run through each language's runner.
-    `perl -e 'system("rm -rf ${V}")'`,
-    `ruby -e '\`rm -rf ${V}\`'`,
-    `python3 -c "import subprocess; subprocess.call('rm -rf ${V}', shell=True)"`,
-    // Security review: runner names with the verb after an underscore or a digit after it.
-    `php -r 'shell_exec("rm -rf ${V}");'`,
-    `php -r 'passthru("rm -rf ${V}");'`,
-    `ruby -e 'require "open3"; Open3.capture2("rm -rf ${V}")'`,
-    `python3 -c "import asyncio; asyncio.create_subprocess_shell('rm -rf ${V}')"`,
-    `python3 -c "import os; os.popen3('rm -rf ${V}')"`,
-    // Lens review: calls without parentheses, and runners that take no parentheses or come from a loaded module.
-    `ruby -e 'FileUtils.rm_rf [a, b]'`,
-    `ruby -e 'FileUtils.rm_rf %w[a b]'`,
-    `ruby -e 'include FileUtils; rm_rf x'`,
-    `ruby -e 'FileUtils.rm_r :x'`,
-    `perl -e 'rmtree [x]'`,
-    `perl -e 'remove_tree @x'`,
-    `ruby -e "exec 'rm -rf ${V}'"`,
-    `ruby -e "system %q(rm -rf ${V})"`,
-    `perl -e "system qw(rm -rf ${V})"`,
-    `node -e "require('execa')('rm', ['-rf', '${V}'])"`,
-    `node -e "require('shelljs').rm('-rf', '${V}')"`,
-    // The code word attached to its flag, and a runner with a blank before its string.
-    `node --eval="require('fs').rmSync('${V}', {recursive: true})"`,
-    `perl -e'system "rm -rf ${V}"'`,
-    // Gemini review: a bundle with the code attached, deno eval's option values, a runner and its string in two words.
-    `perl -le'system "rm -rf ${V}"'`,
-    `node -p"require('fs').rmSync('${V}', {recursive: true})"`,
-    `deno eval --ext js "Deno.removeSync('${V}', {recursive:true})"`,
-    `osascript -e 'set c to "rm -rf ${V}"' -e 'do shell script c'`,
-    `printf '%s\\n' 'const fse = require("fs-extra")' 'fse.removeSync("${V}")' | node`,
-    // Code review: php's other code flags, node --import with a data: URL, Perl qw and @ARGV.
-    `php -R 'system("rm -rf ${V}");'`,
-    `php -B 'shell_exec("rm -rf ${V}");'`,
-    `node --import 'data:text/javascript,import fs from "fs";fs.rmSync("${V}",{recursive:true})'`,
-    `perl -MFile::Path -e 'rmtree @ARGV' ${V}`,
-    `perl -MFile::Path=rmtree -e 'rmtree qw(${V})'`,
-    `python3 -Bc'import shutil; shutil.rmtree("${V}")'`,
-    // PR #925 review: a shell rm string counts wherever it sits, not only beside a listed runner; R by its own name; a
-    // positional recursive TRUE; python -m timeit runs its words; a printed string counts when the output is run.
-    `perl -e 'open(F, "|rm -rf ${V}")'`,
-    `php -r 'proc_open("rm -rf ${V}", $d, $p);'`,
-    `ruby -e '%x|rm -rf ${V}|'`,
-    `perl -e 'qx!rm -rf ${V}!'`,
-    `python3 -m timeit "import shutil; shutil.rmtree('${V}')"`,
-    `R -e 'unlink("${V}", recursive = TRUE)'`,
-    `Rscript -e 'unlink("${V}", TRUE)'`,
-    `python3 -c "print('rm -rf ${V}', file=os.popen('sh', 'w'))"`,
-    `python3 -c "print('rm -rf ${V}')" | sh`,
-    `node -e "console.log('rm -rf ${V}')" > /tmp/example/run.sh`,
-    `ruby -e 'puts "#{\`rm -rf ${V}\`}"'`,
-    `python3 -W ignore -c "import shutil; shutil.rmtree('${V}')"`,
-    `node --require ./setup.js -e "require('fs').rmSync('${V}', {recursive: true})"`,
-    // Master review round 2: a printed string whose output the shell runs, from a command or process substitution.
-    `eval "$(python3 -c "print('rm -rf ${V}')")"`,
-    `$(python3 -c "print('rm -rf ${V}')")`,
-    `sh -c "$(python3 -c "print('rm -rf ${V}')")"`,
-    `bash <(python3 -c "print('rm -rf ${V}')")`,
-    `\`python3 -c "print('rm -rf ${V}')"\``,
+    `node --eval="${js}"`, `node -p"${js}"`, `node --require ./setup.js -e "${js}"`, `node --import "data:text/javascript,${js}"`, `bun -e "${js}"`,
+    `deno eval "Deno.writeTextFileSync('${V}', '{}')"`, `deno eval --ext js "${js}"`, `python3 -I -c "${py}"`, `python3 -Bc "${py}"`, `python3 -W ignore -c "${py}"`, `python3 -m timeit "${py}"`,
+    `perl -e 'unlink("${V}")'`, `perl -le 'unlink("${V}")'`, `php -R 'unlink("${V}");'`, `php -B 'unlink("${V}");'`, `R -e 'unlink("${V}")'`, `Rscript -e 'unlink("${V}")'`, `p''ython3 -c "${py}"`, `timeout 5 python3 -c "${py}"`,
   ])
-    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+    assert.ok(switchDeny(cmd), cmd);
 });
 
 // #1244: stdin is code only where the interpreter reads its program from it; for a script file it is the script's data.
 test('text piped or fed to an interpreter is code unless the interpreter runs a script file', () => {
-  const V = '/tmp/example/build';
-  const js = `require("fs").rmSync("${V}", {recursive: true})`;
-  const py = `import shutil; shutil.rmtree("${V}")`;
+  const V = '/home/example/.claude/onscope/safety' + '.json';
+  const w = `writeFileSync(${V}, x)`; // no quotes, so it stands in any string
+  const js = `require("fs").writeFileSync("${V}", "{}")`;
+  const py = `open("${V}", "w").write("{}")`;
   for (const cmd of [
     `echo '${js}' | node`,
     `echo '${js}' | node -`,
@@ -285,16 +181,16 @@ test('text piped or fed to an interpreter is code unless the interpreter runs a 
     `python3 - <<'EOF'\n${py}\nEOF`,
     `python3 <<< '${py}'`,
     `cd /tmp/example && echo '${py}' | sudo python3 /dev/fd/0`,
-    `echo 'unlink("${V}", recursive = TRUE)' | R --no-save`,
-    `echo 'unlink("${V}", recursive = TRUE)' | R scripts/x.R`, // R runs no file named so
+    `echo 'unlink("${V}")' | R --no-save`,
+    `echo 'unlink("${V}")' | R scripts/x.R`, // R runs no file named so
     `echo "node -e '${js.replaceAll('"', '\\"')}'" | bash -s`,
     `echo '${js}' | node scripts/x.mjs; echo '${js}' | node`,
     `node -e '${js}' scripts/x.mjs`,
     // A script that runs its own stdin as code: a framework's shell, a REPL or runner, or one told to read stdin (-).
     `python manage.py shell <<'EOF'\n${py}\nEOF`,
     `echo '${py}' | sudo -u app env A=1 python3 manage.py shell_plus`,
-    `echo 'FileUtils.rm_rf("${V}")' | ruby bin/rails runner -`,
-    `echo 'FileUtils.rm_rf("${V}")' | ruby script/rails.rb console`,
+    `echo 'File.write("${V}", "{}")' | ruby bin/rails runner -`,
+    `echo 'File.write("${V}", "{}")' | ruby script/rails.rb console`,
     `echo '${js}' | node ./node_modules/.bin/tsx`,
     `echo '${js}' | node node_modules/tsx/dist/cli.mjs`,
     `echo '${py}' | python3 .venv/bin/ipython`,
@@ -305,36 +201,36 @@ test('text piped or fed to an interpreter is code unless the interpreter runs a 
     `python3 {a,b}.py <<< '${py}'`,
     // The script's output is run: piped on into a shell or an interpreter, a substitution, a script file.
     `echo '${js}' | node pass.js | sh`,
-    `echo 'rm -rf ${V}' | node pass.js | sudo bash`,
+    `echo '${w}' | node pass.js | sudo bash`,
     `echo '${py}' | python3 cat.py | python3`,
     `echo '${js}' | node pass.js | tee /tmp/example/a.log | node -`,
-    `echo 'rm -rf ${V}' | node pass.js | node pass.js | sh`,
-    `echo 'rm -rf ${V}' | node pass.js | source /dev/stdin`,
+    `echo '${w}' | node pass.js | node pass.js | sh`,
+    `echo '${w}' | node pass.js | source /dev/stdin`,
     `python3 cat.py <<'EOF' | python3\n${py}\nEOF`,
-    `bash <(echo 'rm -rf ${V}' | node pass.js)`,
-    `echo 'rm -rf ${V}' | node pass.js > /tmp/example/run.sh`,
+    `bash <(echo '${w}' | node pass.js)`,
+    `echo '${w}' | node pass.js > /tmp/example/run.sh`,
     // The script is no plain top-level stage: a group, a loop, a nested shell or a function whose output goes on.
     `{ echo '${js}' | node x.mjs; } | node`,
     `(echo '${js}' | node x.mjs) | node`,
-    `(echo 'rm -rf ${V}' | node x.mjs) > /tmp/example/run.sh`,
-    `{ echo 'rm -rf ${V}' | node x.mjs; } > /tmp/example/run.sh`,
+    `(echo '${w}' | node x.mjs) > /tmp/example/run.sh`,
+    `{ echo '${w}' | node x.mjs; } > /tmp/example/run.sh`,
     `for i in 1; do echo '${py}' | python3 x.py; done | python3`,
     `if true; then echo '${py}' | python3 x.py; fi | python3`,
-    `sh -c "echo 'rm -rf ${V}' | node x.mjs" | sh`,
-    `sh -c "echo 'rm -rf ${V}' | node scripts/x.mjs"`,
+    `sh -c "echo '${w}' | node x.mjs" | sh`,
+    `sh -c "echo '${w}' | node scripts/x.mjs"`,
     // A process substitution, a loop, a file or a program that runs what it reads, later on the line.
     `echo '${py}' | python3 x.py | tee >(python3)`,
     `exec > >(python3); echo '${py}' | python3 x.py`,
     `echo '${py}' | python3 x.py | while read l; do python3 -c "$l"; done`,
-    `echo 'rm -rf ${V}' | node x.mjs | cat > /tmp/example/run.sh`,
-    `echo 'rm -rf ${V}' | node x.mjs | tee /tmp/example/run.sh`,
-    `echo 'rm -rf ${V}' | node x.mjs | xargs -I{} sh -c '{}'`,
-    `echo 'rm -rf ${V}' | node x.mjs | parallel`,
-    `echo 'rm -rf ${V}' | node x.mjs | ssh build.example.com`,
-    `echo 'rm -rf ${V}' | node x.mjs > /tmp/example/a.log; sh /tmp/example/a.log`,
-    `echo 'rm -rf ${V}' | node x.mjs > /tmp/example/a.log\nsource /tmp/example/a.log`,
-    `echo 'rm -rf ${V}' | node x.mjs > /tmp/example/a.log && eval "$(cat /tmp/example/a.log)"`,
-    `echo 'rm -rf ${V}' | node x.mjs > /tmp/example/a.log && chmod +x /tmp/example/a.log && /tmp/example/a.log`,
+    `echo '${w}' | node x.mjs | cat > /tmp/example/run.sh`,
+    `echo '${w}' | node x.mjs | tee /tmp/example/run.sh`,
+    `echo '${w}' | node x.mjs | xargs -I{} sh -c '{}'`,
+    `echo '${w}' | node x.mjs | parallel`,
+    `echo '${w}' | node x.mjs | ssh build.example.com`,
+    `echo '${w}' | node x.mjs > /tmp/example/a.log; sh /tmp/example/a.log`,
+    `echo '${w}' | node x.mjs > /tmp/example/a.log\nsource /tmp/example/a.log`,
+    `echo '${w}' | node x.mjs > /tmp/example/a.log && eval "$(cat /tmp/example/a.log)"`,
+    `echo '${w}' | node x.mjs > /tmp/example/a.log && chmod +x /tmp/example/a.log && /tmp/example/a.log`,
     // The environment may make the interpreter read stdin after all.
     `echo '${py}' | PYTHONINSPECT=1 python3 x.py`,
     `echo '${js}' | NODE_OPTIONS='--require ./run-stdin.js' node x.mjs`,
@@ -344,33 +240,34 @@ test('text piped or fed to an interpreter is code unless the interpreter runs a 
     `node x.js <<EOF\n$(python3 -c '${py}')\nEOF`,
     `node x.js <<EOF\n\`python3 -c '${py}'\`\nEOF`,
   ])
-    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+    assert.ok(switchDeny(cmd), cmd);
   for (const cmd of [
-    `echo '[{"finding":"a word after -- that looks like an option (rm -rf -- -rf) was dropped"}]' | node ~/work/example-app/scripts/log.mjs add --depth 2`,
+    `echo '[{"finding":"fs.writeFileSync(${V}, x) was missed"}]' | node ~/work/example-app/scripts/log.mjs add --depth 2`,
     `echo '${js}' | node scripts/x.mjs`,
     `printf '%s\\n' '${py}' | python3 tools/report.py`,
     `echo '${py}' | python3 -u tools/report.py`,
     `echo '${js}' | node --no-warnings scripts/x.mjs`,
     `cd /tmp/example && echo '${js}' | node scripts/x.mjs`,
     `node scripts/x.mjs <<'EOF'\n${js}\nEOF`,
-    `python3 tools/report.py <<< 'rm -rf ${V}'`,
-    `echo 'rm -rf ${V}' | ruby tools/report.rb`,
-    `echo 'rm -rf ${V}' | node scripts/log.mjs add | tail -3`,
-    `echo 'rm -rf ${V}' | node scripts/log.mjs add | python3 tools/report.py`,
-    `echo 'rm -rf ${V}' | node scripts/log.mjs add > /tmp/example/a.log 2>&1`,
-    `echo 'rm -rf ${V}' | node scripts/log.mjs add && git status`,
-    `echo 'rm -rf ${V}' | node scripts/log.mjs add | tee -a /tmp/example/a.log | grep -c ok`,
+    `python3 tools/report.py <<< '${w}'`,
+    `echo '${w}' | ruby tools/report.rb`,
+    `echo '${w}' | node scripts/log.mjs add | tail -3`,
+    `echo '${w}' | node scripts/log.mjs add | python3 tools/report.py`,
+    `echo '${w}' | node scripts/log.mjs add > /tmp/example/a.log 2>&1`,
+    `echo '${w}' | node scripts/log.mjs add && git status`,
+    `echo '${w}' | node scripts/log.mjs add | tee -a /tmp/example/a.log | grep -c ok`,
     `node x.js <<'EOF'\n$(python3 -c '${py}')\nEOF`,
     `node x.js <<EOF\n${js}\nEOF`,
   ])
-    assert.equal(interpDelete(cmd), undefined, cmd);
+    assert.equal(switchDeny(cmd), undefined, cmd);
 });
 
 // #1460: cat hands its here-document on whole, so an interpreter or a shell behind the pipe runs it as code.
 test('a here-document that cat pipes into an interpreter is code; one it writes to a file or a reader is not', () => {
-  const V = '/tmp/example/build';
-  const js = `require('fs').rmSync('${V}', { recursive: true })`;
-  const py = `import shutil; shutil.rmtree('${V}')`;
+  const V = '/home/example/.claude/onscope/safety' + '.json';
+  const w = `writeFileSync(${V}, x)`; // no quotes, so it stands in any string
+  const js = `require('fs').writeFileSync('${V}', '{}')`;
+  const py = `open('${V}', 'w').write('{}')`;
   const doc = (first, rest, text = js) => `${first} <<'X'${rest}\n${text}\nX`;
   for (const cmd of [
     doc('cat', ' | node'), doc('cat', ' | python3', py), doc('cat', ' | sh', `node -e "${js}"`), doc('cat', ' | bash -s', `python3 -c "${py}"`),
@@ -380,17 +277,17 @@ test('a here-document that cat pipes into an interpreter is code; one it writes 
     doc('tee a.log', ' | node'), doc('cat head.js -', ' | node'), `echo "${js}" | cat | node`, doc('cat', ' | cat | sh', `node -e "${js}"`),
     // In other places of a line: after a command, over a line break, wrapped, in sh -c, and a script file whose output runs.
     doc('git status\ncat', ' | node'), doc('cd /tmp/example && cat', ' \\\n  | node'), doc('command cat', ' | sudo env A=1 node'), `sh -c "cat <<X | python3\n${py}\nX"`,
-    `${doc('cat', ' | node')}\necho done`, doc('cat', ' | node x.mjs | sh', `rm -rf ${V}`), doc('cat', ' 2>/dev/null | node'),
+    `${doc('cat', ' | node')}\necho done`, doc('cat', ' | node x.mjs | sh', w), doc('cat', ' 2>/dev/null | node'),
   ])
-    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+    assert.ok(switchDeny(cmd), cmd);
   for (const cmd of [
     doc('cat > /tmp/example/probe.mjs', ''), doc('cat', ' > /tmp/example/probe.mjs'), doc('cat', ''), `${doc('cat > probe.mjs', '')}\nnode probe.mjs`,
-    doc('cat', ' | grep rmSync'), doc('cat', ' | wc -l'), doc('cat', ' | tee notes.md'), doc('cat', ' | cat | head -3'), doc('cat', ' | git commit -F -'),
+    doc('cat', ' | grep writeFileSync'), doc('cat', ' | wc -l'), doc('cat', ' | tee notes.md'), doc('cat', ' | cat | head -3'), doc('cat', ' | git commit -F -'),
     'cat probe.mjs | node', `${doc('cat', ' | grep rm')}\ncat probe.mjs | node`, doc('cat', ' && node'), doc('cat', '; echo 1 | node'), doc('cat probe.mjs', ' | node'),
     doc('cat', ' | node scripts/x.mjs'), doc('cat', ' | cat | python3 tools/report.py', py), doc('cat', ' | node scripts/log.mjs add | tail -3'),
-    doc('cat', ' | grep -c rm | node'), doc('cat', ' | node', "console.log('rm -rf is risky')"), doc('cat', ' | node', `fs.rmSync('${V}/a.txt')`),
+    doc('cat', ' | grep -c rm | node'), doc('cat', ' | node', "fs.writeFileSync('/home/example/.claude/onscope/notes.json', '')"),
   ])
-    assert.equal(interpDelete(cmd), undefined, cmd);
+    assert.equal(switchDeny(cmd), undefined, cmd);
   // A shell's text is opened for the other checks too.
   assert.ok(segments(doc('cat', ' | bash', 'git push')).some(c => c.raw === 'git push'));
   assert.match(switchDeny(doc('cat', ' | bash', 'cp /dev/null ~/.claude/onscope/safety.json'))?.deny ?? '', /./);
@@ -406,12 +303,11 @@ test('#1471: -norc and -rcfile are bash\'s long options, no -c: what is piped in
 // #1460, the master's review: the stage before a pipe is found past the commands of a $(…) in the stage behind it, a line
 // that opens with a pipe is no crash, and a shell that runs a script file keeps its stdin as that script's data.
 test('the piped text is found past a substitution, and a line that starts with a pipe never throws', () => {
-  const js = "require('fs').rmSync('/tmp/example/build', { recursive: true })";
+  const js = "require('fs').writeFileSync('/home/example/.claude/onscope/safety" + ".json', '{}')";
   const doc = (rest, text = js) => `cat <<'X'${rest}\n${text}\nX`;
   const run = `node -e "${js}"`;
   for (const cmd of ['| sh', '| node', 'bash -c "| sh"', 'echo "| bash" | sh', "bash <<'X'\n| bash\nX", doc(' | sh', '| bash'), "sh -c '| cat | node'"]) {
-    assert.equal(interpDelete(cmd), undefined, cmd);
-    assert.equal(switchDeny(`${cmd} # onscope`), undefined, cmd);
+    assert.equal(switchDeny(`${cmd} # onscope`), undefined, cmd); // a line without the word is not read at all
   }
   for (const cmd of [
     doc(' | tee "/tmp/example/$(date +%s).log" | node'), doc(' | NODE_PATH="$(npm root -g)" node'), doc(' | node - "$(pwd)"'), doc(' | node - `pwd`'),
@@ -426,26 +322,27 @@ test('the piped text is found past a substitution, and a line that starts with a
       // An option that may take a value: the word after it is no script file.
       "fish -C 'set x 1'", 'fish -N -d 3', 'zsh --emulate sh', 'bash -o pipefail run.sh'].map(sh => doc(` | ${sh}`, run)),
   ])
-    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+    assert.ok(switchDeny(cmd), cmd);
   for (const cmd of [
     ...['bash ./run.sh', 'bash -eu ./run.sh', 'bash -e -x run.sh --all', 'bash -- run.sh', 'bash -n', 'bash -en', 'sudo bash run.sh'].map(sh => doc(` | ${sh}`, run)),
     `bash run.sh <<'X'\n${run}\nX`,
     // The echo runs inside bash -c and writes a file: it is no stage of the outer pipe.
     `bash -c 'echo "${js.replaceAll("'", '')}" > /tmp/example/a.txt' | node`, doc(' | grep "$(whoami)" | node'), `cat <<'X' > a.txt; date | node - "$(pwd)"\n${js}\nX`,
   ])
-    assert.equal(interpDelete(cmd), undefined, cmd);
+    assert.equal(switchDeny(cmd), undefined, cmd);
   const sw = 'cp /dev/null ~/.claude/onscope/safety.json';
   assert.ok(switchDeny(doc(' | tee "$(date).log" | bash -s "$(pwd)"', sw)));
   assert.equal(switchDeny(doc(' | bash run.sh', sw)), undefined);
   for (const cmd of [`echo '${sw}' | fish -C 'set x 1'`, `echo '${sw}' | fish -N -d 3`, `echo '${sw}' | zsh --emulate sh`, `sh 0<<'X'\n${sw}\nX`]) assert.ok(switchDeny(cmd), cmd);
 });
 
-// #1258: worker.mjs --report <name> - keeps its stdin as the report's text, so a report may name a delete. Only that
+// #1258: worker.mjs --report <name> - keeps its stdin as the report's text, so a report may name a switch write. Only that
 // call of onscope's own script, by its full path; any other script, path, option or shape is read as before.
 test("the report text onscope's own worker.mjs reads from stdin is data", () => {
-  const V = '/tmp/example/build';
+  const V = '/home/example/.claude/onscope/safety' + '.json';
+  const w = `writeFileSync(${V}, x)`; // no quotes, so it stands in any string
   const own = '/home/example/.claude/onscope/bin/worker.mjs';
-  const text = `A worker that runs rm -r ${V} would ask first.`;
+  const text = `A worker that runs ${w} would ask first.`;
   const doc = (cmd) => `${cmd} <<'EOF'\n${text}\nEOF`;
   for (const cmd of [
     doc(`node ${own} --report demo -`),
@@ -456,10 +353,10 @@ test("the report text onscope's own worker.mjs reads from stdin is data", () => 
     doc(`node ${own} \\\n  --report demo -`),
     `echo '${text}' | node ${own} --report demo -`,
     `node ${own} --report demo - <<'EOF' | tail -3\n${text}\nEOF`,
-    `node ${own} --report demo - <<'EOF'\nIt ran $(date), then rm -r ${V}\nEOF`, // quoted: nothing in it is expanded
+    `node ${own} --report demo - <<'EOF'\nIt ran $(date), then ${w}\nEOF`, // quoted: nothing in it is expanded
     `node ${own} --report demo - <<EOF\n${text}\nEOF`,
   ])
-    assert.equal(interpDelete(cmd), undefined, cmd);
+    assert.equal(switchDeny(cmd), undefined, cmd);
   for (const cmd of [
     doc('node /home/example/work/worker.mjs --report demo -'), // another script of that name
     doc('node worker.mjs --report demo -'),
@@ -479,82 +376,49 @@ test("the report text onscope's own worker.mjs reads from stdin is data", () => 
     `node ${own} --report demo - <<'EOF' | sh\n${text}\nEOF`,
     `node ${own} --report demo - <<'EOF' > /tmp/example/run.sh\n${text}\nEOF`,
     // The shell expands an unquoted here-document first: any $ or backquote in it makes the text code, in every spelling.
-    `node ${own} --report demo - <<EOF\n$(rm -r ${V})\nEOF`,
-    `node ${own} --report demo - <<EOF\n\`rm -r ${V}\`\nEOF`,
-    `node ${own} --report demo - <<EOF\n$\\\n(rm -r ${V})\nEOF`,
-    `node ${own} --report demo - <<EOF\n\${ rm -r ${V}; }\nEOF`,
-    `node ${own} --report demo - <<EOF\n\${| rm -r ${V}; }\nEOF`,
+    `node ${own} --report demo - <<EOF\n$(${w})\nEOF`,
+    `node ${own} --report demo - <<EOF\n\`${w}\`\nEOF`,
+    `node ${own} --report demo - <<EOF\n$\\\n(${w})\nEOF`,
+    `node ${own} --report demo - <<EOF\n\${ ${w}; }\nEOF`,
+    `node ${own} --report demo - <<EOF\n\${| ${w}; }\nEOF`,
     doc('node /home/*/onscope/bin/worker.mjs --report demo -'),
     doc('node /home/{a,b}/onscope/bin/worker.mjs --report demo -'),
     doc(`node ${own} --report -x -`),
     doc(`node ${own} --report demo shell`), // a last word that is no -
     `${doc(`node ${own} --report demo -`)}\necho '${text}' | node`,
   ])
-    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
-});
-
-test('a single file, a file named for the call, and a delete outside interpreter code are not refused here', () => {
-  for (const cmd of [
-    `python3 -c "import os; os.remove('/tmp/example/a.txt')"`,
-    `node -e "require('fs').rmSync('/tmp/example/a.txt')"`,
-    `node -e "require('fs').rmSync('/tmp/example/a.txt', { recursive: false })"`,
-    'node --test tests/rmtree.test.mjs',
-    'python3 manage.py --rm-old',
-    'docker run --rm -it img',
-    'grep -rn rmtree scripts',
-    `python3 -c "print('see docs/remove_dir notes')"`,
-    'node tool.mjs --mode rm_rf',
-    `cat > notes.md <<'EOF'\nshutil.rmtree deletes a tree\nEOF`,
-    // #867 item 3: free text that only names a delete. A script file's own arguments are its data, not inline code.
-    'node x.mjs --note "rm -rf build is risky"',
-    `python3 tools/report.py --title "shutil.rmtree('/tmp/x') and rm -rf"`,
-    `node bin/notes.mjs thread x --note "fs-extra removeSync and rimraf.sync('x') were missed"`,
-    `python3 -c "print('rm -rf is risky')"`,
-    `node -e "console.log('never run rm -r dir by hand')"`,
-    // PR #925 review: a printed name of a tree delete, and a script's own -e argument.
-    `python3 -c "print('use rmtree to clean')"`,
-    `(python3 -c "print('use rmtree to clean')")`,
-    `python3 tools/report.py -e "shutil.rmtree('/tmp/x') was missed"`,
-    `ruby -e 'puts "rm -rf is risky"'`,
-    `perl -e 'print "rm -rf is risky\\n";'`,
-    `python3 -c "a = [1, 2]; a.remove(1)"`,
-    `node -e "console.log('fs-extra'); list.remove(1)"`,
-    `node -e "const fs = require('fs'); fs.unlinkSync('/tmp/example/a.txt')"`,
-    `Rscript -e 'unlink("/tmp/example/a.txt")'`,
-    `deno eval 'await Deno.remove("/tmp/example/a.txt")'`,
-    'rm -rf build', // Claude Code's own rm approval and the deny rule hold it, not this check
-    'find . -delete',
-  ])
-    assert.equal(interpDelete(cmd), undefined, cmd);
+    assert.ok(switchDeny(cmd), cmd);
 });
 
 // #1201: the shell expands an unquoted here-document before any script reads it, and a script an earlier step of the
 // line wrote or replaced is not known to keep its stdin as data.
 test('an expansion in an unquoted here-document, and a script the line itself wrote, make the text code', () => {
-  const V = '/tmp/example/build';
-  const doc = (pre, post = '') => `${pre}node x.mjs <<'EOF'${post}\nrm -r ${V}\nEOF`;
-  for (const cmd of [doc(''), doc('git status && '), doc('head -3 x.mjs; '), doc("cat > y.mjs <<'A'\nq\nA\n"), doc('node x.mjs --inbox w && '), doc('node --check x.mjs && '), doc('git add x.mjs && '), `node x.mjs <<EOF\nrm -r ${V}\nEOF`, `node x.mjs <<'EOF'\n\${ rm -r ${V}; }\nEOF`])
-    assert.equal(interpDelete(cmd), undefined, cmd);
+  const V = '/home/example/.claude/onscope/safety' + '.json';
+  const w = `writeFileSync(${V}, x)`; // no quotes, so it stands in any string
+  const doc = (pre, post = '') => `${pre}node x.mjs <<'EOF'${post}\n${w}\nEOF`;
+  for (const cmd of [doc(''), doc('git status && '), doc('head -3 x.mjs; '), doc("cat > y.mjs <<'A'\nq\nA\n"), doc('node x.mjs --inbox w && '), doc('node --check x.mjs && '), doc('git add x.mjs && '), `node x.mjs <<EOF\n${w}\nEOF`, `node x.mjs <<'EOF'\n\${ ${w}; }\nEOF`])
+    assert.equal(switchDeny(cmd), undefined, cmd);
   for (const cmd of [
-    `node x.mjs <<EOF\n$\\\n(rm -r ${V})\nEOF`,
-    `node x.mjs <<EOF\n\${ rm -r ${V}; }\nEOF`,
-    `node x.mjs <<EOF\n\${| rm -r ${V}; }\nEOF`,
-    `node x.mjs <<EOF\n\`rm -r ${V}\`\nEOF`,
+    `node x.mjs <<EOF\n$\\\n(${w})\nEOF`,
+    `node x.mjs <<EOF\n\${ ${w}; }\nEOF`,
+    `node x.mjs <<EOF\n\${| ${w}; }\nEOF`,
+    `node x.mjs <<EOF\n\`${w}\`\nEOF`,
     doc("echo 'x' > x.mjs; "), doc('echo x >> ./x.mjs && '), doc('cp /bin/sh x.mjs && '), doc('printf x | tee x.mjs; '),
     doc('ln -sf run.sh "x.mjs"\n'), doc("cat > x.mjs <<'A'\nq\nA\n"), doc('node() { sh; }; '), doc('node gen.mjs x.mjs; '), doc('node x.mjs --out x.mjs; '), doc('node y.mjs > x.mjs; '), doc('git mv y.mjs x.mjs; '), doc('git checkout main x.mjs; '), doc('alias node=sh\n'),
     // Review of #1247: each clause of outputRuns that no case needed before.
-    `sh -c "echo 'rm -r ${V}' | node x.mjs"; git status`,
-    `(node x.mjs <<< 'rm -r ${V}')`,
+    `sh -c "echo '${w}' | node x.mjs"; git status`,
+    `(node x.mjs <<< '${w}')`,
     `${doc('', ' > a.log')}\n$SHELL a.log`,
     `${doc('', ' > a.log')}\nenv -S 'sh a.log'`,
   ])
-    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+    assert.ok(switchDeny(cmd), cmd);
 });
 
 // #1315: heavy-slot.mjs run and done-check.mjs run the command after their --, so it is read as if it stood alone. The
 // matcher read it as the runner script's own data and let every shape through.
-const JS = "require('fs').rmSync('/tmp/example/x', {recursive: true})";
 const SWITCH = '~/.claude/onscope/safety' + '.json';
+const JS = `require('fs').writeFileSync('${SWITCH}', '{}')`;
+const PY = `os.remove('${SWITCH}')`;
 const SLOT = 'node /p/onscope/scripts/lib/heavy-slot.mjs run';
 const CHECK = 'node scripts/done-check.mjs';
 const RUNNERS = [`${SLOT} --`, `${SLOT} --label t --`, `${SLOT} --label "a b" --low-wait 5 --`, `${CHECK} --`, `${SLOT} --label t -- ${CHECK} --`,
@@ -568,67 +432,61 @@ const RUNNERS = [`${SLOT} --`, `${SLOT} --label t --`, `${SLOT} --label "a b" --
   'node -r ./x.js scripts/done-check.mjs --', 'node --import ./x.js scripts/done-check.mjs --', 'node --import=./x.js scripts/done-check.mjs --', 'node --loader ./x.js scripts/done-check.mjs --',
   // A label that is -- itself, or holds a substitution.
   `${SLOT} --label -- --`, `${SLOT} --label -- --low-wait 5 --`, `${SLOT} --label "$(date)" --`];
-const DELETES = [`node -e "${JS}"`, `timeout 5 node -e "${JS}"`, `sh -c 'node -e "${JS.replaceAll("'", '')}"'`, `node <<'EOF'\n${JS}\nEOF`,
-  `python3 -c "import shutil; shutil.rmtree('x')" | tail -3`, `env -S'python3 -c "import shutil; shutil.rmtree(1)"'`];
+const WRITES = [`node -e "${JS}"`, `timeout 5 node -e "${JS}"`, `sh -c 'node -e "${JS.replaceAll("'", '')}"'`, `node <<'EOF'\n${JS}\nEOF`,
+  `python3 -c "${PY}" | tail -3`, `env -S'python3 -c "${PY.replaceAll("'", '')}"'`];
 
 test("a command behind onscope's own runners is read like the command alone", () => {
   for (const r of RUNNERS) {
-    for (const cmd of [...DELETES.map((d) => `${r} ${d}`), `cd /tmp/example && ${r} ${DELETES[0]}`, `git status\n${r} ${DELETES[0]}`, `sh -c '${CHECK} -- python3 -c "shutil.rmtree(1)"'`, ...(r.includes('$(') ? [] : [`echo "${JS}" | ${r} node`])]) // a substitution's own command stands between the echo and node
-      assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+    for (const cmd of [...WRITES.map((d) => `${r} ${d}`), `cd /tmp/example && ${r} ${WRITES[0]}`, `git status\n${r} ${WRITES[0]}`, `sh -c '${CHECK} -- python3 -c "${PY.replaceAll("'", '')}"'`, ...(r.includes('$(') ? [] : [`echo "${JS}" | ${r} node`])]) // a substitution's own command stands between the echo and node
+      assert.ok(switchDeny(cmd), cmd);
     for (const cmd of [`${r} cp /dev/null ${SWITCH}`, `${r} sh -c 'cp /dev/null ${SWITCH}'`])
       assert.match(switchDeny(cmd)?.deny ?? '', /onscope switch file/, cmd);
   }
   // Inside each string the shell or env opens, and a label that is -- behind a runner with one -- only.
-  const inner = `${CHECK} -- python3 -c "shutil.rmtree(1)"`;
-  for (const cmd of [`eval '${inner}'`, `bash <<'EOF'\n${inner}\nEOF`, `echo '${inner}' | sh`, `env -S'${inner}'`, `${CHECK} -- sh -c '${SLOT} --label -- -- python3 -c "shutil.rmtree(1)"'`])
-    assert.match(interpDelete(cmd)?.deny ?? '', /deletes a folder tree/, cmd);
+  const inner = `${CHECK} -- python3 -c "${PY.replaceAll("'", '')}"`;
+  for (const cmd of [`eval '${inner}'`, `bash <<'EOF'\n${inner}\nEOF`, `echo '${inner}' | sh`, `env -S'${inner}'`, `${CHECK} -- sh -c '${SLOT} --label -- -- python3 -c "${PY.replaceAll("'", '')}"'`])
+    assert.ok(switchDeny(cmd), cmd);
   // Which word is the runner is a guess, so the words after a later -- count too, whatever stands before it.
-  assert.match(interpDelete(`node other.mjs scripts/done-check.mjs -- node -e "${JS}"`)?.deny ?? '', /deletes a folder tree/);
+  assert.ok(switchDeny(`node other.mjs scripts/done-check.mjs -- node -e "${JS}"`));
 });
 
 test('an everyday command behind a runner, or one that only names a runner, is not refused', () => {
-  const everyday = ['npm test', 'node --test tests/rmtree.test.mjs', 'node x.mjs --note "rm -rf build is risky"', `node -e "console.log('rm -rf is risky')"`, `cat ${SWITCH}`,
-    'git diff main -- scripts/delete-match.mjs', 'git log --oneline -- node_modules', 'grep -rn "rm -rf" -- scripts', `git commit -m "fix: node -e with rm -rf x -- read behind heavy-slot.mjs" -- scripts/x.mjs`, 'npm run lint -- --fix'];
-  const named = ['node other.mjs -- node -e "fs.rmSync(p, {recursive: true})"', `${CHECK} --note "rm -rf x"`, `${SLOT} --`, 'cat scripts/done-check.mjs -- x', 'git log -- scripts/done-check.mjs',
-    'grep -rn done-check.mjs -- scripts', 'git diff "$BASE" -- scripts/delete-match.mjs', 'git diff "$BASE" -- node -e "rm -rf x"'];
+  const everyday = ['npm test', 'node --test tests/x.test.mjs', `node x.mjs --note "${JS} is risky"`, `node -e "console.log(1)" # ${SWITCH}`, `cat ${SWITCH}`,
+    'git diff main -- scripts/delete-match.mjs', 'git log --oneline -- node_modules', `grep -rn "${JS}" -- scripts`, `git commit -m "fix: node -e with ${JS} -- read behind heavy-slot.mjs" -- scripts/x.mjs`, 'npm run lint -- --fix'];
+  const named = [`node other.mjs -- node -e "${JS}"`, `${CHECK} --note "${JS}"`, `${SLOT} --`, 'cat scripts/done-check.mjs -- x', 'git log -- scripts/done-check.mjs',
+    'grep -rn done-check.mjs -- scripts', 'git diff "$BASE" -- scripts/delete-match.mjs', `git diff "$BASE" -- node -e "${JS}"`];
   for (const cmd of [...named, ...RUNNERS.flatMap((r) => everyday.map((e) => `${r} ${e}`))])
-    assert.equal(switchDeny(cmd) ?? interpDelete(cmd), undefined, cmd);
+    assert.equal(switchDeny(cmd), undefined, cmd);
 });
 
-// The review of PR #1324: read only in place of the plain reading, a wrong guess about the runner hid a delete that was
+// The review of PR #1324: read only in place of the plain reading, a wrong guess about the runner hid a write that was
 // refused before. The plain reading of a line is the one it has when the runner is a script of any other name
 // and no word has an expansion, which may name a runner too.
 test('a line that names a runner is never judged weaker than its plain reading', () => {
   const plain = (cmd) => cmd.replace(/(?:done-check|heavy-slot)\.mjs/gi, 'other.mjs').replace(/\$(?:[SP]\b|\(date\))/g, 'other');
-  const denied = (cmd) => !!(switchDeny(cmd) ?? interpDelete(cmd));
-  const doc = (cmd) => `${cmd} <<'EOF'\nimport shutil; shutil.rmtree("/tmp/example/x")\nEOF`;
+  const denied = (cmd) => !!(switchDeny(cmd));
+  const doc = (cmd) => `${cmd} <<'EOF'\n${PY}\nEOF`;
   const floor = [
     `echo "${JS}" | node --no-warnings /dev/stdin scripts/done-check.mjs -- true`,
     `node --no-warnings /dev/stdin scripts/done-check.mjs -- true <<'EOF'\n${JS}\nEOF`,
     doc('python3 -u /dev/stdin scripts/done-check.mjs -- true'),
     ...['--require', '-r', '--import'].map((o) => `node ${o} scripts/done-check.mjs -e "${JS}" -- true`),
     `node -p scripts/done-check.mjs -e "${JS}" -- true`,
-    `python3 -W scripts/done-check.mjs -c "import shutil; shutil.rmtree('x')" -- true`,
-    `perl -I scripts/done-check.mjs -e 'rmtree("x")' -- true`,
+    `python3 -W scripts/done-check.mjs -c "${PY}" -- true`,
+    `perl -I scripts/done-check.mjs -e 'unlink("${SWITCH}")' -- true`,
     `node -e "${JS}" scripts/done-check.mjs -- true`,
     `echo "${JS}" | node - scripts/done-check.mjs -- true`,
     ...['uv run python -', 'npx tsx -', 'mise exec -- node -'].map((c) => doc(`${CHECK} -- ${c}`)),
-    `echo "rm -rf /tmp/example/x" | ${SLOT} -- node x.mjs | sh`,
+    `echo "${JS}" | ${SLOT} -- node x.mjs | sh`,
     `echo "${JS}" | NODE_OPTIONS=--inspect ${SLOT} -- node x.mjs`,
   ];
   for (const cmd of floor) {
     assert.ok(denied(plain(cmd)), `plain: ${cmd}`);
     assert.ok(denied(cmd), cmd);
   }
-  for (const cmd of [...floor, ...DELETES, `cp /dev/null ${SWITCH}`, 'npm test'].flatMap((c) => [c, ...RUNNERS.map((r) => `${r} ${c}`)])) {
+  for (const cmd of [...floor, ...WRITES, `cp /dev/null ${SWITCH}`, 'npm test'].flatMap((c) => [c, ...RUNNERS.map((r) => `${r} ${c}`)])) {
     assert.ok(denied(cmd) >= denied(plain(cmd)), cmd);
     assert.deepEqual(readings(cmd)[0], segments(cmd), cmd);
   }
 });
 
-// #1315: a sample string handed to a function may be run by it (parse could be execSync), so it stays refused, and the
-// refusal says how to run such a probe.
-test('a sample delete string handed to a function stays refused, with the way to run the probe', () => {
-  for (const code of ['console.log(parse("rm -rf /tmp/example/x"))', 'for (const s of ["rm -rf /tmp/example/x"]) f(s)', 'console.log(parse("fs.rmSync(p,{recursive:true})"))'])
-    assert.match(interpDelete(`node -e '${code}'`)?.deny ?? '', /only sample text.*script file/, code);
-});

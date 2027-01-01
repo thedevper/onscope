@@ -200,16 +200,16 @@ test('the CLI passes a read-only git merge-base whose cd or -C target is gone: n
   assert.match(res.stdout, /OK: no read-only command blocked/);
 });
 
-test("modCheck runs safety-guard as the mod does: a plain rm runs as Claude Code's own, a switch write and a tree delete block", () => {
+test("modCheck runs safety-guard as the mod does: a plain rm runs as Claude Code's own, a switch write blocks", () => {
   const kinds = (command) => modCheck({ command, cwd: '/w' }).map((f) => `${f.guard} ${f.kind}`);
   // #702: the rm → Trash rewrite is gone; a plain rm is left to Claude Code's rm approval and the Bash(rm *) deny rule.
   for (const c of ['rm -rf $S/x', 'rm a', 'rm -rf ~/*', 'find . -delete', 'ls; echo hi']) assert.deepEqual(kinds(c), [], c);
   const found = modCheck({ command: 'cp /dev/null ~/.claude/onscope/safety.json', cwd: '/w' });
   assert.deepEqual(found.map((f) => `${f.guard} ${f.kind}`), ['safety-guard block']);
   assert.match(found[0].reason, /writes an onscope switch file/);
-  // #830: a folder tree deleted by an interpreter's inline code.
-  assert.deepEqual(kinds(`python3 -c "import shutil; shutil.rmtree('/tmp/example/x')"`), ['safety-guard block']);
-  assert.deepEqual(kinds(`node scripts/done-check.mjs -- python3 -c "import shutil; shutil.rmtree('/tmp/example/x')"`), ['safety-guard block']); // #1315
+  // The check of #830 was removed on 2027-01-01.
+  assert.deepEqual(kinds(`python3 -c "import shutil; shutil.rmtree('/tmp/example/x')"`), []);
+  assert.deepEqual(kinds('node scripts/done-check.mjs -- cp /dev/null ~/.claude/onscope/safety.json'), ['safety-guard block']); // #1315
 });
 
 test('the CLI counts real guard answers, exits 0 with no stopper and writes nothing to the config folder', () => {

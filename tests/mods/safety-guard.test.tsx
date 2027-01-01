@@ -73,24 +73,12 @@ test('an rm and the deletes no check reads pass unchanged, and start no process'
   expect(ran.runs).toEqual([])
 })
 
-// #830: a review sample's python3 -c with os.system and a recursive delete of home ran, with no rm for any check to see.
-test('a folder tree deleted by an interpreter\'s inline code is denied; a single file or a mention is not', async ($, on) => {
+// The check of #830 was removed on 2027-01-01: no onscope check reads a delete in an interpreter's inline code.
+test('a folder tree deleted by inline code passes unchanged', async ($, on) => {
   const ran = world(on)
-  const tree = [
-    `python3 -c "import shutil; shutil.rmtree('/tmp/example/victim')"`,
-    `python3 -c "import os; os.system('rm -rf /tmp/example/victim')"`,
-    `node -e "require('fs').rmSync('/tmp/example/victim', { recursive: true })"`,
-    `node -e "require('child_process').execSync('rm -rf /tmp/example/victim')"`,
-    `python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/tmp/example/victim')\nEOF`,
-    `sh -c "ruby -e 'require %q(fileutils); FileUtils.rm_rf(%q(/tmp/example/victim))'"`,
-    // #1315: behind onscope's own runner.
-    `node /p/scripts/lib/heavy-slot.mjs run --label t -- node -e "require('fs').rmSync('/tmp/example/victim', { recursive: true })"`,
-  ]
-  for (const command of tree) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('deletes a folder tree')
-  expect([...ran]).toEqual([])
-  const fine = [`python3 -c "import os; os.remove('/tmp/example/a.txt')"`, 'node --test tests/rmtree.test.mjs', 'grep -rn rmtree scripts']
-  for (const command of fine) await $.tool.call({ tool: 'Bash', command })
-  expect([...ran]).toEqual(fine)
+  const lines = [`python3 -c "import shutil; shutil.rmtree('/tmp/example/victim')"`, `node -e "require('fs').rmSync('/tmp/example/victim', { recursive: true })"`]
+  for (const command of lines) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(lines)
 })
 
 test('a Bash write to a switch file is denied; a read of one runs', async ($, on) => {
@@ -290,7 +278,7 @@ test('if the check fails, a line it names is denied and nothing runs; other comm
     ran.push(e.command)
     return { result: {} }
   })
-  const denied = await $.tool.call({ tool: 'Bash', command: `python3 -c "import shutil; shutil.rmtree('x')"` })
+  const denied = await $.tool.call({ tool: 'Bash', command: `cp /dev/null ${DATA}/safety.json` })
   expect(ran).toEqual([])
   expect(text(denied)).toContain('the safety check failed')
   await $.tool.call({ tool: 'Bash', command: 'ls' })

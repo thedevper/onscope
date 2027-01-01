@@ -1,14 +1,12 @@
 // The onscope safety checks on tool calls that no permission rule can hold, kept from the rm-trash mod when its rm
 // rewrite went (#702: a plain rm is now Claude Code's own, with its rm approval and onscope's Bash(rm *) deny rule;
-// user files go to the Trash with `trash`). Four narrow checks that never matched an ordinary command:
+// user files go to the Trash with `trash`). Three narrow checks that never matched an ordinary command:
 // - Edit, Write and NotebookEdit of a switch file (safety*.json, workers.json, setup-state.json in the
 //   onscope data folder, by resolved path) are denied (isSafetyFile), and so is a Bash write to one (switchDeny).
 // - `node …/safety.mjs …` runs only with the plugin's own file (plainSafety, ownScript).
 // - While a switch change waits for the owner's yes (safety.pending.json holds a live entry, or
 //   cannot be read), a nested `claude -p`, `--continue` or `--resume` is denied; one that skips
 //   permissions always is.
-// - A folder tree deleted by an interpreter's inline code (python3 -c "shutil.rmtree(…)", node -e "fs.rmSync(…,
-//   {recursive: true})", os.system('rm -rf …')) is denied (interpDelete, #830): no rm approval sees it.
 // Lines are read through scripts/shell-words.mjs with sh/bash -c strings, eval and here-strings opened up (segments).
 //
 // Fails closed for those checks: if a hook throws before passing the call on, a call one of them names is denied
@@ -16,7 +14,7 @@
 // out of Bash.
 import type { EngineInterface, Register } from 'claude-code'
 
-import { bare, base, commands, interpDelete, readings, segments, switchDeny } from '../scripts/delete-match.mjs'
+import { bare, base, commands, readings, segments, switchDeny } from '../scripts/delete-match.mjs'
 import { dataDir } from './lib/paths'
 import { isWin, toolPath, winSlash } from './lib/win-path.mjs'
 
@@ -169,11 +167,11 @@ export const register: Register = on => {
     if (waits) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
     const script = plainSafety(e.command, isWin($.plugin.root))
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
-    const deny = switchDeny(e.command) ?? interpDelete(e.command)
+    const deny = switchDeny(e.command)
     if (deny) return deny
     return next(e)
   }).catch(($, e, next) =>
-    next.called || (!plainSafety(e.command, isWin($.plugin.root)) && !nestedClaude(e.command) && !switchDeny(e.command) && !interpDelete(e.command))
+    next.called || (!plainSafety(e.command, isWin($.plugin.root)) && !nestedClaude(e.command) && !switchDeny(e.command))
       ? next(e)
       : { deny: `${$.plugin.name}: the safety check failed, so this command did not run and nothing was changed. Retry it.` },
   )

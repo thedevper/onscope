@@ -89,7 +89,7 @@ export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|pypy[\d.]*|perl|ruby|php|osascript|lua|[Rr]script|[Rr])$/ // R and Rscript; the kill guard reads names lowercased
 // An interpreter's code words among its args (the words after the program): the word after -c, -e, -E, -r, -p,
 // --eval, --print, --command (a bundle such as perl's -le too) or eval, one attached to it (-e'…', -le'…', --eval=…),
-// and every word after deno eval but its options (deno eval -q --ext js '…'). Shared by the kill guard and the interpreter-delete check.
+// and every word after deno eval but its options (deno eval -q --ext js '…'). Shared by the kill guard and the switch-file check.
 export const CODE = /^(-[a-zA-Z]*[ceEprRB]|--(eval|print|command|import|loader)|eval)$/ // php -r, -R, -B; node --import data:…
 export const CODE_ATTACHED = /^(-[a-zA-Z]*[ceEprRB].|--(eval|print|command|import|loader)=)/ // -e'…', perl -le'…', node -p"…"
 // Options end at the script file (a word with a / or a script extension, not after an option) or --: what follows is the script's own data
@@ -542,7 +542,7 @@ export function shellWords(line, depth = 0, offset = 0, tick = false, seen = new
     } else if (c === '`' || ((c === '$' || (!q && (c === '<' || c === '>'))) && line[k + 1] === '(')) {
       const from = k + (c === '`' ? 1 : 2);
       const j = subEnd(line, from, c === '`' ? '`' : ')');
-      // inSub: the shell uses its output as words or a script file, like a pipe's (delete-match keeps a printed literal there).
+      // inSub: the shell uses its output as words or a script file, like a pipe's (delete-match reads a script's stdin there as code).
       read(from, j, tick || c === '`');
       mark(true);
       at().dyn = true;
