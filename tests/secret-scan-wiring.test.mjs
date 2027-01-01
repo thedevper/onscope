@@ -42,6 +42,7 @@ test('no node: a commit or push asks, naming why; any other command goes ahead s
 });
 
 // #527: the fallback reads the command field, not the whole hook JSON, and in bypass it warns instead of going on unseen.
+// #1487: a git line that names commit or push is refused in bypass instead; only one that names no git still warns.
 test('no node, with sed: only the command is read, and a commit or push in bypass warns', () => {
   const PATH = noNode();
   symlinkSync(spawnSync('/bin/sh', ['-c', 'command -v sed'], { encoding: 'utf8' }).stdout.trim(), join(PATH, 'sed'));
@@ -49,9 +50,22 @@ test('no node, with sed: only the command is read, and a commit or push in bypas
   assert.deepEqual([quiet.status, quiet.stdout, quiet.stderr], [0, '', '']);
   const asked = runEntry({ PATH, input: { tool_input: { command: "g''it commit -m x", description: 'save' } } });
   assert.equal(JSON.parse(asked.stdout).hookSpecificOutput.permissionDecision, 'ask');
-  const warned = runEntry({ PATH, input: { permission_mode: 'bypassPermissions', tool_input: { command: 'git push' } } });
+  const bypass = (command) => runEntry({ PATH, input: { permission_mode: 'bypassPermissions', tool_input: { command, description: 'then git push' } } });
+  const refuse = ['git commit -m x', 'cd a && git push origin main', "# Let's commit\ngit commit -m 'fix'", "cat <<'EOF'\ndon't\nEOF\ngit push", 'until git push; do sleep 1; done', 'while ! git push; do :; done', 'if false; then :; elif git push; then :; fi', 'case x in x) git push ;; esac', 'nice git push', 'FOO=$(date +%s) git commit -m x', 'cd a\r\ngit push\r\n', 'git -Cdir push', 'git "push"', 'g"i"t commit', '\\git push', '/usr/bin/GIT push', 'bash -c "git push"', 'git \\\n  push', 'git stash push', 'git log --grep commit'];
+  for (const command of refuse) {
+    const refused = bypass(command);
+    assert.deepEqual([refused.status, refused.stdout], [2, ''], command);
+    assert.match(refused.stderr, /^onscope: node is not on PATH, so the secret scan could not run\. .*any git line that names commit or push.*Install Node\.js.*\n$/, command);
+  }
+  const escaped = spawnSync(entry.command, entry.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT)), { env: { PATH }, input: '{"permission_mode":"bypassPermissions","tool_input":{"command":"g\\u0069t push"}}', encoding: 'utf8' });
+  assert.equal(escaped.status, 2, 'a \\u escape is unread, so refused');
+  const warned = bypass('echo $HOME/push');
   assert.equal(warned.status, 0);
   assert.match(JSON.parse(warned.stdout).systemMessage, /node missing, secret scan could not run \(bypassPermissions: not asked\)/);
+  for (const command of ['git status', 'ls -la', 'brew install node']) {
+    const silent = bypass(command);
+    assert.deepEqual([silent.status, silent.stdout, silent.stderr], [0, '', ''], command);
+  }
 });
 
 test('without node, a command naming neither commit nor push passes silently (no raw-text git pre-filter)', () => {

@@ -77,6 +77,37 @@ test('bypassPermissions: a line that only mentions git warns even when the repo 
   }
 });
 
+// #1487: the guard log tells a credential that was let through, and a scan that is off, from every other allow.
+test('bypassPermissions: the guard log has its own word for a credential let through and for a scan that is off', () => {
+  const key = `const key = "AKIA${'Z'.repeat(16)}";\n`;
+  const last = (s) => {
+    const { decision, rule } = JSON.parse(readFileSync(join(s.env.CLAUDE_CONFIG_DIR, 'onscope', 'guard-events.jsonl'), 'utf8').trim().split('\n').pop());
+    return `${decision}/${rule}`;
+  };
+  const s = sandbox();
+  run(s, 'git push origin --delete old', s.repo, 'bypassPermissions');
+  assert.equal(last(s), 'allow/bypass-not-asked', 'an unasked line with no credential keeps its word');
+  s.stage('config.js', key);
+  assert.match(run(s, 'node map.mjs --check "squash, git push origin fix/x"', s.repo, 'bypassPermissions').out.systemMessage ?? '', /credential/);
+  assert.equal(last(s), 'allow/credential-let-through');
+  // The scan only warns (auto), and the line holds another ask too.
+  const auto = sandbox({ safety: () => ({ global: { 'secret-scan': 'auto', commit: 'ask' } }) });
+  auto.stage('config.js', key);
+  assert.match(run(auto, 'git commit -m x', auto.repo, 'bypassPermissions').out.systemMessage ?? '', /credential[\s\S]*commit asks first/);
+  assert.equal(last(auto), 'allow/credential-let-through');
+  // So does a line with a credential and a step in a repository git cannot open, which said error.
+  const broken = tempDir();
+  writeFileSync(join(broken, '.git'), 'gitdir: nowhere\n');
+  assert.match(run(auto, `git commit -m x; git -C "${broken}" commit -m y`, auto.repo, 'bypassPermissions').out.systemMessage ?? '', /credential[\s\S]*could not run/);
+  assert.equal(last(auto), 'allow/credential-let-through');
+  const off = sandbox({ safety: () => ({ global: { 'secret-scan': 'off' } }) });
+  off.stage('config.js', key);
+  for (const mode of ['default', 'bypassPermissions']) {
+    assert.equal(run(off, 'git commit -m x', off.repo, mode).stdout.trim(), '', mode);
+    assert.equal(last(off), 'allow/off', mode);
+  }
+});
+
 // Card 2026-11-14 (NOW): real upload shapes the scan cannot read in full are still sure uploads.
 // A segment that is literally git with commit or push, and a commit or push inside sh -c or
 // bash -c, deny on a credential in bypassPermissions; read-only lines keep warning.

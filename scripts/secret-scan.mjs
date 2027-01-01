@@ -89,6 +89,9 @@ class OutOfTime extends Error {}
 // cannot drop them. In bypassPermissions nobody sees a systemMessage in a background worker, so a
 // hit is a deny whose reason Claude reads (F2 of docs/spikes/security-pass.md).
 const credentials = [];
+// #1487: whether either scan found a credential anywhere. An allow in bypassPermissions after one has its own log word.
+let credentialHit = false;
+const passed = (rule) => (credentialHit ? 'credential-let-through' : rule);
 const NOBODY = '(bypassPermissions: denied, since nobody would see a warning. Nobody can approve it from here, and the safety switches are the owner\'s alone: never change them yourself. If it is not a secret, tell the owner.)';
 // In a worker the owner can approve one deny through the master (#355): the deny names a scan id, the hash of
 // the folder, of where and of the lines found, so the same command on the same content asks the same question and
@@ -1698,6 +1701,7 @@ function main(input) {
   const warnings = [];
   const valued = []; // one per credential finding: its value key and whether a push sends it (#426)
   let unread = false; // the second scan left something unread that is let through (#1280)
+  let off = false; // a step was not scanned: the switch is off there
   const inLine = command.split('\n').flatMap((l) => (hit(l) ? ['the command itself'] : []));
   for (const action of actions) {
     // A step the line only mentions, or hides, never denies: the second scan leaves it unread (#1280).
@@ -1709,7 +1713,8 @@ function main(input) {
     const scopes = scopesOf(action.ctx);
     const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
     const sw = effective(state, 'secret-scan', scopes, defs);
-    if (sw.value !== 'off') {
+    if (sw.value === 'off') off = true;
+    else {
       let read = { found: [], unscannable: [] };
       if (!action.gone) {
         try {
@@ -1725,6 +1730,7 @@ function main(input) {
       found.unshift(...inLine);
       const say = (where, at) => `onscope secret scan: ${where} would include what looks like a credential at ${at.slice(0, 10).join(', ')}${at.length > 10 ? ` and ${at.length - 10} more` : ''}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
       if (found.length) {
+        credentialHit = true;
         const text = `${say(what, found)}${stale ? ' It read the staged version: a git add on the same line has not run yet when the scan reads, so if you changed the file, run the git add as its own command first.' : ''}`;
         if (sw.value === 'auto') warnings.push(text);
         else {
@@ -1776,10 +1782,10 @@ function main(input) {
       denyCredentials(undefined, id, id && workerThread(input.session_id, name));
     }
   } else if (unread) {
-    log('allow', again.err instanceof OutOfTime ? 'timeout' : 'error');
+    log('allow', passed(again.err instanceof OutOfTime ? 'timeout' : 'error'));
     console.log(JSON.stringify({ systemMessage: [...warnings, ...asks, letThrough(again.err)].join('\n') }));
   } else if (asks.length && input.permission_mode === 'bypassPermissions') {
-    log('allow', 'bypass-not-asked');
+    log('allow', passed('bypass-not-asked'));
     console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` }));
   } else if (asks.length) {
     log('ask', rules[0]);
@@ -1789,7 +1795,7 @@ function main(input) {
   } else if (warnings.length) {
     log('allow', 'auto-warned');
     console.log(JSON.stringify({ systemMessage: `${warnings.join('\n')} (secret-scan = auto: not asked)` }));
-  } else log('allow', again ? 'clean-again' : 'clean');
+  } else log('allow', passed(off ? 'off' : again ? 'clean-again' : 'clean'));
 }
 
 const OUT_OF_TIME = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
@@ -1819,7 +1825,7 @@ function scanAgain(input, first, log) {
   } catch (err) {
     const late = err instanceof OutOfTime;
     if (!mayDeny(input)) {
-      log('allow', late ? 'timeout' : 'error');
+      log('allow', passed(late ? 'timeout' : 'error'));
       console.log(JSON.stringify({ systemMessage: letThrough(err) }));
       return;
     }
