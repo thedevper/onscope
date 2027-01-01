@@ -200,7 +200,8 @@ test('the end of a test waits for a runner that has ended and is not collected y
   writeFileSync(file(s), JSON.stringify({ version: 1, entries: [{}] }));
   const runner = join(s.home, 'start-gate.mjs');
   writeFileSync(runner, `import { readFileSync } from 'node:fs';
-setInterval(() => { try { if (!JSON.parse(readFileSync(${JSON.stringify(file(s))}, 'utf8')).entries.length) process.exit(); } catch {} }, 20);`);
+setInterval(() => { try { if (!JSON.parse(readFileSync(${JSON.stringify(file(s))}, 'utf8')).entries.length) process.exit(); } catch {} }, 20);
+setTimeout(process.exit, 300_000); // not for ever, were this file killed (#1490)`);
   const { pid, parent } = await uncollected([process.execPath, runner, 'run'], { env: { CLAUDE_CONFIG_DIR: s.cfg }, until: `!JSON.parse(fs.readFileSync(${JSON.stringify(file(s))}, 'utf8')).entries.length`, holdMs: 1500 });
   t.after(() => endChild(parent));
   await endQueue(s);

@@ -131,7 +131,7 @@ test('a map file saves while other processes read it over and over', async () =>
   const dir = tempDir();
   const file = join(dir, 'thread.md');
   writeText(file, 'n 0');
-  const loop = `const { readFileSync } = require('node:fs'); process.stdout.write('up'); for (;;) readFileSync(process.argv[1], 'utf8');`;
+  const loop = `const { readFileSync } = require('node:fs'); process.stdout.write('up'); for (const end = Date.now() + 300_000; Date.now() < end;) readFileSync(process.argv[1], 'utf8');`;
   const readers = [1, 2].map(() => spawn(process.execPath, ['-e', loop, file], { stdio: ['ignore', 'pipe', 'inherit'] }));
   try {
     await Promise.all(readers.map((r) => once(r.stdout, 'data')));

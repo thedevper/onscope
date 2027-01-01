@@ -9,7 +9,7 @@ export async function uncollected(argv, { env = {}, until = 'true', holdMs }) {
   const code = `const fs = require('fs'), nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const k = require('child_process').spawn(${JSON.stringify(argv[0])}, ${JSON.stringify(argv.slice(1))}, { env: ${JSON.stringify(env)}, stdio: 'ignore' });
 fs.writeSync(1, k.pid + '\\n');
-for (;;) { try { if (${until}) break; } catch {} nap(20); }
+for (const end = Date.now() + 300_000; Date.now() < end;) { try { if (${until}) break; } catch {} nap(20); }
 nap(${holdMs});`;
   const parent = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'inherit'] });
   const [pid] = await once(parent.stdout, 'data');

@@ -38,7 +38,7 @@ test('a write goes through while other processes read the file over and over', a
   const dir = tempDir();
   const file = join(dir, 'settings.json');
   writeJsonAtomic(file, { n: 0 });
-  const loop = `const { readFileSync } = require('node:fs'); process.stdout.write('up'); for (;;) JSON.parse(readFileSync(process.argv[1], 'utf8'));`;
+  const loop = `const { readFileSync } = require('node:fs'); process.stdout.write('up'); for (const end = Date.now() + 300_000; Date.now() < end;) JSON.parse(readFileSync(process.argv[1], 'utf8'));`;
   const readers = [1, 2].map(() => spawn(process.execPath, ['-e', loop, file], { stdio: ['ignore', 'pipe', 'pipe'] }));
   const errors = [];
   for (const r of readers) r.stderr.on('data', (c) => errors.push(String(c)));

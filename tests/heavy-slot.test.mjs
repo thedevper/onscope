@@ -456,8 +456,10 @@ test('AC13.9 a check that waits under two bad values says each once, not at ever
 
 // In the command line of each process of a pool, and of no other process on the machine.
 const POOL_MARK = `pool-of-${process.pid}-${Date.now()}`;
+// A stand-in that idles, and ends by itself `ms` on: a run that is killed hard runs no cleanup (#1490).
+const idle = (ms = 300_000) => `setTimeout(() => {}, ${ms})`;
 // A command that starts three children, prints their pids, then does `then`. `kid` is what each child runs.
-const POOL = (then, kid = 'setInterval(() => {}, 1000)') => `const { spawn } = require('child_process');
+const POOL = (then, kid = idle()) => `const { spawn } = require('child_process');
 const kids = [1, 2, 3].map(() => spawn(process.execPath, ['-e', ${JSON.stringify(kid)} + ';console.log(1) // ${POOL_MARK}'], { stdio: ['ignore', 'pipe', 'ignore'] }));
 Promise.all(kids.map((k) => new Promise((r) => k.stdout.once('data', r)))).then(() => {
   console.log('pool ' + [process.pid, ...kids.map((k) => k.pid)].join(' ') + ' .');
@@ -488,7 +490,7 @@ function survivors(out) {
 }
 
 test('AC13.8 a survivor is a process that runs the pool\'s code: not one that has ended and is not collected yet, nor another with its pid (#1473)', async (t) => {
-  const pool = [process.execPath, '-e', `setInterval(() => {}, 1000); // ${POOL_MARK}`];
+  const pool = [process.execPath, '-e', `${idle()}; // ${POOL_MARK}`];
   const live = spawn(pool[0], pool.slice(1), { stdio: 'ignore' });
   t.after(() => endChild(live));
   const { pid, parent } = await uncollected([process.execPath, '-e', `// ${POOL_MARK}`], { holdMs: 60_000 });
@@ -498,9 +500,20 @@ test('AC13.8 a survivor is a process that runs the pool\'s code: not one that ha
   assert.deepEqual(running([live.pid, pid, process.pid]), [live.pid]);
 });
 
+test('#1490 stand-ins whose parent is killed hard end by themselves at their bound', async (t) => {
+  const parent = spawn(process.execPath, ['-e', POOL(`${idle(3000)};`, idle(3000))], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let out = '';
+  parent.stdout.on('data', (d) => (out += d));
+  t.after(() => running(poolOf(out)).forEach((p) => process.kill(p, 'SIGKILL')));
+  await until(() => poolOf(out).length, 'the pool runs');
+  await endChild(parent);
+  assert.equal(survivors(out).length, 3, 'the stand-ins outlive their parent');
+  await until(() => !survivors(out).length, 'they end by themselves', 10_000);
+});
+
 test('AC13.8 a caller whose spawnSync times out over `run` leaves no worker pool alive', (t) => {
   const m = machine(t);
-  const r = spawnSync(process.execPath, [LIB, 'run', '--', process.execPath, '-e', POOL('setInterval(() => {}, 1000);')], { env: m.env, encoding: 'utf8', timeout: 4000 });
+  const r = spawnSync(process.execPath, [LIB, 'run', '--', process.execPath, '-e', POOL(`${idle()};`)], { env: m.env, encoding: 'utf8', timeout: 4000 });
   assert.equal(r.error?.code, 'ETIMEDOUT');
   t.after(() => running(poolOf(r.stdout)).forEach((p) => process.kill(p, 'SIGKILL')));
   assert.deepEqual(survivors(r.stdout), []);
@@ -519,7 +532,7 @@ test('AC13.8 `run` ends what its command left running when the command exits, an
 test('AC13.8 a SIGINT, SIGTERM, SIGHUP or SIGQUIT to `run` ends the whole pool', async (t) => {
   const m = machine(t);
   for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1], ['SIGQUIT', 3]]) {
-    const r = runPool(t, m, ['--', process.execPath, '-e', POOL('setInterval(() => {}, 1000);')]);
+    const r = runPool(t, m, ['--', process.execPath, '-e', POOL(`${idle()};`)]);
     await until(() => poolOf(r.out).length, 'the pool runs');
     r.kill(sig);
     assert.equal(await r.done, 128 + n, `${sig}: ${r.out}`);
@@ -528,7 +541,7 @@ test('AC13.8 a SIGINT, SIGTERM, SIGHUP or SIGQUIT to `run` ends the whole pool',
 });
 
 // Ends that no handler sees, and what ignores SIGTERM. Each waits out the grace or a kill, so they run at the same time.
-const IDLE = 'setInterval(() => {}, 1000)';
+const IDLE = idle();
 const DEAF = `process.on('SIGTERM', () => {}); ${IDLE}`;
 // The command's trap is set before the pool line: a SIGTERM that lands first ends it with 143, not 137 (#1361).
 const DEAF_POOL = `process.on('SIGTERM', () => {});\n${POOL(`${IDLE};`, DEAF)}`;

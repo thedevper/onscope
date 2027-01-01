@@ -39,7 +39,7 @@ appendFileSync(${JSON.stringify(join(home, 'ran'))}, JSON.stringify(args) + '\\n
 const { status } = spawnSync(process.execPath, ['--test', '--test-reporter=spec', ...args], { stdio: 'inherit' });
 if (existsSync(${JSON.stringify(join(home, 'hold'))})) { // every test passed, then it is stopped and still says 0
   process.on('SIGTERM', () => process.exit(0));
-  setInterval(() => {}, 1000);
+  setTimeout(() => {}, 300_000); // not for ever: a run of this file that is killed hard leaves it behind (#1490)
   writeFileSync(${JSON.stringify(join(home, 'held'))}, '');
 } else process.exit(status ?? 1);
 `);
