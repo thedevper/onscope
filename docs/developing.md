@@ -20,7 +20,7 @@ Rules for whoever changes onscope itself. They are not loaded in a user's sessio
 ## Rule caps and review dates
 
 - Every rule in `rules/`: no incident on record, review 2027-03-19, unless its line names its own incident (#N) or review date. The date stands here, not in the rules files, which every session is sent; `scripts/budget-check.mjs` reads it from this line. A rule that has an incident ends with `(#<issue>, review YYYY-MM-DD)`.
-- `scripts/budget-check.mjs` warns when a file is over its cap (`rules/rules.md` 5,500 chars, `rules/master.md` 6,000, `agents/review-lens.md` 15,000, `skills/review/SKILL.md` 12,000) and when a rule's review date has passed.
+- `scripts/budget-check.mjs` warns when a file is over its cap (`rules/rules.md` 5,500 chars, `rules/master.md` 6,000, `agents/review-lens.md` 15,000, `skills/review/SKILL.md` 12,000, `skills/master/SKILL.md` 15,000 with its frontmatter) and when a rule's review date has passed. Over the caps of `rules/rules.md`, `rules/master.md` and the two skills `npm test` fails too (`tests/budget-check.test.mjs`).
 - Every `SKILL.md` stays under 19,000 characters with its paths filled in (`tests/skill-size.test.mjs`): Claude Code keeps only a skill's first 20,000 after a compaction (#1275). Move detail to the skill's `references/`, and never put an essential section last.
 - Over a cap, a new rule removes or shortens an older one in the same PR. Raising a cap needs the owner's yes and its own review date.
 - On a review date, a rule is kept (new date), tuned or deleted by rule 7. A rule about approvals, push, merge, deploy, delete or secrets is never removed by the sunset alone.

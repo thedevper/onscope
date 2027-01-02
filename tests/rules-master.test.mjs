@@ -89,10 +89,12 @@ test('the master goes by the project\'s rule, else reads the deploy triggers, be
   const line = skill.split('\n').find((l) => l.startsWith('- **Does a merge deploy:**'));
   assert.ok(line, 'the master skill has a Does a merge deploy line');
   assert.match(line, /the project's rule says \(`--rule <repo>`\)\. Only when there is no fresh one, read the repo's deploy triggers/);
-  assert.match(line, /record with `--rule-set` whether a merge deploys/);
-  assert.match(skill, /run `<worker command> --go <worker> <reviewed head>`, which goes by the rule/);
+  const more = readFileSync(join(ROOT, 'skills', 'master', 'references', 'review.md'), 'utf8');
+  assert.match(more, /record with `--rule-set` whether a merge deploys/);
+  assert.match(more, /`<worker command> --go <worker> <reviewed head>`, which goes by the rule/);
+  assert.match(line, /An unknown deploy path gets no go until a read settles it/);
   assert.match(line, /no read, no claim/);
-  assert.match(line, /says plainly that merging deploys to live/);
+  assert.match(more, /says plainly that merging deploys to live/);
 });
 
 // #545: the master chat moved too fast to read: a reply to each watch re-arm and each routine worker message, and the

@@ -71,9 +71,9 @@ const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/
 row('B2', 'rules page', '≤ 5,500 chars', String(rulesChars), rulesChars <= 5500);
 
 // B8: per-file caps of the text every session or review reads (docs/developing.md, Rule caps and review dates).
-const FILE_CAPS = { 'rules/rules.md': 5500, 'rules/master.md': 6000, 'agents/review-lens.md': 15000, 'skills/review/SKILL.md': 12000 }; // the brief template's cap lives in tests/brief.test.mjs
+const FILE_CAPS = { 'rules/rules.md': 5500, 'rules/master.md': 6000, 'agents/review-lens.md': 15000, 'skills/review/SKILL.md': 12000, 'skills/master/SKILL.md': 15000 }; // the brief template's cap lives in tests/brief.test.mjs
 const overCap = Object.entries(FILE_CAPS).filter(([f, cap]) => existsSync(join(root, f)) && chars(read(f)) > cap).map(([f]) => `${f} ${chars(read(f))}`);
-row('B8', 'file caps (rules, master, lens, review)', '5.5k / 6k / 15k / 12k', overCap.length ? overCap.join(', ') : 'all within', overCap.length === 0);
+row('B8', 'file caps (rules, master, lens, review, master skill)', '5.5k / 6k / 15k / 12k / 15k', overCap.length ? overCap.join(', ') : 'all within', overCap.length === 0);
 
 // B9: docs/developing.md carries the one review date of the rules files, in its line "- Every rule in `rules/`: … review YYYY-MM-DD …"
 // (not the files themselves: every session is sent those). A rule line with its own `review YYYY-MM-DD` uses that.

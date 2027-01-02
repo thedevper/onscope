@@ -34,11 +34,14 @@ const masterImports = (file, text) => [...text.matchAll(SPEC)].map((m) => target
 // comment naming the folder does not.
 const BUILT = /(['"`])skills\1\s*,\s*(['"`])master\2|(['"`])[^'"`\n]*skills\/master\/[^'"`\n]*\3/;
 
+// budget-check.mjs names the master skill's text to count its characters: that one string, in that one file, runs nothing.
+const CAPS_ONLY = (f, text) => (f === 'scripts/budget-check.mjs' ? text.replaceAll("'skills/master/SKILL.md'", "''") : text);
+
 test('no file outside the master imports a master file', () => {
   const all = files();
   assert.ok(all.includes('scripts/session-start.mjs') && all.includes('skills/master/scripts/registry.mjs'), 'the walk reaches the plugin files');
   const core = all.filter((f) => !isMaster(f) && !ALLOWED(f)).map((f) => [f, readFileSync(join(ROOT, f), 'utf8')]);
-  assert.deepEqual(core.filter(([, text]) => BUILT.test(text)).map(([f]) => f), [], 'a core file names a master script by path');
+  assert.deepEqual(core.filter(([f, text]) => BUILT.test(CAPS_ONLY(f, text))).map(([f]) => f), [], 'a core file names a master script by path');
   const found = core.flatMap(([f, text]) => masterImports(f, text).map((t) => `${f} -> ${t}`));
   assert.deepEqual(found.filter((e) => !UNTIL_SPLIT.includes(e)), []);
   assert.deepEqual(UNTIL_SPLIT.filter((e) => !found.includes(e)), [], 'an allowed import that is gone leaves the list');

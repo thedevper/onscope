@@ -247,7 +247,7 @@ test('--go says whether the merge deploys: no, the owner\'s allowed merge questi
   assert.match(second.stderr, new RegExp(`no go: ${qid} is open again for refund since .*that yes was for an earlier ask`));
   // --pending lists it under the worker, so the worker finds its id there as its brief says.
   assert.match(run(s, ['--pending']).stdout, new RegExp(`^refund ${qid} question \\[อนุมัติ\\] merge PR #12`, 'm'));
-  // A wrong call names the --go form with --deploys (rules/master.md, SKILL and the usage give the same).
+  // A wrong call names the --go form with --deploys (as the usage does; references/review.md gives `--deploys <approval id>|full-control|ship`).
   assert.match(run(s, ['stray']).stderr, /--go <worker> <reviewed head> --deploys no\|<id>\|full-control/);
   rec({ id: 'a-66666666' });
   const ok = run(s, ['--go', 'refund', head, '--deploys', 'a-66666666']);

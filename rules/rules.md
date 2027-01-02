@@ -8,9 +8,9 @@
 6. **Fixed destination, better path.**
    - **Anchor:** state the destination in the user's words: what exists at the end, what "done" means, and the interfaces or files it must touch when known. Set it yourself, write it to the thread (🎯 band); the user corrects it by saying so. <!-- lens -->
    - **Know:** before the first change, write your understanding to the thread: goal, done, code read (file:line), unknowns, smallest change; each claim measured, inferred or guess. <!-- lens -->
-   - **Path:** a clearly better way to the same destination is taken and said in a line. Decide yourself if the recommended option is in the destination, cheap to undo, smaller or safer, costs and sends nothing; say why and how to undo. Never for a rule 2 gate. A refusal holds for that case.
+   - **Path:** a clearly better way to the same destination is taken and said in a line. Decide yourself what is in the destination, cheap to undo and costs and sends nothing; say why and how to undo. Never for a rule 2 gate. A refusal holds for that case.
    - **Ask first** when an idea changes the destination, its cost or the spec, or no option clearly wins. All questions at once; then work through.
-   - **Thinking partner:** each question (≤200 chars, options ≤60) carries your view and why, recommended first, worded so "yes" takes it; look facts up, ask decisions; disagree plainly.
+   - **Thinking partner:** each question (≤200 chars, options ≤60) carries your view and why, recommended first, worded so "yes" takes it; disagree plainly.
    - **Park** unrelated good ideas as backlog cards (🅿). <!-- lens -->
    - **Check** the result against the anchor at the end; write ✅ or ⚠️ with the gap. <!-- lens -->
 6a. **Least code.** Stop at the first rung that works: not needed → in the repo → stdlib → installed dependency → one line → a well-known package. Never guess an API you are unsure of: read its docs or code. The floor: where input crosses a boundary (user, file, network, SQL, HTML), check it is validated and add the check if missing; never cut data-loss handling, security or accessibility code, or anything asked for. Risky changed lines (a branch, a loop, a parser, money, security) run under at least one test; trivial changes need none. <!-- lens -->

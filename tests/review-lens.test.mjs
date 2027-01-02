@@ -73,7 +73,8 @@ test('the review skill names its depths, the lens agent and the log script', () 
   assert.equal(field(fm, 'name'), 'review');
   assert.ok([...field(fm, 'description')].length <= 300);
   for (const d of ['| 0 ', '| 1 ', '| 2 ']) assert.ok(text.includes(d), `depth row ${d}`);
-  assert.match(text, /onscope:review-lens/);
+  assert.match(text, /At depth 1 or 2 and for every hand-over\*\* \(never in a worker's self-check\): read `\S+\/references\/reviewers\.md` before you start the lens/);
+  assert.match(read('skills/review/references/reviewers.md'), /onscope:review-lens/);
   assert.match(text, /skills\/review\/scripts\/log\.mjs/);
 });
 
@@ -129,7 +130,7 @@ test('the review skill reads code-review marks as hints and acts on CLAUDE.md Ni
 // The 2026-11-22 tune: "the day after its date" read 6 of 105 reviews, and `git log -1` on tune-notes.md gives the
 // file's newest commit (a later trim moves the window). The window starts at the commit that added the note's line.
 test('the self-tune window starts at the commit that added the newest note', () => {
-  const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
+  const step7 = read('skills/review/references/self-tune.md'); // moved there: read only when the newest note is before today
   assert.match(step7, /--since <that note's --until> --until <now, from date -Iseconds>/);
   assert.match(step7, /git log --reverse --format=%cI -S '- <note date>:' -- skills\/review\/references\/tune-notes\.md/);
   assert.doesNotMatch(step7, /git log -1 /);
@@ -172,7 +173,7 @@ test('reviews group findings by pattern, need file:line, cap nits, and the self-
   assert.match(lens, /no finding \(the `\(nit\)` lines above are the one exception\)/);
   assert.match(lens, /a finding you cannot place at one is dropped/);
   assert.match(lens, /At most five nits/);
-  const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
+  const step7 = read('skills/review/references/self-tune.md');
   assert.match(step7, /Tune once a day: when the summary's `checks` show any `missed`, `fixed` or `dismissed` finding/);
   assert.doesNotMatch(step7, /30 or more/);
 });
@@ -231,7 +232,7 @@ const lensText = () => read('agents/review-lens.md');
 const lensNames = () => [...(/## Lenses\n([\s\S]*?)\n## /.exec(lensText())?.[1] ?? '').matchAll(/^\d+\. \*\*([a-z-]+):?\*\*/gm)].map((m) => m[1]);
 
 test('every lens the review skill logs under is a lens in the agent', () => {
-  const listed = /a lens name \(([^)]*)\)/.exec(read('skills/review/SKILL.md'))?.[1] ?? '';
+  const listed = /a lens name \(([^)]*)\)/.exec(read('skills/review/references/log-fields.md'))?.[1] ?? '';
   const skillNames = [...listed.matchAll(/`([a-z-]+)`/g)].map((m) => m[1]);
   assert.ok(skillNames.length, 'the skill lists lens names');
   assert.deepEqual(lensNames(), skillNames);
@@ -314,7 +315,7 @@ test('every guard-input class is named in the prose, and the lens and the master
   const lens = lensText().split('\n').find((l) => l.startsWith('5. **guards**')) ?? '';
   assert.match(lens, /every sample of every class there that fits what it reads/);
   assert.match(lens, /one `guards <class> <run>\/<listed>` count per fitting class/);
-  assert.match(read('skills/review/SKILL.md'), /names it `unchecked`, or a fitting class of `guard-inputs\.md` has no `guards <class>` count, as `\$\{CLAUDE_PLUGIN_ROOT\}\/skills\/review\/references\/guard-runs\.md`/);
+  assert.match(read('skills/review/references/reviewers.md'), /names it `unchecked`, or a fitting class of `guard-inputs\.md` has no `guards <class>` count, as `<plugin root>\/skills\/review\/references\/guard-runs\.md`/);
   assert.match(read('skills/review/references/guard-runs.md'), /names a class `unchecked`, a fitting class of `guard-inputs\.md` has no `guards <class>` count, or a merge/);
   assert.match(read('skills/review/references/guard-runs.md'), /a fitting class of `guard-inputs\.md` with no `guards <class>` count, or `unchecked` with no reason, is a finding and you run that class yourself; `not reachable: <why>` is an entry, no finding \(#1103\)/);
   assert.match(prose, /a class in a fitting section that the guard cannot reach is one entry `guards <class> not reachable: <why>`, no finding/);
@@ -331,7 +332,7 @@ test('the review skill carries the samples-are-data rule for the master and the 
 // PR and keeps an edit only when it removes code; the altitude rule lives in a reference the skill points to.
 test('simplify runs only in a master depth-2 review and keeps only edits that remove code; altitude is a reference', () => {
   const skill = read('skills/review/SKILL.md');
-  assert.match(skill, /\(1\) `simplify` \(depth 2 only\) and only in a master's review of a worker's PR[^;]*; its edits stay only when they remove code;/);
+  assert.match(read('skills/review/references/reviewers.md'), /\(1\) `simplify` \(depth 2 only\) and only in a master's review of a worker's PR[^;]*; its edits stay only when they remove code;/);
   assert.match(skill, /references\/altitude\.md/);
   assert.match(read('skills/review/references/altitude.md'), /stays only when it removes code; else undo it/);
   assert.match(lensText().split('\n').find((l) => l.startsWith('7. **bugs-on-the-way:**')) ?? '', /Dead code the diff leaves \(grep each symbol it stops calling\)/);

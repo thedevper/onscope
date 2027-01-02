@@ -236,6 +236,12 @@ const approvedLine = (name) => `node ${WORKER_SH} --approved ${name}`;
 const PENDING_LINE = `node ${WORKER_SH} --pending`;
 // #1130: the handoff note command whole, so --fresh finds it from the worker's own session (map.mjs writes `nosession`
 // without --session). brief.md's {{handoff}}, with the shell's session id; --fresh's refusal, with the session's own.
+// A brief's first read of the thread: with its domain, since --handoff refuses a bare name that stands in two.
+const handoffViewCmd = (domain, thread) => {
+  const name = String(thread ?? '').replace(/^thread:/, '');
+  // A name that has its domain already stays as it is; with no domain known, the bare form.
+  return `node ${WORKER_SH} --handoff ${name.includes('/') ? name : /^[\w.-]+$/.test(domain ?? '') ? `${domain}/${name}` : thread}`;
+};
 const handoffLine = (domain, thread, sid = '"${CLAUDE_CODE_SESSION_ID}"', next = true) => `node ${MAP_SH} thread ${/^[\w.-]+$/.test(domain ?? '') ? domain : '<domain>'} ${/^[\w.-]+$/.test(String(thread ?? '').replace(/^thread:/, '')) ? String(thread).replace(/^thread:/, '') : '<thread>'} --session ${sid}${next ? ' --next "…"' : ''} --note "handoff: …"`;
 // brief.md's {{restart}}: a background worker asks for a fresh restart; an adopted one, the owner's own open session that
 // --fresh never restarts, carries on (#1136).
@@ -545,11 +551,12 @@ if (o.checks) {
 // #1214: --handoff <thread> prints what a worker needs of its thread at a start and no more: the head (front matter,
 // destination) and each section before Notes, a long one cut to its newest lines, then the latest handoff note and the
 // notes after it (with no handoff note, the newest notes). A thread file grows with every note (the largest measured:
-// 78.5 KB, about 20k tokens); each part of this view has a ceiling, so a thread's usual four sections and any number of notes come to about 19,000
-// characters at most (tests/cost-context-watch.test.mjs pins a 150 KB thread under 16 KB).
+// 217 KB); each part of this view has a ceiling: Next 6,000 characters, any other section 1,500, the head and each of the
+// at most five notes shown 3,000 (tests/cost-context-watch.test.mjs pins a 150 KB thread under 16 KB).
 const HANDOFF_SECTION = 1500;
 const HANDOFF_NOTES = 3;
 const HANDOFF_NOTE = 3000;
+const HANDOFF_NEXT = 6000; // Next is shown whole up to here: a cut Next lost what the last session left to do
 // #1201: a thread's text before its Notes, the notes themselves and the name of the section that ends them, if one does. The
 // head ends at the first `## Notes` line. A heading (`## Notes` too) or an unindented bullet inside a note is that note's
 // text: a new note starts only at map.mjs's own `- <date> <time> <session>: `, and the notes end only at a section map.mjs
@@ -563,30 +570,75 @@ function splitNotes(text) {
   const end = [...rest.matchAll(/^## (?:Next|Decisions|Blockers|Done list|Parked)$/gm)].find((h) => !head.split('\n').includes(h[0]) && !NOTE_START.test(rest.slice(h.index)));
   return end ? [head, rest.slice(0, end.index), end[0]] : [head, rest];
 }
+// A note is as new as its own date, not its place: a real thread holds later notes above older ones, and `## Handoff <date>`
+// sections before and among them. Such a section counts as a note, but one of the same day as the note it stands in is that
+// note's: the note is then a handoff too, as new as the latest time in it. A section's time is the first in its heading.
+const HANDOFF_HEAD = /^## handoff (\d{4}-\d\d-\d\d)(?!\d)(?:.*?(?<![+\d:-])(\d\d:\d\d)(?![\d:]))?/gim;
+const headsOf = (n) => [...n.matchAll(HANDOFF_HEAD)];
+const isSection = (n) => /^## handoff \d{4}-\d\d-\d\d(?!\d)/i.test(n);
+const isHandoff = (n) => /^- \S+ \S+ [^\s:]+: handoff[: ]/.test(n) || headsOf(n).length > 0;
+const untimed = (n) => headsOf(n).some((m) => !m[2]);
+const noteAt = (n) => {
+  const own = /^- (\S+) (\d\d:\d\d) /.exec(n);
+  return [...(own ? [own] : []), ...headsOf(n)].map((m) => `${m[1]} ${m[2] ?? '00:00'}`).sort().at(-1) ?? '';
+};
+function notesByDate(rest, sections) {
+  const all = [...sections];
+  for (const note of rest.split(NOTE_START)) {
+    let [own, ...more] = note.trim().split(/\n(?=## handoff \d{4}-)/i);
+    for (const h of more) {
+      if (noteAt(h).slice(0, 10) === noteAt(own).slice(0, 10)) own += `\n${h}`;
+      else {
+        all.push(own.trim());
+        own = h;
+      }
+    }
+    all.push(own.trim());
+  }
+  return all.filter(Boolean).map((n) => [noteAt(n), n]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, n]) => n);
+}
 function handoffView(text, file = 'the thread file') {
   const cut = (s, max) => (s.length > max ? `${s.slice(0, max)}… (cut: ${s.length - max} more characters in ${file})` : s);
   const [head, rest, after] = splitNotes(text.replace(/\r\n?/g, '\n'));
-  const parts = head.split(/^(?=## )/m).map((p, i) => {
+  const all = head.split(/^(?=## )/m);
+  const parts = all.filter((p) => !isSection(p)).map((p, i) => {
     if (i === 0) return `${cut(p.trimEnd(), HANDOFF_NOTE)}\n\n`;
-    if (p.length <= HANDOFF_SECTION) return p;
+    const max = /^## Next$/m.test(p.split('\n', 1)[0]) ? HANDOFF_NEXT : HANDOFF_SECTION;
+    if (p.length <= max) return p;
     const lines = p.trimEnd().split('\n');
     const kept = [];
-    for (let n = 0; lines.length > 1 && n + lines.at(-1).length < HANDOFF_SECTION; n += kept[0].length) kept.unshift(lines.pop());
+    for (let n = 0; lines.length > 1 && n + lines.at(-1).length < max; n += kept[0].length) kept.unshift(lines.pop());
     // No whole line fits (a Next or Decisions line longer than the ceiling): the newest line, cut, never nothing.
-    if (!kept.length && lines.length > 1) kept.push(cut(lines.pop(), HANDOFF_SECTION));
+    if (!kept.length && lines.length > 1) kept.push(cut(lines.pop(), max));
     return `${lines[0]}\n${lines.length > 1 ? `(${lines.length - 1} earlier lines left out: grep ${file})\n` : ''}${kept.join('\n')}\n\n`;
   });
-  const notes = rest.split(NOTE_START).map((n) => n.trim()).filter(Boolean);
-  const last = notes.findLastIndex((n) => /^- \S+ \S+ [^\s:]+: handoff[: ]/.test(n));
-  const keep = last < 0 ? notes.slice(-HANDOFF_NOTES) : [notes[last], ...notes.slice(last + 1).slice(1 - HANDOFF_NOTES)];
+  const notes = notesByDate(rest, all.filter(isSection));
+  const last = notes.findLastIndex(isHandoff);
+  // A section with no time may be newer than the newest handoff of its own day: nothing says which, so both are shown.
+  const unsure = last < 0 ? [] : notes.slice(0, last).filter((n) => untimed(n) && noteAt(n).slice(0, 10) === noteAt(notes[last]).slice(0, 10)).slice(-2);
+  const keep = last < 0 ? notes.slice(-HANDOFF_NOTES) : [...unsure, notes[last], ...notes.slice(last + 1).slice(1 - HANDOFF_NOTES)];
   const left = notes.length - keep.length;
   return `${parts.join('')}## Notes\n${left ? `(${left} other notes left out: grep ${file})\n` : ''}${keep.map((n) => cut(n, HANDOFF_NOTE)).join('\n')}\n${after ? `(from "${after}" on left out: grep ${file})\n` : ''}`;
 }
 if (o.handoff !== undefined) {
-  alone('handoff', '--handoff takes only the thread (thread:<name>)');
-  const file = threadFileOf(o.handoff.trim());
-  if (!file) fail(`no thread ${o.handoff.trim().slice(0, 80)} in a domain here: give it as thread:<name>`);
-  process.stdout.write(handoffView(readText(file), file));
+  alone('handoff', '--handoff takes only the thread (thread:<name> or <domain>/<name>)');
+  // A bare name that stands in two domains is refused, never picked: the reader would act on the other thread's Next.
+  const asked = o.handoff.trim().slice(0, 80);
+  const [, domain, name] = /^(?:([^/:]+)\/)?(?:thread:)?([^/:]+)$/.exec(o.handoff.trim()) ?? [];
+  const found = [];
+  for (const d of quiet(() => checkName(name), '') ? quiet(() => listDomains(), []) : []) {
+    const file = join(domainDir(d), 'threads', `${name}.md`);
+    if ((domain !== undefined && d !== domain) || !existsSync(file)) continue;
+    try {
+      const text = readFileSync(file, 'utf8');
+      if (frontmatter(text).id === `thread:${name}`) found.push({ d, file, text }); // another id: not this thread, as threadFileOf has it
+    } catch (e) {
+      fail(`thread ${asked} could not be read (${e.message}): nothing of it is shown`);
+    }
+  }
+  if (found.length > 1) fail(`thread ${asked} stands in ${found.length} domains: run --handoff ${found.map((x) => `${x.d}/${name}`).join(' or --handoff ')}`);
+  if (!found.length) fail(`no thread ${asked} in ${domain === undefined ? 'a domain here' : `domain ${domain}`}: give it as thread:<name> or <domain>/<name>`);
+  process.stdout.write(handoffView(found[0].text, found[0].file));
   process.exit(0);
 }
 // #964: --context <session> prints the session's context now (cost.mjs contextOf), for the brief's "Keep your context
@@ -3733,7 +3785,7 @@ try {
       const branch = field(/Work on branch (?!your )(\S+?)[,.]?(?=\s|$)/); // a dot inside it is the branch's own (#1201)
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, ...briefMaster(w.master), inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${w.thread}`, workerRules: WORKER_RULES, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, newer: newerOrders(w.name), skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        name: w.name, ...briefMaster(w.master), inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, workerRules: WORKER_RULES, heavySlot: HEAVY_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, newer: newerOrders(w.name), skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         ship: shipLine(wordsOf(ready(), seenAt(w)).map((s) => s.x)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
@@ -3743,6 +3795,7 @@ try {
       fill.rootCause = rootCauseLine(branch ?? w.branch);
       fill.git = gitLine(fill.branch);
       fill.handoff = handoffLine(fill.domain, w.thread);
+      fill.handoffView = handoffViewCmd(fill.domain, w.thread);
       fill.restart = restartLine(w.kind);
       if (w.toolsOff) fill.off = toolsLine(w.name);
       // The list its session started with (its ask rules are read at a start), never a newer one: these words with no rule
@@ -4377,7 +4430,7 @@ function briefFor(where, kind, refuse = fail) {
   } catch (err) {
     refuse(err.message);
   }
-  const fill = { name: o.name, ...briefMaster(o.master), inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: `node ${WORKER_SH} --handoff ${o.thread}`, workerRules: WORKER_RULES, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
+  const fill = { name: o.name, ...briefMaster(o.master), inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, checks: CHECKS_LINE, context: CONTEXT_LINE, handoffView: handoffViewCmd(o.domain, o.thread), workerRules: WORKER_RULES, heavySlot: HEAVY_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.onBranch ?? o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), git: gitLine(o.branch), where, handoff: handoffLine(o.domain, o.thread), restart: restartLine(kind), ship: shipLine(ship) };
   fill.rootCause = rootCauseLine(fill.branch);
   // Only a background start has the ask rules behind these words (WORKER_SETTINGS); an adopted session is the owner's own.
   fill.asks = kind === 'adopted' ? '' : askLine(startForms());

@@ -93,6 +93,12 @@ test('B8 warns on a file over its cap and stays quiet under it', () => {
   writeFileSync(join(repo, 'rules', 'master.md'), 'x'.repeat(6000));
   res = run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } });
   assert.match(res.stdout, /^B8 .*all within +✅/m);
+  // The master skill has a cap of its own, and the real texts a master loads are under theirs.
+  mkdirSync(join(repo, 'skills', 'master'), { recursive: true });
+  writeFileSync(join(repo, 'skills', 'master', 'SKILL.md'), 'x'.repeat(15001));
+  res = run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } });
+  assert.match(res.stdout, /^B8 .*skills\/master\/SKILL\.md 15001 +⚠️/m);
+  assert.match(run('scripts/budget-check.mjs', { args: [ROOT], env: { HOME: tempDir() } }).stdout, /^B8 (?!.*(?:rules\/|skills\/))/m);
 });
 
 // A fake claude for B1: logs each call (cwd, whether it was empty, args) and prints usage JSON that

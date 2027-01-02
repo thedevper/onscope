@@ -80,8 +80,8 @@ test('the brief makes the go line every worker\'s merge yes and gives the unansw
   assert.match(broker, /const unanswered = \(secs, asks\) => `\$\{asks \? `push auto asks: \$\{asks\}\. ` : ''\}No answer from the owner within \$\{secs\} s, so this call did not run\. Do not run it again unasked: ask the master in your thread/);
   assert.match(brief, /denied with `No answer from the owner within … s` ran nothing: never report it as done and never run it again unasked; ask the master in your thread/);
   assert.doesNotMatch(brief, /No approval within|again\? Its request expired/);
-  assert.match(skill, /The go line is the merge yes for every worker alike/);
-  assert.match(skill, /the owner's own merge order typed here within the hour/);
+  assert.match(skill, /only on your go line, the merge yes for every worker alike: no `\[อนุมัติ\]`/);
+  assert.match(readFileSync(join(ROOT, 'skills', 'master', 'references', 'review.md'), 'utf8'), /the owner's own merge order typed here within the hour/);
 });
 
 // #434: a product repo's owner rule said "merge commit through GitHub", and the go line sent onscope's rebase, squash
@@ -91,15 +91,17 @@ test('the brief and the go line merge by the target repo\'s own rule, and the br
   const brief = readBrief();
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   assert.match(brief, /Merge by the target repo's own merge rule \(the owner's CLAUDE\.md, a map fact on the repo, or the repo's own docs/);
-  for (const text of [brief, skill]) assert.match(text, /onscope's squash-and-fast-forward.* only for onscope itself or a repo with no merge rule of its own/);
+  const goRef = readFileSync(join(ROOT, 'skills', 'master', 'references', 'review.md'), 'utf8'); // the go in full, read at the first done report and before a go line
+  assert.match(skill, /\*\*Read `references\/review\.md` when the first done report arrives,\*\* before its review, and again before a go line/);
+  for (const text of [brief, goRef]) assert.match(text, /onscope's squash-and-fast-forward.* only for onscope itself or a repo with no merge rule of its own/);
   assert.match(brief, /\*\*Who merges and how:\*\* When the master's go line comes, you run the merge it names yourself, at once: that line is your permission to push <your branch> to the default branch/);
   assert.match(brief, /or push to the default branch on your own \(the push a master go line names is the one exception\)/);
   // #1278: --send fills the ready line's rule (#1128) and sends it, only once the go is recorded.
-  assert.match(skill, /with `--send "<merge rule>"`: once the go is recorded it sends the go line/);
+  assert.match(goRef, /with `--send "<merge rule>"`: once the go is recorded it sends the go line/);
   assert.match(brief, /never `gh pr merge`, `gh api …\/merge` or GitHub's merge button\) only for onscope itself/);
   assert.match(brief, /A destination that says "PR, not merged" stops at the PR, and nobody merges it until the owner says merge/);
   assert.match(brief, /Where it deploys, the merge is production: merge only on a go line that cites the owner's recorded yes or `FULL CONTROL <project>`/);
-  assert.match(skill, /The go line names the rule it merges by: the target repo's own merge rule/);
+  assert.match(goRef, /The go line names the rule it merges by: the target repo's own merge rule/);
   assert.match(skill, /it stays unmerged until the owner says merge/);
   assert.doesNotMatch(skill, /you merge it, by that repo's rule/);
   assert.doesNotMatch(brief, /\*\*One merge rule for every worker:\*\*/);
@@ -122,9 +124,12 @@ test('the brief names the role skill to load first from the repo and the files t
   assert.match(line, /before your first edit/);
   assert.match(line, /separate `qa:qa` worker the master starts before its review; never run it on your own change/);
   assert.match(line, /Name each skill you invoked, or why none applied, in your report/);
-  assert.match(skill, /pick `--role` by the files the task owns as well as by the repo, by the list in the brief's "Skills to load first" line/);
-  assert.match(skill, /for any PR whose behaviour a user or client can exercise .* start a `--role qa` worker/);
-  assert.match(skill, /the files the task owns pick the surface \(`web`, `backend`, `app`, `cli`\)/);
+  const starts = readFileSync(join(ROOT, 'skills', 'master', 'references', 'start-workers.md'), 'utf8');
+  assert.match(skill, /pick `--role` by the files the task owns as well as by the repo\..*read `references\/start-workers\.md` when such a PR opens/);
+  assert.match(starts, /pick `--role` by the files the task owns as well as by the repo, by the list in the brief's "Skills to load first" line/);
+  assert.match(skill, /For any PR whose behaviour a user or client can exercise, start a `--role qa` worker beside it before your review/);
+  assert.match(starts, /for any PR whose behaviour a user or client can exercise .* start a `--role qa` worker/);
+  assert.match(starts, /the files the task owns pick the surface \(`web`, `backend`, `app`, `cli`\)/);
 });
 
 // #481: a worker tells a check waiting for a heavy-check slot from a hung one by the line it prints; the brief's default
@@ -183,7 +188,7 @@ test('the brief raises a deploying merge in the pane, pushes as it goes behind a
   assert.match(brief, /where a merge deploys or you cannot tell, say so in your report and, once the PR is open, raise `\[อนุมัติ\] merge PR #<n> into <default> \(deploys to live\) \[merge \| not yet\]`/);
   // #1138, #1135: the brief names what --go reads as the merge yes, and how a later window is named.
   assert.match(brief, /the first choice is `merge`, alone or with only plain words after it .*; any other wording \(`merge and deploy`, `merge when I confirm`, `not yet`\) is no yes and asks the owner again, so offer `merge` first; for a later window, name its end in the question as `until YYYY-MM-DD HH:MM` or a range `HH:MM-HH:MM`/);
-  assert.match(skill, /--go <worker> <reviewed head>`, which goes by the rule, or says none is fresh.* Add `--deploys <approval id>\|full-control\|ship` only for a yes the rule does not name/);
+  assert.match(readFileSync(join(ROOT, 'skills', 'master', 'references', 'review.md'), 'utf8'), /--go <worker> <reviewed head>`, which goes by the rule, or says none is fresh.* Add `--deploys <approval id>\|full-control\|ship` only for a yes the rule does not name/);
   assert.match(skill, /An unknown deploy path gets no go until a read settles it/);
   assert.match(brief, /\*\*Push as you go \(#831\):\*\* commit on <your branch> in steps and push it after each commit; at the first push open the PR as a draft \(`gh pr create --draft`, through the gh rule above\)/);
   assert.match(brief, /In a repo that is not the owner's own .* that first push and the draft are sending to other people: raise them as an `\[อนุมัติ\]`/);
@@ -224,8 +229,9 @@ test('a worker runs only the review self-check and the master review is the one 
   const line = brief.split('\n').find((l) => l.startsWith('- When the destination is met:')) ?? '';
   assert.match(line, /the review skill's worker self-check .*`security-review` only when the diff touches its security list; no lens, `simplify`, `code-review` or Gemini/);
   assert.match(review, /\*\*A worker's own review\*\* .*no lens, `simplify`, `code-review` or Gemini, .* A session with no master runs the rows in full\./);
-  assert.match(review, /read its `Runs:` and `Samples:` lines instead of running them again\. Re-run one yourself only when a merge decision rests on it or the line is missing/);
-  assert.match(review, /\(1\) `simplify` \(depth 2 only\)/);
+  const reviewers = readFileSync(join(ROOT, 'skills', 'review', 'references', 'reviewers.md'), 'utf8');
+  assert.match(reviewers, /read its `Runs:` and `Samples:` lines instead of running them again\. Re-run one yourself only when a merge decision rests on it or the line is missing/);
+  assert.match(reviewers, /\(1\) `simplify` \(depth 2 only\)/);
   assert.match(rules, /^11\. .*The `review` skill picks the depth/m); // rule 11 is one line since 2026-12-19: the worker/master split lives in the review skill (asserted above)
 });
 
@@ -286,7 +292,7 @@ test('a worker\'s own defect is fixed before ready, its PR says what was tried, 
   assert.match(step4, /"Rare", "documented in the PR" and "not verified" never lower it/);
   assert.doesNotMatch(step4, /too big for this task/);
   const bar = text('skills', 'master', 'SKILL.md').split('\n').find((l) => l.startsWith('- **Merge bar**')) ?? '';
-  assert.match(text('skills', 'master', 'SKILL.md'), /^- \*\*Before the go, on the PR head:\*\*[^\n]*; every result is in, and no line says `READ FAILED`/m);
+  assert.match(text('skills', 'master', 'references', 'review.md'), /^- \*\*Before the go, on the PR head:\*\*[^\n]*; every result is in, and no line says `READ FAILED`/m);
   const [back, rest] = bar.split('The rest holds none:');
   assert.match(back, /a true defect of its own whatever its level [^\n]*a text that states false behaviour to a user or caller, a test that stays green when the behaviour the PR claims is broken\)[^\n]*a reviewer's harm call alone holds no merge/);
   assert.match(rest ?? '', /^ a stale comment, a surviving mutant elsewhere, missing extra tests and wording go [^\n]*an older bug in code the change does not reach gets its own issue\.$/);

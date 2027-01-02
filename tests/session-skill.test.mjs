@@ -109,6 +109,13 @@ test("--session-master and a later session start print the session's own rules, 
   assert.ok(RULES.length <= 3500, `${RULES.length} characters: these words are for a session that also does its own work`);
 });
 
+test('a session, which never gets the master page, reads in its own rules how an approval is put to the owner', () => {
+  const rule = RULES.split('\n').find((l) => l.startsWith('5. '));
+  for (const words of ['what is asked in full enough to judge', 'a line marked `cut`: read the whole call first, and say what the cut part does', 'until when it waits', "Never send the owner to a worker's session"]) assert.ok(rule.includes(words), words);
+  // The one line left in the skill's Done for a worker with no merge to land.
+  assert.match(SKILL, /An unmerged worker is not ended unless abandoned or the owner asks/);
+});
+
 test('a session keeps the watch of its own workers running and tells the owner of requests and questions, not of reports only', () => {
   const rule = RULES.split('\n').find((l) => l.startsWith('4. '));
   assert.match(rule, /keep one `broker\.mjs --watch --once` running in the background/);

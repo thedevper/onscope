@@ -53,7 +53,19 @@ test('a fresh master records its new id, takes over the last master\'s workers a
   const line = ctx.split('\n').find((l) => l.startsWith('This master was restarted fresh'));
   assert.ok(line, ctx);
   assert.ok(line.includes(`a new session (${NEW}); the last one (${OLD}) has ended`));
-  assert.ok(line.includes(`read ${s.note} now`));
+  // The real handoff thread was 217 KB: the line names the command that cuts it to size, and it reads this very thread.
+  const [, shim, thread] = /run `node (\S+) --handoff (\S+)` now/.exec(line);
+  assert.equal(shim.replaceAll("'", ''), join(s.data, 'bin', 'worker.mjs'));
+  assert.ok(line.includes(`The whole thread is ${s.note}: read more of it only by grep or a line range`));
+  const old = Array.from({ length: 400 }, (_, i) => `- 2026-11-${String(1 + (i % 9)).padStart(2, '0')} 10:00 ${OLD}: ${'x'.repeat(500)}`).join('\n');
+  writeFileSync(s.note, `---\nid: thread:main\nowner: ${OLD}\n---\n# main\n\n## Next\nDO THIS, then read plans/full.md\n\n## Notes\n- 2026-11-13 09:00 ${OLD}: handoff: NEWEST\n${old}\n`);
+  // The same name in another domain, first by its name: the line names the domain, so this thread is read.
+  mkdirSync(join(s.data, 'domains', 'a', 'threads'), { recursive: true });
+  writeFileSync(join(s.data, 'domains', 'a', 'threads', 'main.md'), '---\nid: thread:main\n---\n# main\n\n## Next\nOTHER\n');
+  const view = spawnSync(process.execPath, [join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs'), '--handoff', thread], { env: { PATH: process.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: join(s.home, 'config') }, encoding: 'utf8' });
+  assert.equal(view.status, 0, view.stderr);
+  assert.match(view.stdout, /DO THIS, then read plans\/full\.md[^]*handoff: NEWEST\n$/);
+  assert.ok(view.stdout.length < 1000, `${view.stdout.length} characters of a 200 KB thread`);
   assert.ok(line.includes(`thread work main --session ${NEW} --take`));
   assert.match(line, /go on from its Next without waiting for "ต่อ"/);
   assert.ok(!existsSync(s.handoff), 'read once');

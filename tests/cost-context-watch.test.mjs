@@ -176,7 +176,7 @@ test('#1214: worker.mjs --handoff prints a thread cut to size, with the latest h
   const config = mkdtempSync(join(tmpdir(), 'onscope-handoff-'));
   const dir = join(config, 'onscope', 'domains', 'shop', 'threads');
   mkdirSync(dir, { recursive: true });
-  const note = (i, text) => `- 2026-12-0${1 + (i % 9)} 10:${String(i % 60).padStart(2, '0')} s${i}: ${text}`;
+  const note = (i, text) => `- 2026-12-02 10:${String(i % 60).padStart(2, '0')} s${i}: ${text}`;
   const notes = [...Array(40).keys()].map((i) => note(i, `Understanding ${i}: ${'x'.repeat(3900)}`));
   notes[30] = note(30, 'handoff: OLD-HANDOFF');
   notes[36] = note(36, `handoff (context ~160k): NEW-HANDOFF ${'y'.repeat(3900)}`);
@@ -220,7 +220,7 @@ test('#1214: a worker is named past 200k, not at 180k, and the texts say 200k fo
 
 // #1214, the master's review: a section over the ceiling whose newest line alone is longer than the ceiling (a Next or
 // a Decisions line often is) printed only "(N earlier lines left out)", so a fresh worker lost its Next.
-test('#1214: --handoff keeps the newest line of a long section, cut with the marker, when no whole line fits', async () => {
+test('#1214: --handoff shows Next whole up to 6,000 characters, past that its newest line cut with the marker', async () => {
   const { spawnSync } = await import('node:child_process');
   const { mkdirSync, mkdtempSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
@@ -235,9 +235,11 @@ test('#1214: --handoff keeps the newest line of a long section, cut with the mar
     assert.equal(res.status, 0, res.stderr);
     return res.stdout;
   };
-  const one = view(`NEXT-START ${'n'.repeat(2000)} NEXT-END`);
-  assert.match(one, /## Next\nNEXT-START n{1489}… \(cut: 520 more characters in .*long\.md\)\n\n## Decisions\n- one\n/);
-  const two = view(`OLDER-LINE\n\nNEWEST-START ${'n'.repeat(2000)}`);
-  assert.match(two, /## Next\n\(2 earlier lines left out: grep .*long\.md\)\nNEWEST-START n{1487}… \(cut: 513 more characters in /);
+  // A Next of several long lines is whole: the last session's whole list of what to do.
+  assert.match(view(`OLDER-LINE\n\nNEWEST-START ${'n'.repeat(2000)} NEXT-END`), /## Next\nOLDER-LINE\n\nNEWEST-START n{2000} NEXT-END\n/);
+  const one = view(`NEXT-START ${'n'.repeat(6500)} NEXT-END`);
+  assert.match(one, /## Next\nNEXT-START n{5989}… \(cut: 520 more characters in .*long\.md\)\n\n## Decisions\n- one\n/);
+  const two = view(`OLDER-LINE\n\nNEWEST-START ${'n'.repeat(6500)}`);
+  assert.match(two, /## Next\n\(2 earlier lines left out: grep .*long\.md\)\nNEWEST-START n{5987}… \(cut: 513 more characters in /);
   assert.ok(!two.includes('OLDER-LINE'));
 });

@@ -659,9 +659,10 @@ test('a new head drops the second reviewer that waited on the old one', () => {
   assert.match(secondOf(out, 'alpha'), WAIT, 'the old head\'s lens is not this one\'s');
 });
 
-test('the script, master-review.md and the review skill give one rule for when the second reviewer starts', () => {
+test('the script and master-review.md give one rule for when the second reviewer starts, and the review skill points there', () => {
+  assert.match(readFileSync(new globalThis.URL('../skills/review/SKILL.md', import.meta.url), 'utf8'), /read `\S+\/references\/master-review\.md` and do it: `review-start\.mjs` first, the second reviewer, the Checks block/);
   const RULE = 'beside the first lens when `review-start.mjs` says it may start now, else after that lens has reported';
-  for (const file of [SCRIPT, 'skills/review/references/master-review.md', 'skills/review/SKILL.md']) {
+  for (const file of [SCRIPT, 'skills/review/references/master-review.md']) {
     const text = readFileSync(new globalThis.URL(`../${file}`, import.meta.url), 'utf8').replace(/\n\/\/ /g, ' ');
     assert.ok(text.includes(RULE), file);
     assert.doesNotMatch(text, /never beside it|once the first lens has ended/, file);

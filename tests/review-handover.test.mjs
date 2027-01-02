@@ -9,6 +9,7 @@ import { ROOT } from './helpers.mjs';
 
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const SKILL = 'skills/review/SKILL.md';
+const REVIEWERS = 'skills/review/references/reviewers.md';
 const MASTER_REVIEW = 'skills/review/references/master-review.md';
 const lineOf = (p, start) => read(p).split('\n').find((l) => l.startsWith(start)) ?? '';
 // Every Markdown file a session loads. tune-notes.md is the dated history of past wordings.
@@ -31,7 +32,7 @@ test('AC17.1 a hand-over gets the lens and a real run on the PR head at every de
   assert.match(rule, /At depth 0 no prompt file is written: start the lens yourself, as a depth 1 run, with the destination, the diff command and the PR link\./);
   // The places that say "no lens at depth 0" let the hand-over through.
   assert.match(lineOf(SKILL, 'First run `node'), /no reviewer or lens except a hand-over's/);
-  assert.match(lineOf(SKILL, '- **Lens agent**'), /^- \*\*Lens agent\*\* \(depths 1 and 2, and every hand-over\)/);
+  assert.match(lineOf(REVIEWERS, '- **Lens agent**'), /^- \*\*Lens agent\*\* \(depths 1 and 2, and every hand-over\)/);
 });
 
 test('AC17.2 the report names the real run, and a PR without one is not called ready', () => {
@@ -57,7 +58,7 @@ test('AC17.3 one place holds the security list, and doubt counts as touched', ()
 
 test('AC17.4 every text that says when security-review runs points to the list, none to depth 2', () => {
   assert.match(lineOf(SKILL, "**A worker's own review**"), /`security-review` when the diff touches the security list/);
-  assert.match(lineOf(SKILL, '  - **Change in this working tree**'), /\(3\) `security-review`, only for the security list\./);
+  assert.match(lineOf(REVIEWERS, '  - **Change in this working tree**'), /\(3\) `security-review`, only for the security list\./);
   assert.match(read('skills/review/references/other-targets.md'), /at depth 2, or when the diff touches the security list \(SKILL\.md step 2\), do the manual pass/);
   assert.match(read('skills/master/references/worker-rules.md'), /`security-review` only when the diff touches its security list/);
   for (const f of loaded) assert.doesNotMatch(read(f), /`security-review` (?:\()?(?:at )?depth 2|depth 2: `Reviewers: self-check, security-review/, f);

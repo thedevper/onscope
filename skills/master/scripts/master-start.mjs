@@ -369,7 +369,7 @@ async function handoffLine(D, id) {
   if (!MASTER_ID.test(h.from ?? '') || h.from === id || !(Date.now() - Date.parse(h.at) < HANDOFF_RECORD_MS)) return '';
   const note = join(domainDir(h.domain), 'threads', `${name}.md`);
   if (!existsSync(note)) return '';
-  return `This master was restarted fresh: a new session (${id}); the last one (${h.from}) has ended and its context did not carry over. Its handoff note is in ${h.thread} (domain ${h.domain}): read ${note} now, take the thread over with \`node ${quote(join(D, 'bin', 'map.mjs'))} thread ${h.domain} ${name} --session ${id} --take --note "picked up after a fresh restart"\`, and go on from its Next without waiting for "ต่อ".`;
+  return `This master was restarted fresh: a new session (${id}); the last one (${h.from}) has ended and its context did not carry over. Its handoff note is in ${h.thread} (domain ${h.domain}): run \`node ${quote(join(D, 'bin', 'worker.mjs'))} --handoff ${h.domain}/${name}\` now (its Next whole and the newest handoff, cut to size) and read the file its Next names, if any. The whole thread is ${note}: read more of it only by grep or a line range, and if the command fails, tell the owner in one line and read its Next that way. Take the thread over with \`node ${quote(join(D, 'bin', 'map.mjs'))} thread ${h.domain} ${name} --session ${id} --take --note "picked up after a fresh restart"\`, and go on from its Next without waiting for "ต่อ".`;
 }
 // Every session start puts the shims in D/bin (shim.mjs writeShims): missing ones, and ones that differ from the
 // installed version's, never an older or dev copy's over it. So `node <D>/bin/map.mjs` works for any session, not
