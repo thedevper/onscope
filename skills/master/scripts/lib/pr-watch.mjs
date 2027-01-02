@@ -69,7 +69,7 @@ const login = (a) => String(a?.login ?? '').replace(/\[bot\]$/i, '').toLowerCase
 export const counts = (n, bots = []) => Boolean(n && !String(n.body ?? '').includes(MARK) && (WRITE_ASSOC.has(n.authorAssociation) || bots.some((b) => login({ login: b }) === login(n.author))));
 
 // Replies and resolves go out by themselves only in a repo whose GitHub owner is one of `owners` (broker.json prOwners,
-// and the account gh is signed in as); elsewhere the worker shows the exact text in the master pane first (rule 2).
+// and the account gh is signed in as); elsewhere the worker shows the owner the exact text first (rule 2).
 export const replyDirect = (repo, owners = []) => {
   const o = String(repo ?? '').split('/')[0].toLowerCase();
   return Boolean(o) && owners.some((x) => String(x).toLowerCase() === o);
@@ -347,13 +347,13 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
       const how = snap.state === 'OPEN' ? '' : String(snap.state).toLowerCase();
       const { gone, why } = how ? await withdraw(w.name, snap.number, how, p.repo) : { gone: [] };
       for (const q of gone) {
-        if (q.stale) out.push([`pr-stale:${w.name}:${q.id}`, `${snap.url} is ${how}, and ${w.name} still asks to merge it (${q.id}): the question asks for more than the merge, so it stays in the pane; ${w.name} was told in its inbox to reword or drop it`]);
-        else out.push([`pr-withdrawn:${w.name}:${q.id}:${q.at}`, `${w.name}'s merge question left the pane, withdrawn, not answered: ${snap.url} is ${how} already; ${w.name} was told in its inbox`]);
+        if (q.stale) out.push([`pr-stale:${w.name}:${q.id}`, `${snap.url} is ${how}, and ${w.name} still asks to merge it (${q.id}): the question asks for more than the merge, so it stays open; ${w.name} was told in its inbox to reword or drop it`]);
+        else out.push([`pr-withdrawn:${w.name}:${q.id}:${q.at}`, `${w.name}'s merge question is withdrawn, not answered: ${snap.url} is ${how} already; ${w.name} was told in its inbox`]);
       }
       // Said once a day, as a failed read is: an ended PR is read again every tenth pass.
       const stuck = `withdraw ${w.name} ${p.repo}#${snap.number}`;
       if (why) {
-        if (!failed(stuck, true, out, t)) out.push([`pr-withdraw-failed:${w.name}:${snap.number}:${t}`, `${snap.url} is ${how}, but ${w.name}'s merge question about it could not be withdrawn and may still show in the pane (${quoteText(why, 300)}): do not press it; the watch tries again at each read of that PR and says this once a day`]);
+        if (!failed(stuck, true, out, t)) out.push([`pr-withdraw-failed:${w.name}:${snap.number}:${t}`, `${snap.url} is ${how}, but ${w.name}'s merge question about it could not be withdrawn and may still stand open (${quoteText(why, 300)}): do not answer it; the watch tries again at each read of that PR and says this once a day`]);
       } else if (how && before[FAILED]?.[stuck] !== undefined) failed(stuck, false, out, t);
       // The worker's message, sent by --withdraw itself: held for the wake below, as an event of this pass is.
       const toldId = gone.findLast((q) => q.msg)?.msg;

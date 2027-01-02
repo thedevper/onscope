@@ -2573,7 +2573,7 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   if (at && (outcome === 'unconfirmed' || outcome === 'forked')) return { drop: `onscope: ไม่แน่ใจว่าข้อความถึง ${worker} แล้วหรือยัง (${outcome === 'forked' ? 'Claude Code เปิดสำเนาของ session แทนการปลุก' : 'session กลับมาแล้วแต่ไม่พบข้อความใน transcript'}) ข้อความยังอยู่ในช่องพิมพ์ ดูที่ ${worker} ก่อน ถ้ายังไม่ถึงค่อยกด Enter ส่งอีกครั้ง` }
   if (at && outcome !== 'sent' && outcome !== 'busy') return { drop: `onscope: ส่งให้ ${worker} ไม่ได้ (${whyNot(outcome, worker, at)}) ข้อความยังอยู่ในช่องพิมพ์ ส่งใหม่อีกครั้ง` }
   if (approvalOpen) {
-    toast($, `onscope: ${worker} กำลังทำงานและมีคำขออนุมัติค้างอยู่ ข้อความนี้ไม่ได้ระบุคำถาม จึงให้ master ส่งต่อเป็นข้อความ ซึ่งใช้อนุมัติไม่ได้ จะตอบคำขออนุมัติ กด อื่นๆ ของคำถามนั้น หรือกดตัวเลือก`)
+    toast($, `onscope: ${worker} กำลังทำงานและมีคำขออนุมัติค้างอยู่ ข้อความนี้ไม่ได้ระบุคำถาม จึงให้ master ส่งต่อเป็นข้อความ ซึ่งใช้อนุมัติไม่ได้ จะตอบคำขออนุมัติ พิมพ์: อนุมัติ <id> ที่แท็บ master`)
     return next(e)
   }
   // An adopted worker's open session: the reply is handed over (handOver), as a press sends one (answerOne), and
@@ -3052,7 +3052,7 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
       continue
     }
     stalls.set(w.name, last)
-    toast($, `⚠ onscope: ${w.name} ค้าง ${Math.floor((now - last) / 60_000)} นาที ไม่มีอะไรเปลี่ยน (/master)`)
+    toast($, `⚠ onscope: ${w.name} ค้าง ${Math.floor((now - last) / 60_000)} นาที ไม่มีอะไรเปลี่ยน (ถาม master ได้ หรือเปิด /master-pane)`)
   }
   for (const k of [...stalls.keys(), ...slow.keys(), ...ownWaits.keys()]) if (!list.some(w => w.name === k)) (stalls.delete(k), slow.delete(k), ownWaits.delete(k))
 }
@@ -3594,7 +3594,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const fresh = [...stems].filter(k => !toastedRequests.has(k) && waiting(k))
   if (fresh.length) {
     for (const k of fresh) toastedRequests.add(k)
-    toast($, `🔔 onscope: มีคำขออนุมัติใหม่ ${fresh.length} (/master)`)
+    toast($, `🔔 onscope: มีคำขออนุมัติใหม่ ${fresh.length} พิมพ์ตอบที่แท็บ master`)
     await $.store.set(SEEN_KEY, [...toastedRequests].slice(-200)).catch(() => undefined)
   }
   // Stalls count by name only: like a row's age, the minutes shown refresh at the next redraw.
@@ -3785,8 +3785,9 @@ export const register: Register = on => {
     if (D) {
       // masterPaneReplies: typed @worker replies (the owner's words) a pane before 0.3.11 kept; nothing reads it now.
       void Promise.resolve().then(() => $.store.delete('masterPaneReplies')).catch(() => undefined)
+      // No openPane (owner 2027-01-02): the owner answers by typing at the master, and /master-pane opens the pane. The
+      // poll does the rest undrawn: heartbeat, toasts, kept answers, wakes.
       startPolling($, 'session.start')
-      void currentTheme($).then(t => openPane($, t, true, 'session.start')).catch(() => undefined)
     }
     return started
   })

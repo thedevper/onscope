@@ -13,7 +13,7 @@ import { PUSH_Q, pressed, run, setup, threadFile } from './lib/worker-fixture.mj
 const press = (s, at, row = { choice: 'push', text: 'push' }) => appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at, worker: 'refund', what: PUSH_Q, ...row }));
 const OPEN = (id) => new RegExp(`^refund ${id} question `, 'm');
 const FRESH = (id) => new RegExp(`^refund ${id} pressed push in the pane at (?:\\d{4}-\\d\\d-\\d\\d )?\\d\\d:\\d\\d, not read by the worker yet; nothing to press in the pane: .*run --approved refund ${id} to record it, then --wake refund: \\[อนุมัติ\\] push`, 'm');
-const OLD = (id) => new RegExp(`^refund ${id} pressed push in the pane at (?:\\d{4}-\\d\\d-\\d\\d )?\\d\\d:\\d\\d, over an hour ago and never read by the worker; the press no longer approves and the pane has nothing to press: ask it in chat \\(AskUserQuestion\\), then --approve and --wake: \\[อนุมัติ\\] push`, 'm');
+const OLD = (id) => new RegExp(`^refund ${id} pressed push in the pane at (?:\\d{4}-\\d\\d-\\d\\d )?\\d\\d:\\d\\d, over an hour ago and never read by the worker; the press no longer approves: ask it in chat, one line with the words พิมพ์: อนุมัติ ${id}, then --approve and --wake: \\[อนุมัติ\\] push`, 'm');
 
 test('AC7.15 #1098 a pane press the worker never read is listed as pressed, not as a question waiting in the pane; recorded, it leaves the list', () => {
   const s = setup();
@@ -132,7 +132,7 @@ test('#1122 a yes the owner typed in the worker\'s own session is listed as type
   assert.doesNotMatch(out, /the pane/, out);
   for (const [word, ago, tail] of [
     ['no', 30_000, `answered deny, typed in its own session at ${WHEN}, a no, not read by the worker yet; run --approved refund ID to record it \\(it prints DENIED\\), then --wake refund: `],
-    ['yes', 2 * 3600e3, `answered allow \\(push\\), typed in its own session at ${WHEN}, over an hour ago and never read by the worker; that answer no longer approves: ask it in chat \\(AskUserQuestion\\), then --approve and --wake: `],
+    ['yes', 2 * 3600e3, `answered allow \\(push\\), typed in its own session at ${WHEN}, over an hour ago and never read by the worker; that answer no longer approves: ask it in chat, one line with the words พิมพ์: อนุมัติ ID, then --approve and --wake: `],
     ['no', 2 * 3600e3, `answered deny, typed in its own session at ${WHEN}, a no, over an hour ago and never read by the worker; the owner's no stands: do not ask it again, --wake refund to tell it the answer: `],
   ]) {
     const t = setup();

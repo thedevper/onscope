@@ -299,7 +299,7 @@ test('--rethread moves a worker to its own thread in the registry and its brief,
   writeFileSync(other.brief, readFileSync(other.brief, 'utf8').replace('other-own. ', 'other-own (part of thread:shop-demo/plan, read that too). '));
   assert.equal(run(s, ['--rethread', 'other', '--thread', 'shop-demo/fourth']).code, 0);
   assert.match(readFileSync(other.brief, 'utf8'), /^\*\*Thread:\*\* thread:shop-demo\/fourth \(part of thread:shop-demo\/plan, read that too\)\. Read it first/m);
-  assert.match(res.stdout, /^other moved to thread:shop-demo\/other-own; its brief says so\. Send with SendMessage to "other": Your onscope thread is now thread:shop-demo\/other-own, not thread:shop-demo\/a\$&b: only a thread.s owner reaches the owner.s pane. Read .*other\.md again\./);
+  assert.match(res.stdout, /^other moved to thread:shop-demo\/other-own; its brief says so\. Send with SendMessage to "other": Your onscope thread is now thread:shop-demo\/other-own, not thread:shop-demo\/a\$&b: only the questions of a thread.s owner reach the user. Read .*other\.md again\./);
   // It runs from a normal session too, like --scope.
   const plain = run(s, ['--rethread', 'other', '--thread', 'shop-demo/third'], { ONSCOPE_MASTER: '' });
   assert.equal(plain.code, 0, plain.stderr);
@@ -516,7 +516,7 @@ test('--pending closes an answered thread question as the pane does: hidden for 
     writeFileSync(join(s.data, 'approvals.jsonl'), `${rec}${JSON.stringify({ at: iso(ago - 5), worker: 'refund', kind: 'wake', of: JSON.parse(rec).at, what: PUSH_Q, why: 'no session', text: 'push', ...over })}\n`);
     return run(s, ['--pending']).stdout;
   };
-  const failed = new RegExp(`^refund ${id} answered allow \\(push\\) at \\d\\d:\\d\\d, wake failed: press ส่งซ้ำ in the pane: \\[อนุมัติ\\] push`, 'm');
+  const failed = new RegExp(`^refund ${id} answered allow \\(push\\) at \\d\\d:\\d\\d, wake failed: run --wake refund -- "node \\S+ --approved refund ${id}": \\[อนุมัติ\\] push`, 'm');
   assert.match(wake(10 * 60_000), failed, 'inside the hour: shown at once, never hidden');
   for (const over of [{ worker: 'other' }, { of: iso(3600_000) }, { text: undefined }]) assert.doesNotMatch(wake(10 * 60_000, over), new RegExp(id), JSON.stringify(over));
   assert.match(wake(2 * 3600_000), open, 'its wake failed, the hour over: open again');
@@ -567,9 +567,9 @@ test('--approve allow is refused unless the owner\'s latest prompt in the master
     assert.equal(a.decision(), null, why);
     assert.deepEqual(a.records(), [], why);
   }
-  // #763: with the pane down the refusal names the AskUserQuestion form up front.
+  // #763: for typed answers that cannot be read the refusal names the AskUserQuestion form up front.
   a.say([shown, a.prompt('maybe')]);
-  assert.match(run(s, ['--approve', 'refund', a.req.id, 'allow']).stderr, /If the pane is not running, ask it with AskUserQuestion whose question starts "refund \(1763300000000-4242\)"/);
+  assert.match(run(s, ['--approve', 'refund', a.req.id, 'allow']).stderr, /the words to type \(พิมพ์: อนุมัติ 1763300000000-4242\).* Only if typed answers cannot be read, ask it with AskUserQuestion whose question starts "refund \(1763300000000-4242\)"/);
   // #763: a peer's message after the owner's yes, a notification after it or not, does not hide the yes.
   a.say([shown, a.prompt('yes'), peer, a.prompt('<task-notification>done</task-notification>', { origin: { kind: 'task-notification' }, promptSource: 'system' })]);
   const after = run(s, ['--approve', 'refund', a.req.id, 'allow']);

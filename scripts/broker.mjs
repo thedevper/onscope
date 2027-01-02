@@ -112,8 +112,8 @@ function sweep(queue, now) {
 }
 
 // A worker's AskUserQuestion reached the pane as a raw JSON approval card the owner could not read or
-// answer (owner 2026-11-03). Questions belong in the thread, where the pane draws each with its choices.
-export const ASK_IN_THREAD = 'Do not use AskUserQuestion as an onscope worker: the owner answers from the master pane, which shows only your thread\'s questions. Put every question there now, one --waiting each, with the choices at the end in brackets, each a whole sentence (your recommended one first, ending in (แนะนำ)), and its description folded into the sentence: map.mjs thread <domain> <thread> --waiting "<question> [<choice 1 (แนะนำ)> | <choice 2>]" --status waiting. Then wait for the answer typed in your session.';
+// answer (owner 2026-11-03). Questions belong in the thread, where the master reads each with its choices.
+export const ASK_IN_THREAD = 'Do not use AskUserQuestion as an onscope worker: the owner answers at the master, which is shown only your thread\'s questions. Put every question there now, one --waiting each, with the choices at the end in brackets, each a whole sentence (your recommended one first, ending in (แนะนำ)), and its description folded into the sentence: map.mjs thread <domain> <thread> --waiting "<question> [<choice 1 (แนะนำ)> | <choice 2>]" --status waiting. Then wait for the answer typed in your session.';
 
 // A worker's own push (ownPush) is one plain push of a branch to itself (no flag but -u or -q, no force, never main,
 // master or a tag), and only in bypassPermissions: there the secret scan never asks (it warns, or denies a
@@ -720,7 +720,7 @@ export function pushedBranch(input, worktree, re = PUSH) {
   const has = (ref) => spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', ref], { stdio: 'ignore', timeout: 5000 }).status === 0;
   return has(`refs/heads/${branch}`) && !has(`refs/tags/${branch}`) ? branch : undefined;
 }
-const DENIED = 'Denied by the owner in the onscope master pane. Do not retry; record it in your thread and carry on.';
+const DENIED = 'Denied by the owner at the onscope master. Do not retry; record it in your thread and carry on.';
 // #679: `asks`, the broker's pushAsks, leads the answer, so the worker can fix its own push (git branch --unset-upstream).
 const unanswered = (secs, asks) => `${asks ? `push auto asks: ${asks}. ` : ''}No answer from the owner within ${secs} s, so this call did not run. Do not run it again unasked: ask the master in your thread (waiting_on_owner) and carry on with other work.${asks ? ' If you fix the push as the reason says, run the same call again.' : ''}`;
 // #724: a go or grant reason (`by`) leads with its own words (approve.mjs asksLead), and only the push switch's reasons
@@ -1101,7 +1101,7 @@ async function baseStop(lib, D, worker, sent) {
 // rules) runs on the master's go as the merge push does, and spends it: one gh call of plain words (no shell operator,
 // quote or expansion, no --admin) that pins the go's reviewed head (gh pr merge --match-head-commit <sha>, or the merge
 // endpoint's sha field), so GitHub itself refuses the merge when the PR's head is not that commit. Any other form,
-// an unpinned merge included, waits in the pane, where no press runs it (#1132, mergeCall).
+// an unpinned merge included, waits for the owner, where no yes runs it (#1132, mergeCall).
 const GH_MERGE = /^gh (?:pr merge|api)(?: [\w./:#=@-]+)*$/;
 async function goMerge(input, worker, D, why = {}) {
   if (input.tool_name !== 'Bash') return false;
@@ -1854,6 +1854,7 @@ async function watch(args) {
     process.exit(2);
   }
   const { pushAsksLine, queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
+  const { askLine, cutLine, openQuestions } = await import('../skills/master/scripts/lib/waiting.mjs');
   const D = dataDir();
   const seenFile = join(D, 'watch-seen.json');
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
@@ -1910,10 +1911,27 @@ async function watch(args) {
     const unread = []; // #1488
     try {
       const all = queued(D, Date.now(), unread);
-      return [...unread, ...forMaster(all).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`])];
+      return [...unread, ...forMaster(all).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied${cutLine(D, r)}): show it to the owner now, with the words to type, พิมพ์: อนุมัติ ${r.id}; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`])];
     } catch (err) {
       return [[`queue-unread:${err.code ?? 'error'}`, err.message]];
     }
+  };
+  // Owner 2027-01-02: no pane draws a worker's open question by itself, so this line is how the master hears of it. A
+  // session's own are in session-notice.mjs. What cannot be read is a line of its own.
+  let asked = [];
+  let askedAt = 0;
+  const askLines = () => {
+    if (Date.now() < askedAt) return asked;
+    askedAt = Date.now() + Math.min(boxEvery, 5000);
+    try {
+      const reg = readJson(join(D, 'workers.json'))?.workers ?? [];
+      const unread = [];
+      const open = openQuestions(D, reg.filter((w) => w?.name && mine(w)), reg, unread).map(askLine);
+      asked = [...unread, ...open];
+    } catch (err) {
+      if (err.code !== 'ENOENT') asked = [['ask-read-failed', `the watch could not read the workers' questions (${String(err.message).split('\n')[0].slice(0, 160)}): one may wait unseen; run worker.mjs --pending`]];
+    }
+    return asked;
   };
   // #572: the inboxes' lines (skills/master/scripts/lib/inbox-watch.mjs), read every inboxPollMs (broker.json, default 30 s), not every pass.
   let cfg = {};
@@ -2071,7 +2089,7 @@ async function watch(args) {
       return true;
     }
   };
-  const allLines = () => [...(sid ? ownLines() : lines()), ...box, ...pr, ...change, ...ctx, ...starts, ...readStalls(), ...(boxLanded ? readWorkerStalls() : [])];
+  const allLines = () => [...(sid ? ownLines() : [...lines(), ...askLines()]), ...box, ...pr, ...change, ...ctx, ...starts, ...readStalls(), ...(boxLanded ? readWorkerStalls() : [])];
   const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
   // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
@@ -2155,6 +2173,8 @@ async function watch(args) {
     const notRead = changeLanded ? [] : [...late].filter((id) => /^(?:(?:main-red|main-norun|dead|main-read-failed):|dead-list-failed$)/.test(id));
     if (!prLanded) notRead.push(...[...late].filter((id) => /^pr-(?:event|red):/.test(id))); // #1362
     notRead.push(...[...late].filter((id) => /^worker-(?:cut|idle|stall-failed)/.test(id) && (!boxLanded || open.has(id))));
+    // A question said before a read of the threads failed is not said again once they read.
+    if ([...open].some((id) => /^ask-(?:unread:|read-failed$)/.test(id))) notRead.push(...[...late, ...seen].filter((id) => id.startsWith('ask:')));
     // A session's own news stays said; the watch's other lines are said again when they come back, as the master's are.
     // #1375: an owed report told once stays told while its worker runs again.
     if (sid) claim(D, sid, [], { drop: (k) => !/^(?:(?:inbox|ask|headless):|\d+-\d+$)/.test(k) && !open.has(k) && !notRead.includes(k) && !readWorkerStalls.owed(k) });

@@ -2,7 +2,7 @@
 
 **Run work across many repos from one Claude Code session, and never lose track of it.**
 
-onscope is a Claude Code plugin for people who keep several sessions busy at once. One **master** session hands work to **worker** sessions, one per repo, and a pane beside the chat shows every worker, every question waiting for you and every approval, with one-key answers. Every session gets the same short page of working rules, safety lines in your own settings (no spending, no production changes, deletes go to the Trash), autosaved memory per domain, and a review at the end of every change.
+onscope is a Claude Code plugin for people who keep several sessions busy at once. One **master** session hands work to **worker** sessions, one per repo, and says in its chat every question and approval waiting for you, which you answer by typing there. `/master-pane` opens a pane beside the chat with every worker and one-key answers. Every session gets the same short page of working rules, safety lines in your own settings (no spending, no production changes, deletes go to the Trash), autosaved memory per domain, and a review at the end of every change.
 
 ## Why onscope
 
@@ -24,7 +24,7 @@ onscope does not make AI correct. It keeps what AI did visible and the final yes
 ## What you get
 
 - **Master and workers.** Say "split this across the repos" in the master; it starts a worker session for each repo in its own git worktree, gives each a brief with its destination, and closes the loop when each one reports. Workers run on Sonnet unless the work is risky. The master chat stays quiet: it speaks only for an approval, a question or one summary when a batch is done.
-- **The master pane.** Counters, a board of workers with each one's latest message, quota meters, and the questions and approvals waiting for you, each one a key press away. At 60 columns or fewer (a phone) it switches to a short layout.
+- **The master pane,** opened with `/master-pane`. Counters, a board of workers with each one's latest message, quota meters, and the questions and approvals waiting for you, each one a key press away. At 60 columns or fewer (a phone) it switches to a short layout.
 - **Safety lines, not prompts.** Commits and plain pushes run freely, money and production need your own words, and `/setup` adds a rule that denies a plain `rm`, so files go to the Trash. Hooks also refuse a `pkill` that would reach another Claude Code session and a secret in a command.
 - **Memory that follows the work.** Each domain keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits; the master goes on from its own thread or handoff.
 - **Role plugins, each usable alone.** qa, dev, dev-ops and product, plus optional orca-bridge (opens the master in the [Orca](https://github.com/stablyai/orca) app) and gemini-review (a second opinion on a diff). A worker started with `--role` gets the role's rules, done-check and review questions. qa, dev and product read the requirements in `qa/requirements.md`, and a project may split them into `qa/requirements/*.md`, read together with it.
@@ -38,8 +38,8 @@ onscope does not make AI correct. It keeps what AI did visible and the final yes
 onscope runs a dozen repos at once every day, and each failure becomes a fix with a test. For example:
 
 - Workers are told the master by a fixed name (`onscope-master`), so a restarted master still receives their reports.
-- A worker's done report is marked received by the master, and the worker stays in the done lane until you close it, so work never vanishes from the pane.
-- Questions go into the worker's thread, not the chat, so they always show in the pane with answer buttons.
+- A worker's done report is marked received by the master, and the worker stays in the done lane until you close it, so work never vanishes from view.
+- Questions go into the worker's thread, not the chat, and the master says each in its chat with the words to type; the pane, when open, shows them with answer buttons.
 
 The full history is in the [release notes](docs/).
 
@@ -59,7 +59,7 @@ A plugin cannot ship permission rules, so `/setup` writes them into your own `se
 - **Always, and in every mode:** a deny rule for a plain `rm`. It does not see `/bin/rm` or `sh -c "rm …"`. It also asks before every `claude plugin install`, `claude plugin marketplace add` and the `git clone -q --` that onscope's recommend command prints, and before a change of an onscope safety switch.
 - **Only if you say yes to them, and only where auto mode can run:** three auto-mode texts. Money and production wait for your own yes (`FULL CONTROL <project>` covers production for a project), and nobody else's uncommitted work is swept up.
 
-Beside the diff it prints what already protects you: the mode, onscope's hooks, your safety switches and how workers' requests are approved. A re-run takes out rules an older `/setup` added and no longer writes, never one you had yourself. A `permissions.defaultMode` of `auto` that an older `/setup` set stays, and the run says so. It keeps every key it does not manage, and on its first run keeps your original file as `settings.json.onscope-backup`. A force push stays blocked, and a worker's push to main, a tag or another branch waits for your press in the master pane.
+Beside the diff it prints what already protects you: the mode, onscope's hooks, your safety switches and how workers' requests are approved. A re-run takes out rules an older `/setup` added and no longer writes, never one you had yourself. A `permissions.defaultMode` of `auto` that an older `/setup` set stays, and the run says so. It keeps every key it does not manage, and on its first run keeps your original file as `settings.json.onscope-backup`. A force push stays blocked, and a worker's push to main, a tag or another branch waits for your answer at the master.
 
 The rules stay in your settings if you remove the plugin; delete them by hand or restore the backup. onscope's own data lives in `onscope/` in the config dir; delete that folder to remove it.
 

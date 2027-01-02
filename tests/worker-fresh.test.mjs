@@ -89,7 +89,7 @@ test('--fresh restarts a worker whose worktree has another branch checked out, t
     const brief = readFileSync(n.brief, 'utf8');
     assert.match(brief, /on branch feat\/refund-csv, a branch it switched to after its own branch feat\/refund/);
     // #1122 (PR #1095): the registry keeps the worker's own branch, so the broker asks about a push of this one.
-    assert.match(brief, /it stays checked out as it is, and a push of it asks the owner in the pane \(your registered branch is still feat\/refund\) unless a master go names it/);
+    assert.match(brief, /it stays checked out as it is, and a push of it asks the owner first \(your registered branch is still feat\/refund\) unless a master go names it/);
     assert.match(brief, /Work on branch feat\/refund-csv,/);
     assert.match(brief, /git push --force-with-lease origin feat\/refund-csv`/);
     // Session of the new start, so the next round's handoff is its own.

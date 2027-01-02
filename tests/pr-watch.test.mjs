@@ -891,5 +891,5 @@ test('#1454 round 3: the withdrawal is told by --withdraw itself, also when the 
   for (let i = 0; i < 300 && !unread(s.data, 'refund').length; i++) await new Promise((res) => setTimeout(res, 100));
   assert.match(unread(s.data, 'refund').map((m) => m.text).join('\n'), /pull\/7 is merged.*withdrawn.*not approved/s, `no message to the worker in its inbox after 30 s (watch stderr: ${r.stderr || 'none'})`);
   assert.deepEqual(a.records().map((x) => x.decision), ['withdrawn'], 'the worker was told, but approvals.jsonl has no withdrawal record');
-  assert.match(unread(s.data, MASTER_BOX).map((m) => m.text).join('\n'), /refund's merge question left the pane, withdrawn/, 'the worker was told, but no message is in the master inbox');
+  assert.match(unread(s.data, MASTER_BOX).map((m) => m.text).join('\n'), /refund's merge question is withdrawn/, 'the worker was told, but no message is in the master inbox');
 });

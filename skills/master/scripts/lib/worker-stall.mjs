@@ -92,7 +92,7 @@ function cutLine(name, row, mins) {
   const why = `(${kind}: ${JSON.stringify(text)})`;
   const stopped = (what) => `${name} stopped at ${what} ${why} ${mins} min ago`;
   const wake = `worker.mjs --wake ${name} -- "An API error cut your last turn: read your thread's Next and go on from where it stopped"`;
-  if (row.apiError === 'usage_limit_reached' || /\bhit your\b.*\blimit\b/i.test(text)) return `${stopped('the usage limit')}: a nudge does nothing before the reset, and the master pane wakes it then; with no pane open, run ${wake} after the reset`;
+  if (row.apiError === 'usage_limit_reached' || /\bhit your\b.*\blimit\b/i.test(text)) return `${stopped('the usage limit')}: a nudge does nothing before the reset, and the master's poll wakes it then; if it still stands after the reset, run ${wake}`;
   if (LOGIN.includes(row.error)) return `${stopped('a login error')}: a nudge fixes nothing; tell the owner to log in again, then run worker.mjs --respawn-all and ${wake}`;
   if (ACCOUNT.includes(row.error)) return `${stopped('an account error')}: a nudge fixes nothing; tell the owner, and once it is settled run ${wake}`;
   if (REQUEST.includes(row.error)) return `${stopped('a request error')}: a nudge would likely meet it again; read what it says, and tell the owner if its model or settings must change`;

@@ -9,7 +9,8 @@ What onscope must do for its owner, written from README.md, skills/*/SKILL.md, r
 onscope 0.4.19. Each criterion names what the owner sees in a Claude Code session or the master pane, or what a file
 or command shows. "The owner" is the person who runs Claude Code; "the master" is the session named `onscope-master`;
 "a worker" is a background session the master started. Open questions are marked **Open:** under their story and
-listed at the end; nothing here was decided for the owner.
+listed at the end; nothing here was decided for the owner. The pane opens only on `/master-pane` (owner 2027-01-02,
+AC18.1): each criterion that names the master pane holds once the owner opened it so.
 
 Where the owner asked: every story quotes the master's brief of 2026-11-30, which lists the flows in the owner's
 words ("onscope's main user flows … install and /setup; open the master (also in Orca) and its pane; start, brief,
@@ -30,7 +31,7 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC1.9 Every settings key `/setup` does not manage (including `"$defaults"`) has the same value after the write as before it.
 - AC1.10 After the settings step, Claude offers the recommended skills once, and installs none the owner did not say yes to.
 
-## R2 Open the master and see its pane
+## R2 Open the master, and its pane with /master-pane
 > "open the master (also in Orca) and its pane" (the owner, via the master's brief, 2026-11-30)
 
 - AC2.1 When the owner says "open the master" in a project folder (not the home folder), a session named `onscope-master` runs in that folder within 60 seconds, in a new Orca tab, cmux workspace or Terminal window, or in place.
@@ -50,7 +51,7 @@ switches; map/threads; review skill"), and where it adds to it, the owner's goal
 - AC3.1 With Orca running and orca-bridge installed, "open the master in Orca" opens a tab named `onscope master` in Orca's project for the master folder, and Claude's line starts `opened the master in Orca:`.
 - AC3.2 With Orca not running, nothing opens and Claude says in plain words to open the Orca app, with no command for the owner to type.
 - AC3.3 With a master already running, the Orca open refuses and no second master starts.
-- AC3.4 The master in the Orca tab shows the same master pane as in cmux, and a permission request is answered by a press in that pane.
+- AC3.4 The master in the Orca tab shows, on `/master-pane`, the same master pane as in cmux, and a permission request is answered by typing at the master or by a press in that pane.
 - AC3.5 The environment of the master in the Orca tab holds none of Orca's agent variables (`env` in that session lists none whose name starts `ORCA_`).
 
 - AC3.6 orca-bridge's `bots/morning-report.json` parses as JSON, is marked read-only, and is scheduled `45 7 * * 1-5` on the Mac's own zone (Monday to Friday at 07:45, after the 07:30 report; `--timezone Asia/Bangkok` on a Mac set to Bangkok) (#1046).
@@ -137,7 +138,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC8.9 After a go, a worker's `git push origin <branch>:main` of a branch that is not its own (not the one checked out in its worktree, or neither the one it was started on, one it made in its worktree since it started, nor the one the go names) is refused, and the reason names that branch (#942, #1134).
 - AC8.10 A worker's `[อนุมัติ]` merge question worded in any language (its words name the merge) whose first choice is `merge`, alone or with only the listed plain words after it, such as `merge หลัง #11`, and that the owner pressed, makes `worker.mjs --go <worker> <head> --deploys <id>` print `go recorded for <worker> at <head>`; a press on `not yet`, or on a merge in any other words such as `merge and deploy`, is refused with `no go: <id> is no merge the owner allowed` (#1138, #1137).
 - AC8.11 When that merge question names a window end (`until YYYY-MM-DD HH:MM`, a range `HH:MM-HH:MM`, a weekday or `tomorrow`), `--go --deploys <id>` passes until that end, at most 24 hours after the press, and after it is refused with `held until <time>, the end of the window its question names`; a question that names no window still passes for one hour after the press once it has left the worker's thread (#1135).
-- AC8.12 With no go recorded, a worker's merge call (`gh pr merge`, `gh api … pulls/<n>/merge` or a GraphQL merge, or a `git push` that writes `main`, `master` or the clone's default branch) waits in the pane, and the owner's allow press on it (or the master's `--approve`) answers the worker with a deny saying a merge runs only on the master's recorded go; a call that only mentions a merge (`gh pr create --title "… merge …"`) or pushes another branch still runs on the press (#1132).
+- AC8.12 With no go recorded, a worker's merge call (`gh pr merge`, `gh api … pulls/<n>/merge` or a GraphQL merge, or a `git push` that writes `main`, `master` or the clone's default branch) waits for the owner, and the owner's allow (the master's `--approve`, or a press in the pane) answers the worker with a deny saying a merge runs only on the master's recorded go; a call that only mentions a merge (`gh pr create --title "… merge …"`) or pushes another branch still runs on the press (#1132).
 - AC8.13 A worker that made a second branch in its worktree after it started (`git switch -c <b>`) pushes it with `git push origin <b>` and `--force-with-lease` without a prompt, and merges it with `git push origin <b>:main` on the master's go; `--go` run while the worktree is on that branch prints `(not <start branch>, the one it was started on: the go is recorded for <b> alone)` and records it, and a go naming another branch refuses the push naming the go's branch. A branch that existed before the worker started (local or `origin/<b>`), another registered worker's branch and the default branch are never counted as its own (#1134).
 
 ## R9 Restart and resume, keeping the pane
@@ -145,7 +146,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 
 - AC9.1 When the owner asks the master to restart, it writes a handoff into its thread, says in one line it comes back in the same pane, and ends its turn.
 - AC9.2 After the restart, the session in the same tmux pane, cmux surface or Orca tab is named `onscope-master`. With `--self --thread <name>` it is a new session that names its handoff thread and goes on from its Next; with `--resume-same` it holds the same conversation (its earlier messages are on screen).
-- AC9.3 After the restart, the master pane shows again within 60 seconds, with the same workers on its board.
+- AC9.3 After the restart no pane opens by itself; `/master-pane` shows it within 60 seconds, with the same workers on its board.
 - AC9.4 After the restart, the owner's answers and picks made before it are still in the pane (none of the answered questions comes back).
 - AC9.5 A restart of a master in an Orca tab opens a new tab named `onscope master`, as a fresh session with `--self --thread <name>` (orca-bridge 0.2.10 or later; an older one resumes the conversation and says so) and on the same conversation with `--resume-same`, and the old tab's claude has ended.
 - AC9.6 A non-master session asked to restart comes back in the same pane with the same name, model and permission mode it started with; when it cannot, it prints one line starting `restart: skipped:` that names what to type.

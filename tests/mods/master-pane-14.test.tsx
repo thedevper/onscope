@@ -60,7 +60,7 @@ for (const stored of [{ input: undefined, why: 'no input' }, { key: undefined, w
     await w.clock.advance(5_000)
     expect(answerLines(w).map(l => [l.decision, l.by, l.via])).toEqual([['ask', 'owner', 'pane']])
     expect(answerLines(w).some(l => l.decision === 'allow')).toBe(false)
-    expect(woke(w).at(-1)).toMatch(/asked again\. Run that call again now if you still need it: it asks once more in the pane/)
+    expect(woke(w).at(-1)).toMatch(/asked again\. Run that call again now if you still need it: it asks the owner once more/)
     await w.clock.advance(5_000)
     expect(await texts(ui)).not.toContain('notes.txt')
     await ui.unmount()

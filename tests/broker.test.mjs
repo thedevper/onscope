@@ -332,7 +332,7 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
   // #1167: --watch reads workers' context through the master's cost.mjs contextWatch, inside the watch only.
   // #1375: --watch reads the workers that stopped through worker-stall.mjs, inside the watch only.
   // docs/design/any-session.md, PR 3: --watch reads a recorded session's own news through session-notice.mjs, inside the watch only.
-  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|delete-match|gate|missed|session-notice)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch|start-gate|worker-stall)\.mjs)$/, s);
+  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|delete-match|gate|missed|session-notice)\.mjs|\.\.\/skills\/master\/scripts\/cost\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch|change-watch|start-gate|worker-stall|waiting)\.mjs)$/, s);
   for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
     const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');

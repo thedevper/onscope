@@ -115,7 +115,7 @@
 // names, which --adopt first registers (kind "adopted": a name, its own thread, a pane row) and refuses while its
 // folder holds uncommitted changes, so the master asks the owner first. --end only unregisters an adopted session.
 // The worker commits, pushes its branch and opens a PR itself (a push of its own branch runs unasked; the merge push to main rides on the master's --go). Its
-// questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
+// questions go to the thread's waiting_on_owner; the master says them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -151,6 +151,7 @@ import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, DENIAL_FROM, messageNudge, relayOf, reportNudge, startWith, wakeWith } from '../../../scripts/lib/own-texts.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
 import { answersOf, APPROVALS_FILE, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, yesEnds, ownersLast, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter, SHIP, goVoid, sameRepo, sameTask } from './lib/approve.mjs';
+import { answersAsk, cutLine } from './lib/waiting.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { askTask, datedBack, holdTask, isAnswer, joinTask, laterAnswer, landTask, putBack, READY_FILE, startTask, voidRow, wordOn, SHIP_YES, shipOrder, shipQuestion } from './lib/ship.mjs';
 import { expectedTime } from './lib/job-time.mjs';
@@ -817,7 +818,7 @@ function newerOrders(name) {
 // (`sid`, docs/design/any-session.md) by its id, and by its name now when it has one of its own. Such a session has no
 // pane, and may end or be renamed, so the brief says where a report waits when the name reaches nobody.
 function briefMaster(sid) {
-  if (!recorded(sid)) return { master: `"${MASTER_NAME}"`, masterLine: `Your master is the session "${MASTER_NAME}", a fixed name that survives a master restart; the owner watches you in its pane.` };
+  if (!recorded(sid)) return { master: `"${MASTER_NAME}"`, masterLine: `Your master is the session "${MASTER_NAME}", a fixed name that survives a master restart; the owner answers you there.` };
   const live = liveSessions(CFG);
   const name = ownName(live, sid);
   return {
@@ -1330,7 +1331,7 @@ function unboundJob(w) {
   return !!error || jobs.length > 0;
 }
 // One line: the holder, and the way out (`way`).
-const held = (thread, h, way) => `${thread} is held by ${h.who}; a second session there could only add notes, and its questions would never reach the pane. ${way}${h.worker ? `, or move ${h.worker.name} with --rethread ${h.worker.name} --thread <thread>` : ''}`;
+const held = (thread, h, way) => `${thread} is held by ${h.who}; a second session there could only add notes, and its questions would never reach the owner. ${way}${h.worker ? `, or move ${h.worker.name} with --rethread ${h.worker.name} --thread <thread>` : ''}`;
 
 const startWay = (thread, name) => (thread === threadId(name) ? `Give ${name} another --thread, or end that session first` : `Start ${name} on its own thread: --thread ${name} --parent ${thread}`);
 const moveWay = (thread, name) => (thread === threadId(name) ? `Give ${name} another --thread, or end that session first` : `Move ${name} to its own thread instead: --rethread ${name} --thread ${name}`);
@@ -1898,18 +1899,16 @@ function pressedLines(w, q, last) {
   }
   return [Date.now() - at < RELAY_MS
     ? `${said}, not read by the worker yet; ${typed ? '' : `nothing to press in the pane: the pane sends it once ${w.name} is idle; if its session ended, `}run --approved ${w.name} ${id} to record it, then --wake ${w.name}: ${q}`
-    : `${said}, over an hour ago and never read by the worker; ${typed ? 'that answer no longer approves' : 'the press no longer approves and the pane has nothing to press'}: ask it in chat (AskUserQuestion), then --approve and --wake: ${q}`];
+    : `${said}, over an hour ago and never read by the worker; ${typed ? 'that answer no longer approves' : 'the press no longer approves'}: ask it in chat, one line with the words พิมพ์: อนุมัติ ${id}, then --approve and --wake: ${q}`];
 }
 // One worker's --pending lines (`all`: the broker queue, read once for every worker; not given (--fresh), it is read here
 // and a request file that cannot be read is a line too, since it may be this worker's).
-// Whether the recorded decision `d` answers a question's current ask: made at or after its own stamp, else within the hour.
-const answersAsk = (d, stamp) => (stamp ? Date.parse(d?.at) >= Date.parse(stamp) : Date.now() - Date.parse(d?.at) < RELAY_MS);
 function pendingOf(w, all) {
   const unread = [];
   all ??= queued(D, Date.now(), unread);
   return [
     ...unread.map(([, line]) => line),
-    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied)`),
+    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied${cutLine(D, r)})`),
     ...openQuestions(w).flatMap(({ what: q, stamp }) => {
       // #605: a question the owner already answered is closed as the pane closes it (master-pane.tsx chatDecisionOf): a
       // record after its own stamp, else one within the hour (RELAY_MS; the same words asked later are a new ask). It
@@ -1925,7 +1924,7 @@ function pendingOf(w, all) {
       if (transcriptEntries(join(D, USED_FILE)).some((r) => r?.worker === w.name && r.id === questionId(q) && r.of === d.at)) return [];
       const said = `${w.name} ${questionId(q)} answered ${d.decision}${d.choice ? ` (${d.choice})` : ''} at ${hhmm(when)}`;
       if (transcriptEntries(join(D, APPROVALS_FILE)).some((r) => r?.kind === WAKE_FAILED && r.worker === w.name && typeof r.text === 'string' && Date.parse(r.of) === when)) {
-        return age >= RELAY_MS ? open : [`${said}, wake failed: press ส่งซ้ำ in the pane: ${q}`];
+        return age >= RELAY_MS ? open : [`${said}, wake failed: run --wake ${w.name} -- "${approvedLine(w.name)} ${questionId(q)}": ${q}`];
       }
       // #1122: the hour --approved counts (expired: from the press, for a pane record), so the two never disagree.
       if (!expired(d)) return [];
@@ -2712,9 +2711,9 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const next = verdict === 'deny' ? '. A no takes no choice: run this again with deny alone'
     : !exactly ? '. A question with no choices takes a plain yes: run this again with allow alone'
     : q && masterOnly(w, q) ? `. Pass one of those labels word for word; ${id} is the master's own --ask question, which the pane does not show: ${askAgain}`
-    : `. Pass one of those labels word for word; it still waits in the pane. Only if the pane is not running, ${askAgain}`;
+    : `. Pass one of those labels word for word; it still waits: tell the owner the words to type, พิมพ์: อนุมัติ ${id} <choice>. Only if typed answers cannot be read, ${askAgain}`;
   if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${quoted.length ? quoted.join(' or ') : 'no choices'}; "${choice}" is none of them${next}`);
-  // #425: the pane is the one place to answer. A question the owner already answered there the same way is not decided
+  // #425: a question the owner already answered in the pane the same way is not decided
   // again here: nothing is recorded and the worker is not woken a second time. Another answer (a later no) goes on.
   const inPane = q ? paneDecided(w, id, q) : undefined;
   const same = (p) => p.decision === verdict && (verdict === 'deny' || (p.choice ?? choices[0]) === (choice ?? choices[0]));
@@ -2770,7 +2769,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   if (allow && proof.ok && pressed?.noAt && !(Date.parse(pressed.noAt) < Date.parse(proof.entry.timestamp))) proof = { ok: false, why: `the owner's later no: ${pressed.why}` };
   // The master's own --ask question is not in the pane: it is asked here (SKILL.md Approvals).
   if (allow && !proof.ok && masterOnly(w, q)) throw new Error(`not approved: ${proof.why}. Nothing was decided. ${id} is the master's own --ask question, which the pane does not show: ask it here as SKILL.md Approvals says, then run this again on the owner's yes`);
-  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It waits in the pane: tell the owner in one line (${name}'s ${id}, รอในแท็บ pane) and never ask it again in chat; run this again only on a yes the owner types here unasked. If the pane is not running, ask it with AskUserQuestion whose question starts "${name} (${id})"${exactly}, then run this again on the owner's press (#763)`);
+  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It still waits: tell the owner in one line what it asks and the words to type (พิมพ์: อนุมัติ ${id}), and run this again only on what the owner then types. Only if typed answers cannot be read, ask it with AskUserQuestion whose question starts "${name} (${id})"${exactly}, then run this again on the owner's press (#763)`);
   const at = new Date().toISOString();
   const rec = {
     at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),
@@ -2821,7 +2820,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
         kept = false;
       }
     }
-    throw new Error(`${err.message}. The ${verdict} on ${id} stays recorded${kept ? '; the pane offers ส่งซ้ำ of it' : ''}`);
+    throw new Error(`${err.message}. The ${verdict} on ${id} stays recorded${kept ? `; later run --wake ${name} -- "${approvedLine(name)} ${id}"` : ''}`);
   }
 }
 // #425: how the owner already answered question `q` (id `id`) of worker `w` in the pane, or undefined: a press recorded
@@ -3140,11 +3139,11 @@ function withdraw(name, [n, how, repo, ...more]) {
     const m = sendInbox(D, name, { from: PR_WATCH, text: `PR event from onscope's PR watch: ${url} is ${how}, ${worker}` });
     for (const r of rows) r.msg = m.id;
   };
-  tell(gone, `${name}'s merge question left the pane, withdrawn, not answered: ${url} is ${how} already; ${name} was told in its inbox`,
+  tell(gone, `${name}'s merge question is withdrawn, not answered: ${url} is ${how} already; ${name} was told in its inbox`,
     `so your open merge question about it left waiting_on_owner, recorded as withdrawn, not approved: ${gone.map((q) => `"${quoteText(q.what)}"`).join('; ')}. Do not merge that PR and do not ask again. ${how === 'merged' ? 'Go on with what comes after the merge.' : 'If your work still needs it, tell the master in your report.'}`);
   const said = inboxMessages(D, name).filter((m) => m.from === PR_WATCH && /asks for more than the merge/.test(m.text)).map((m) => m.text).join('\n');
   const stale = [...new Set(all.map((x) => x.what))].filter((q) => !asksMergeOf(q, Number(n), repo) && startsMergeOf(q, Number(n), repo) && !said.includes(questionId(q))).map((q) => ({ id: questionId(q), what: q, stale: true }));
-  tell(stale, `${url} is ${how}, and ${name} still asks to merge it (${stale.map((q) => q.id).join(', ')}): the question asks for more than the merge, so it stays in the pane; ${name} was told in its inbox to reword or drop it`,
+  tell(stale, `${url} is ${how}, and ${name} still asks to merge it (${stale.map((q) => q.id).join(', ')}): the question asks for more than the merge, so it stays open; ${name} was told in its inbox to reword or drop it`,
     `and your open question about merging it asks for more than the merge: ${stale.map((q) => `${q.id} "${quoteText(q.what)}"`).join('; ')}. Nothing was taken out. Do not merge that PR; reword the question to what you still need from the owner, or drop it.`);
   process.stdout.write(`${JSON.stringify([...gone, ...stale])}\n`);
   process.exit(left ? 1 : 0);
@@ -3337,7 +3336,7 @@ try {
       writeJsonAtomic(recFile, { sessionId: sid, at: new Date().toISOString(), cwd: home, desktop: true });
       // As master-start.mjs hands over at a new master id: the last master's workers are this one's.
       if (typeof before === 'string' && before !== sid && (readRegistry().workers ?? []).some((w) => w?.master === before)) updateRegistry((ws) => ws.map((w) => (w.master === before ? { ...w, master: sid } : w)));
-      process.stdout.write(`wrote ${settingsFile}\nthis desktop session (${sid}) is now the onscope master of ${home}, recorded in ${recFile}: worker.mjs, the SessionStart master rules and the master pane take it as the master (the pane shows at the next turn, or with /master-pane). Read ${join(ROOT, 'rules', 'master.md')} now and work by it for the rest of this session. Workers report with SendMessage to "${MASTER_NAME}"; if this session has another name, tell the owner in one line to rename it (/rename ${MASTER_NAME}). A /clear, or a master opened elsewhere, ends the record: ask for the master again.\nin the master, run worker.mjs with this exact command: node ${WORKER_SH} --repo ...\n`);
+      process.stdout.write(`wrote ${settingsFile}\nthis desktop session (${sid}) is now the onscope master of ${home}, recorded in ${recFile}: worker.mjs, the SessionStart master rules and the master pane take it as the master (/master-pane opens the pane). Read ${join(ROOT, 'rules', 'master.md')} now and work by it for the rest of this session. Workers report with SendMessage to "${MASTER_NAME}"; if this session has another name, tell the owner in one line to rename it (/rename ${MASTER_NAME}). A /clear, or a master opened elsewhere, ends the record: ask for the master again.\nin the master, run worker.mjs with this exact command: node ${WORKER_SH} --repo ...\n`);
       process.exit(0);
     }
     // #590: the session asking becomes the master in place (restart.mjs --into-master: tmux, cmux, Terminal.app, iTerm),
@@ -3811,7 +3810,7 @@ try {
     if (brief !== old) writeFileSync(file, brief, { mode: 0o600 });
     const { of, blind, running } = await liveOf(readRegistry().workers ?? []);
     const s = of(w);
-    const say = `Your onscope thread is now ${thread}${was ? `, not ${was}` : ''}: only a thread's owner reaches the owner's pane. Read ${file} again. Write your destination, Next, decisions and every open question to ${thread} now, through the onscope map skill, then carry on; your work and destination stay as they are.`;
+    const say = `Your onscope thread is now ${thread}${was ? `, not ${was}` : ''}: only the questions of a thread's owner reach the user. Read ${file} again. Write your destination, Next, decisions and every open question to ${thread} now, through the onscope map skill, then carry on; your work and destination stay as they are.`;
     process.stdout.write(`${w.name} moved to ${thread}${brief !== old ? '; its brief says so' : `; its brief (${file}) has no Thread line to change`}. ${s ? `Send with SendMessage to "${sendTo(s, running)}": ${say}` : `It has no live session${blind}; when it resumes, send it: ${say}`}\n`);
     process.exit(0);
   }
@@ -4081,7 +4080,7 @@ const tree = join(repo, '.claude', 'worktrees', o.name);
 const reopen = existsSync(tree);
 const reopened = reopen ? reopenAt(repo, tree) : undefined;
 o.onBranch = reopened?.branch ?? o.branch;
-const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner in the pane (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_SH} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
+const startIn = `your own git worktree ${tree} of ${repo}, on branch ${o.onBranch}${o.onBranch === o.branch ? '' : `, a branch it switched to after its own branch ${o.branch} (stacked PRs); it stays checked out as it is, and a push of it asks the owner first (your registered branch is still ${o.branch}) unless a master go names it`}${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_SH} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. The main clone ${repo} is the owner's checkout: never edit, commit, stash or switch branches there; do git work the destination names in it from your worktree (commit the same change on your branch, push it, open the PR; the master fast-forwards the main clone).`;
 let { fill, peers, brief, briefFile, fitted, keepWhy } = briefFor(startIn);
 const startRoles = role ? [role, ...helpers] : fitted;
 const prompt = promptFor(briefFile);
@@ -4103,7 +4102,7 @@ const offNamed = offPlugins.filter((id) => new RegExp(`(?<![\\w-])${id.split('@'
 // No mode flag: the master settings' defaultMode, bypassPermissions (a start runs only in a master, checked above).
 const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(process.env[QUEUED_VAR] === 'ask' ? ['ask'] : callerMode());
 // #562: a worker that ends its turn on a question to the owner in its own session is told, once, to put it where the
-// pane draws it (lib/ask-guard.mjs, copied to D at each start). With no node it lets the stop through.
+// master says it (lib/ask-guard.mjs, copied to D at each start). With no node it lets the stop through.
 const ASK_GUARD_SH = 'if command -v node >/dev/null 2>&1 && [ -f "$1" ]; then exec node "$1"; fi; exit 0';
 const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${quote(ASK_GUARD_SH)} onscope-ask-guard ${quote(askGuard)}`, timeout: 10 }] }] };
 // #561: every git push in a worker raises a permission request, so the broker sees it: in bypassPermissions the secret
@@ -4697,7 +4696,7 @@ async function adopt(s) {
   keepOrder();
   const asks = takeAsks(entry, [o.branch], true);
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${qaTimeLine(entry)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${jobLine()}${base.note}${deps}`);
+  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. It is on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${qaTimeLine(entry)}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.${asks.said}\n${jobLine()}${base.note}${deps}`);
   process.exit(0);
 }
 
@@ -4823,7 +4822,7 @@ try {
   }
   const linked = o.parent ? linkParent() : '';
   process.stdout.write(`${proposalLine(o.tier)}; started on ${o.model}${o.why ? `, why: ${o.why}` : ''}\n`);
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${qaTimeLine(entry)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}${asks.said}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The owner answers it by typing at the master (--approve); /master-pane opens the pane, whose เปิด session shows it (claude attach).${pluginsLine}${toolsNote}${roleLine(role, helpers)}${fittedLine(fitted)}${ownedLine(addedTests, o.owns)}${testsLine(repo, o)}${qaTimeLine(entry)}${await tellPeers(peers, o.name)}${linked}${oldTerminal}${branchNote}${asks.said}\n${jobLine()}${reopen || branchThere ? '' : base.note}`);
 } catch (err) {
   try {
     drop();

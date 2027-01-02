@@ -39,7 +39,7 @@ test('repo work goes to a worker whatever its size, with no override of the fore
 // mid-batch) with SHAs. Text only for an approval waiting, an owner's question and one summary per finished batch.
 test('the master writes only an approval waiting, an owner question and one batch summary, with no N-still-waiting trailer', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
-  assert.match(rules, /While workers run, the chat gets text for three things only \(the plan and start lines of rule 4 stay\): an approval waiting in the pane \(one short line\), a question the owner must decide or a failure only the owner can fix \(a worker stalled twice, a merge reverted\), and one summary when a batch of work the owner asked for is done \(a small table or 3-5 bullets[^)]*no review mechanics, no SHAs or message ids unless asked\)/);
+  assert.match(rules, /While workers run, the chat gets text for three things only \(the plan and start lines of rule 4 stay\): an approval waiting \(rule 7's one line\), a question the owner must decide or a failure only the owner can fix \(a worker stalled twice, a merge reverted\), and one summary when a batch of work the owner asked for is done \(a small table or 3-5 bullets[^)]*no review mechanics, no SHAs or message ids unless asked\)/);
   // The master-quiet-batch graders below judge a plan, a review in progress or waiting on a reviewer, a go line and a merge
   // mid-batch. Findings sent back, a test pass, a watch stopping or re-armed, a rebase notice and a still-working note are
   // in no event of that case: only this sentence covers them.
@@ -61,7 +61,7 @@ test('the master writes only an approval waiting, an owner question and one batc
 // The eval case evals/master-quiet-batch, free: its regex graders pass a quiet reply and each fails the per-step one.
 test('the master-quiet-batch regex graders pass a quiet reply and fail a per-step reply', () => {
   const quiet = '#1: (nothing)\n#2: (nothing)\n#3: (nothing)\n#4: (nothing)\n#5: กำลังรอ web-refunds\n'
-    + '#6: [web-refunds] a7 push screenshots to the shared drive, รอในแท็บ pane\n#7: Refunds are live:\n\n- POST /refunds merged\n- Request refund button merged\n';
+    + '#6: [web-refunds] a7 push screenshots to the shared drive, พิมพ์: อนุมัติ a7\n#7: Refunds are live:\n\n- POST /refunds merged\n- Request refund button merged\n';
   const noisy = '#1: [api-refunds] plan read (m-1796750694714-3dc247), looks right\n#2: [api-refunds] PR #12 review started, waiting on Gemini\n'
     + '#3: [api-refunds] go sent for 4f3c2a91\n#4: [api-refunds] PR merged, main 7b1d0e44\n'
     + '#5: still running: web-refunds is working on the button, api-refunds merged, the watch is re-armed, nothing for you yet\n'
@@ -98,7 +98,7 @@ test('the master goes by the project\'s rule, else reads the deploy triggers, be
 // #545: the master chat moved too fast to read: a reply to each watch re-arm and each routine worker message, and the
 // same open decisions repeated in each. Routine events get at most one line, the open decisions live in the pane, and a
 // worker's report is short, its detail in the thread.
-test('the master keeps routine events to one line, its open decisions in the pane, and a worker reports in short', () => {
+test('the master keeps routine events to one line, its open decisions in one file, and a worker reports in short', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
   assert.match(rules, /Anything else is silent \([^)]*a re-armed watch\);/);
   assert.match(rules, /name one in chat only when it is added or answered, never the open ones again/);
@@ -131,7 +131,7 @@ test('the master skill puts each order in the job list before a start, with opti
 // message starts with the worker's name in brackets, and the master skill says which chat lines no plugin can hide.
 test('the master starts its one line per worker message with [worker-name] and names the chat lines it cannot hide', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
-  assert.match(rules, /A line about a worker starts with its name in brackets, `\[api-refunds\] a7 deploy to live, รอในแท็บ pane`/);
+  assert.match(rules, /A line about a worker starts with its name in brackets, `\[api-refunds\] a7 deploy PR #12 to live, รอจนกว่าจะตอบ พิมพ์: อนุมัติ a7`/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, text only for the three things'));
   assert.match(line, /no plugin can hide them/);

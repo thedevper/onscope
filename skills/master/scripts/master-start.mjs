@@ -115,7 +115,7 @@ function fullscreenNote() {
   if (JSON.stringify(readSettings(noted)?.at ?? null) === at) return '';
   writeFileSync(noted, JSON.stringify({ at: off.at ?? off }), { mode: 0o600 });
   const strikes = Number.isFinite(off.strikes) ? `${off.strikes} strikes` : 'strikes not given';
-  return `Claude Code auto-disabled fullscreen (fullscreenAutoDisabled in ${file}, ${strikes}${typeof off.version === 'string' ? `, Claude Code ${off.version}` : ''}), so this master runs on the main screen and its pane draws inline above the prompt, not docked right, though the master settings ask fullscreen. Tell the owner in one line; on their yes, remove that key from ${file} and restart the master.`;
+  return `Claude Code auto-disabled fullscreen (fullscreenAutoDisabled in ${file}, ${strikes}${typeof off.version === 'string' ? `, Claude Code ${off.version}` : ''}), so this master runs on the main screen and its pane, once /master-pane opens it, draws inline above the prompt, not docked right, though the master settings ask fullscreen. Tell the owner in one line; on their yes, remove that key from ${file} and restart the master.`;
 }
 
 // The statuses an older master is ended in at once: no turn runs, or it waits on the owner (owner 2026-11-21: one on a

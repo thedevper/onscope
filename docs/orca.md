@@ -100,11 +100,12 @@ before going away, and revoke what is not in use.
 
 ## What this means for approving from the phone
 
-onscope's one writer of a decision is the master pane's `decide()`, called only from a button's `onPress`
-(`mods/master-pane.tsx`). When the master runs in an Orca terminal, Orca Mobile shows that terminal and sends keys into
+A yes or no typed at the master goes through `worker.mjs --approve`. Typed from the phone is not tested. A button's one
+writer of a decision is the master pane's `decide()`, called only from its `onPress` (`mods/master-pane.tsx`); `/master-pane` opens the pane. When the master runs in an Orca terminal, Orca Mobile shows that terminal and sends keys into
 it, taps included. A tap on a pane button from the phone, or its hotkey, is then a press in the pane itself: the same `pressAllow`, the same
 nonce and expiry read again from the request file, the same decision file for the broker (`approvals.jsonl` stays for
-answers given in the master chat, `docs/formats.md`). No second path, no typed message taken as a yes.
+answers given in the master chat, `docs/formats.md`). A button has no second path: no message typed in the
+pane's place is taken as its press.
 
 What that does not give:
 
@@ -115,7 +116,7 @@ What that does not give:
 
 ### The phone test (three steps, written before the phone card was built)
 
-1. On the phone, in Orca Mobile, open the desktop's `onscope master` tab and check that the master
+1. On the phone, in Orca Mobile, open the desktop's `onscope master` tab, type `/master-pane` and check that the master
    pane shows there, with its numbered hotkeys.
 2. Ask Claude in the master for a harmless test request (a worker asking to run `true` in its own worktree). When its
    card shows, tap the card's อนุมัติ chip on the phone (or press its hotkey).

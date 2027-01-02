@@ -243,7 +243,7 @@ function deployYes(name, w, said, rows, target) {
   if (said === FULL_CONTROL) {
     let v;
     try { v = effective(readSafety(), 'production', scopesFor(w.worktree)).value; } catch (e) { fail(`no go: the production switch could not be read (${e.message}): give ${name}'s merge question's id instead`); }
-    if (!loosening('production', v)) fail(`no go: production is ${v} in ${w.worktree}, not FULL CONTROL: a merge that deploys needs the owner's yes, ${name}'s [อนุมัติ] merge question pressed in the pane, given as --deploys <id>`);
+    if (!loosening('production', v)) fail(`no go: production is ${v} in ${w.worktree}, not FULL CONTROL: a merge that deploys needs the owner's yes, ${name}'s [อนุมัติ] merge question answered by the owner, given as --deploys <id>`);
     return { deploys: FULL_CONTROL };
   }
   const last = lastDecision(D, name, said);

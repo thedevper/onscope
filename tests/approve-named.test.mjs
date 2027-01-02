@@ -296,16 +296,16 @@ test('--approve refusing a label that is none of the question\'s choices names t
   assert.match(worker(['--pending']).stdout, new RegExp(`^refund ${id} question \\[อนุมัติ\\] merge PR #6 into main\\? \\[merge \\(แนะนำ\\) \\| wait\\]$`, 'm'));
   const r = worker(['--approve', 'refund', id, 'allow', 'yes, merge it']);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, new RegExp(`offers "merge" or "wait"; "yes, merge it" is none of them\\. Pass one of those labels word for word; it still waits in the pane\\. Only if the pane is not running, ask the owner again in one AskUserQuestion whose question starts "refund \\(${id}\\)" and whose options are exactly "merge" and "wait", nothing of your own`));
+  assert.match(r.stderr, new RegExp(`offers "merge" or "wait"; "yes, merge it" is none of them\\. Pass one of those labels word for word; it still waits: tell the owner the words to type, พิมพ์: อนุมัติ ${id} <choice>\\. Only if typed answers cannot be read, ask the owner again in one AskUserQuestion whose question starts "refund \\(${id}\\)" and whose options are exactly "merge" and "wait", nothing of your own`));
   // A no takes no choice: it is never told to ask the owner again.
   const no = worker(['--approve', 'refund', id, 'deny', 'nope']);
   assert.equal(no.status, 1);
   assert.match(no.stderr, /"nope" is none of them\. A no takes no choice: run this again with deny alone/);
   assert.doesNotMatch(no.stderr, /AskUserQuestion/);
-  // A right label with no proof of the owner's yes: the pane-down fallback names the same labels.
+  // A right label with no proof of the owner's yes: the fallback names the same labels.
   const unproved = worker(['--approve', 'refund', id, 'allow', 'merge']);
   assert.equal(unproved.status, 1);
-  assert.match(unproved.stderr, new RegExp(`If the pane is not running, ask it with AskUserQuestion whose question starts "refund \\(${id}\\)" and whose options are exactly "merge" and "wait", then run this again`));
+  assert.match(unproved.stderr, new RegExp(`the words to type \\(พิมพ์: อนุมัติ ${id}\\).* Only if typed answers cannot be read, ask it with AskUserQuestion whose question starts "refund \\(${id}\\)" and whose options are exactly "merge" and "wait", then run this again`));
   // The master's own --ask question is not in the pane: the refusal never says it waits there.
   const asked = worker(['--ask', 'refund', 'tag v1.2.0?', 'tag', 'not yet']);
   assert.equal(asked.status, 0, asked.stderr);

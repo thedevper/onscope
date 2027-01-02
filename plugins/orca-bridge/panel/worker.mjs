@@ -1,6 +1,6 @@
 // orca-bridge panel (#617): the Orca plugin's worker. Orca forks it as a plain Node process with the user's own access
 // (no sandbox); it reads onscope's files (read.mjs) and posts what the master pane shows to the open panel. It writes
-// nothing: the panel only shows (owner, 2026-11-25), and every request is answered in the master pane.
+// nothing: the panel only shows (owner, 2026-11-25), and every request is answered at the master.
 import { clean, cut, dataDir, snapshot, subjectOf } from './read.mjs';
 
 // The snapshot as the panel draws it: a request carries what its card shows, never its nonce or queue name.

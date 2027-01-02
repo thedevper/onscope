@@ -25,7 +25,7 @@ const CALL = /[\w-]+ \([\s\S]+\)/;
 export const missedDenied = text`The owner denied your call ${CALL}, ${WHY}. Do not run it; record it in your thread and carry on.`;
 // (call, why, minutes, the --missed-done command)
 export const missedAllowed = text`The owner allowed your call ${CALL}, ${WHY}. Run exactly that call again now, unchanged, within ${/\d+/} minutes: it runs once without asking. If that work is already done another way, do not run it: run ${COMMAND} instead. This allow is sent once.`;
-export const missedAskAgain = text`The owner wants your call ${CALL}, ${WHY}, asked again. Run that call again now if you still need it: it asks once more in the pane, with the whole call on its card, and the owner answers it.`;
+export const missedAskAgain = text`The owner wants your call ${CALL}, ${WHY}, asked again. Run that call again now if you still need it: it asks the owner once more, and they answer at the master.`;
 
 // worker.mjs's nudges: (message id, master, --inbox command) and (master, --inbox command, --report command, HH:MM:SS).
 const MASTER = /[^"\n]+/;

@@ -68,15 +68,15 @@ test('a worker\'s brief has it ask approvals through the master, check a relayed
   assert.match(rules, /\[อนุมัติ\] question \[choice 1 \| choice 2\]`, the yes first: only the first choice approves, and any other is a no\./);
 });
 
-// #425 (owner 2026-11-21: one place to answer = the master pane): the master says one line, never re-asks in chat; a
-// yes the owner types unasked still goes through --approve.
-test('the master leaves every approval to the pane in one line, keeps --approve for a yes the owner types unasked, and never sends the owner to a worker', () => {
+// Owner 2027-01-02: one place to answer = the master's chat (#425 had the pane): the master says one line with the
+// words to type, and what the owner types goes through --approve.
+test('the master says every approval in one line with the words to type, passes the typed answer to --approve, and never sends the owner to a worker', () => {
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const line = skill.split('\n').find((l) => l.startsWith('- **Approvals** ('));
   assert.ok(line);
-  assert.match(line, /one place to answer, the master pane/);
-  assert.match(line, /its id \(from `--pending`\), what it asks and `รอในแท็บ pane`.*; never ask it again in chat, never AskUserQuestion it, unless the pane is not running: then one AskUserQuestion whose question starts `<worker> \(<id>\)`/);
-  assert.match(line, /\*\*A yes the owner types here unasked\*\*/);
+  assert.match(line, /one place to answer, this chat/);
+  assert.match(line, /its id, what it asks in full enough to judge, until when it waits, and the exact words, `พิมพ์: อนุมัติ <id>`.*Never AskUserQuestion for it while typed answers work; only when `--approve` cannot read them: one AskUserQuestion whose question starts `<worker> \(<id>\)`/);
+  assert.match(line, /\*\*On what the owner types\*\*/);
   assert.match(line, /--approve <worker> <id> allow/);
   assert.match(line, /Never tell the owner to go to a worker's session or type there/);
   assert.doesNotMatch(line, /ask once, here only/);
@@ -88,10 +88,10 @@ test('the master leaves every approval to the pane in one line, keeps --approve 
   writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [] }));
   const res = runScript('skills/master/scripts/master-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'), CLAUDE_PLUGIN_ROOT: ROOT, ONSCOPE_MASTER: data }, input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's1', cwd: join(home, 'm') }) });
   assert.equal(res.code, 0, res.stderr);
-  const rule = contextOf(res.stdout).split('\n').find((l) => l.includes('Every approval is answered in the pane'));
-  assert.ok(rule, 'rule 7 says the pane is where an approval is answered');
-  assert.match(rule, /`รอในแท็บ pane`\) and never ask it again in this chat: no AskUserQuestion, no "yes\?", unless the pane is not running: then one AskUserQuestion whose question starts `<worker> \(<id>\)`/);
-  assert.match(rule, /Only a yes or no the owner types here unasked[^.]*goes through `worker\.mjs --approve`/);
+  const rule = contextOf(res.stdout).split('\n').find((l) => l.includes('Every approval is answered by typing here'));
+  assert.ok(rule, 'rule 7 says typing in the master is how an approval is answered');
+  assert.match(rule, /until when it waits .* and the exact words to type: `พิมพ์: อนุมัติ <id>`.* Never AskUserQuestion for it, unless `--approve` cannot read what the owner types/);
+  assert.match(rule, /What the owner types, naming the item or following your line, goes through `worker\.mjs --approve`/);
   assert.match(rule, /Never send the owner to a worker's session to approve/);
 });
 

@@ -6,16 +6,16 @@ import { AGENTS, ASK_CLIP, asking, eventsOf, eventsOfKind, MASTER_CMD, pane, STA
 const kinds = (w: W) => eventsOf(w).map(e => e.kind)
 
 // pane.closed is not driven here: the test kit's `$` (Claude Code 2.1.329) has no `ui.close` to raise.
-test('the pane logs its opening, its poll starting and its heartbeat', async ($, on) => {
+test('a new master session starts its poll with no pane opened, and /master-pane opens one', async ($, on) => {
   const w = world(on, { ...workers(), ...asking(ASK_CLIP) })
   await $.session.start(START)
   await w.clock.advance(2_000)
   expect(eventsOfKind(w, 'poll.start')).toMatchObject([{ by: 'session.start', ms: 1_000 }])
-  expect(eventsOfKind(w, 'pane.open')).toMatchObject([{ by: 'session.start', placed: true }])
+  expect(eventsOfKind(w, 'pane.open')).toEqual([])
   expect(eventsOfKind(w, 'poll.alive')).toHaveLength(1)
   await $.command.run(MASTER_CMD)
   await w.clock.advance(1_000)
-  expect(eventsOfKind(w, 'pane.open').at(-1)).toMatchObject({ by: 'command', placed: true })
+  expect(eventsOfKind(w, 'pane.open')).toMatchObject([{ by: 'command', placed: true }])
   // A running poll is not started twice by the command.
   expect(eventsOfKind(w, 'poll.start')).toHaveLength(1)
 })

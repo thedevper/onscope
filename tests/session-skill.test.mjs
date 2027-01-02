@@ -191,6 +191,6 @@ test("the one master's worker is briefed as before", () => {
   const s = fixture();
   const r = masterRun(s, ['--repo', s.repo, '--name', 'refund', ...BASE]);
   assert.equal(r.code, 0, r.stderr);
-  assert.match(briefOf(s, 'refund'), /^You are onscope worker refund\. Your master is the session "onscope-master", a fixed name that survives a master restart; the owner watches you in its pane\.\n/);
+  assert.match(briefOf(s, 'refund'), /^You are onscope worker refund\. Your master is the session "onscope-master", a fixed name that survives a master restart; the owner answers you there\.\n/);
   assert.match(briefOf(s, 'refund'), /as a message from "onscope-master" \(the choice/);
 });

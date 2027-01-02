@@ -227,7 +227,7 @@ test('a @worker reply to a busy worker\'s open approval is held for stop-then-wa
   // that message cannot carry the open approval.
   await $.prompt.submit(typed('@worker-3 เช็ค CI ด้วย'))
   expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
-  expect(w.toasts.at(-1)).toMatch(/worker-3 กำลังทำงานและมีคำขออนุมัติค้างอยู่ .*ใช้อนุมัติไม่ได้ จะตอบคำขออนุมัติ กด อื่นๆ ของคำถามนั้น หรือกดตัวเลือก/)
+  expect(w.toasts.at(-1)).toMatch(/worker-3 กำลังทำงานและมีคำขออนุมัติค้างอยู่ .*ใช้อนุมัติไม่ได้ จะตอบคำขออนุมัติ พิมพ์: อนุมัติ <id> ที่แท็บ master/)
   // The reply to the approval: held, never to the master model, nothing sent as a peer.
   const r = await $.prompt.submit(typed(`${line}push ได้`))
   expect(JSON.stringify(r)).toMatch(/เก็บคำตอบไว้แล้ว worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง/)

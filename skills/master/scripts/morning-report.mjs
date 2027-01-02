@@ -123,6 +123,8 @@ const branchPr = (w) => {
   return l.some((p) => p.state === 'OPEN') ? '' : l.some((p) => p.state === 'MERGED') ? 'merged' : l.length ? 'closed' : '';
 };
 
+// Only a drawn pane writes the lines stalls() reads, and none opens by itself (owner 2027-01-02): no failed read, so no FAIL.
+const STALLS_FROM = 'ค้าง: บันทึกเฉพาะช่วงที่เปิด /master-pane ไว้ ไม่เห็นที่นี่จึงไม่ได้แปลว่าไม่มี';
 export function workerRows(D, { reg, agents, now, prOf = branchPr }) {
   let st = new Map();
   let stallFail = '';
@@ -174,7 +176,7 @@ export function workerRows(D, { reg, agents, now, prOf = branchPr }) {
     if (says.length) rows.push(`${w.name}: ${says.join(', ')}`);
   }
   const notes = [stallFail, ...new Set(prFail), torn ? `pane-events.jsonl: ${torn} line${torn === 1 ? '' : 's'} could not be read and ${torn === 1 ? 'was' : 'were'} skipped, so a stall may be missing` : '', listed ? '' : `idle not judged (${agents?.error ?? 'live sessions not read'})`].filter(Boolean);
-  return { rows, notes };
+  return { rows, notes, ...(reg.length ? { plain: STALLS_FROM } : {}) };
 }
 
 // Worktrees Claude Code made that no registered worker or live session holds: the sweep's own judge, run dry.
@@ -316,6 +318,7 @@ function section(title, r, empty = 'ไม่มี', count = true) {
   for (const row of r.rows ?? []) lines.push(`- ${row}`);
   if (r.fail) lines.push(`- FAIL: ${r.fail}`);
   else if (!r.rows?.length) lines.push(`- ${empty}`);
+  if (r.plain) lines.push(`- ${r.plain}`);
   for (const n of r.notes ?? []) lines.push(`- FAIL: ${n}`);
   return lines.join('\n');
 }

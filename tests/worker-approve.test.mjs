@@ -376,7 +376,7 @@ test('--approve that cannot wake the worker keeps the decision recorded and reco
   writeFileSync(join(s.bin, 'agents.json'), 'not json');
   const res = run(s, ['--approve', 'refund', id, 'allow']);
   assert.equal(res.code, 1);
-  assert.match(res.stderr, new RegExp(`claude agents --json failed; refund was not woken; message m-\\S+ waits in its inbox, and the broker's watch names refund while it stays unread\\. The allow on ${id} stays recorded; the pane offers ส่งซ้ำ of it`));
+  assert.match(res.stderr, new RegExp(`claude agents --json failed; refund was not woken; message m-\\S+ waits in its inbox, and the broker's watch names refund while it stays unread\\. The allow on ${id} stays recorded; later run --wake refund -- "node \\S+ --approved refund ${id}"`));
   const [rec, wake] = a.records();
   assert.equal(rec.id, id);
   assert.equal(rec.decision, 'allow');
@@ -584,7 +584,7 @@ test('--ask of a question the worker holds, its spacing and (แนะนำ) ma
   // Held by the thread, so the pane shows it: a refusal never calls it the master's own question the pane does not show.
   const wrong = run(s, ['--approve', 'refund', id, 'allow', 'go']);
   assert.equal(wrong.code, 1);
-  assert.match(wrong.stderr, /it still waits in the pane/);
+  assert.match(wrong.stderr, /it still waits: tell the owner the words to type/);
   assert.doesNotMatch(wrong.stderr, /the pane does not show/);
   // Other choices are another question.
   assert.doesNotMatch(run(s, ['--ask', 'refund', 'squash-merge PR #3 into main?', 'merge เลย', 'later']).stdout, new RegExp(id));

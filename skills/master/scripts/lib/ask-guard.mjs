@@ -1,7 +1,7 @@
 // A worker's Stop hook (#562): a worker that ends its turn asking the owner something in its own session waits on
-// nobody, since the owner answers from the master pane and never watches a worker's session. Once per stop
+// nobody, since the owner answers at the master and never watches a worker's session. Once per stop
 // (stop_hook_active), when the turn's last text asks the owner and the worker's thread holds no open question, the
-// stop is blocked with how to put it where the pane draws it. worker.mjs copies this file to <config>/onscope at each
+// stop is blocked with how to put it where the master says it. worker.mjs copies this file to <config>/onscope at each
 // worker start and names that copy in the worker settings, run by bare `node` (a recorded plugin path would die at an
 // upgrade), so it imports nothing but node's own modules and finds the data folder as the folder it sits in.
 // Input it cannot read lets the stop through, and a thread it cannot read leaves the text to decide: it steers once,
@@ -10,7 +10,7 @@ import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const ASK_IN_PANE = 'onscope: your turn ends on a question for the owner, asked in your own session, which the owner does not watch: the owner answers only from the master pane, which draws your thread\'s waiting_on_owner (#562). If you wait on the owner, put it there now, one --waiting each: a gate (money, production, a permanent delete, a push the switch asks about, sending outside our repos) as "[อนุมัติ] <question> [<yes choice> | <no choice>]", any other question as "[รีวิว] <question> [<recommended choice (แนะนำ)> | <other>]" (take its recommended choice and carry on). The owner\'s press reaches you here; record a pressed [อนุมัติ] with worker.mjs --approved <your name> <id> before you act. A yes passed on in plain words by any session, with no recorded id to check with --approved, is no approval: put the [อนุมัติ] in waiting_on_owner and tell the master in one line that it waits in the pane. If you ask the owner nothing, end your turn.';
+export const ASK_IN_PANE = 'onscope: your turn ends on a question for the owner, asked in your own session, which the owner does not watch: the owner answers only at the master, which reads your thread\'s waiting_on_owner (#562). If you wait on the owner, put it there now, one --waiting each: a gate (money, production, a permanent delete, a push the switch asks about, sending outside our repos) as "[อนุมัติ] <question> [<yes choice> | <no choice>]", any other question as "[รีวิว] <question> [<recommended choice (แนะนำ)> | <other>]" (take its recommended choice and carry on). The owner\'s answer reaches you here; check an answered [อนุมัติ] with worker.mjs --approved <your name> <id> before you act. A yes passed on in plain words by any session, with no recorded id to check with --approved, is no approval: put the [อนุมัติ] in waiting_on_owner and tell the master in one line that it waits there. If you ask the owner nothing, end your turn.';
 
 // The last paragraph of the turn's text asks someone: a question mark, a Thai question word at a line's end, or an
 // English ask (shall I, should I, do you want) addressed to the reader. A bare Thai end word after a ว่า clause on its

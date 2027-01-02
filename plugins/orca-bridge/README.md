@@ -2,7 +2,7 @@
 
 An optional plugin for [onscope](../../README.md). It opens onscope's master in a tab of
 [Orca](https://github.com/stablyai/orca), a desktop app that holds projects, worktrees and agent terminals in tabs. The
-master runs there as it does in cmux: the master page, the pane with its approval buttons and the broker watch.
+master runs there as it does in cmux: the master page, the broker watch, and the pane with its approval buttons once `/master-pane` opens it.
 Measured with Orca 1.4.273 on macOS.
 
 onscope does not depend on this plugin. When it is not installed, or is turned off, onscope behaves exactly as without
@@ -91,7 +91,7 @@ The old tab stays at its shell afterwards; close it.
 Orca writes its own Claude Code hooks into `~/.claude/settings.json`, and every terminal it opens gets variables that
 switch those hooks on. One is a PermissionRequest hook, and with those variables it decides the request itself: it
 waits up to 126 s for Orca's answer and passes Orca's allow or deny on, while onscope's broker waits for the owner's
-press in the pane. Orca's PreToolUse hook can likewise answer before a tool runs.
+answer at the master. Orca's PreToolUse hook can likewise answer before a tool runs.
 
 These are the variables, as an Orca terminal had them:
 
@@ -114,16 +114,16 @@ as an API key, a proxy or `CLAUDE_EFFORT`. One value comes from the asking sessi
 one, is set in the tab too, so the master runs on the config folder its settings are in.
 
 With no pane key, Orca's hook prints `{}` and decides nothing (measured: 13 ms). The workers the master starts run as
-background sessions, which Orca's hook skips as well. So a worker's request is decided only by the owner's press in
-onscope's pane.
+background sessions, which Orca's hook skips as well. So a worker's request is decided only by the owner's answer,
+typed at the master or pressed in onscope's pane.
 
 ## The panel
 
 `panel/` is an Orca plugin (`onscope-master-panel`) with one sidebar panel, `onscope master`. It shows what the
 master pane shows, read from onscope's files every 2 s. It only shows (the owner's choice, 2026-11-25): it has no
-button and writes no file, and every request and question is answered in the master pane or the master chat.
+button and writes no file, and every request and question is answered in the master chat, or in the master pane when `/master-pane` opened it.
 
-- **รอคุณตัดสิน**: each open permission request, marked "ตอบใน master pane", the workers' `[อนุมัติ]` and plain
+- **รอคุณตัดสิน**: each open permission request, marked "พิมพ์ตอบที่แท็บ master", the workers' `[อนุมัติ]` and plain
   questions, and the owner's decisions from `owner-decisions.md`;
 - **Workers**: each registered worker, its state from `claude agents` and its thread's check and next step;
 - **รีวิวทีหลัง**: the workers' `[รีวิว]` items;
@@ -289,8 +289,8 @@ instead. Measured in a made-up repo:
 - **Why a request is risky.** The pane names a reason (`rm`, a force push, a write outside the worker's clone); the
   panel does not, since that needs the pane's shell parser.
 - **A question answered in the master chat.** The pane closes an `[อนุมัติ]` row as soon as the master records the
-  owner's chat answer (`approvals.jsonl`); the panel lists it until the worker's thread drops it. Check the pane
-  before answering again.
+  owner's chat answer (`approvals.jsonl`); the panel lists it until the worker's thread drops it. Ask the
+  master, or open the pane with `/master-pane`, before answering again.
 - **Threads the pane finds by session.** The panel shows a worker's own registered thread (matched by id, as the pane
   matches it), not a thread a worker opened under its session without registering it.
 - **Other platforms.** This was measured on macOS only.

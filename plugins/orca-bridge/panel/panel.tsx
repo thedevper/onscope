@@ -1,5 +1,5 @@
 // orca-bridge panel (#617): what the onscope master pane shows, in an Orca sidebar panel, read-only (owner,
-// 2026-11-25): it draws what worker.mjs posts; every request and question is answered in the master pane.
+// 2026-11-25): it draws what worker.mjs posts; every request and question is answered at the master.
 import {
   atom,
   Badge,
@@ -47,7 +47,7 @@ type State = {
 
 const state = atom<State | null>(null)
 const POLL_MS = 2_000
-const ANSWER = 'ตอบใน master pane'
+const ANSWER = 'พิมพ์ตอบที่แท็บ master'
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('state', (payload) => set(state, payload as State)))
@@ -78,10 +78,10 @@ function RequestCard({ r }: { r: Req }) {
         {r.hidden ? <Text tone="warning">มีอักขระควบคุมหรือ bidi ซ่อนอยู่ (ถูกเอาออกก่อนแสดง)</Text> : null}
         {r.long ? <Text tone="warning">คำสั่งยาวเกินแสดงครบ</Text> : null}
         <Row gap="xs">
-          {r.expired ? <Badge tone="neutral">หมดเวลา</Badge> : <Text muted size="xs">หมดเวลา</Text>}
+          {r.expired ? <Badge tone="neutral">หมดเวลาแล้ว worker ต้องขอใหม่</Badge> : <Text muted size="xs">หมดเวลา</Text>}
           {r.expired ? null : <RelativeTime at={r.expiresMs ?? 0} muted />}
         </Row>
-        <Text muted size="xs">{ANSWER}</Text>
+        <Text muted size="xs">{`${ANSWER} ก่อนหมดเวลา`}</Text>
       </Stack>
     </Card>
   )
@@ -124,7 +124,7 @@ export default function Panel() {
         <RequestCard key={`r${i}`} r={r} />
       ))}
       {asks.map(({ worker, q }, i) => (
-        <Card key={`q${i}`} title={`${worker}${q.kind === 'approval' ? ' ขออนุมัติ' : ' ถาม'}`} description={`${ANSWER} หรือ master chat`}>
+        <Card key={`q${i}`} title={`${worker}${q.kind === 'approval' ? ' ขออนุมัติ' : ' ถาม'}`} description={ANSWER}>
           <Text>{q.text}</Text>
         </Card>
       ))}
