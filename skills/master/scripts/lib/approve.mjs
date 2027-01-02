@@ -879,4 +879,14 @@ export function record(D, rec) {
 // A failed wake's line (kind wake), the master's merge go (kind go, #573) and the push switch's own allow (by switch,
 // #625) are no decision. Nor is a line about shipping (kind ship, #1327): a hold, or the owner's order, which only --go reads.
 // #756: an allow the broker gives itself (via broker: a switch's, a go's or a grant's) is no decision on a request or question.
-export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.kind !== TAG_GO && r.kind !== SHIP && r.by !== 'switch' && r.via !== 'broker' && (id === undefined || r.id === id)).at(-1);
+// #1516: onscope 0.6.0 and older stored the owner's other choice as an allow: every reader gets it as the no it is.
+export const lastDecision = (D, name, id) => {
+  const r = entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.kind !== TAG_GO && r.kind !== SHIP && r.by !== 'switch' && r.via !== 'broker' && (id === undefined || r.id === id)).at(-1);
+  return r?.kind === 'question' && r.decision === 'allow' && otherChoice(r.what, r.choice) ? { ...r, decision: 'deny' } : r;
+};
+// #1516: whether `choice` of question `q` is one that does not approve: any but its first (worker-rules.md Approvals). No
+// choice, a question that offers none, or a stored row without its question is a plain yes, as before.
+export function otherChoice(q, choice) {
+  const [yes] = choice === undefined ? [] : choicesOf(String(q ?? ''));
+  return yes !== undefined && choiceLabel(choice) !== yes;
+}

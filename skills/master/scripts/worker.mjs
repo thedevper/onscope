@@ -150,7 +150,7 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, DENIAL_FROM, messageNudge, relayOf, reportNudge, startWith, wakeWith } from '../../../scripts/lib/own-texts.mjs';
 import { answersById, ANSWERS_FILE as MISSED_ANSWERS, linesOf as missedLines, MISSED_FILE, TAIL as MISSED_TAIL } from '../../../scripts/lib/missed-rows.mjs';
-import { answersOf, APPROVALS_FILE, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, yesEnds, ownersLast, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, stopAfter, SHIP, goVoid, sameRepo, sameTask } from './lib/approve.mjs';
+import { answersOf, APPROVALS_FILE, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergeYes, mergeLabel, yesEnds, ownersLast, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel, otherChoice, stopAfter, SHIP, goVoid, sameRepo, sameTask } from './lib/approve.mjs';
 import { answersAsk, cutLine } from './lib/waiting.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { askTask, datedBack, holdTask, isAnswer, joinTask, laterAnswer, landTask, putBack, READY_FILE, startTask, voidRow, wordOn, SHIP_YES, shipOrder, shipQuestion } from './lib/ship.mjs';
@@ -2765,10 +2765,13 @@ async function approve(name, [id, verdict, choice, ...more]) {
     : q && masterOnly(w, q) ? `. Pass one of those labels word for word; ${id} is the master's own --ask question, which the pane does not show: ${askAgain}`
     : `. Pass one of those labels word for word; it still waits: tell the owner the words to type, พิมพ์: อนุมัติ ${id} <choice>. Only if typed answers cannot be read, ${askAgain}`;
   if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${quoted.length ? quoted.join(' or ') : 'no choices'}; "${choice}" is none of them${next}`);
+  // #1516: only the first choice approves: another one the owner chose is their no, recorded and sent as one, as the
+  // pane does. It still needs their own words (`verdict` allow), since the record says they chose it.
+  const decided = verdict === 'allow' && !otherChoice(q, choice) ? 'allow' : 'deny';
   // #425: a question the owner already answered in the pane the same way is not decided
   // again here: nothing is recorded and the worker is not woken a second time. Another answer (a later no) goes on.
   const inPane = q ? paneDecided(w, id, q) : undefined;
-  const same = (p) => p.decision === verdict && (verdict === 'deny' || (p.choice ?? choices[0]) === (choice ?? choices[0]));
+  const same = (p) => p.decision === decided && (verdict === 'deny' || (p.choice ?? choices[0]) === (choice ?? choices[0]));
   if (inPane && same(inPane)) {
     process.stdout.write(`${name}'s ${id} was decided in the pane: ${inPane.said}. Nothing recorded or sent here; say so in one line.\n`);
     process.exit(0);
@@ -2824,7 +2827,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It still waits: tell the owner in one line what it asks and the words to type (พิมพ์: อนุมัติ ${id}), and run this again only on what the owner then types. Only if typed answers cannot be read, ask it with AskUserQuestion whose question starts "${name} (${id})"${exactly}, then run this again on the owner's press (#763)`);
   const at = new Date().toISOString();
   const rec = {
-    at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),
+    at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: decided, ...(choice !== undefined ? { choice } : {}),
     by: proof.ok ? 'owner' : 'master', via: 'master', master: sid, ...(!req && { ...(w.session && { session: w.session }), ...repoOf(w, q) }),
     ...(proof.ok ? { prompt: proof.text.slice(0, 200), promptAt: proof.entry.timestamp, promptSource: proof.entry.promptSource ?? 'mid-turn' } : {}),
     ...(proof.via ? { proof: proof.via } : {}), ...(proof.from ? { from: proof.from } : {}),
@@ -2853,12 +2856,13 @@ async function approve(name, [id, verdict, choice, ...more]) {
   recordApproval(D, rec);
   // #1109: the master's own question: the master asked it and acts on it, so nobody is woken.
   if (name === MASTER_BOX) {
-    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} the master's own ${id} (${q}); recorded in ${join(D, APPROVALS_FILE)}.${!allow ? '' : asksShip(id) ? (choiceLabel(choice ?? choices[0] ?? '') === SHIP_YES ? ' Once that worker\'s PR is reviewed and green, its go is --deploys ship, with no further question' : ' That worker\'s PR is held: once reviewed, --hold it with its head') : ''}\n`);
+    process.stdout.write(`${decided === 'allow' ? 'allowed' : 'denied'} the master's own ${id} (${q}); recorded in ${join(D, APPROVALS_FILE)}.${!allow ? '' : asksShip(id) ? (choiceLabel(choice ?? choices[0] ?? '') === SHIP_YES ? ' Once that worker\'s PR is reviewed and green, its go is --deploys ship, with no further question' : ' That worker\'s PR is held: once reviewed, --hold it with its head') : ''}\n`);
     process.exit(0);
   }
   const asked = unTagged(q);
   const pick = choice ?? (allow ? choices[0] || 'อนุมัติ' : 'ไม่อนุมัติ');
-  const text = relayOf(allow ? APPROVAL_FROM : DENIAL_FROM, at, id, `${approvedLine(name)} ${id}`, asked, pick);
+  const text = relayOf(decided === 'allow' ? APPROVAL_FROM : DENIAL_FROM, at, id, `${approvedLine(name)} ${id}`, asked, pick);
+  if (allow && decided === 'deny') process.stdout.write(`recorded as the owner's no ("${choice}"): only the first choice approves\n`);
   try {
     await wakeWorker(name, [text]);
   } catch (err) {
@@ -2872,7 +2876,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
         kept = false;
       }
     }
-    throw new Error(`${err.message}. The ${verdict} on ${id} stays recorded${kept ? `; later run --wake ${name} -- "${approvedLine(name)} ${id}"` : ''}`);
+    throw new Error(`${err.message}. The ${decided} on ${id} stays recorded${kept ? `; later run --wake ${name} -- "${approvedLine(name)} ${id}"` : ''}`);
   }
 }
 // #425: how the owner already answered question `q` (id `id`) of worker `w` in the pane, or undefined: a press recorded

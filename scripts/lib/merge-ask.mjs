@@ -18,7 +18,7 @@ export const isMerge = (text) => MERGE.test(String(text));
 // question's words name a merge, in any language, and the choice pressed (undefined: a typed yes, no choice) is the merge
 // word, with at most one approve word right before it (#1223: "อนุมัติ merge ขึ้น production", "yes, merge"), and after it
 // nothing but a closed list, whole (TAIL). A window or an outside order the owner chose ("merge หลัง #11", "merge in
-// window") is still a yes: the master times the go; a typed earlier order is stricter (--approved adds isStop).
+// window") is still a yes, as the question's first choice only (#1516): the master times the go; a typed earlier order is stricter (--approved adds isStop).
 // #1201: the choice with no approve word is read by the same list. It was read by a list of refused words, which let "merge
 // after you confirm", "merge หลังคุณยืนยัน", "merge none" and "merge tomorrow" through; a list of refused words leaked one
 // each review round of PR #1247 too. A choice in any other words asks the owner again, the safe side.

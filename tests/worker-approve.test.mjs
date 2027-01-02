@@ -5,7 +5,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync,
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { mergeLabel, mergeYes } from '../skills/master/scripts/lib/approve.mjs';
-import { setup, run, workers, listAgents, resumes, threadFile, NO_THREAD, PUSH_Q, approvals, pressRows, peerReady, MERGE_Q, inboxRows } from './lib/worker-fixture.mjs';
+import { setup, run, workers, listAgents, resumes, threadFile, NO_THREAD, PUSH_Q, approvals, pressRows, peerReady, MERGE_Q, inboxRows, AS_WORKER } from './lib/worker-fixture.mjs';
 
 // #763: a peer's message no longer hides an older yes, so a yes typed before an id was asked must not approve it.
 test('--approve allow refuses a typed yes from before the request was asked, and records a mid-turn yes as such', () => {
@@ -281,8 +281,101 @@ test('--approve allow on an adopted or running worker\'s question prints the exa
   const res = run(s, ['--approve', 'refund', id, 'allow', 'wait']);
   assert.equal(res.code, 3, res.stderr);
   assert.match(res.stdout, /Nudge it with SendMessage to "refund", word for word: Message m-\S+ from your onscope master "onscope-master" waits in your inbox\. .*\n$/s);
-  assert.match(inboxRows(s, 'refund').at(-1).text, /^Approval from the owner, .*→ wait$/s);
-  assert.equal(a.records()[0].choice, 'wait');
+  // #1516: only the first choice approves, so "wait" is the owner's no, in the message as in the record.
+  assert.match(inboxRows(s, 'refund').at(-1).text, /^Not approved: .*→ wait$/s);
+  assert.deepEqual([a.records()[0].decision, a.records()[0].choice, a.records()[0].by], ['deny', 'wait', 'owner']);
+});
+
+// #1516: "อนุมัติ <id> wait" was recorded as an allow, and --approved printed APPROVED and exited 0 on it.
+const THREE_Q = '[อนุมัติ] push feat/refund? [push (แนะนำ) | dry run | not yet]';
+for (const how of ['typed', 'pressed']) {
+  test(`#1516: only the first of three choices approves, ${how}; any other is the owner's no in the record, the message and --approved`, () => {
+    for (const [choice, yes] of [['push', true], ['push (แนะนำ)', true], ['dry run', false], ['not yet', false], ['not yet (แนะนำ)', false]]) {
+      const s = setup();
+      const a = approvals(s, { question: THREE_Q });
+      const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+      const label = choice.replace(' (แนะนำ)', '');
+      const said = how === 'typed' ? [a.prompt(`อนุมัติ ${id} ${label}`)] : pressRows(`refund (${id}): push feat/refund?`, choice, { labels: ['push (แนะนำ)', 'dry run', 'not yet'] });
+      a.say([a.reply(`refund: push feat/refund? (${id})`), ...said]);
+      listAgents(s, []);
+      const res = run(s, ['--approve', 'refund', id, 'allow', choice]);
+      assert.equal(res.code, 0, `${choice}: ${res.stderr}`);
+      const [r] = a.records();
+      assert.deepEqual([r.decision, r.choice, r.by], [yes ? 'allow' : 'deny', label, 'owner'], choice);
+      assert.ok(r.prompt.includes(label), 'the owner\'s words stay on the row');
+      assert.equal(res.stdout.includes(`recorded as the owner's no ("${label}")`), !yes, res.stdout);
+      const { text } = inboxRows(s, 'refund').at(-1);
+      assert.match(text, yes ? /^Approval from the owner, / : /^Not approved: /, choice);
+      assert.ok(text.endsWith(`→ ${label}`), text);
+      const read = run(s, ['--approved', 'refund', id], AS_WORKER);
+      assert.equal(read.code, yes ? 0 : 2, choice);
+      assert.match(read.stdout, yes ? /^APPROVED \{/ : /^DENIED \{/, choice);
+      assert.equal(existsSync(join(s.data, 'approvals-used.jsonl')), yes, 'a no is never marked as a used yes');
+    }
+  });
+}
+
+test('#1516: a choice that is not the first still needs the owner\'s own words, and one the pane recorded is not decided again', () => {
+  const s = setup();
+  const a = approvals(s, { question: THREE_Q });
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  a.say([a.reply(`refund: push feat/refund? (${id})`), a.prompt('ok')]);
+  assert.equal(run(s, ['--approve', 'refund', id, 'allow', 'not yet']).code, 1);
+  assert.deepEqual(a.records(), []);
+  const asked = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^waiting_on_owner:/m, `waiting_at: ${asked}\nwaiting_on_owner:`));
+  writeFileSync(join(s.data, 'pane-deliveries.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), session: a.w.session, text: 'push feat/refund? → not yet', worker: 'refund', by: 'pane' })}\n`);
+  a.say([a.reply(`refund: push feat/refund? (${id})`), a.prompt(`อนุมัติ ${id} not yet`)]);
+  const res = run(s, ['--approve', 'refund', id, 'allow', 'not yet']);
+  assert.match(res.stdout, /was decided in the pane: the pane sent the owner's deny "not yet"/, res.stderr);
+  assert.deepEqual(a.records(), []);
+});
+
+test('#1516: --go refuses an allow 0.6.0 stored with a later merge choice, and takes the first', () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'reviewed');
+  const what = '[อนุมัติ] merge PR #12 into main [merge | merge after #11 | not yet]';
+  for (const [id, choice, yes] of [['a-30001000', 'merge after #11', false], ['a-30002000', 'merge', true]]) {
+    appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', id, kind: 'question', what, decision: 'allow', choice, by: 'owner', via: 'master' })}\n`);
+    const r = run(s, ['--go', 'refund', git('rev-parse', 'HEAD'), '--deploys', id]);
+    assert.equal(r.code, yes ? 0 : 1, `${choice}: ${r.stderr}`);
+    if (!yes) assert.match(r.stderr, /its last decision is deny by owner .*with the choice "merge after #11", which is not read as a yes: only the question's first choice approves/);
+  }
+  assert.equal(a.records().filter((r) => r.kind === 'go').length, 1);
+});
+
+test('#1516: the second choice of the master\'s own --ask is said and recorded as denied', () => {
+  const s = setup();
+  const a = approvals(s);
+  const ask = run(s, ['--ask', 'master', 'spend 5 dollars?', 'spend', 'not yet']);
+  const id = /^master (a-[0-9a-f]{8}) question /m.exec(ask.stdout)?.[1];
+  assert.ok(id, ask.stderr);
+  a.say([a.reply('the plan'), ...pressRows(`master (${id}): spend 5 dollars?`, 'not yet', { labels: ['spend', 'not yet'] })]);
+  const r = run(s, ['--approve', 'master', id, 'allow', 'not yet']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`^denied the master's own ${id} `));
+  assert.deepEqual(a.records().map((x) => [x.decision, x.choice, x.by]), [['deny', 'not yet', 'owner']]);
+});
+
+test('#1516: an allow that onscope 0.6.0 stored with another choice than the first reads as DENIED', () => {
+  const s = setup();
+  const a = approvals(s, { question: THREE_Q });
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  const stored = (over) => writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', id, kind: 'question', what: THREE_Q, decision: 'allow', by: 'owner', via: 'master', ...over })}\n`);
+  for (const [choice, yes] of [['dry run', false], ['not yet', false], ['push', true], ['push (แนะนำ)', true], [undefined, true]]) {
+    stored({ choice });
+    const r = run(s, ['--approved', 'refund', id], AS_WORKER);
+    assert.equal(r.code, yes ? 0 : 2, String(choice));
+    assert.match(r.stdout, yes ? /^APPROVED \{/ : /^DENIED \{.*"decision":"deny"/, String(choice));
+    if (!yes) assert.equal(existsSync(join(s.data, 'approvals-used.jsonl')), false);
+  }
+  // A question with no choices takes a plain yes, as before.
+  stored({ what: '[อนุมัติ] push feat/refund?' });
+  assert.equal(run(s, ['--approved', 'refund', id], AS_WORKER).code, 0);
 });
 
 // pane-approvals-batch (4): --pending lists a request asked again (the same worker session, tool and input) once, the

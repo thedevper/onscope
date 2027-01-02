@@ -41,7 +41,7 @@ test('AC18.4 the words the master tells the owner to type pass --approve: a requ
     a.say([a.reply(`[refund] ${a.req.id} git push, ${id} push feat/refund?`), a.prompt(words(a, id))]);
     const r = run(s, ['--approve', 'refund', ...args(a, id)]);
     assert.equal(a.records()[0]?.by, 'owner', `${name}: ${r.stderr}`);
-    assert.equal(a.records()[0].decision, 'allow', name);
+    assert.equal(a.records()[0].decision, name === 'another choice' ? 'deny' : 'allow', name); // #1516: only the first choice approves
   }
 });
 

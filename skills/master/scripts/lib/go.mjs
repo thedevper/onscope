@@ -9,7 +9,7 @@ import { readRegistry } from '../registry.mjs';
 import { quiet } from '../../../../scripts/lib/sessions.mjs';
 import { defaultBase, git } from './worktrees.mjs';
 import { lastLive } from '../../../../scripts/lib/live.mjs';
-import { answersOf, APPROVALS_FILE, GO, JUDGED, TAG, TAG_GO, entries as transcriptEntries, lastDecision, noSince, mergeYes, mergeUntil, releaseOrder, questionId, record as recordApproval, RELAY_MS, choicesOf, choiceLabel, saidByOwner, SHIP, goVoid, sameRepo, approves, leavesYes, mergeAsk, saysNo, yesCarries } from './approve.mjs';
+import { answersOf, APPROVALS_FILE, GO, JUDGED, TAG, TAG_GO, entries as transcriptEntries, lastDecision, noSince, mergeYes, mergeUntil, releaseOrder, questionId, record as recordApproval, RELAY_MS, choicesOf, choiceLabel, otherChoice, saidByOwner, SHIP, goVoid, sameRepo, approves, leavesYes, mergeAsk, saysNo, yesCarries } from './approve.mjs';
 import { addedLines, beyondYes, isAbout, joinTask, prsIn, SHIP_DAYS, SHIP_MS, SHIP_YES, takesShipBack } from './ship.mjs';
 import { effective, loosening, readSafety, scopesFor } from '../../../../scripts/safety.mjs';
 import { ruleForGo } from './project-rule.mjs';
@@ -268,7 +268,8 @@ function deployYes(name, w, said, rows, target) {
   // #1138: the same merge-yes check --approved reads (mergeYes), so a press it recorded in any language is a go.
   if (!r || r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || !mergeYes(r.what, picked)) {
     // #1294: the owner's allow is there, and the question's words or the label they pressed is the cause.
-    const unread = !(r?.kind === 'question' && r.decision === 'allow' && r.by === 'owner') ? '' : !mergeYes(r.what) ? ', whose question names no merge' : `, with the choice "${picked}", which is not read as a yes to a merge`;
+    const unread = r?.kind === 'question' && r.by === 'owner' && otherChoice(r.what, r.choice) ? `, with the choice "${picked}", which is not read as a yes: only the question's first choice approves (#1516)`
+      : !(r?.kind === 'question' && r.decision === 'allow' && r.by === 'owner') ? '' : !mergeYes(r.what) ? ', whose question names no merge' : `, with the choice "${picked}", which is not read as a yes to a merge`;
     fail(`no go: ${said} is no merge the owner allowed for ${name} (${r ? `its last decision is ${r.decision} by ${r.by}${r.what ? ` on "${String(r.what).slice(0, 80)}"` : ''}${r.takenBack ? `, taken back by the owner's "${String(r.prompt).replace(/\s+/g, ' ').slice(0, 80)}"` : ''}${unread}` : 'no decision recorded for it'}): ${how}`);
   }
   // #864: once the question has left the thread, its allow counts for an hour, as --approved reads one (RELAY_MS): an
